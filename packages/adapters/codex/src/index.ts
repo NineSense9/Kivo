@@ -205,10 +205,18 @@ export class CodexAdapter implements AgentAdapter {
       return cached.parsed;
     }
     try {
-      const text = file.endsWith(".zst") ? await readZstdTail(file, maxBytes) : await this.readPlainTail(file, maxBytes);
-      if (!text) return null;
-      const parsed = parseCodexRollout(text);
-      this.rolloutCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, maxBytes, checkedAt: Date.now(), parsed });
+      let readCap = maxBytes;
+      let parsed: ParsedRollout | null = null;
+      // Adaptive tail expansion: a single base64 screenshot tool output in Codex can exceed 2 MB.
+      for (const cap of [maxBytes, Math.max(maxBytes, 6 * 1024 * 1024)]) {
+        readCap = cap;
+        const text = file.endsWith(".zst") ? await readZstdTail(file, cap) : await this.readPlainTail(file, cap);
+        if (!text) break;
+        parsed = parseCodexRollout(text);
+        if (parsed.steps.length >= 4 || st.size <= cap || file.endsWith(".zst")) break;
+      }
+      if (!parsed) return null;
+      this.rolloutCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, maxBytes: readCap, checkedAt: Date.now(), parsed });
       return parsed;
     } catch {
       return null;

@@ -71,6 +71,7 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
   let boundaryMs = Number.NaN;
   let lastThinkingId: string | undefined;
   let activeTurn = false;
+  let implicitActive = false;
   let lastReasoningText: string | undefined;
   let n = 0;
 
@@ -99,6 +100,12 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
     if (line.type === "turn_context") {
       if (typeof p.model === "string") metrics.model = p.model;
       if (typeof p.cwd === "string") workspacePath = p.cwd;
+      implicitActive = true;
+      continue;
+    }
+
+    if (line.type === "token_usage_record") {
+      implicitActive = true;
       continue;
     }
 
@@ -112,12 +119,14 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
         lastThinkingId = undefined;
       } else if (ptype === "task_started") {
         activeTurn = true;
+        implicitActive = true;
         lastReasoningText = undefined;
         lastThinkingId = undefined;
         steps.push({ id: `c${n}`, kind: "phase", title: "开始新一轮任务", status: "done", startedAt: iso });
         boundaryMs = ts;
       } else if (ptype === "task_complete" || ptype === "turn_aborted" || ptype === "thread_closed") {
         activeTurn = false;
+        implicitActive = false;
         for (const s of steps) if (s.status === "running") s.status = "done";
         steps.push({
           id: `c${n}`,
@@ -127,6 +136,7 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
           startedAt: iso,
         });
       } else if (ptype === "token_count") {
+        implicitActive = true;
         const info = (p.info ?? {}) as Record<string, Record<string, number> | undefined>;
         const last = info.last_token_usage;
         const total = info.total_token_usage;
@@ -176,6 +186,7 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
         if (callId) byCall.set(callId, step);
         lastThinkingId = undefined;
       } else if (ptype === "function_call_output" || ptype === "custom_tool_call_output") {
+        implicitActive = true;
         const step = byCall.get(String(p.call_id ?? ""));
         if (step) {
           if (step.status === "running") step.status = "done";
@@ -183,6 +194,7 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
           if (Number.isFinite(ts) && Number.isFinite(start)) step.durationMs = Math.max(0, ts - start);
         }
       } else if (ptype === "reasoning") {
+        implicitActive = true;
         const rawSummary = contentText(p.summary)?.replace(/\*\*/g, "").trim();
         if (rawSummary) lastReasoningText = snippet(rawSummary, 140);
         if (!lastThinkingId) {
@@ -202,8 +214,8 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
   }
 
   const now = opts.nowMs ?? Date.now();
-  const recentEnough = Number.isFinite(lastMs) ? now - lastMs < 10 * 60_000 : false;
-  const isLive = Boolean(opts.running) || (activeTurn && recentEnough);
+  const ageMs = Number.isFinite(lastMs) ? now - lastMs : Number.POSITIVE_INFINITY;
+  const isLive = Boolean(opts.running) || (activeTurn && ageMs < 10 * 60_000) || (implicitActive && ageMs < 90_000);
 
   if (!isLive) {
     for (const s of steps) if (s.status === "running") s.status = "done";
@@ -234,7 +246,7 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
     steps: trimmed,
     plan,
     metrics: finalizeMetrics(metrics, steps, ratedOutput, ratedMs, firstMs, lastMs),
-    activeTurn,
+    activeTurn: activeTurn || implicitActive,
     inferredState,
     currentStep,
     currentTool,

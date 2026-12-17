@@ -388,16 +388,19 @@ export interface VoiceConfig {
   providers?: LlmProviderProfile[];
   activeProviderId?: string;
   asr?: {
-    provider: "browser-webspeech" | "funasr-local" | "openai-whisper" | "volcengine" | "deepgram";
+    provider: "browser-webspeech" | "windows-sapi" | "funasr-local" | "openai-whisper" | "volcengine" | "deepgram";
     endpoint?: string;
     apiKey?: string;
+    model?: string;
     language?: string;
   };
   tts?: {
     provider: "browser-speech" | "edge-tts" | "kokoro-local" | "cosyvoice" | "openai-tts";
     endpoint?: string;
     apiKey?: string;
+    model?: string;
     voice?: string;
+    speed?: number;
   };
   realtime?: {
     provider: "gemini-live" | "openai-realtime" | "volcengine-realtime";

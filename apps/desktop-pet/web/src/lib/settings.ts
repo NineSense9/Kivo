@@ -4,6 +4,7 @@ import type { BotBody } from "../components/KivoBot";
 export interface KivoSettings {
   localUrl: string;
   cloudUrl: string;
+  cloudToken: string;
   userName: string;
   botStyle: "pixel" | "vector";
   agentIndicator: "bot" | "dot";
@@ -16,9 +17,24 @@ export interface KivoSettings {
 
 const KEY = "kivo.settings.v1";
 
+function defaultCloudUrl(): string {
+  try {
+    if (typeof window !== "undefined" && window.location.protocol.startsWith("http")) {
+      const port = window.location.port;
+      if (port !== "4725" && port !== "5173") {
+        return window.location.origin;
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return "http://127.0.0.1:4730";
+}
+
 export const DEFAULT_SETTINGS: KivoSettings = {
   localUrl: "http://127.0.0.1:4720",
-  cloudUrl: "http://127.0.0.1:4730",
+  cloudUrl: defaultCloudUrl(),
+  cloudToken: "",
   userName: "",
   botStyle: "pixel",
   agentIndicator: "bot",
@@ -61,6 +77,9 @@ export function useSettings(): [KivoSettings, (patch: Partial<KivoSettings>) => 
   return [settings, update];
 }
 
-export function wsUrl(httpUrl: string, path: string): string {
-  return httpUrl.replace(/^http/, "ws").replace(/\/+$/, "") + path;
+export function wsUrl(httpUrl: string, path: string, token?: string): string {
+  const base = httpUrl.replace(/^http/, "ws").replace(/\/+$/, "") + path;
+  if (!token?.trim()) return base;
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}token=${encodeURIComponent(token.trim())}`;
 }

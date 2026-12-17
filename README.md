@@ -1,96 +1,100 @@
 # Kivo
 
 > **Calm multi-machine AI agent control plane & minimalist desktop companion.**  
-> Orchestrate **Antigravity**, **DSH (DeepSeek Harness)**, **Codex**, and **WorkBuddy** across multiple devices — with progressive-disclosure UI, custom skins, user-defined permission tiers, cloud sync, IM/email alerts, and low-cost real-time voice calls.
+> Orchestrate **Antigravity**, **DeepSeek Harness (DSH)**, **Codex**, **Claude Code**, **Cursor**, and **WorkBuddy** across all your machines — featuring pixel studio desks, seated subagent offices, live quotas & `tok/s`, streaming natural-language chat & voice calls, user-defined permission gates, and zero big-tech IM lock-in.
 
-[简体中文](./README.zh-CN.md) · [Architecture](./docs/ARCHITECTURE.md)
+[简体中文](./README.zh-CN.md) · [Architecture](./docs/ARCHITECTURE.md) · [Docker Self-Hosting](./deploy/docker-compose.yml)
 
 ![Kivo Agent Studio](./docs/screenshots/overview.png)
 
-| Agent detail: live steps, plan & tok/s | Every job has its own pixel animation |
+| Seated Pixel Subagent Office | Live Steps, Plan, Quotas & tok/s |
 | --- | --- |
-| ![Agent detail](./docs/screenshots/agent_antigravity.png) | ![Pixel animations](./docs/screenshots/sprites.png) |
+| ![Subagent Office](./docs/screenshots/subagent_office.png) | ![Agent detail](./docs/screenshots/agent_antigravity.png) |
+
+| Mission Composer & Policy Preflight | Dot-Style Companion & Voice Call |
+| --- | --- |
+| ![Dispatch Mission Composer](./docs/screenshots/dispatch.png) | ![Popover Companion](./docs/screenshots/popover.png) |
 
 ---
 
-## Highlights
+## Highlights (v0.4.0)
 
-- **Agent Studio**: every agent is a little pixel robot at its desk. You can see at a glance who is working, sleeping, or waiting for you.
-- **Job-aware pixel animations**: writing files → typing on a laptop, running commands → a terminal, web search → a magnifier, reading → a book, desktop control → a monitor & cursor, approval → waving with a "!", done → confetti, errors → smoke, idle for long → Zzz.
-- **Real execution timeline**: Kivo reads each agent's local logs (Antigravity transcript, Codex rollout `.zst`, DSH session log) to show the current step, the task plan, every tool call and the real output speed (tok/s).
-- **Dot-style desktop companion**: a transparent always-on-top pet that mirrors what your busiest agent is doing, with a click-open card for calls, chat and devices.
-
----
-
-## Why Kivo?
-
-Modern AI workflows rarely live inside one tool or one machine. You might run Antigravity on your workstation, Codex on a laptop, DeepSeek Harness (`dsh`) on a lab server, and WorkBuddy for office tasks — each with its own approval popups, session logs, and terminal tabs.
-
-**Kivo** unifies them into a **vendor-neutral, Local-First, Cloud-Enhanced** control plane:
-
-- **Calm by default, powerful on demand**: Rests quietly in the corner as a minimalist breathing orb (inspired by Dot / Grok), with an open **Avatar Skin API** (SVG, Lottie, Live2D, or Codex `pet.json` sprite sheets). Click to expand the full multi-machine orchestrator.
-- **Multi-Machine & Offline-Resilient**: Every machine runs `@kivo/daemon` and maintains an outbound WSS heartbeat to `@kivo/cloud`. Online/offline state syncs automatically; commands for sleeping machines queue until wake-up.
-- **L1 Monitoring + L2 Orchestration**: Unified state machine (`offline | idle | thinking | running | waiting_approval | paused | done | error`), live approvals, window focus, and remote task dispatch via pluggable adapters.
-- **User-Defined Permission Matrix**: Three built-in tiers (`Observer` / `Co-Pilot` / `Autopilot`) plus fine-grained `Machine × Agent × Action × Path` rules, enforced on **both** cloud and local node (defense-in-depth).
-- **Multi-Protocol BYOK Model Registry**: Plug in **any** LLM API key and pick the exact protocol you want (`openai-chat`, `openai-responses`, `anthropic-messages`, `gemini-generate`, or `ollama-native`).
-- **Zero Big-Tech IM Lock-in**: Built-in standalone chat + real-time voice + self-hosted push alerts (`ntfy` / `Bark`) + major-event email alerts (mobile / iOS Add-to-Home-Screen PWA planned for a later phase).
-- **Dual Frontend**: Standalone floating desktop companion (`apps/desktop-pet`) **and** native Antigravity MCP App sidebar plugin (`packages/antigravity-plugin`) backed by the same local hub.
+- **Multi-Agent Studio**: Every installed agent sits at its own pixel desk with live job-aware animations (coding, running commands, browsing, searching, reading, desktop CUA, waiting for approval, errors, and Zzz when idle) plus a cluster-wide **Efficiency & Token Analytics** bar.
+- **Seated Pixel Subagent Office**: Whenever an agent spawns parallel subagents or swarms (Antigravity `invoke_subagent`/`swarm`, Codex `spawn_agent`, Claude Code `Task`), a continuous studio bench renders each subagent robot seated at its own monitor and keyboard in real time.
+- **Six Built-In Agent Adapters**:
+  - **Antigravity** — live transcript, steps, plan, subagents, quotas & L2 dispatch
+  - **DeepSeek Harness (DSH)** — live session watcher & L2 CLI dispatch
+  - **Codex** — live `.zst` rollout tailing, quotas, subagents & auto-discovered CLI dispatch
+  - **Claude Code** — `~/.claude/projects` JSONL transcript, `Task` subagent watcher, L2 headless dispatch & abort
+  - **Cursor** — workspaceStorage observer, window focus & `cursor-agent` dispatch
+  - **WorkBuddy** — live PID + heartbeat watcher, abort, window focus & webhook hooks
+- **Real-Time Voice Call & Natural-Language Control**:
+  - **BYOK Multi-Protocol Brain**: Plug in any model & protocol (`openai-chat`, `openai-responses`, `anthropic-messages`, `gemini-generate`, `ollama-native`), persisted safely to `~/.kivo/cloud-config.json`.
+  - **Hands-Free VAD + Push-to-Talk**: Built-in 16 kHz mono WAV recorder with RMS voice activity detection — works out-of-the-box offline on Windows via built-in SAPI (`zh-CN`), or connects to **SiliconFlow SenseVoice / Groq Whisper / OpenAI Whisper / FunASR**.
+  - **Prefetched Streaming Neural TTS**: Plug in **SiliconFlow CosyVoice2 / OpenAI TTS / local Kokoro-FastAPI** with automatic fallback to local speech synthesis and instant barge-in.
+  - **Chat-to-Dispatch & Approvals**: Stream responses token-by-token and ask Kivo in plain language to dispatch tasks or approve pending actions — always enforced through both cloud and local permission policies.
+- **Desktop Companion QoL**: Seamless 60fps scalloped white puffball mascot (`KivoBlob`), `Alt+K` global summon hotkey, Windows System Tray with close-to-tray, optional auto-start on login, native OS approval/error notifications, native folder picker, and quick session controls (open directory, focus window, quick follow-up, abort).
+- **Multi-Machine & Self-Hosted Cloud**: `@kivo/cloud` serves both the WebSocket multi-node gateway (`/ws/node`), offline task queue, independent alerts (`ntfy` / `Bark` / `Resend Email` / `Webhook`), and the hosted single-file Web Studio UI (`GET /`).
 
 ---
 
-## Architecture Overview
+## Architecture
 
-See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the full topology diagrams, entity model, Adapter Protocol, dual-mode voice sequence, and roadmap.
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for full topology diagrams, state machine, Adapter Protocol, dual-layer permission engine, and voice cascade pipeline.
 
 ```text
 kivo/
 ├── packages/
 │   ├── protocol/               # @kivo/protocol — schemas, state machine, policy engine, skin API
 │   ├── adapters/
-│   │   ├── antigravity/        # @kivo/adapter-antigravity (ConversationService + brain dir)
-│   │   ├── dsh/                # @kivo/adapter-dsh (DeepSeek Harness sessions + CLI)
-│   │   ├── codex/              # @kivo/adapter-codex (session_index + CLI + hooks)
-│   │   └── workbuddy/          # @kivo/adapter-workbuddy (live PID/heartbeat sessions + hooks)
+│   │   ├── antigravity/        # @kivo/adapter-antigravity
+│   │   ├── dsh/                # @kivo/adapter-dsh
+│   │   ├── codex/              # @kivo/adapter-codex
+│   │   ├── claude-code/        # @kivo/adapter-claude-code
+│   │   ├── cursor/             # @kivo/adapter-cursor
+│   │   └── workbuddy/          # @kivo/adapter-workbuddy
 │   ├── local-daemon/           # @kivo/daemon — local HTTP/WS hub, policy enforcer, cloud uplink
-│   ├── cloud-server/           # @kivo/cloud — multi-node WSS gateway, offline queue, IM/email, BYOK brain
-│   ├── voice-engine/           # @kivo/voice — DeepSeek cascaded streaming + native realtime voice
-│   └── antigravity-plugin/     # @kivo/antigravity-plugin — Antigravity MCP App (aux_pane + global)
+│   ├── cloud-server/           # @kivo/cloud — multi-node WSS gateway, offline queue, hosted UI, BYOK brain
+│   ├── voice-engine/           # @kivo/voice — multi-protocol streaming LLM + ASR + Neural TTS
+│   └── antigravity-plugin/     # @kivo/antigravity-plugin — Antigravity MCP App sidebar plugin
 ├── apps/
-│   └── desktop-pet/            # Kivo Desktop / Web Console — minimalist orb + multi-machine control plane
-├── skins/
-│   ├── default-orb/            # Default Dot/Grok-inspired minimalist breathing orb skin
-│   └── codex-sprite-bridge/    # Bridge skin for Codex 8x9 pet.json sprite atlases
-└── deploy/
-    └── docker-compose.yml      # Self-hosted cloud control plane deployment
+│   └── desktop-pet/            # Kivo Desktop (Electron + React + Vite singlefile + electron-builder)
+├── skins/                      # Custom Avatar Skin API examples
+└── deploy/                     # Production multi-stage Dockerfile & docker-compose.yml
 ```
 
 ---
 
 ## Quick Start
 
-Requires **Node.js 20+** (tested on Node.js 24).
+Requires **Node.js 20+** (tested on Node.js 22 & 24).
 
 ```bash
-# 1. Install dependencies
+# 1. Install dependencies & build all packages
 npm install
-
-# 2. Build all workspace packages
 npm run build
 
-# 3. Run automated tests
+# 2. Run all automated tests
 npm test
 
-# 4. Start the local node daemon (auto-discovers Antigravity / DSH / Codex / WorkBuddy)
-npm run dev:daemon
-
-# 5. (Optional) Start the cloud control plane locally on :4730
-npm run dev:cloud
-
-# 6. Start the Agent Studio UI on :4725 (browser)
-npm run dev:ui
-
-# 7. Or run the desktop companion (floating pixel pet + Agent Studio window)
+# 3. Launch Kivo Desktop (auto-starts hidden Cloud + Local Daemon + Floating Pet + Studio)
 npm run dev:pet
+```
+
+### Self-Host Cloud Control Plane (Docker)
+
+```bash
+cp deploy/.env.example deploy/.env
+# Edit deploy/.env to set KIVO_CLOUD_TOKEN (and optional KIVO_CONSOLE_TOKEN)
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+Then open `http://<your-server>:4730/` in any browser, and pair any Windows / macOS / Linux machine using the one-click command in **Devices**.
+
+### Build Windows Installer / Portable `.exe`
+
+```bash
+npm run package:win
 ```
 
 ---

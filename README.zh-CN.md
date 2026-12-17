@@ -1,63 +1,77 @@
 # Kivo
 
 > **平时安静极简、用时统管全局的多机多 Agent 调度台与轻量桌宠。**  
-> 跨设备统一管理 **Antigravity**、**DSH (DeepSeek Harness)**、**Codex**、**WorkBuddy** —— 支持自定义形象皮肤、自定义权限分级、多机云端同步、飞书/企微/TG 交互、大事件邮件告警以及接普通 DeepSeek API 也能流畅通话的实时语音引擎。
+> 跨设备统一管理 **Antigravity**、**DeepSeek Harness (DSH)**、**Codex**、**Claude Code**、**Cursor**、**WorkBuddy** —— 支持像素工位、子代理坐排敲键盘办公区、实时额度与 `tok/s`、流式自然语言派活、低延迟免提语音通话、自定义双端权限矩阵，且 100% 脱离大厂 IM 绑定。
 
-[English](./README.md) · [核心架构文档](./docs/ARCHITECTURE.md)
+[English](./README.md) · [核心架构文档](./docs/ARCHITECTURE.md) · [Docker 一键云端部署](./deploy/docker-compose.yml)
 
 ![Kivo Agent 工作室](./docs/screenshots/overview.png)
 
-| Agent 详情：实时步骤、任务计划与 tok/s | 干不同的活，有不同的像素动画 |
+| 子代理坐排敲键盘办公区 | 实时步骤、计划、剩余额度与 tok/s |
 | --- | --- |
-| ![Agent 详情](./docs/screenshots/agent_antigravity.png) | ![像素动画](./docs/screenshots/sprites.png) |
+| ![子代理坐排办公区](./docs/screenshots/subagent_office.png) | ![Agent 详情](./docs/screenshots/agent_antigravity.png) |
 
-## 亮点
-
-- **Agent 工作室**：每个 Agent 都是坐在工位上的像素小机器人，谁在干活、谁在睡觉、谁在等你批准，一眼看懂。
-- **按工作内容切换动画**：写文件→敲笔记本、跑命令→终端、联网搜索→放大镜、读文件→翻书、操控桌面→显示器和鼠标、等审批→举手挥“!”、完成→撚彩纸、出错→冒烟、长时间空闲→Zzz。
-- **真实执行时间线**：直接读取各 Agent 的本地日志（Antigravity transcript、Codex rollout `.zst`、DSH 会话日志），展示当前步骤、任务计划、每一次工具调用与真实输出速度（tok/s）。
-- **Dot 风格桌面伴侣**：透明置顶的像素桌宠会模仿最忙的那个 Agent 在做的事；单击弹出卡片，可以呼叫、对话、看设备。
+| 任务派发台与权限预检 | Dot 风格悬浮桌宠与语音呼叫 |
+| --- | --- |
+| ![任务派发台](./docs/screenshots/dispatch.png) | ![悬浮伴侣卡片](./docs/screenshots/popover.png) |
 
 ---
 
-## 核心特性
+## v0.4.0 核心亮点
 
-- **渐进式披露（Calm UI）**：平时像 Dot / Grok 一样以极简光球静静停靠屏幕角落，有审批/报错/完工时微光提醒；单击即可展开完整多机多 Agent 调度台。
-- **自定义皮肤接口（Avatar Skin API）**：默认内置极简呼吸光球，支持自定义 SVG / Lottie / Live2D，并附带兼容 Codex `pet.json` 8×9 精灵表的桥接皮肤。
-- **多机在线感知与离线队列**：每台机器运行 `@kivo/daemon`，主动向自托管 `@kivo/cloud` 建立 WSS 长连接心跳；离线自动排队任务，一上线自动增量同步与拉取执行。
-- **L1 监控 + L2 远程派活**：通过开放的 `Agent Adapter Protocol` 首发适配 Antigravity、DSH、Codex、WorkBuddy，统一状态机与审批流。
-- **用户自定义权限矩阵**：内置 `Observer`（只读）/ `Co-Pilot`（半托管）/ `Autopilot`（全托管）三档预设 + `机器 × Agent × 动作 × 路径` 细粒度规则，云端与本地双端独立校验。
-- **BYOK 多协议模型接入**：用户可自由添加任意大模型 API 并自选协议（`openai-chat` / `openai-responses` / `anthropic-messages` / `gemini-generate` / `ollama-native`），不绑定单一模型厂商。
-- **100% 脱离大厂 IM**：不依赖飞书/企业微信，自带独立文字对话 + 实时语音通话 + 开源轻量推送（`ntfy` / `Bark`）+ 大事件邮件告警（移动端与 iOS「添加到主屏幕」PWA 规划在后续阶段）。
-- **双前端形态**：支持独立桌面悬浮伴侣（`apps/desktop-pet`）与 Antigravity 内嵌 MCP App 侧边栏插件（`packages/antigravity-plugin`）。
+- **Agent 像素工作室 + 效率分析**：每个 Agent 坐在独立工位上，按当前工作内容自动切换像素动画（写代码、跑终端、搜资料、读文档、操控桌面、等审批、完成彩带、报错冒烟、空闲 Zzz），并实时汇总各 Agent 输出 Token、活跃会话与峰值速度。
+- **子代理坐排办公区**：当 Antigravity（`invoke_subagent` / `swarm`）、Codex（`spawn_agent`）或 Claude Code（`Task`）开启多个子代理时，自动在连续像素办公桌前排开对应数量的机器人同步敲键盘干活。
+- **六大主流 Agent 适配器**：
+  - **Antigravity**：实时日志/计划/子代理/剩余额度监控 + L2 远程派活
+  - **DeepSeek Harness (DSH)**：实时会话监控 + L2 CLI 远程派活
+  - **Codex**：`.zst` 实时滚动解析、每周额度、子代理监控 + 自动探测内置 CLI 远程派活
+  - **Claude Code**：`~/.claude/projects` JSONL 日志解析、`Task` 子代理监控 + 无头派活与中止
+  - **Cursor**：`workspaceStorage` 活跃工作区监听、一键切窗 + `cursor-agent` 派活
+  - **WorkBuddy**：PID + 心跳状态监控、中止、切窗与 Webhook Hook 接入
+- **真·低延迟语音通话 & 自然语言控场**：
+  - **BYOK 多协议大脑**：自带 API Key 支持 5 种协议（`openai-chat` / `openai-responses` / `anthropic-messages` / `gemini-generate` / `ollama-native`），持久化在 `~/.kivo/cloud-config.json`（永不写入仓库），接 DeepSeek 首字延迟 ~220 ms。
+  - **免提 VAD + 按住空格对讲**：Electron 原生 16 kHz WAV 录音 + 自动静音断句，Windows 开箱即用离线中文识别（免 Key），也可一键切换 **硅基流动 SenseVoice / Groq Whisper / OpenAI Whisper / 本地 FunASR**。
+  - **流式预取神经 TTS**：支持 **硅基流动 CosyVoice2 / OpenAI TTS / 本地 Kokoro-FastAPI**（失败自动回退系统语音），支持随时点击打断插话。
+  - **对话内直接派活与审批**：流式逐字输出，直接说「让 Codex 在 `D:\Kivo` 跑一下单测」即可触发受云端 + 本机双层权限策略约束的真实派发与回执展示。
+- **桌面常驻体验**：60fps 呼吸感白团子形象、`Alt+K` 全局随时唤出、托盘常驻与关闭最小化到托盘、开机自启开关、Windows 原生审批/报错桌面通知、原生文件夹选择器、会话快捷控制（打开目录 / 切窗 / 快速追问 / 中止任务）。
+- **多机同步与一键云端部署**：`@kivo/cloud` 同端口同时提供多机 WSS 网关（`/ws/node`）、离线任务排队、独立告警通道（`ntfy` / `Bark` / `Resend 邮件` / `Webhook`）与内置托管 Web 控制台（`GET /`）。
 
 ---
 
 ## 快速开始
 
-环境要求：**Node.js 20+**（已在 Node.js 24 验证）。
+环境要求：**Node.js 20+**（已在 Node.js 22 / 24 验证）。
 
 ```bash
-# 1. 安装依赖
+# 1. 安装依赖并全量编译
 npm install
-
-# 2. 编译所有模块
 npm run build
 
-# 3. 运行单元测试与集成测试
+# 2. 运行全部自动化测试
 npm test
 
-# 4. 启动本地节点守护进程（自动探测本机 Antigravity / DSH / Codex / WorkBuddy）
-npm run dev:daemon
-
-# 5. （可选）启动云端总控服务（默认监听 4730）
-npm run dev:cloud
-
-# 6. 启动 Agent 工作室网页（默认监听 4725）
-npm run dev:ui
-
-# 7. 或启动桌面伴侣（像素桌宠 + Agent 工作室窗口）
+# 3. 一键启动桌面端（自动拉起隐藏云端 + 本机节点 + 桌宠 + Agent 工作室）
 npm run dev:pet
 ```
 
-完整设计与路线图请查阅 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+### VPS / 服务器一键 Docker 自托管云端
+
+```bash
+cp deploy/.env.example deploy/.env
+# 按需填写 KIVO_CLOUD_TOKEN（多机配对密钥）和可选 KIVO_CONSOLE_TOKEN
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+部署完成后直接浏览器访问 `http://<服务器地址>:4730/` 即可查看全部在线设备，并在「设备与多机部署」页复制 Windows / macOS / Linux 一键上线命令。
+
+### 打包 Windows 安装包 / 绿色单文件版
+
+```bash
+npm run package:win
+```
+
+---
+
+## 开源协议
+
+[MIT](./LICENSE) © 2026 NineSense9

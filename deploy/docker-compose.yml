@@ -1,27 +1,34 @@
 services:
   kivo-cloud:
-    image: node:22-alpine
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     container_name: kivo-cloud
-    working_dir: /app
     restart: unless-stopped
     ports:
       - "${KIVO_CLOUD_PORT:-4730}:4730"
     environment:
       KIVO_CLOUD_PORT: "4730"
-      KIVO_CLOUD_TOKEN: "${KIVO_CLOUD_TOKEN:-change-me-in-production}"
+      KIVO_CLOUD_CONFIG: "/data/cloud-config.json"
+      KIVO_SERVE_UI: "${KIVO_SERVE_UI:-true}"
+      # Token required by local @kivo/daemon nodes connecting over /ws/node
+      KIVO_CLOUD_TOKEN: "${KIVO_CLOUD_TOKEN:-}"
+      # Optional token protecting Web Console API & /ws/console
+      KIVO_CONSOLE_TOKEN: "${KIVO_CONSOLE_TOKEN:-}"
+      # Default BYOK LLM (can also be configured live in the Web UI and persisted to /data)
       KIVO_LLM_PROTOCOL: "${KIVO_LLM_PROTOCOL:-openai-chat}"
       KIVO_LLM_BASE_URL: "${KIVO_LLM_BASE_URL:-https://api.deepseek.com/v1}"
       KIVO_LLM_MODEL: "${KIVO_LLM_MODEL:-deepseek-chat}"
       KIVO_LLM_API_KEY: "${KIVO_LLM_API_KEY:-}"
       KIVO_VOICE_MODE: "${KIVO_VOICE_MODE:-cascade}"
+      # Optional zero-IM self-hosted alert channels
       KIVO_NTFY_URL: "${KIVO_NTFY_URL:-}"
       KIVO_BARK_URL: "${KIVO_BARK_URL:-}"
       KIVO_RESEND_API_KEY: "${KIVO_RESEND_API_KEY:-}"
       KIVO_ALERT_EMAIL: "${KIVO_ALERT_EMAIL:-}"
+      KIVO_WEBHOOK_URL: "${KIVO_WEBHOOK_URL:-}"
     volumes:
-      - ..:/app
-      - kivo_cloud_data:/app/data
-    command: ["sh", "-c", "npm install && npm run build && node packages/cloud-server/dist/cli.js"]
+      - kivo_cloud_data:/data
 
 volumes:
   kivo_cloud_data:

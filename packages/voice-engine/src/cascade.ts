@@ -36,8 +36,11 @@ export function createDefaultVoiceConfig(overrides: Partial<VoiceConfig> = {}): 
     },
     providers: overrides.providers ?? [],
     activeProviderId: overrides.activeProviderId,
-    asr: overrides.asr ?? { provider: "browser-webspeech", language: "zh-CN" },
-    tts: overrides.tts ?? { provider: "browser-speech", voice: "zh-CN" },
+    asr: overrides.asr ?? {
+      provider: process.platform === "win32" ? "windows-sapi" : "browser-webspeech",
+      language: "zh-CN",
+    },
+    tts: overrides.tts ?? { provider: "browser-speech", voice: "zh-CN", speed: 1.06 },
     realtime: overrides.realtime,
   };
 }

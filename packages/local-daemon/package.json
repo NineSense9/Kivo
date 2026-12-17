@@ -15,7 +15,9 @@
   },
   "dependencies": {
     "@kivo/adapter-antigravity": "*",
+    "@kivo/adapter-claude-code": "*",
     "@kivo/adapter-codex": "*",
+    "@kivo/adapter-cursor": "*",
     "@kivo/adapter-dsh": "*",
     "@kivo/adapter-workbuddy": "*",
     "@kivo/protocol": "*",

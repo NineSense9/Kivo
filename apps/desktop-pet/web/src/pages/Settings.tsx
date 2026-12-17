@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { ExternalLink, Link2, Palette, Sparkles, Users } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ExternalLink, Laptop, Link2, Palette, Sparkles, Users } from "lucide-react";
 import { type BotBody, type BotMood } from "../components/KivoBot";
 import { KivoBlob } from "../components/KivoBlob";
 import { PixelBot } from "../components/pixel/PixelBot";
@@ -7,6 +7,7 @@ import { ACTIVITY_LABEL, type PixelActivity } from "../components/pixel/sprites"
 import { SubagentOffice } from "../components/SubagentOffice";
 import { Switch } from "../components/ui";
 import { AGENT_ORDER, agentMeta } from "../lib/agents";
+import { desktop } from "../lib/desktop";
 import { useKivo } from "../lib/store";
 import type { SubagentSnapshot } from "../lib/types";
 
@@ -48,7 +49,17 @@ export function SettingsPage() {
   const [pxPreview, setPxPreview] = useState<PixelActivity>("typing");
   const [seatCount, setSeatCount] = useState<number>(4);
   const [amp, setAmp] = useState(0.5);
+  const [deskPrefs, setDeskPrefs] = useState({ autoStart: false, closeToTray: true });
   const pixel = settings.botStyle === "pixel";
+
+  useEffect(() => {
+    void desktop?.getDesktopPrefs?.().then((p) => p && setDeskPrefs(p));
+  }, []);
+
+  const updateDeskPrefs = async (patch: Partial<{ autoStart: boolean; closeToTray: boolean }>) => {
+    const next = await desktop?.setDesktopPrefs?.(patch);
+    if (next) setDeskPrefs(next);
+  };
 
   return (
     <div className="page-inner">
@@ -239,6 +250,13 @@ export function SettingsPage() {
             </div>
             <div className="setting-row">
               <div>
+                <div className="setting-name">云端访问令牌（可选）</div>
+                <div className="setting-desc">对应服务端 KIVO_CONSOLE_TOKEN</div>
+              </div>
+              <input className="input mono" type="password" placeholder="本地免填" style={{ width: 260 }} value={settings.cloudToken} onChange={(e) => updateSettings({ cloudToken: e.target.value })} />
+            </div>
+            <div className="setting-row">
+              <div>
                 <div className="setting-name">演示数据</div>
                 <div className="setting-desc">未连接任何服务时展示示例数据。</div>
               </div>
@@ -252,22 +270,57 @@ export function SettingsPage() {
             </div>
           </div>
         </div>
-        <div className="card card-pad stack">
-          <div className="card-title">
-            <Sparkles />
-            关于 Kivo
+        <div className="stack">
+          {desktop && (
+            <div className="card">
+              <div className="card-head">
+                <div className="card-title">
+                  <Laptop />
+                  桌面常驻与快捷键
+                </div>
+              </div>
+              <div style={{ padding: "6px 0" }}>
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-name">开机自动启动 Kivo</div>
+                    <div className="setting-desc">登录 Windows 后自动拉起桌宠、本机节点与云端控制面。</div>
+                  </div>
+                  <Switch on={deskPrefs.autoStart} onChange={(v) => void updateDeskPrefs({ autoStart: v })} />
+                </div>
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-name">关闭窗口时最小化到托盘</div>
+                    <div className="setting-desc">点击右上角 × 时隐藏主窗口保持后台监控，右键托盘可彻底退出。</div>
+                  </div>
+                  <Switch on={deskPrefs.closeToTray} onChange={(v) => void updateDeskPrefs({ closeToTray: v })} />
+                </div>
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-name">全局快捷唤出</div>
+                    <div className="setting-desc">在任意软件中随时唤出 Kivo 快捷卡片与通话入口。</div>
+                  </div>
+                  <span className="tag mono">Alt + K</span>
+                </div>
+              </div>
+            </div>
+          )}
+          <div className="card card-pad stack">
+            <div className="card-title">
+              <Sparkles />
+              关于 Kivo
+            </div>
+            <div className="muted" style={{ lineHeight: 1.7 }}>
+              Kivo 是一个开源、厂商中立的多机多 Agent 控制面。它把 Antigravity、DeepSeek Harness、Codex、WorkBuddy、Claude Code、Cursor 等 Agent 汇聚到一个工作室里，让你随时知道谁在干活、做到了哪一步。
+            </div>
+            <div className="hstack">
+              <span className="tag num">v0.4.0</span>
+              <span className="tag">MIT License</span>
+            </div>
+            <a className="btn sm" style={{ alignSelf: "flex-start", textDecoration: "none" }} href="https://github.com/NineSense9/Kivo" target="_blank" rel="noreferrer">
+              <ExternalLink />
+              NineSense9/Kivo
+            </a>
           </div>
-          <div className="muted" style={{ lineHeight: 1.7 }}>
-            Kivo 是一个开源、厂商中立的多机多 Agent 控制面。它把 Antigravity、DeepSeek Harness、Codex、WorkBuddy 等 Agent 汇聚到一个工作室里，让你随时知道谁在干活、做到了哪一步。
-          </div>
-          <div className="hstack">
-            <span className="tag num">v0.3.0</span>
-            <span className="tag">MIT License</span>
-          </div>
-          <a className="btn sm" style={{ alignSelf: "flex-start", textDecoration: "none" }} href="https://github.com/NineSense9/Kivo" target="_blank" rel="noreferrer">
-            <ExternalLink />
-            NineSense9/Kivo
-          </a>
         </div>
       </div>
     </div>

@@ -19,12 +19,30 @@ import { desktop } from "./desktop";
 
 type LinkState = "connecting" | "online" | "offline";
 
+export interface VoiceEngineProfile {
+  asrProvider: string;
+  asrEndpoint: string;
+  asrModel: string;
+  asrLanguage: string;
+  hasAsrKey: boolean;
+  asrKeyHint?: string;
+  ttsProvider: string;
+  ttsEndpoint: string;
+  ttsModel: string;
+  ttsVoice: string;
+  ttsSpeed: number;
+  hasTtsKey: boolean;
+  ttsKeyHint?: string;
+}
+
 interface CloudSnapshot {
   nodes: MachineNode[];
   notifications?: NotificationRecord[];
   majorEvents?: AgentEvent[];
   policy?: PolicyConfig;
   llmProfile?: { protocol: LlmApiProtocol; baseUrl: string; model: string; hasKey: boolean; keyHint?: string };
+  voiceProfile?: VoiceEngineProfile;
+  serverInfo?: { requiresNodeToken: boolean; requiresConsoleToken: boolean; uiHosted: boolean };
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
 }
@@ -52,6 +70,8 @@ export interface KivoContextValue {
   events: AgentEvent[];
   notifications: NotificationRecord[];
   llmProfile?: CloudSnapshot["llmProfile"];
+  voiceProfile?: VoiceEngineProfile;
+  serverInfo?: CloudSnapshot["serverInfo"];
   alertsConfigured?: CloudSnapshot["alertsConfigured"];
   link: { local: LinkState; cloud: LinkState };
   source: "cloud" | "local" | "demo" | "offline";
@@ -61,6 +81,8 @@ export interface KivoContextValue {
   fetchDetail: (nodeId: string, adapterType: string, sessionId: string) => Promise<SessionDetail | null>;
   fetchQuota: (nodeId: string, adapterType: string, refresh?: boolean) => Promise<AgentQuota | null>;
   dispatch: (req: DispatchTaskRequest) => Promise<DispatchTaskResult>;
+  abortSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
+  focusSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
   resolveApproval: (nodeId: string, approvalId: string, allow: boolean) => Promise<void>;
   savePolicy: (policy: PolicyConfig) => Promise<boolean>;
   chat: (message: string) => Promise<string>;
@@ -68,7 +90,10 @@ export interface KivoContextValue {
   resetChat: () => Promise<void>;
   voiceTurn: (text: string, onEvent: (ev: VoiceStreamEvent) => void, signal?: AbortSignal) => Promise<void>;
   voiceInterrupt: () => Promise<void>;
+  transcribeWav: (wav: Blob) => Promise<{ ok: boolean; text?: string; provider?: string; ms?: number; error?: string }>;
+  fetchTtsAudio: (text: string, signal?: AbortSignal) => Promise<Blob | null>;
   applyModel: (p: LlmProfileInput) => Promise<boolean>;
+  saveVoiceEngines: (patch: { asr?: Record<string, unknown>; tts?: Record<string, unknown> }) => Promise<boolean>;
   testModel: (p: LlmProfileInput) => Promise<{ ok: boolean; firstTokenMs?: number; sample?: string; error?: string }>;
   getAlerts: () => Promise<Record<string, unknown> | null>;
   saveAlerts: (cfg: Record<string, string>) => Promise<boolean>;
@@ -201,7 +226,14 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     }
   });
 
-  const cloudLink = useSocket(wsUrl(settings.cloudUrl, "/ws/console"), (data) => {
+  const cloudHeaders = useMemo<Record<string, string>>(() => {
+    const h: Record<string, string> = {};
+    const t = settings.cloudToken?.trim();
+    if (t) h.Authorization = `Bearer ${t}`;
+    return h;
+  }, [settings.cloudToken]);
+
+  const cloudLink = useSocket(wsUrl(settings.cloudUrl, "/ws/console", settings.cloudToken), (data) => {
     const msg = data as { type?: string } & CloudSnapshot;
     if (msg.type === "cluster_snapshot") setCloud(msg);
   });
@@ -323,9 +355,53 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       }
       const useLocal = req.nodeId ? isLocalNode(req.nodeId) : cloudLink !== "online";
       const base = useLocal ? settings.localUrl : settings.cloudUrl;
-      return jsonFetch<DispatchTaskResult>(`${base}/api/dispatch`, { method: "POST", body: JSON.stringify(req) }, 15000);
+      return jsonFetch<DispatchTaskResult>(
+        `${base}/api/dispatch`,
+        { method: "POST", headers: useLocal ? undefined : cloudHeaders, body: JSON.stringify(req) },
+        15000
+      );
     },
-    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl]
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
+  );
+
+  const abortSession = useCallback(
+    async (nodeId: string, adapterType: string, sessionId: string) => {
+      if (isDemo) return false;
+      const enc = encodeURIComponent;
+      try {
+        if (isLocalNode(nodeId)) {
+          await jsonFetch(`${settings.localUrl}/api/sessions/${enc(adapterType)}/${enc(sessionId)}/abort`, { method: "POST" });
+          await refresh();
+          return true;
+        }
+        if (cloudLink === "online") {
+          await jsonFetch(`${settings.cloudUrl}/api/nodes/${enc(nodeId)}/sessions/${enc(adapterType)}/${enc(sessionId)}/abort`, {
+            method: "POST",
+            headers: cloudHeaders,
+          });
+          await refresh();
+          return true;
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders, refresh]
+  );
+
+  const focusSession = useCallback(
+    async (nodeId: string, adapterType: string, sessionId: string) => {
+      if (isDemo || !isLocalNode(nodeId)) return false;
+      const enc = encodeURIComponent;
+      try {
+        const res = await fetch(`${settings.localUrl}/api/sessions/${enc(adapterType)}/${enc(sessionId)}/focus`, { method: "POST" });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    [isDemo, isLocalNode, settings.localUrl]
   );
 
   const resolveApproval = useCallback(
@@ -451,19 +527,69 @@ export function KivoProvider({ children }: { children: ReactNode }) {
 
   const voiceInterrupt = useCallback(async () => {
     if (cloudLink !== "online") return;
-    await jsonFetch(`${settings.cloudUrl}/api/voice/interrupt`, { method: "POST" }).catch(() => undefined);
-  }, [cloudLink, settings.cloudUrl]);
+    await jsonFetch(`${settings.cloudUrl}/api/voice/interrupt`, { method: "POST", headers: cloudHeaders }).catch(() => undefined);
+  }, [cloudLink, settings.cloudUrl, cloudHeaders]);
+
+  const transcribeWav = useCallback(
+    async (wav: Blob) => {
+      if (cloudLink !== "online") return { ok: false, error: "云端服务未连接" };
+      try {
+        const res = await fetch(`${settings.cloudUrl}/api/voice/transcribe`, {
+          method: "POST",
+          headers: { "Content-Type": wav.type || "audio/wav", ...cloudHeaders },
+          body: wav,
+        });
+        return (await res.json()) as { ok: boolean; text?: string; provider?: string; ms?: number; error?: string };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "语音识别请求失败" };
+      }
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const fetchTtsAudio = useCallback(
+    async (text: string, signal?: AbortSignal): Promise<Blob | null> => {
+      if (cloudLink !== "online") return null;
+      try {
+        const res = await fetch(`${settings.cloudUrl}/api/voice/tts`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...cloudHeaders },
+          body: JSON.stringify({ text }),
+          signal,
+        });
+        if (res.status === 204 || !res.ok) return null;
+        return await res.blob();
+      } catch {
+        return null;
+      }
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
 
   const applyModel = useCallback(
     async (p: LlmProfileInput) => {
       if (cloudLink !== "online") return false;
       const r = await jsonFetch<{ ok?: boolean }>(`${settings.cloudUrl}/api/voice/config`, {
         method: "POST",
+        headers: cloudHeaders,
         body: JSON.stringify({ mode: "cascade", llm: { protocol: p.protocol, baseUrl: p.baseUrl, model: p.model, apiKey: p.apiKey } }),
       }).catch(() => ({ ok: false }));
       return Boolean(r.ok);
     },
-    [cloudLink, settings.cloudUrl]
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const saveVoiceEngines = useCallback(
+    async (patch: { asr?: Record<string, unknown>; tts?: Record<string, unknown> }) => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(`${settings.cloudUrl}/api/voice/config`, {
+        method: "POST",
+        headers: cloudHeaders,
+        body: JSON.stringify(patch),
+      }).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
   );
 
   const testModel = useCallback(
@@ -507,6 +633,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     events,
     notifications: cloud?.notifications ?? [],
     llmProfile: cloud?.llmProfile,
+    voiceProfile: cloud?.voiceProfile,
+    serverInfo: cloud?.serverInfo,
     alertsConfigured: cloud?.alertsConfigured,
     link: { local: localLink, cloud: cloudLink },
     source,
@@ -516,6 +644,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     fetchDetail,
     fetchQuota,
     dispatch,
+    abortSession,
+    focusSession,
     resolveApproval,
     savePolicy,
     chat,
@@ -523,7 +653,10 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     resetChat,
     voiceTurn,
     voiceInterrupt,
+    transcribeWav,
+    fetchTtsAudio,
     applyModel,
+    saveVoiceEngines,
     testModel,
     getAlerts,
     saveAlerts,

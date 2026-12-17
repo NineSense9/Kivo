@@ -1,13 +1,15 @@
 {
   "name": "@kivo/desktop-pet",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
-  "main": "./dist/server.js",
+  "main": "./electron/main.cjs",
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p web/tsconfig.json && vite build",
     "dev": "node dist/server.js",
     "dev:web": "vite",
-    "dev:pet": "electron electron/main.cjs"
+    "dev:pet": "electron electron/main.cjs --console --standalone",
+    "package:dir": "npx electron-builder --config electron-builder.yml --dir",
+    "package:win": "npx electron-builder --config electron-builder.yml --win"
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "^5.3.1",

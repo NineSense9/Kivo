@@ -2,9 +2,11 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
-const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, screen, Tray } = require("electron");
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, screen, shell, Tray } = require("electron");
 
-const ROOT_DIR = path.resolve(__dirname, "..", "..", "..");
+const ROOT_DIR = app.isPackaged
+  ? path.join(process.resourcesPath, "runtime")
+  : path.resolve(__dirname, "..", "..", "..");
 const UI_FILE = path.join(__dirname, "..", "public", "index.html");
 const PRELOAD = path.join(__dirname, "preload.cjs");
 const ICON_ICO = path.join(__dirname, "..", "assets", "kivo.ico");
@@ -19,6 +21,7 @@ let consoleWin = null;
 let tray = null;
 let popHiddenAt = 0;
 let cursorTimer = null;
+let isQuitting = false;
 const managedChildren = [];
 
 function isPortOpen(port, host = "127.0.0.1") {
@@ -53,7 +56,7 @@ function spawnHiddenNode(scriptRel, extraEnv = {}) {
 }
 
 async function ensureBackendServices() {
-  if (!(process.argv.includes("--standalone") || process.env.KIVO_STANDALONE === "1")) return;
+  if (!(app.isPackaged || process.argv.includes("--standalone") || process.env.KIVO_STANDALONE === "1")) return;
   const cloudUp = await isPortOpen(4730);
   if (!cloudUp) {
     spawnHiddenNode("packages/cloud-server/dist/src/cli.js");
@@ -245,8 +248,13 @@ function openConsole(route = "/") {
     consoleWin.show();
     consoleWin.focus();
   });
-  consoleWin.on("close", () => {
+  consoleWin.on("close", (e) => {
     if (consoleWin && !consoleWin.isMaximized()) writeState({ console: consoleWin.getBounds() });
+    const prefs = readState().prefs || { closeToTray: true };
+    if (!isQuitting && prefs.closeToTray !== false && tray) {
+      e.preventDefault();
+      consoleWin.hide();
+    }
   });
   consoleWin.on("closed", () => {
     consoleWin = null;
@@ -285,7 +293,7 @@ if (!app.requestSingleInstanceLock()) {
     } catch {
       /* ignore if hotkey is claimed by another app */
     }
-    if (process.argv.includes("--console") || process.env.KIVO_OPEN_CONSOLE === "1") openConsole("/");
+    if (app.isPackaged || process.argv.includes("--console") || process.env.KIVO_OPEN_CONSOLE === "1") openConsole("/");
 
     ipcMain.on("kivo:pet-click", () => togglePopover(false));
     ipcMain.on("kivo:pet-menu", () => showPetMenu());
@@ -318,6 +326,45 @@ if (!app.requestSingleInstanceLock()) {
       const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
       return res.canceled ? null : (res.filePaths[0] ?? null);
     });
+    ipcMain.handle("kivo:open-path", async (_e, targetPath) => {
+      if (!targetPath || typeof targetPath !== "string" || !fs.existsSync(targetPath)) return false;
+      const err = await shell.openPath(targetPath);
+      return !err;
+    });
+    ipcMain.handle("kivo:get-desktop-prefs", () => {
+      const saved = readState().prefs || {};
+      let autoStart = false;
+      try {
+        autoStart = Boolean(app.getLoginItemSettings().openAtLogin);
+      } catch {
+        autoStart = Boolean(saved.autoStart);
+      }
+      return {
+        autoStart,
+        closeToTray: saved.closeToTray !== false,
+      };
+    });
+    ipcMain.handle("kivo:set-desktop-prefs", (_e, patch) => {
+      const cur = readState().prefs || { closeToTray: true };
+      const next = { ...cur, ...(patch || {}) };
+      writeState({ prefs: next });
+      if (typeof next.autoStart === "boolean") {
+        try {
+          const isPackaged = app.isPackaged;
+          app.setLoginItemSettings({
+            openAtLogin: next.autoStart,
+            path: process.execPath,
+            args: isPackaged ? ["--standalone"] : [__filename, "--standalone"],
+          });
+        } catch {
+          /* ignore on unsupported platforms */
+        }
+      }
+      return {
+        autoStart: Boolean(next.autoStart),
+        closeToTray: next.closeToTray !== false,
+      };
+    });
     ipcMain.on("kivo:notify", (_e, payload) => {
       if (!Notification.isSupported()) return;
       const title = typeof payload?.title === "string" && payload.title.trim() ? payload.title.trim() : "Kivo 提醒";
@@ -346,6 +393,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on("before-quit", () => {
+    isQuitting = true;
     try {
       globalShortcut.unregisterAll();
     } catch {

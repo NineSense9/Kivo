@@ -43,6 +43,22 @@ const KNOWN: Record<string, AgentMeta> = {
     accent: "#3fd6b5",
     blurb: "办公自动化工作台，处理文档与表格",
   },
+  "claude-code": {
+    type: "claude-code",
+    name: "Claude Code",
+    short: "CC",
+    vendor: "Anthropic",
+    accent: "#d97757",
+    blurb: "终端自主编程 Agent，擅长复杂代码库重构与并行子任务",
+  },
+  cursor: {
+    type: "cursor",
+    name: "Cursor",
+    short: "CUR",
+    vendor: "Anysphere",
+    accent: "#38bdf8",
+    blurb: "AI 原生代码编辑器，支持多文件 Composer 与后台 Agent",
+  },
 };
 
 export const AGENT_ORDER = ["antigravity", "dsh", "codex", "workbuddy"];

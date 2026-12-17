@@ -9,7 +9,9 @@ import {
   CircleDot,
   Clock3,
   Cpu,
+  ExternalLink,
   FolderGit2,
+  FolderOpen,
   Gauge,
   Layers,
   ListChecks,
@@ -21,17 +23,19 @@ import {
   Send,
   ShieldAlert,
   Sparkles,
+  Square,
   Terminal,
   User,
   Wrench,
   XCircle,
   Zap,
 } from "lucide-react";
-import { AgentBot, AgentIcon, Empty, Sparkline, StateDot, StatePill, TpsChip } from "../components/ui";
+import { AgentBot, AgentIcon, Empty, Sparkline, StateDot, StatePill, TpsChip, useToast } from "../components/ui";
 import { QuotaCard } from "../components/QuotaCard";
 import { SubagentOffice } from "../components/SubagentOffice";
 import type { AgentGroup } from "../lib/aggregate";
 import { STATE_META } from "../lib/agents";
+import { desktop } from "../lib/desktop";
 import { basename, fmtDuration, fmtNum, fmtTps, relTime } from "../lib/format";
 import { useKivo } from "../lib/store";
 import type { PlanItem, SessionDetail, TimelineStep } from "../lib/types";
@@ -70,7 +74,7 @@ function PlanIcon({ status }: { status: PlanItem["status"] }) {
 }
 
 export function AgentDetail({ group, navigate }: Props) {
-  const { fetchDetail, refresh, isDemo, tick } = useKivo();
+  const { fetchDetail, refresh, dispatch, abortSession, focusSession, isDemo, tick } = useKivo();
   const [selected, setSelected] = useState<string | undefined>();
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -78,6 +82,10 @@ export function AgentDetail({ group, navigate }: Props) {
   const [tlFilter, setTlFilter] = useState<"key" | "all" | "tools">("key");
   const [tlExpanded, setTlExpanded] = useState(false);
   const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
+  const [followOpen, setFollowOpen] = useState(false);
+  const [followPrompt, setFollowPrompt] = useState("");
+  const [busyAction, setBusyAction] = useState(false);
+  const [toast, showToast] = useToast();
 
   const sessions = group?.sessions ?? [];
   const current = sessions.find((s) => `${s.nodeId}:${s.sessionId}` === selected) ?? sessions[0];
@@ -283,6 +291,105 @@ export function AgentDetail({ group, navigate }: Props) {
               {current && <StatePill state={current.state} />}
             </div>
 
+            {current && (
+              <div className="session-toolbar">
+                {(detail?.workspacePath ?? current.workspacePath) && desktop?.openPath && (
+                  <button
+                    className="btn sm ghost"
+                    onClick={async () => {
+                      const ok = await desktop?.openPath?.(detail?.workspacePath ?? current.workspacePath ?? "");
+                      showToast(ok ? "已在文件管理器中打开目录" : "目录不存在或无法打开");
+                    }}
+                  >
+                    <FolderOpen />
+                    打开目录
+                  </button>
+                )}
+                {group.hosts.some((h) => h.node.nodeId === current.nodeId && h.adapter.capabilities.l2FocusWindow) && (
+                  <button
+                    className="btn sm ghost"
+                    onClick={async () => {
+                      const ok = await focusSession(current.nodeId, current.adapterType, current.sessionId);
+                      showToast(ok ? "已唤起客户端窗口" : "未能唤起窗口");
+                    }}
+                  >
+                    <ExternalLink />
+                    切换窗口
+                  </button>
+                )}
+                {group.canDispatch && (
+                  <button className="btn sm" onClick={() => setFollowOpen((v) => !v)}>
+                    <Send />
+                    快速追问
+                  </button>
+                )}
+                {live && group.hosts.some((h) => h.node.nodeId === current.nodeId && h.adapter.capabilities.l2Abort) && (
+                  <button
+                    className="btn sm danger"
+                    disabled={busyAction}
+                    onClick={async () => {
+                      setBusyAction(true);
+                      const ok = await abortSession(current.nodeId, current.adapterType, current.sessionId);
+                      setBusyAction(false);
+                      showToast(ok ? "已发送中止信号" : "中止请求失败");
+                    }}
+                  >
+                    <Square />
+                    中止任务
+                  </button>
+                )}
+              </div>
+            )}
+
+            {followOpen && current && group.canDispatch && (
+              <div className="card followup-bar">
+                <input
+                  className="input"
+                  autoFocus
+                  placeholder={`向 ${meta.name} 追加一条任务（目录：${detail?.workspacePath ?? current.workspacePath ?? "默认"}）…`}
+                  value={followPrompt}
+                  onChange={(e) => setFollowPrompt(e.target.value)}
+                  onKeyDown={async (e) => {
+                    if (e.key === "Enter" && followPrompt.trim() && !busyAction) {
+                      setBusyAction(true);
+                      const res = await dispatch({
+                        nodeId: current.nodeId,
+                        adapterType: current.adapterType,
+                        workspacePath: detail?.workspacePath ?? current.workspacePath,
+                        prompt: followPrompt.trim(),
+                        source: "agent-detail-followup",
+                      });
+                      setBusyAction(false);
+                      setFollowPrompt("");
+                      setFollowOpen(false);
+                      showToast(res.dispatched ? "已下发追问任务 ✓" : res.requiresApproval ? "已提交审批中心" : res.message);
+                    }
+                  }}
+                />
+                <button
+                  className="btn sm primary"
+                  disabled={busyAction || !followPrompt.trim()}
+                  onClick={async () => {
+                    setBusyAction(true);
+                    const res = await dispatch({
+                      nodeId: current.nodeId,
+                      adapterType: current.adapterType,
+                      workspacePath: detail?.workspacePath ?? current.workspacePath,
+                      prompt: followPrompt.trim(),
+                      source: "agent-detail-followup",
+                    });
+                    setBusyAction(false);
+                    setFollowPrompt("");
+                    setFollowOpen(false);
+                    showToast(res.dispatched ? "已下发追问任务 ✓" : res.requiresApproval ? "已提交审批中心" : res.message);
+                  }}
+                >
+                  <Send />
+                  发送
+                </button>
+              </div>
+            )}
+
             <div className="grid g-4" style={{ marginBottom: 16 }}>
               <div className="card metric">
                 <div className="metric-label">
@@ -453,6 +560,7 @@ export function AgentDetail({ group, navigate }: Props) {
           </div>
         </div>
       )}
+      {toast}
     </div>
   );
 }

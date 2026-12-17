@@ -3315,3 +3315,72 @@ svg.spin {
   border: 1px solid rgba(248, 113, 113, 0.28);
   color: #fca5a5;
 }
+
+/* Claude Code & Cursor brand icon tiles */
+.agent-icon-claude-code {
+  background: linear-gradient(155deg, #d97757 0%, #9b452a 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.22) inset, 0 4px 12px -6px rgba(217, 119, 87, 0.55);
+}
+.agent-icon-cursor {
+  background: linear-gradient(155deg, #1b2434 0%, #0a0f18 100%);
+  box-shadow: 0 1px 0 rgba(56, 189, 248, 0.28) inset, 0 0 0 1px rgba(56, 189, 248, 0.16) inset, 0 4px 12px -6px rgba(0, 0, 0, 0.65);
+}
+
+/* AgentDetail quick session controls */
+.session-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: -6px 0 14px;
+}
+.followup-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+}
+.followup-bar .input {
+  flex: 1;
+}
+
+/* Overview efficiency analytics card */
+.analytics-grid {
+  display: flex;
+  flex-direction: column;
+  padding: 6px 14px 14px;
+  gap: 6px;
+}
+.analytics-row {
+  display: grid;
+  grid-template-columns: 185px minmax(0, 1fr) 210px;
+  align-items: center;
+  gap: 14px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  text-align: left;
+  transition: background 0.16s ease;
+}
+.analytics-row:hover {
+  background: rgba(148, 163, 184, 0.06);
+}
+.analytics-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.12);
+  overflow: hidden;
+}
+.analytics-fill {
+  height: 100%;
+  border-radius: 999px;
+  opacity: 0.88;
+  transition: width 0.35s ease;
+}
+.analytics-nums {
+  display: grid;
+  grid-template-columns: 78px 56px 68px;
+  gap: 6px;
+  justify-items: end;
+  font-size: 12px;
+}

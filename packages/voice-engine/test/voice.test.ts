@@ -4,8 +4,10 @@ import {
   CascadeVoiceSession,
   StreamingSentenceChunker,
   buildProviderHttpRequest,
+  buildTtsHttpRequest,
   createDefaultVoiceConfig,
   extractTokenFromStreamLine,
+  resolveAsrEndpoint,
 } from "../src/index.js";
 
 test("StreamingSentenceChunker splits early at Chinese punctuation and strips markdown", () => {
@@ -126,4 +128,28 @@ test("CascadeVoiceSession returns graceful spoken summary without API key", asyn
   }
   assert.ok(events.some((e) => e.type === "sentence"));
   assert.ok(events.some((e) => e.type === "done"));
+});
+
+test("speech TTS and ASR request builders format OpenAI/SiliconFlow/Kokoro endpoints", () => {
+  const ttsReq = buildTtsHttpRequest("你好世界", {
+    provider: "cosyvoice",
+    endpoint: "https://api.siliconflow.cn/v1",
+    apiKey: "sk-sf",
+    voice: "FunAudioLLM/CosyVoice2-0.5B:anna",
+  });
+  assert.ok(ttsReq);
+  assert.equal(ttsReq.url, "https://api.siliconflow.cn/v1/audio/speech");
+  assert.equal(ttsReq.headers.Authorization, "Bearer sk-sf");
+  assert.equal(ttsReq.body.model, "FunAudioLLM/CosyVoice2-0.5B");
+  assert.equal(ttsReq.body.voice, "FunAudioLLM/CosyVoice2-0.5B:anna");
+
+  assert.equal(buildTtsHttpRequest("test", { provider: "browser-speech" }), null);
+  assert.equal(
+    resolveAsrEndpoint("https://api.groq.com/openai/v1"),
+    "https://api.groq.com/openai/v1/audio/transcriptions"
+  );
+  assert.equal(
+    resolveAsrEndpoint("http://127.0.0.1:8080/v1/audio/transcriptions"),
+    "http://127.0.0.1:8080/v1/audio/transcriptions"
+  );
 });

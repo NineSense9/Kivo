@@ -860,6 +860,18 @@ export class KivoLocalDaemon {
           return;
         }
 
+        const focusMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)\/focus$/);
+        if (req.method === "POST" && focusMatch) {
+          const adapter = this.adapters.get(decodeURIComponent(focusMatch[1]));
+          if (!adapter?.focusSession) {
+            sendJson(res, 404, { error: "Focus not supported by adapter" });
+            return;
+          }
+          await adapter.focusSession(decodeURIComponent(focusMatch[2]));
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+
         const hookMatch = url.pathname.match(/^\/api\/hooks\/([^/]+)$/);
         if (req.method === "POST" && hookMatch) {
           const body = (await readJsonBody(req)) as Record<string, unknown>;

@@ -18,7 +18,13 @@ import {
   type VoiceConfig,
   type WireMessage,
 } from "@kivo/protocol";
-import { CascadeVoiceSession, createDefaultVoiceConfig, streamLlmTokens } from "@kivo/voice";
+import {
+  CascadeVoiceSession,
+  createDefaultVoiceConfig,
+  streamLlmTokens,
+  synthesizeSpeech,
+  transcribeAudio,
+} from "@kivo/voice";
 
 export interface NotificationRecord {
   id: string;
@@ -68,7 +74,9 @@ export interface KivoCloudOptions {
   port?: number;
   host?: string;
   authToken?: string;
+  consoleToken?: string;
   configFilePath?: string | false;
+  uiHtmlPath?: string | false;
   initialPolicy?: PolicyConfig;
   voiceConfig?: Partial<VoiceConfig>;
   alerts?: AlertChannelConfig;
@@ -92,12 +100,22 @@ function trailingPrefixLength(text: string, marker: string): number {
   return 0;
 }
 
-async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+async function readRawBody(req: http.IncomingMessage, maxBytes = 12 * 1024 * 1024): Promise<Buffer> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error("Payload exceeds maximum allowed size");
+    }
+    chunks.push(buf);
   }
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  return Buffer.concat(chunks);
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  const raw = (await readRawBody(req, 2 * 1024 * 1024)).toString("utf8").trim();
   if (!raw) return {};
   return JSON.parse(raw);
 }
@@ -116,7 +134,9 @@ export class KivoCloudServer {
   private readonly host: string;
   private readonly port: number;
   private readonly authToken: string;
+  private readonly consoleToken: string;
   private readonly configFilePath?: string;
+  private readonly uiHtmlPath?: string;
 
   private readonly nodes = new Map<string, MachineNode>();
   private readonly nodeSockets = new Map<string, WebSocket>();
@@ -139,7 +159,9 @@ export class KivoCloudServer {
     this.host = options.host ?? "0.0.0.0";
     this.port = options.port ?? Number(process.env.KIVO_CLOUD_PORT ?? 4730);
     this.authToken = options.authToken ?? process.env.KIVO_CLOUD_TOKEN ?? "";
+    this.consoleToken = options.consoleToken ?? process.env.KIVO_CONSOLE_TOKEN ?? "";
     this.configFilePath = typeof options.configFilePath === "string" ? options.configFilePath : undefined;
+    this.uiHtmlPath = typeof options.uiHtmlPath === "string" ? options.uiHtmlPath : undefined;
 
     let saved: PersistedCloudConfig = {};
     if (this.configFilePath && fs.existsSync(this.configFilePath)) {
@@ -209,6 +231,26 @@ export class KivoCloudServer {
         model: this.voiceConfig.llm.model,
         hasKey: Boolean(this.voiceConfig.llm.apiKey),
         keyHint: maskApiKey(this.voiceConfig.llm.apiKey),
+      },
+      voiceProfile: {
+        asrProvider: this.voiceConfig.asr?.provider ?? (process.platform === "win32" ? "windows-sapi" : "browser-webspeech"),
+        asrEndpoint: this.voiceConfig.asr?.endpoint ?? "",
+        asrModel: this.voiceConfig.asr?.model ?? "",
+        asrLanguage: this.voiceConfig.asr?.language ?? "zh-CN",
+        hasAsrKey: Boolean(this.voiceConfig.asr?.apiKey),
+        asrKeyHint: maskApiKey(this.voiceConfig.asr?.apiKey),
+        ttsProvider: this.voiceConfig.tts?.provider ?? "browser-speech",
+        ttsEndpoint: this.voiceConfig.tts?.endpoint ?? "",
+        ttsModel: this.voiceConfig.tts?.model ?? "",
+        ttsVoice: this.voiceConfig.tts?.voice ?? "zh-CN",
+        ttsSpeed: this.voiceConfig.tts?.speed ?? 1.06,
+        hasTtsKey: Boolean(this.voiceConfig.tts?.apiKey),
+        ttsKeyHint: maskApiKey(this.voiceConfig.tts?.apiKey),
+      },
+      serverInfo: {
+        requiresNodeToken: Boolean(this.authToken),
+        requiresConsoleToken: Boolean(this.consoleToken),
+        uiHosted: Boolean(this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)),
       },
       alertsConfigured: {
         ntfy: Boolean(this.alerts.ntfyUrl),
@@ -827,6 +869,14 @@ export class KivoCloudServer {
     });
   }
 
+  private isConsoleAuthorized(req: http.IncomingMessage, url: URL): boolean {
+    if (!this.consoleToken) return true;
+    const authHeader = req.headers.authorization ?? "";
+    const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+    const qToken = url.searchParams.get("token") ?? "";
+    return bearer === this.consoleToken || qToken === this.consoleToken;
+  }
+
   async start(): Promise<{ host: string; port: number }> {
     this.server = http.createServer(async (req, res) => {
       if (req.method === "OPTIONS") {
@@ -836,8 +886,28 @@ export class KivoCloudServer {
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
 
       try {
+        if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+          if (this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)) {
+            res.writeHead(200, {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-cache",
+            });
+            fs.createReadStream(this.uiHtmlPath).pipe(res);
+            return;
+          }
+        }
+
         if (req.method === "GET" && url.pathname === "/api/health") {
-          sendJson(res, 200, { ok: true, nodes: this.nodes.size });
+          sendJson(res, 200, {
+            ok: true,
+            nodes: this.nodes.size,
+            uiHosted: Boolean(this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)),
+          });
+          return;
+        }
+
+        if (url.pathname.startsWith("/api/") && !this.isConsoleAuthorized(req, url)) {
+          sendJson(res, 401, { error: "Unauthorized console token" });
           return;
         }
 
@@ -898,6 +968,22 @@ export class KivoCloudServer {
           if (out.error) sendJson(res, 502, { error: out.error });
           else if (!out.result) sendJson(res, 404, { error: "Quota not supported" });
           else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const nodeAbortMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/sessions\/([^/]+)\/([^/]+)\/abort$/);
+        if (req.method === "POST" && nodeAbortMatch) {
+          const nodeId = decodeURIComponent(nodeAbortMatch[1]);
+          const adapterType = decodeURIComponent(nodeAbortMatch[2]);
+          const sessionId = decodeURIComponent(nodeAbortMatch[3]);
+          const sock = this.nodeSockets.get(nodeId);
+          if (!sock || sock.readyState !== WebSocket.OPEN) {
+            sendJson(res, 409, { error: `Node ${nodeId} is offline` });
+            return;
+          }
+          const wire: WireMessage = { type: "abort_session", adapterType, sessionId };
+          sock.send(JSON.stringify(wire));
+          sendJson(res, 200, { ok: true, forwarded: true });
           return;
         }
 
@@ -1047,10 +1133,40 @@ export class KivoCloudServer {
               : sameEndpoint
                 ? this.voiceConfig.llm.apiKey
                 : incomingLlm.apiKey;
+          const incomingAsr = body.asr;
+          const nextAsr = incomingAsr
+            ? {
+                ...(this.voiceConfig.asr ?? { provider: "windows-sapi" as const, language: "zh-CN" }),
+                ...incomingAsr,
+                apiKey:
+                  incomingAsr.apiKey && incomingAsr.apiKey.trim()
+                    ? incomingAsr.apiKey.trim()
+                    : (incomingAsr.endpoint ?? "") === (this.voiceConfig.asr?.endpoint ?? "")
+                      ? this.voiceConfig.asr?.apiKey
+                      : incomingAsr.apiKey,
+              }
+            : this.voiceConfig.asr;
+
+          const incomingTts = body.tts;
+          const nextTts = incomingTts
+            ? {
+                ...(this.voiceConfig.tts ?? { provider: "browser-speech" as const, voice: "zh-CN" }),
+                ...incomingTts,
+                apiKey:
+                  incomingTts.apiKey && incomingTts.apiKey.trim()
+                    ? incomingTts.apiKey.trim()
+                    : (incomingTts.endpoint ?? "") === (this.voiceConfig.tts?.endpoint ?? "")
+                      ? this.voiceConfig.tts?.apiKey
+                      : incomingTts.apiKey,
+              }
+            : this.voiceConfig.tts;
+
           this.voiceConfig = createDefaultVoiceConfig({
             ...this.voiceConfig,
             ...body,
             llm: { ...this.voiceConfig.llm, ...incomingLlm, apiKey: resolvedKey },
+            asr: nextAsr,
+            tts: nextTts,
           });
           this.voiceSession = new CascadeVoiceSession(this.voiceConfig);
           await this.persistConfig();
@@ -1062,7 +1178,65 @@ export class KivoCloudServer {
             model: this.voiceConfig.llm.model,
             hasKey: Boolean(this.voiceConfig.llm.apiKey),
             keyHint: maskApiKey(this.voiceConfig.llm.apiKey),
+            voiceProfile: this.getClusterSnapshot().voiceProfile,
           });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/voice/transcribe") {
+          const contentType = (req.headers["content-type"] ?? "").toLowerCase();
+          let audioBuf: Buffer;
+          let mimeType = "audio/wav";
+          if (contentType.includes("application/json")) {
+            const body = (await readJsonBody(req)) as { audioBase64?: string; mimeType?: string };
+            if (!body.audioBase64) {
+              sendJson(res, 400, { ok: false, error: "audioBase64 is required" });
+              return;
+            }
+            audioBuf = Buffer.from(body.audioBase64, "base64");
+            mimeType = body.mimeType || "audio/wav";
+          } else {
+            audioBuf = await readRawBody(req);
+            mimeType = contentType.split(";")[0] || "audio/wav";
+          }
+          if (audioBuf.length < 100) {
+            sendJson(res, 200, { ok: true, text: "", provider: this.voiceConfig.asr?.provider ?? "none", ms: 0 });
+            return;
+          }
+          try {
+            const out = await transcribeAudio(audioBuf, this.voiceConfig.asr, mimeType);
+            sendJson(res, 200, { ok: true, ...out });
+          } catch (err) {
+            sendJson(res, 200, { ok: false, error: err instanceof Error ? err.message : "Transcription failed" });
+          }
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/voice/tts") {
+          const body = (await readJsonBody(req)) as { text?: string };
+          const text = body.text?.trim();
+          if (!text) {
+            sendJson(res, 400, { error: "text is required" });
+            return;
+          }
+          try {
+            const synthesized = await synthesizeSpeech(text, this.voiceConfig.tts);
+            if (!synthesized) {
+              res.writeHead(204, { "Access-Control-Allow-Origin": "*" });
+              res.end();
+              return;
+            }
+            res.writeHead(200, {
+              "Content-Type": synthesized.contentType,
+              "Content-Length": String(synthesized.audio.length),
+              "X-Kivo-Tts-Provider": synthesized.provider,
+              "X-Kivo-Tts-Ms": String(synthesized.ms),
+              "Access-Control-Allow-Origin": "*",
+            });
+            res.end(synthesized.audio);
+          } catch (err) {
+            sendJson(res, 502, { error: err instanceof Error ? err.message : "TTS failed" });
+          }
           return;
         }
 
@@ -1109,6 +1283,11 @@ export class KivoCloudServer {
           this.nodeWss!.emit("connection", ws, req);
         });
       } else if (url.pathname === "/ws/console") {
+        if (!this.isConsoleAuthorized(req, url)) {
+          socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+          socket.destroy();
+          return;
+        }
         this.consoleWss!.handleUpgrade(req, socket, head, (ws) => {
           this.consoleWss!.emit("connection", ws, req);
         });

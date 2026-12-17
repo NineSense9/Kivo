@@ -1,0 +1,80 @@
+appId: com.ninesense9.kivo
+productName: Kivo
+copyright: Copyright © 2026 NineSense9
+directories:
+  output: release
+  buildResources: assets
+asar: true
+files:
+  - electron/**/*
+  - public/**/*
+  - assets/**/*
+  - package.json
+extraResources:
+  - from: ../../packages/cloud-server/dist
+    to: runtime/packages/cloud-server/dist
+  - from: ../../packages/cloud-server/package.json
+    to: runtime/packages/cloud-server/package.json
+  - from: ../../packages/local-daemon/dist
+    to: runtime/packages/local-daemon/dist
+  - from: ../../packages/local-daemon/package.json
+    to: runtime/packages/local-daemon/package.json
+  - from: ../../packages/protocol/dist
+    to: runtime/node_modules/@kivo/protocol/dist
+  - from: ../../packages/protocol/package.json
+    to: runtime/node_modules/@kivo/protocol/package.json
+  - from: ../../packages/voice-engine/dist
+    to: runtime/node_modules/@kivo/voice/dist
+  - from: ../../packages/voice-engine/package.json
+    to: runtime/node_modules/@kivo/voice/package.json
+  - from: ../../packages/adapters/antigravity/dist
+    to: runtime/node_modules/@kivo/adapter-antigravity/dist
+  - from: ../../packages/adapters/antigravity/package.json
+    to: runtime/node_modules/@kivo/adapter-antigravity/package.json
+  - from: ../../packages/adapters/dsh/dist
+    to: runtime/node_modules/@kivo/adapter-dsh/dist
+  - from: ../../packages/adapters/dsh/package.json
+    to: runtime/node_modules/@kivo/adapter-dsh/package.json
+  - from: ../../packages/adapters/codex/dist
+    to: runtime/node_modules/@kivo/adapter-codex/dist
+  - from: ../../packages/adapters/codex/package.json
+    to: runtime/node_modules/@kivo/adapter-codex/package.json
+  - from: ../../packages/adapters/workbuddy/dist
+    to: runtime/node_modules/@kivo/adapter-workbuddy/dist
+  - from: ../../packages/adapters/workbuddy/package.json
+    to: runtime/node_modules/@kivo/adapter-workbuddy/package.json
+  - from: ../../packages/adapters/claude-code/dist
+    to: runtime/node_modules/@kivo/adapter-claude-code/dist
+  - from: ../../packages/adapters/claude-code/package.json
+    to: runtime/node_modules/@kivo/adapter-claude-code/package.json
+  - from: ../../packages/adapters/cursor/dist
+    to: runtime/node_modules/@kivo/adapter-cursor/dist
+  - from: ../../packages/adapters/cursor/package.json
+    to: runtime/node_modules/@kivo/adapter-cursor/package.json
+  - from: ../../node_modules/ws
+    to: runtime/node_modules/ws
+win:
+  icon: assets/kivo.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Kivo
+mac:
+  icon: assets/kivo.png
+  category: public.app-category.developer-tools
+  target:
+    - dmg
+linux:
+  icon: assets/kivo.png
+  category: Development
+  target:
+    - AppImage

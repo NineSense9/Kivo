@@ -10,6 +10,9 @@ export interface KivoDesktopBridge {
   hidePopover(): void;
   notify?(payload: { title: string; body?: string; route?: string }): void;
   pickDirectory?(defaultPath?: string): Promise<string | null>;
+  openPath?(targetPath: string): Promise<boolean>;
+  getDesktopPrefs?(): Promise<{ autoStart: boolean; closeToTray: boolean }>;
+  setDesktopPrefs?(patch: Partial<{ autoStart: boolean; closeToTray: boolean }>): Promise<{ autoStart: boolean; closeToTray: boolean }>;
   windowControl(action: "minimize" | "maximize" | "close"): void;
   onCursor(cb: (v: { x: number; y: number }) => void): () => void;
   onNavigate(cb: (route: string) => void): () => void;

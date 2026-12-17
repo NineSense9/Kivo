@@ -1,4 +1,4 @@
-import { Activity, ArrowUpRight, Gauge, MonitorSmartphone, Phone, Send, ShieldAlert, Zap } from "lucide-react";
+import { Activity, ArrowUpRight, BarChart3, Gauge, MonitorSmartphone, Phone, Send, ShieldAlert, Zap } from "lucide-react";
 import { AgentBot, AgentIcon, OsIcon, Sparkline, StateDot, TpsChip } from "../components/ui";
 import { ACTIVITY_LABEL } from "../components/pixel/sprites";
 import { activityFor } from "../lib/activity";
@@ -34,6 +34,20 @@ export function Overview({ groups, navigate, onCall }: Props) {
   const online = nodes.filter((n) => n.online);
   const runningSessions = groups.reduce((n, g) => n + g.active.length, 0);
   const recentOutput = nodes.flatMap((n) => n.sessions).reduce((n, s) => n + (s.outputTokens ?? 0), 0);
+
+  const agentStats = installed.map((g) => {
+    const outTok = g.sessions.reduce((sum, s) => sum + (s.outputTokens ?? 0), 0);
+    const tpsSamples = g.sessions.map((s) => s.tokPerSec ?? 0).filter((v) => v > 0);
+    const peakTps = tpsSamples.length ? Math.max(...tpsSamples) : 0;
+    return {
+      group: g,
+      outTok,
+      peakTps,
+      sessions: g.sessions.length,
+      active: g.active.length,
+    };
+  });
+  const maxAgentTok = Math.max(1, ...agentStats.map((x) => x.outTok));
 
   // keep a short rolling history of the cluster-wide speed for the KPI sparkline
   const [tpsHistory, setTpsHistory] = useState<number[]>([]);
@@ -287,6 +301,41 @@ export function Overview({ groups, navigate, onCall }: Props) {
           </div>
         </div>
       </div>
+      {agentStats.length > 0 && (
+        <div className="card" style={{ marginTop: 16 }}>
+          <div className="card-head">
+            <div className="card-title">
+              <BarChart3 />
+              算力与效率概览
+            </div>
+            <span className="card-sub">按 Agent 汇总近期窗口输出 Token、会话数与峰值速度</span>
+          </div>
+          <div className="analytics-grid">
+            {agentStats.map(({ group: g, outTok, peakTps, sessions: cnt, active: act }) => {
+              const pct = outTok > 0 ? Math.max(6, Math.round((outTok / maxAgentTok) * 100)) : 2;
+              return (
+                <button key={g.type} className="analytics-row" onClick={() => navigate(`/agent/${g.type}`)}>
+                  <div className="hstack" style={{ gap: 10, minWidth: 0 }}>
+                    <AgentIcon type={g.type} size={24} />
+                    <span style={{ fontWeight: 700, fontSize: 13 }} className="truncate">{g.meta.name}</span>
+                    {act > 0 && <span className="pill sm run">{act} 活跃</span>}
+                  </div>
+                  <div className="analytics-track">
+                    <div className="analytics-fill" style={{ width: `${pct}%`, background: g.meta.accent }} />
+                  </div>
+                  <div className="analytics-nums num">
+                    <span>{fmtNum(outTok)} tok</span>
+                    <span className="dim">{cnt} 会话</span>
+                    <span style={{ color: peakTps > 0 ? "#a5c8ff" : "var(--text-3)" }}>
+                      {peakTps > 0 ? `${fmtTps(peakTps)} t/s` : "—"}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

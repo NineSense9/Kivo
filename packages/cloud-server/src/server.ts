@@ -74,6 +74,7 @@ export class KivoCloudServer {
   private readonly majorEvents: AgentEvent[] = [];
   private readonly notifications: NotificationRecord[] = [];
   private readonly pendingDispatchResolvers = new Map<string, (res: DispatchTaskResult) => void>();
+  private readonly pendingRpc = new Map<string, (msg: { result?: unknown; error?: string }) => void>();
   private readonly chatHistory: Array<{ role: "user" | "assistant"; content: string }> = [];
 
   private policy: PolicyConfig;
@@ -468,6 +469,35 @@ export class KivoCloudServer {
     this.broadcastCluster();
   }
 
+  private requestNodeRpc(
+    nodeId: string,
+    adapterType: string,
+    sessionId: string
+  ): Promise<{ result?: unknown; error?: string }> {
+    const sock = this.nodeSockets.get(nodeId);
+    if (!sock || sock.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({ error: `Node ${nodeId} is offline` });
+    }
+    const requestId = `rpc-${crypto.randomUUID().slice(0, 8)}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingRpc.delete(requestId);
+        resolve({ error: "Timed out waiting for node response" });
+      }, 8000);
+      this.pendingRpc.set(requestId, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      const wire: WireMessage = {
+        type: "rpc_request",
+        requestId,
+        method: "session_detail",
+        params: { adapterType, sessionId },
+      };
+      sock.send(JSON.stringify(wire));
+    });
+  }
+
   async start(): Promise<{ host: string; port: number }> {
     this.server = http.createServer(async (req, res) => {
       if (req.method === "OPTIONS") {
@@ -529,6 +559,50 @@ export class KivoCloudServer {
           };
           sock.send(JSON.stringify(wire));
           sendJson(res, 200, { ok: true, forwarded: true });
+          return;
+        }
+
+        const nodeDetailMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/sessions\/([^/]+)\/([^/]+)$/);
+        if (req.method === "GET" && nodeDetailMatch) {
+          const out = await this.requestNodeRpc(
+            decodeURIComponent(nodeDetailMatch[1]),
+            decodeURIComponent(nodeDetailMatch[2]),
+            decodeURIComponent(nodeDetailMatch[3])
+          );
+          if (out.error) {
+            sendJson(res, 502, { error: out.error });
+          } else if (!out.result) {
+            sendJson(res, 404, { error: "Session not found" });
+          } else {
+            sendJson(res, 200, out.result);
+          }
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/llm/test") {
+          const body = (await readJsonBody(req)) as { llm?: Partial<VoiceConfig["llm"]> };
+          const llm = { ...this.voiceConfig.llm, ...(body.llm ?? {}) };
+          const started = Date.now();
+          try {
+            let sample = "";
+            let firstTokenMs: number | undefined;
+            for await (const token of streamLlmTokens({
+              protocol: llm.protocol,
+              baseUrl: llm.baseUrl,
+              apiKey: llm.apiKey,
+              model: llm.model,
+              extraHeaders: llm.extraHeaders,
+              messages: [{ role: "user", content: "请只回复：连接成功" }],
+              maxTokens: 24,
+            })) {
+              if (firstTokenMs === undefined) firstTokenMs = Date.now() - started;
+              sample += token;
+              if (sample.length > 60) break;
+            }
+            sendJson(res, 200, { ok: true, firstTokenMs, totalMs: Date.now() - started, sample });
+          } catch (err) {
+            sendJson(res, 200, { ok: false, error: err instanceof Error ? err.message : "LLM test failed" });
+          }
           return;
         }
 
@@ -708,6 +782,12 @@ export class KivoCloudServer {
               );
             }
             this.broadcastCluster();
+          } else if (msg.type === "rpc_response") {
+            const resolver = this.pendingRpc.get(msg.requestId);
+            if (resolver) {
+              this.pendingRpc.delete(msg.requestId);
+              resolver({ result: msg.result, error: msg.error });
+            }
           } else if (msg.type === "dispatch_result") {
             const resolver = this.pendingDispatchResolvers.get(msg.taskId);
             if (resolver) {

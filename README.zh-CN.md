@@ -5,6 +5,19 @@
 
 [English](./README.md) · [核心架构文档](./docs/ARCHITECTURE.md)
 
+![Kivo Agent 工作室](./docs/screenshots/overview.png)
+
+| Agent 详情：实时步骤、任务计划与 tok/s | 干不同的活，有不同的像素动画 |
+| --- | --- |
+| ![Agent 详情](./docs/screenshots/agent_antigravity.png) | ![像素动画](./docs/screenshots/sprites.png) |
+
+## 亮点
+
+- **Agent 工作室**：每个 Agent 都是坐在工位上的像素小机器人，谁在干活、谁在睡觉、谁在等你批准，一眼看懂。
+- **按工作内容切换动画**：写文件→敲笔记本、跑命令→终端、联网搜索→放大镜、读文件→翻书、操控桌面→显示器和鼠标、等审批→举手挥“!”、完成→撚彩纸、出错→冒烟、长时间空闲→Zzz。
+- **真实执行时间线**：直接读取各 Agent 的本地日志（Antigravity transcript、Codex rollout `.zst`、DSH 会话日志），展示当前步骤、任务计划、每一次工具调用与真实输出速度（tok/s）。
+- **Dot 风格桌面伴侣**：透明置顶的像素桌宠会模仿最忙的那个 Agent 在做的事；单击弹出卡片，可以呼叫、对话、看设备。
+
 ---
 
 ## 核心特性
@@ -40,8 +53,11 @@ npm run dev:daemon
 # 5. （可选）启动云端总控服务（默认监听 4730）
 npm run dev:cloud
 
-# 6. 启动 Kivo 极简光球与调度台 UI（默认监听 4725）
+# 6. 启动 Agent 工作室网页（默认监听 4725）
 npm run dev:ui
+
+# 7. 或启动桌面伴侣（像素桌宠 + Agent 工作室窗口）
+npm run dev:pet
 ```
 
 完整设计与路线图请查阅 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。

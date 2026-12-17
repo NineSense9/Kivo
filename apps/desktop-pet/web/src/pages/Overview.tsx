@@ -1,0 +1,284 @@
+import { Activity, ArrowUpRight, Gauge, MonitorSmartphone, Phone, Send, ShieldAlert, Zap } from "lucide-react";
+import { AgentBot, OsIcon, Sparkline, StateDot, TpsChip } from "../components/ui";
+import { ACTIVITY_LABEL } from "../components/pixel/sprites";
+import { activityFor } from "../lib/activity";
+import type { AgentGroup } from "../lib/aggregate";
+import { agentMeta, STATE_META } from "../lib/agents";
+import { fmtNum, fmtTps, greeting, relTime } from "../lib/format";
+import { useKivo } from "../lib/store";
+import { useEffect, useRef, useState } from "react";
+
+interface Props {
+  groups: AgentGroup[];
+  navigate: (path: string) => void;
+  onCall: () => void;
+}
+
+function bubbleText(g: AgentGroup): { text: string; tone?: string } {
+  if (!g.installed) return { text: "还没有安装", tone: "quiet" };
+  if (!g.online) return { text: "设备离线，休息中…", tone: "quiet" };
+  if (g.state === "waiting_approval") return { text: `等你批准：${g.approvals[0]?.title ?? "一项操作"}`, tone: "warn" };
+  if (g.state === "error") return { text: `出了点问题：${g.lead?.currentStep ?? g.lead?.title ?? ""}`, tone: "warn" };
+  if (g.active.length > 0) return { text: g.lead?.currentStep ?? g.lead?.title ?? "正在工作" };
+  if (g.state === "done") return { text: "刚完成一项任务 ✓" };
+  const idleMin = g.lastActivityMs ? (Date.now() - g.lastActivityMs) / 60000 : Infinity;
+  return { text: idleMin > 30 ? "Zzz… 有活叫我" : "空闲中，随时待命", tone: "quiet" };
+}
+
+export function Overview({ groups, navigate, onCall }: Props) {
+  const { nodes, settings, events, localNodeId } = useKivo();
+  const installed = groups.filter((g) => g.installed);
+  const working = groups.filter((g) => g.active.length > 0);
+  const approvals = groups.reduce((n, g) => n + g.approvals.length, 0);
+  const totalTps = groups.reduce((n, g) => n + g.tokPerSec, 0);
+  const online = nodes.filter((n) => n.online);
+  const runningSessions = groups.reduce((n, g) => n + g.active.length, 0);
+  const recentOutput = nodes.flatMap((n) => n.sessions).reduce((n, s) => n + (s.outputTokens ?? 0), 0);
+
+  // keep a short rolling history of the cluster-wide speed for the KPI sparkline
+  const [tpsHistory, setTpsHistory] = useState<number[]>([]);
+  const lastPush = useRef(0);
+  useEffect(() => {
+    if (Date.now() - lastPush.current < 1500) return;
+    lastPush.current = Date.now();
+    setTpsHistory((h) => [...h.slice(-29), Math.round(totalTps * 10) / 10]);
+  }, [totalTps]);
+
+  const name = settings.userName || nodes.find((n) => n.nodeId === localNodeId)?.displayName || "";
+
+  const feed = events.slice(0, 7);
+  const sessionFeed = nodes
+    .flatMap((n) => n.sessions.map((s) => ({ s, node: n })))
+    .sort((a, b) => Date.parse(b.s.updatedAt) - Date.parse(a.s.updatedAt))
+    .slice(0, 7);
+
+  return (
+    <div className="page-inner">
+      <div className="hero">
+        <div>
+          <div className="hero-hello">
+            {greeting()}
+            {name ? "，" : ""}
+            <span>{name}</span>
+          </div>
+          <div className="hero-sub">
+            {working.length > 0 ? (
+              <>
+                <b>{working.length}</b> 个 Agent 正在为你工作
+              </>
+            ) : (
+              "所有 Agent 都在待命"
+            )}
+            {approvals > 0 && (
+              <>
+                ，<b style={{ color: "var(--warn)" }}>{approvals}</b> 项操作等你确认
+              </>
+            )}
+            {" · "}
+            {online.length}/{nodes.length} 台设备在线
+          </div>
+        </div>
+        <div className="page-actions">
+          <button className="btn" onClick={onCall}>
+            <Phone />
+            呼叫
+          </button>
+          <button className="btn primary" onClick={() => navigate("/dispatch")}>
+            <Send />
+            派发任务
+          </button>
+        </div>
+      </div>
+
+      <section className="stage">
+        <div className="stage-floor" />
+        <div className="stage-head">
+          <div className="card-title">
+            <Activity />
+            Agent 工位
+          </div>
+          <span className="card-sub">点击任意机器人查看任务细节</span>
+        </div>
+        <div className="stage-grid">
+          {groups.slice(0, 8).map((g) => {
+            const b = bubbleText(g);
+            return (
+              <button
+                key={g.type}
+                className={`desk${g.active.length > 0 || g.state === "waiting_approval" ? " is-active" : ""}`}
+                style={{ ["--accent" as string]: g.meta.accent }}
+                onClick={() => navigate(`/agent/${g.type}`)}
+              >
+                <div className={`bubble ${b.tone ?? ""}`} key={b.text}>
+                  {b.text}
+                </div>
+                <div className="desk-spot" />
+                <AgentBot type={g.type} state={g.state} size={96} lastActivityMs={g.lastActivityMs} tool={g.lead?.currentTool} step={g.lead?.currentStep} />
+                <div className="desk-pad" />
+                <div className="desk-name">{g.meta.name}</div>
+                <div className="desk-meta">
+                  {g.installed
+                    ? `${ACTIVITY_LABEL[activityFor(g.state, { tool: g.lead?.currentTool, step: g.lead?.currentStep, lastActivityMs: g.lastActivityMs })]} · ${g.hosts.length} 台设备 · ${g.sessions.length} 个会话`
+                    : g.meta.vendor}
+                </div>
+                <div className="desk-foot">
+                  <span className={`pill sm ${STATE_META[g.state].tone}`}>
+                    <span className={`dot ${STATE_META[g.state].tone}`} />
+                    {STATE_META[g.state].label}
+                  </span>
+                  <TpsChip value={g.tokPerSec} />
+                  {g.lead?.progress && g.active.length > 0 && (
+                    <span className="tag num">
+                      {g.lead.progress.done}/{g.lead.progress.total}
+                    </span>
+                  )}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      <div className="grid g-4" style={{ marginBottom: 16 }}>
+        <div className="card kpi">
+          <div className="kpi-label">
+            <span className="kpi-icon" style={{ color: "#93c5fd" }}>
+              <Gauge />
+            </span>
+            实时总输出速度
+          </div>
+          <div className="kpi-value">
+            {fmtTps(totalTps)}
+            <small>tok/s</small>
+          </div>
+          <div className="kpi-foot">{runningSessions} 个会话正在生成</div>
+          <div className="kpi-spark">
+            <Sparkline data={tpsHistory.length > 1 ? tpsHistory : [0, 0]} width={130} height={46} />
+          </div>
+        </div>
+        <div className="card kpi">
+          <div className="kpi-label">
+            <span className="kpi-icon" style={{ color: "#5eead4" }}>
+              <Zap />
+            </span>
+            活跃 Agent
+          </div>
+          <div className="kpi-value">
+            {working.length}
+            <small>/ {installed.length}</small>
+          </div>
+          <div className="kpi-foot">近期输出 {fmtNum(recentOutput)} tokens</div>
+        </div>
+        <div className="card kpi">
+          <div className="kpi-label">
+            <span className="kpi-icon" style={{ color: "#c4b5fd" }}>
+              <MonitorSmartphone />
+            </span>
+            在线设备
+          </div>
+          <div className="kpi-value">
+            {online.length}
+            <small>/ {nodes.length}</small>
+          </div>
+          <div className="kpi-foot">{nodes.length - online.length > 0 ? `${nodes.length - online.length} 台离线，任务会排队` : "全部在线"}</div>
+        </div>
+        <button className="card kpi" style={{ textAlign: "left" }} onClick={() => navigate("/approvals")}>
+          <div className="kpi-label">
+            <span className="kpi-icon" style={{ color: "#fcd34d" }}>
+              <ShieldAlert />
+            </span>
+            待审批
+          </div>
+          <div className="kpi-value" style={{ color: approvals > 0 ? "var(--warn)" : undefined }}>
+            {approvals}
+          </div>
+          <div className="kpi-foot hstack" style={{ gap: 4 }}>
+            {approvals > 0 ? "前往审批中心" : "暂无需要确认的操作"}
+            {approvals > 0 && <ArrowUpRight style={{ width: 13, height: 13 }} />}
+          </div>
+        </button>
+      </div>
+
+      <div className="grid" style={{ gridTemplateColumns: "minmax(0, 1.5fr) minmax(0, 1fr)" }}>
+        <div className="card">
+          <div className="card-head">
+            <div className="card-title">
+              <Activity />
+              最近动态
+            </div>
+            <span className="card-sub">跨设备实时同步</span>
+          </div>
+          <div className="feed" style={{ padding: "10px 0 6px" }}>
+            {(feed.length > 0
+              ? feed.map((e) => ({
+                  key: e.eventId,
+                  type: e.adapterType,
+                  state: e.state ?? (e.kind === "approval_requested" ? "waiting_approval" : "idle"),
+                  title: e.title ?? e.kind,
+                  sub: `${agentMeta(e.adapterType).name} · ${e.summary ?? ""}`,
+                  time: e.timestamp,
+                }))
+              : sessionFeed.map(({ s, node }) => ({
+                  key: `${s.adapterType}:${s.sessionId}`,
+                  type: s.adapterType,
+                  state: s.state,
+                  title: s.title,
+                  sub: `${agentMeta(s.adapterType).name} · ${node.displayName}${s.currentStep ? ` · ${s.currentStep}` : ""}`,
+                  time: s.updatedAt,
+                }))
+            ).map((row) => (
+              <div className="feed-item" key={row.key}>
+                <AgentBot type={row.type} state={row.state} size={32} shadow={false} seed={row.key} />
+                <div style={{ minWidth: 0 }}>
+                  <div className="feed-title truncate">{row.title}</div>
+                  <div className="feed-sub truncate">{row.sub}</div>
+                </div>
+                <span className="dim" style={{ fontSize: 12 }}>
+                  {relTime(row.time)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-head">
+            <div className="card-title">
+              <MonitorSmartphone />
+              设备
+            </div>
+            <button className="btn sm ghost" onClick={() => navigate("/devices")}>
+              管理
+            </button>
+          </div>
+          <div style={{ padding: "10px 0 6px" }}>
+            {nodes.map((n, i) => (
+              <div className="dev-row" key={n.nodeId} style={i === 0 ? { borderTop: "none" } : undefined}>
+                <span className="dev-icon">
+                  <OsIcon platform={n.osPlatform} tags={n.tags} />
+                  <span className={`dot ${n.online ? "ok" : "muted"}`} />
+                </span>
+                <div style={{ minWidth: 0 }}>
+                  <div className="dev-name truncate">{n.displayName}</div>
+                  <div className="dev-sub truncate">
+                    {n.nodeId === localNodeId ? "此电脑 · " : ""}
+                    {n.online ? `${n.adapters.filter((a) => a.installed).length} 个 Agent · ${n.sessions.filter((s) => s.state === "running" || s.state === "thinking").length} 个运行中` : `离线 · ${relTime(n.lastHeartbeatAt)}`}
+                  </div>
+                </div>
+                <span className="hstack" style={{ gap: 4 }}>
+                  {n.adapters
+                    .filter((a) => a.installed)
+                    .slice(0, 4)
+                    .map((a) => {
+                      const st = n.sessions.find((s) => s.adapterType === a.type && (s.state === "running" || s.state === "thinking"))?.state;
+                      return <StateDot key={a.type} state={n.online ? (st ?? "idle") : "offline"} />;
+                    })}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

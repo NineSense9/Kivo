@@ -1,6 +1,23 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
+function subscribe(channel, cb) {
+  const handler = (_event, payload) => cb(payload);
+  ipcRenderer.on(channel, handler);
+  return () => ipcRenderer.removeListener(channel, handler);
+}
+
 contextBridge.exposeInMainWorld("kivoDesktop", {
-  isFloatingShell: true,
-  setExpanded: (expanded) => ipcRenderer.send("kivo:set-expanded", Boolean(expanded)),
+  isDesktop: true,
+  platform: process.platform,
+  petClick: () => ipcRenderer.send("kivo:pet-click"),
+  petDrag: (dx, dy) => ipcRenderer.send("kivo:pet-drag", { dx, dy }),
+  petMenu: () => ipcRenderer.send("kivo:pet-menu"),
+  setClickThrough: (through) => ipcRenderer.send("kivo:click-through", Boolean(through)),
+  openConsole: (route) => ipcRenderer.send("kivo:open-console", route || "/"),
+  openCall: () => ipcRenderer.send("kivo:open-call"),
+  hidePopover: () => ipcRenderer.send("kivo:hide-popover"),
+  windowControl: (action) => ipcRenderer.send("kivo:window", action),
+  onCursor: (cb) => subscribe("kivo:cursor", cb),
+  onNavigate: (cb) => subscribe("kivo:navigate", cb),
+  onStartCall: (cb) => subscribe("kivo:start-call", cb),
 });

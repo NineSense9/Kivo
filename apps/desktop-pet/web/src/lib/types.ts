@@ -1,0 +1,219 @@
+export type AgentState =
+  | "offline"
+  | "idle"
+  | "thinking"
+  | "running"
+  | "waiting_approval"
+  | "paused"
+  | "done"
+  | "error";
+
+export interface AdapterCapabilities {
+  l1Watch: boolean;
+  l2Dispatch: boolean;
+  l2Approve: boolean;
+  l2Abort: boolean;
+  l2FocusWindow: boolean;
+}
+
+export interface AgentDiscoveryResult {
+  type: string;
+  displayName: string;
+  installed: boolean;
+  running: boolean;
+  version?: string;
+  installPath?: string;
+  dataDir?: string;
+  capabilities: AdapterCapabilities;
+  notes?: string;
+}
+
+export interface AgentSessionSnapshot {
+  sessionId: string;
+  nodeId: string;
+  adapterType: string;
+  title: string;
+  workspacePath?: string;
+  state: AgentState;
+  summary?: string;
+  pid?: number;
+  updatedAt: string;
+  startedAt?: string;
+  currentStep?: string;
+  currentTool?: string;
+  tokPerSec?: number;
+  model?: string;
+  progress?: { done: number; total: number };
+  outputTokens?: number;
+  metadata?: Record<string, unknown>;
+}
+
+export type ActionClass =
+  | "read_status"
+  | "read_logs"
+  | "dispatch_task"
+  | "modify_files"
+  | "run_command"
+  | "git_push"
+  | "delete_files"
+  | "desktop_cua"
+  | "cross_machine";
+
+export interface PendingApproval {
+  approvalId: string;
+  nodeId: string;
+  adapterType: string;
+  sessionId?: string;
+  actionClass: ActionClass;
+  title: string;
+  detail: string;
+  command?: string;
+  targetPath?: string;
+  createdAt: string;
+  expiresAt: string;
+  status: "pending" | "approved" | "denied" | "expired";
+  resolvedBy?: string;
+  resolvedAt?: string;
+}
+
+export interface MachineNode {
+  nodeId: string;
+  displayName: string;
+  hostname: string;
+  osPlatform: string;
+  arch: string;
+  online: boolean;
+  lastHeartbeatAt: string;
+  tags: string[];
+  adapters: AgentDiscoveryResult[];
+  sessions: AgentSessionSnapshot[];
+  pendingApprovals: PendingApproval[];
+}
+
+export type PermissionTier = "observer" | "copilot" | "autopilot";
+export type PolicyDecision = "allow" | "require_approval" | "deny";
+
+export interface PermissionRule {
+  id: string;
+  name?: string;
+  scopeNode: string;
+  scopeAgent: string;
+  actionClass: ActionClass | "*";
+  pathPrefix?: string;
+  commandPattern?: string;
+  decision: PolicyDecision;
+  priority?: number;
+}
+
+export interface PolicyConfig {
+  tier: PermissionTier;
+  approvalTimeoutSec: number;
+  escalateToIm: boolean;
+  escalateToEmail: boolean;
+  workspaceWhitelist: string[];
+  commandBlacklist: string[];
+  rules: PermissionRule[];
+}
+
+export interface AgentEvent {
+  seq: number;
+  eventId: string;
+  timestamp: string;
+  nodeId: string;
+  adapterType: string;
+  kind: string;
+  sessionId?: string;
+  state?: AgentState;
+  title?: string;
+  summary?: string;
+  severity?: "info" | "warning" | "critical";
+}
+
+export type TimelineStepKind = "user" | "phase" | "thinking" | "tool" | "message" | "system" | "approval" | "error";
+
+export interface TimelineStep {
+  id: string;
+  kind: TimelineStepKind;
+  title: string;
+  detail?: string;
+  tool?: string;
+  status: "done" | "running" | "error" | "pending";
+  startedAt: string;
+  durationMs?: number;
+  outputTokens?: number;
+  tokPerSec?: number;
+}
+
+export interface PlanItem {
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped" | "failed";
+}
+
+export interface SessionMetrics {
+  outputTokens: number;
+  inputTokens: number;
+  cacheReadTokens?: number;
+  lastTokPerSec?: number;
+  avgTokPerSec?: number;
+  peakTokPerSec?: number;
+  tokPerSecHistory: number[];
+  stepCount: number;
+  toolCalls: number;
+  durationSec: number;
+  model?: string;
+}
+
+export interface SessionDetail {
+  sessionId: string;
+  nodeId: string;
+  adapterType: string;
+  title: string;
+  state: AgentState;
+  workspacePath?: string;
+  currentStep?: string;
+  plan: PlanItem[];
+  steps: TimelineStep[];
+  metrics: SessionMetrics;
+  updatedAt: string;
+  source: string;
+}
+
+export interface NotificationRecord {
+  id: string;
+  channel: string;
+  timestamp: string;
+  subject: string;
+  body: string;
+  delivered: boolean;
+  note?: string;
+}
+
+export type LlmApiProtocol = "openai-chat" | "openai-responses" | "anthropic-messages" | "gemini-generate" | "ollama-native";
+
+export interface DispatchTaskRequest {
+  nodeId?: string;
+  adapterType: string;
+  prompt: string;
+  title?: string;
+  workspacePath?: string;
+  source?: string;
+}
+
+export interface DispatchTaskResult {
+  dispatched: boolean;
+  queued?: boolean;
+  requiresApproval?: boolean;
+  approvalId?: string;
+  nodeId: string;
+  adapterType: string;
+  sessionId?: string;
+  message: string;
+}
+
+export interface VoiceStreamEvent {
+  type: "token" | "sentence" | "barge_in" | "done" | "error";
+  text?: string;
+  fullText?: string;
+  ttftMs?: number;
+  error?: string;
+}

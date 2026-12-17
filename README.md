@@ -5,6 +5,21 @@
 
 [简体中文](./README.zh-CN.md) · [Architecture](./docs/ARCHITECTURE.md)
 
+![Kivo Agent Studio](./docs/screenshots/overview.png)
+
+| Agent detail: live steps, plan & tok/s | Every job has its own pixel animation |
+| --- | --- |
+| ![Agent detail](./docs/screenshots/agent_antigravity.png) | ![Pixel animations](./docs/screenshots/sprites.png) |
+
+---
+
+## Highlights
+
+- **Agent Studio**: every agent is a little pixel robot at its desk. You can see at a glance who is working, sleeping, or waiting for you.
+- **Job-aware pixel animations**: writing files → typing on a laptop, running commands → a terminal, web search → a magnifier, reading → a book, desktop control → a monitor & cursor, approval → waving with a "!", done → confetti, errors → smoke, idle for long → Zzz.
+- **Real execution timeline**: Kivo reads each agent's local logs (Antigravity transcript, Codex rollout `.zst`, DSH session log) to show the current step, the task plan, every tool call and the real output speed (tok/s).
+- **Dot-style desktop companion**: a transparent always-on-top pet that mirrors what your busiest agent is doing, with a click-open card for calls, chat and devices.
+
 ---
 
 ## Why Kivo?
@@ -71,8 +86,11 @@ npm run dev:daemon
 # 5. (Optional) Start the cloud control plane locally on :4730
 npm run dev:cloud
 
-# 6. Start the minimalist orb + control plane UI on :4725
+# 6. Start the Agent Studio UI on :4725 (browser)
 npm run dev:ui
+
+# 7. Or run the desktop companion (floating pixel pet + Agent Studio window)
+npm run dev:pet
 ```
 
 ---

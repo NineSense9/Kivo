@@ -4,13 +4,19 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type {
-  AgentAdapter,
-  AgentDiscoveryResult,
-  AgentSessionSnapshot,
-  AgentState,
-  DispatchTaskRequest,
+import {
+  planProgress,
+  type AgentAdapter,
+  type AgentDiscoveryResult,
+  type AgentSessionSnapshot,
+  type AgentState,
+  type DispatchTaskRequest,
+  type SessionDetail,
 } from "@kivo/protocol";
+import { parseCodexRollout, type ParsedRollout } from "./rollout.js";
+import { readZstdTail } from "./zstd.js";
+
+export { parseCodexRollout } from "./rollout.js";
 
 export interface CodexAdapterOptions {
   codexHome?: string;
@@ -35,6 +41,13 @@ interface ManagedCodexRun {
   child?: ChildProcess;
 }
 
+interface RolloutCacheEntry {
+  mtimeMs: number;
+  size: number;
+  running: boolean;
+  parsed: ParsedRollout;
+}
+
 export class CodexAdapter implements AgentAdapter {
   readonly type = "codex" as const;
   readonly displayName = "Codex";
@@ -42,6 +55,10 @@ export class CodexAdapter implements AgentAdapter {
   private readonly maxSessions: number;
   private readonly managedRuns = new Map<string, ManagedCodexRun>();
   private readonly opts: CodexAdapterOptions;
+  private rolloutIndex = new Map<string, string>();
+  private rolloutIndexBuiltAt = 0;
+  private readonly rolloutCache = new Map<string, RolloutCacheEntry>();
+  private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
 
   constructor(options: CodexAdapterOptions = {}) {
     this.opts = options;
@@ -68,7 +85,6 @@ export class CodexAdapter implements AgentAdapter {
   async discover(): Promise<AgentDiscoveryResult> {
     const hasHome = fs.existsSync(this.codexHome);
     const cli = this.findCodexCli();
-    const petsDir = path.join(this.codexHome, "pets");
     const installed = hasHome || Boolean(cli);
     const sessions = installed ? await this.listSessions("local-probe") : [];
     const running = sessions.some((s) => s.state === "running");
@@ -87,12 +103,79 @@ export class CodexAdapter implements AgentAdapter {
         l2Abort: true,
         l2FocusWindow: false,
       },
-      notes: fs.existsSync(petsDir)
-        ? `Codex home detected (includes pets dir for skin bridge)`
-        : cli
-          ? `Codex CLI detected at ${cli}`
-          : "Codex local data directory detected (install codex CLI for L2 dispatch)",
+      notes: cli
+        ? `已检测到 Codex CLI：${cli}`
+        : "已检测到 Codex 本地数据，可读取会话步骤（安装 codex CLI 后可远程派活）",
     };
+  }
+
+  private async buildRolloutIndex(force = false): Promise<void> {
+    if (!force && Date.now() - this.rolloutIndexBuiltAt < 60_000) return;
+    const index = new Map<string, string>();
+    const walk = async (dir: string, depth: number) => {
+      if (depth > 5) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) await walk(p, depth + 1);
+        else if (e.name.startsWith("rollout-") && /\.jsonl(\.zst)?$/.test(e.name)) {
+          const m = e.name.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+          if (m) index.set(m[1].toLowerCase(), p);
+        }
+      }
+    };
+    await walk(path.join(this.codexHome, "sessions"), 0);
+    await walk(path.join(this.codexHome, "archived_sessions"), 0);
+    this.rolloutIndex = index;
+    this.rolloutIndexBuiltAt = Date.now();
+  }
+
+  private async loadRollout(sessionId: string, running: boolean, maxBytes: number): Promise<ParsedRollout | null> {
+    await this.buildRolloutIndex();
+    let file = this.rolloutIndex.get(sessionId.toLowerCase());
+    if (!file) {
+      await this.buildRolloutIndex(true);
+      file = this.rolloutIndex.get(sessionId.toLowerCase());
+    }
+    if (!file) return null;
+
+    let st: fs.Stats;
+    try {
+      st = await fsp.stat(file);
+    } catch {
+      return null;
+    }
+    const cached = this.rolloutCache.get(file);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.running === running) {
+      return cached.parsed;
+    }
+    try {
+      const text = file.endsWith(".zst") ? await readZstdTail(file, maxBytes) : await this.readPlainTail(file, maxBytes);
+      if (!text) return null;
+      const parsed = parseCodexRollout(text, { running });
+      this.rolloutCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, running, parsed });
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  private async readPlainTail(file: string, maxBytes: number): Promise<string> {
+    const fh = await fsp.open(file, "r");
+    try {
+      const st = await fh.stat();
+      const start = Math.max(0, st.size - maxBytes);
+      const buf = Buffer.alloc(st.size - start);
+      await fh.read(buf, 0, buf.length, start);
+      return buf.toString("utf8");
+    } finally {
+      await fh.close();
+    }
   }
 
   async listSessions(nodeId: string): Promise<AgentSessionSnapshot[]> {
@@ -107,6 +190,7 @@ export class CodexAdapter implements AgentAdapter {
         workspacePath: run.workspacePath,
         state: run.state,
         summary: run.summary,
+        currentStep: run.summary,
         pid: run.child?.pid,
         startedAt: run.startedAt,
         updatedAt: run.updatedAt,
@@ -115,52 +199,107 @@ export class CodexAdapter implements AgentAdapter {
     }
 
     const indexPath = path.join(this.codexHome, "session_index.jsonl");
-    if (!fs.existsSync(indexPath)) return results;
-
-    try {
-      const content = await fsp.readFile(indexPath, "utf8");
-      const lines = content.split(/\r?\n/).filter((l) => l.trim().length > 0);
-      const dedup = new Map<string, CodexIndexRecord>();
-
-      // Keep latest occurrence per session ID.
-      for (const line of lines.slice(-200)) {
-        try {
-          const parsed = JSON.parse(line) as CodexIndexRecord;
-          if (parsed.id) {
-            dedup.set(parsed.id, parsed);
+    if (fs.existsSync(indexPath)) {
+      try {
+        const content = await fsp.readFile(indexPath, "utf8");
+        const lines = content.split(/\r?\n/).filter((l) => l.trim().length > 0);
+        const dedup = new Map<string, CodexIndexRecord>();
+        for (const line of lines.slice(-300)) {
+          try {
+            const parsed = JSON.parse(line) as CodexIndexRecord;
+            if (parsed.id) dedup.set(parsed.id, parsed);
+          } catch {
+            // ignore partial line
           }
-        } catch {
-          // Ignore partial or malformed line
         }
-      }
 
-      const now = Date.now();
-      const sorted = [...dedup.values()].sort((a, b) => {
-        const ta = a.updated_at ? Date.parse(a.updated_at) : 0;
-        const tb = b.updated_at ? Date.parse(b.updated_at) : 0;
-        return tb - ta;
-      });
+        const now = Date.now();
+        const sorted = [...dedup.values()].sort(
+          (a, b) => (b.updated_at ? Date.parse(b.updated_at) : 0) - (a.updated_at ? Date.parse(a.updated_at) : 0)
+        );
 
-      for (const rec of sorted.slice(0, this.maxSessions)) {
-        const id = rec.id ?? "unknown";
-        if (this.managedRuns.has(id)) continue;
-        const ts = rec.updated_at ? Date.parse(rec.updated_at) : 0;
-        const state: AgentState = ts > 0 && now - ts < 90_000 ? "running" : "idle";
-        results.push({
-          sessionId: id,
-          nodeId,
-          adapterType: this.type,
-          title: rec.thread_name || `Codex ${id.slice(0, 8)}`,
-          state,
-          updatedAt: rec.updated_at ?? new Date().toISOString(),
-          metadata: { source: "session_index.jsonl" },
-        });
+        for (const rec of sorted.slice(0, this.maxSessions)) {
+          const id = rec.id ?? "unknown";
+          if (this.managedRuns.has(id)) continue;
+          const ts = rec.updated_at ? Date.parse(rec.updated_at) : 0;
+          results.push({
+            sessionId: id,
+            nodeId,
+            adapterType: this.type,
+            title: rec.thread_name || `Codex ${id.slice(0, 8)}`,
+            state: (ts > 0 && now - ts < 90_000 ? "running" : "idle") as AgentState,
+            updatedAt: rec.updated_at ?? new Date().toISOString(),
+            metadata: { source: "session_index.jsonl" },
+          });
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // Ignore read failures
     }
 
-    return results.slice(0, this.maxSessions);
+    // Enrich the most recently active sessions with live step / speed info.
+    const recent = results
+      .filter((s) => !s.metadata?.managedByKivo && Date.now() - Date.parse(s.updatedAt) < 30 * 60_000)
+      .slice(0, 3);
+    await Promise.all(
+      recent.map(async (s) => {
+        const parsed = await this.loadRollout(s.sessionId, s.state === "running", 1024 * 1024);
+        if (!parsed) return;
+        s.currentStep = parsed.currentStep;
+        s.currentTool = parsed.currentTool;
+        s.model = parsed.metrics.model;
+        s.progress = planProgress(parsed.plan);
+        s.outputTokens = parsed.metrics.outputTokens;
+        s.workspacePath = s.workspacePath ?? parsed.workspacePath;
+        if (s.state === "running") s.tokPerSec = parsed.metrics.lastTokPerSec;
+      })
+    );
+
+    const final = results.slice(0, this.maxSessions);
+    for (const s of final) this.lastKnown.set(s.sessionId, s);
+    return final;
+  }
+
+  async getSessionDetail(nodeId: string, sessionId: string): Promise<SessionDetail | null> {
+    const known = this.lastKnown.get(sessionId);
+    const managed = this.managedRuns.get(sessionId);
+    if (managed) {
+      return {
+        sessionId,
+        nodeId,
+        adapterType: this.type,
+        title: managed.title,
+        state: managed.state,
+        workspacePath: managed.workspacePath,
+        currentStep: managed.summary,
+        plan: [],
+        steps: [
+          { id: "m0", kind: "user", title: "Kivo 派发任务", detail: managed.title, status: "done", startedAt: managed.startedAt },
+          { id: "m1", kind: "tool", tool: "codex exec", title: "Codex 执行中", detail: managed.summary, status: managed.state === "running" ? "running" : managed.state === "error" ? "error" : "done", startedAt: managed.startedAt },
+        ],
+        metrics: { outputTokens: 0, inputTokens: 0, tokPerSecHistory: [], stepCount: 2, toolCalls: 1, durationSec: Math.round((Date.parse(managed.updatedAt) - Date.parse(managed.startedAt)) / 1000) },
+        updatedAt: managed.updatedAt,
+        source: "kivo-managed",
+      };
+    }
+
+    const running = known?.state === "running";
+    const parsed = await this.loadRollout(sessionId, running, 4 * 1024 * 1024);
+    if (!parsed) return null;
+    return {
+      sessionId,
+      nodeId,
+      adapterType: this.type,
+      title: known?.title ?? `Codex ${sessionId.slice(0, 8)}`,
+      state: known?.state ?? "idle",
+      workspacePath: known?.workspacePath ?? parsed.workspacePath,
+      currentStep: parsed.currentStep,
+      plan: parsed.plan,
+      steps: parsed.steps,
+      metrics: parsed.metrics,
+      updatedAt: known?.updatedAt ?? new Date(parsed.lastActivityMs ?? Date.now()).toISOString(),
+      source: "rollout",
+    };
   }
 
   async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {
@@ -187,7 +326,7 @@ export class CodexAdapter implements AgentAdapter {
       state: "running",
       startedAt: nowIso,
       updatedAt: nowIso,
-      summary: "Spawned via Kivo Codex adapter",
+      summary: "由 Kivo 启动的 Codex 任务",
       child,
     };
     this.managedRuns.set(sessionId, record);
@@ -211,7 +350,7 @@ export class CodexAdapter implements AgentAdapter {
       record.child = undefined;
     });
 
-    return { sessionId, message: `Spawned Codex task in ${cwd}` };
+    return { sessionId, message: `已在 ${cwd} 启动 Codex 任务` };
   }
 
   async abortSession(sessionId: string): Promise<void> {
@@ -219,7 +358,7 @@ export class CodexAdapter implements AgentAdapter {
     if (run?.child) {
       run.child.kill();
       run.state = "paused";
-      run.summary = "Aborted by user via Kivo";
+      run.summary = "已由 Kivo 中断";
       run.updatedAt = new Date().toISOString();
     }
   }

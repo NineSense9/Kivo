@@ -1,0 +1,149 @@
+import type { ReactNode } from "react";
+import {
+  BellRing,
+  Cpu,
+  LayoutDashboard,
+  MessageSquareText,
+  MonitorSmartphone,
+  Send,
+  Settings2,
+  ShieldCheck,
+  ShieldHalf,
+} from "lucide-react";
+import { KivoAvatar, AgentBot, StateDot, TpsChip } from "./ui";
+import type { AgentGroup } from "../lib/aggregate";
+import { STATE_META } from "../lib/agents";
+import { relTime } from "../lib/format";
+import { useKivo } from "../lib/store";
+
+interface SidebarProps {
+  route: string[];
+  navigate: (path: string) => void;
+  groups: AgentGroup[];
+  approvals: number;
+}
+
+export function Sidebar({ route, navigate, groups, approvals }: SidebarProps) {
+  const { nodes, source, link } = useKivo();
+  const page = route[0] ?? "";
+  const activeAgent = page === "agent" ? route[1] : undefined;
+  const working = groups.filter((g) => g.active.length > 0).length;
+  const online = nodes.filter((n) => n.online).length;
+
+  const item = (path: string, label: string, icon: ReactNode, badge?: ReactNode) => (
+    <button className={`nav-item${page === path ? " active" : ""}`} onClick={() => navigate(`/${path}`)}>
+      {icon}
+      <span className="grow">{label}</span>
+      {badge}
+    </button>
+  );
+
+  const linkLabel =
+    source === "cloud"
+      ? "已连接云端控制面"
+      : source === "local"
+        ? "已连接本机节点"
+        : source === "demo"
+          ? "演示模式"
+          : "未连接";
+  const linkTone = source === "cloud" || source === "local" ? "ok" : source === "demo" ? "warn" : "err";
+
+  return (
+    <aside className="sidebar">
+      <div className="sb-brand">
+        <KivoAvatar mood={working > 0 ? "running" : "idle"} activity={working > 0 ? "chatting" : "idle"} size={32} shadow={false} />
+        <div>
+          <div className="sb-brand-name">Kivo</div>
+          <div className="sb-brand-sub">Agent Studio</div>
+        </div>
+      </div>
+
+      <div className="sb-scroll">
+        <button className={`nav-item${page === "" ? " active" : ""}`} onClick={() => navigate("/")}>
+          <LayoutDashboard />
+          <span className="grow">工作室总览</span>
+          {working > 0 && <span className="nav-badge soft">{working} 忙碌</span>}
+        </button>
+
+        <div className="sb-section">
+          <span>Agents</span>
+          <span className="count">
+            {working}/{groups.filter((g) => g.installed).length}
+          </span>
+        </div>
+
+        {groups.map((g) => {
+          const lead = g.lead;
+          const sub =
+            g.state === "waiting_approval"
+              ? `${g.approvals.length} 项操作等待确认`
+              : g.active.length > 0
+                ? (lead?.currentStep ?? lead?.title ?? STATE_META[g.state].label)
+                : !g.installed
+                  ? "未在任何设备上检测到"
+                  : !g.online
+                    ? "所在设备离线"
+                    : `空闲 · ${relTime(lead?.updatedAt)}`;
+          return (
+            <button
+              key={g.type}
+              className={`agent-row${activeAgent === g.type ? " active" : ""}${g.installed ? "" : " not-installed"}`}
+              style={{ ["--accent" as string]: g.meta.accent }}
+              onClick={() => navigate(`/agent/${g.type}`)}
+            >
+              <span className="agent-row-bot">
+                <AgentBot type={g.type} state={g.state} size={32} lastActivityMs={g.lastActivityMs} shadow={false} tool={g.lead?.currentTool} step={g.lead?.currentStep} />
+              </span>
+              <span style={{ minWidth: 0 }}>
+                <span className="agent-row-name truncate" style={{ display: "block" }}>
+                  {g.meta.name}
+                </span>
+                <span className="agent-row-sub">
+                  <StateDot state={g.state} />
+                  <span className="truncate">{sub}</span>
+                </span>
+              </span>
+              {g.tokPerSec > 0 ? (
+                <TpsChip value={g.tokPerSec} compact />
+              ) : g.approvals.length > 0 ? (
+                <span className="nav-badge">{g.approvals.length}</span>
+              ) : g.sessions.length > 0 ? (
+                <span className="nav-badge soft">{g.sessions.length}</span>
+              ) : null}
+            </button>
+          );
+        })}
+
+        <div className="sb-section">
+          <span>工作台</span>
+        </div>
+        {item("dispatch", "派发任务", <Send />)}
+        {item("approvals", "审批中心", <ShieldCheck />, approvals > 0 ? <span className="nav-badge">{approvals}</span> : undefined)}
+        {item("chat", "对话与呼叫", <MessageSquareText />)}
+
+        <div className="sb-section">
+          <span>配置</span>
+        </div>
+        {item("devices", "设备", <MonitorSmartphone />, <span className="nav-badge soft">{nodes.length}</span>)}
+        {item("models", "模型接入", <Cpu />)}
+        {item("policy", "权限策略", <ShieldHalf />)}
+        {item("alerts", "告警通道", <BellRing />)}
+        {item("settings", "偏好设置", <Settings2 />)}
+      </div>
+
+      <div className="sb-footer">
+        <div className="link-card">
+          <span className={`dot ${linkTone}`} style={{ width: 9, height: 9 }} />
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div className="link-card-title">{linkLabel}</div>
+            <div className="link-card-sub truncate">
+              {source === "demo"
+                ? "启动本机节点后自动切换为真实数据"
+                : `${online}/${nodes.length} 台设备在线 · 本机 ${link.local === "online" ? "✓" : "×"} · 云端 ${link.cloud === "online" ? "✓" : "×"}`}
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  );
+}

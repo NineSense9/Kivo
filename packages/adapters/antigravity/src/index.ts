@@ -2,13 +2,18 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type {
-  AgentAdapter,
-  AgentDiscoveryResult,
-  AgentSessionSnapshot,
-  AgentState,
-  DispatchTaskRequest,
+import {
+  planProgress,
+  type AgentAdapter,
+  type AgentDiscoveryResult,
+  type AgentSessionSnapshot,
+  type AgentState,
+  type DispatchTaskRequest,
+  type SessionDetail,
 } from "@kivo/protocol";
+import { parseAntigravityTranscript, type ParsedTranscript } from "./transcript.js";
+
+export { parseAntigravityTranscript, toolLabel } from "./transcript.js";
 
 export interface AntigravityAdapterOptions {
   appDataDir?: string;
@@ -32,12 +37,40 @@ interface AgyConversationWire {
   createdAt?: string;
 }
 
+interface QuickCacheEntry {
+  mtimeMs: number;
+  size: number;
+  running: boolean;
+  parsed: ParsedTranscript;
+}
+
+async function readTail(file: string, maxBytes: number): Promise<string> {
+  const fh = await fsp.open(file, "r");
+  try {
+    const st = await fh.stat();
+    const start = Math.max(0, st.size - maxBytes);
+    const len = st.size - start;
+    const buf = Buffer.alloc(len);
+    await fh.read(buf, 0, len, start);
+    let text = buf.toString("utf8");
+    if (start > 0) {
+      const nl = text.indexOf("\n");
+      text = nl >= 0 ? text.slice(nl + 1) : "";
+    }
+    return text;
+  } finally {
+    await fh.close();
+  }
+}
+
 export class AntigravityAdapter implements AgentAdapter {
   readonly type = "antigravity" as const;
   readonly displayName = "Antigravity";
   private readonly appDataDir: string;
   private readonly maxSessions: number;
   private readonly opts: AntigravityAdapterOptions;
+  private readonly quickCache = new Map<string, QuickCacheEntry>();
+  private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.opts = options;
@@ -63,8 +96,18 @@ export class AntigravityAdapter implements AgentAdapter {
         : undefined,
       path.join(os.homedir(), ".local", "bin", "agy"),
     ].filter((v): v is string => Boolean(v));
-
     return candidates.find((p) => fs.existsSync(p));
+  }
+
+  private transcriptPath(sessionId: string): string {
+    return path.join(
+      this.appDataDir,
+      "brain",
+      sessionId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl"
+    );
   }
 
   async discover(): Promise<AgentDiscoveryResult> {
@@ -73,20 +116,16 @@ export class AntigravityAdapter implements AgentAdapter {
     const hasBrain = fs.existsSync(brainDir);
     const cliPath = this.getCliPath();
     const { address, csrfToken } = this.getLsConfig();
-    const hasLsApi = Boolean(address && csrfToken);
 
     let lsReachable = false;
-    if (hasLsApi) {
-      try {
-        const res = await this.callConversationService("ListConversations", { pageSize: 1 });
-        lsReachable = res !== null;
-      } catch {
-        lsReachable = false;
-      }
+    if (address && csrfToken) {
+      const res = await this.callConversationService("ListConversations", { pageSize: 1 });
+      lsReachable = res !== null;
     }
 
     const installed = hasDir || Boolean(cliPath) || lsReachable;
-    const running = lsReachable || (hasBrain && (await this.hasRecentBrainActivity(brainDir, 120_000)));
+    const running =
+      lsReachable || (hasBrain && (await this.hasRecentBrainActivity(brainDir, 120_000)));
 
     return {
       type: this.type,
@@ -104,12 +143,13 @@ export class AntigravityAdapter implements AgentAdapter {
         l2FocusWindow: false,
       },
       notes: lsReachable
-        ? "Connected to local Antigravity ConversationService"
-        : "Using local brain directory observer (set ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN for live dispatch)",
+        ? "已连接本地 Antigravity ConversationService，可读取实时步骤与输出速度"
+        : "通过本地 brain 目录观察会话（设置 ANTIGRAVITY_LS_ADDRESS 后可远程派活）",
     };
   }
 
   async listSessions(nodeId: string): Promise<AgentSessionSnapshot[]> {
+    let sessions: AgentSessionSnapshot[] | null = null;
     const { address, csrfToken } = this.getLsConfig();
     if (address && csrfToken) {
       const apiResult = await this.callConversationService<{ conversations?: AgyConversationWire[] }>(
@@ -117,11 +157,81 @@ export class AntigravityAdapter implements AgentAdapter {
         { pageSize: this.maxSessions, includeArchived: false }
       );
       if (apiResult?.conversations) {
-        return apiResult.conversations.map((conv) => this.mapConversation(nodeId, conv));
+        sessions = apiResult.conversations.map((conv) => this.mapConversation(nodeId, conv));
       }
     }
+    if (!sessions) sessions = await this.scanBrainDir(nodeId);
 
-    return this.scanBrainDir(nodeId);
+    await this.enrichSessions(sessions);
+    for (const s of sessions) this.lastKnown.set(s.sessionId, s);
+    return sessions;
+  }
+
+  private async loadParsed(sessionId: string, running: boolean, maxBytes: number): Promise<ParsedTranscript | null> {
+    const file = this.transcriptPath(sessionId);
+    let st: fs.Stats;
+    try {
+      st = await fsp.stat(file);
+    } catch {
+      return null;
+    }
+    const cached = this.quickCache.get(sessionId);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.running === running) {
+      return cached.parsed;
+    }
+    try {
+      const text = await readTail(file, maxBytes);
+      const parsed = parseAntigravityTranscript(text, { running });
+      this.quickCache.set(sessionId, { mtimeMs: st.mtimeMs, size: st.size, running, parsed });
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  private async enrichSessions(sessions: AgentSessionSnapshot[]): Promise<void> {
+    const sorted = [...sessions].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    const targets = new Set<AgentSessionSnapshot>(sorted.slice(0, 6));
+    for (const s of sessions) if (s.state === "running") targets.add(s);
+
+    await Promise.all(
+      [...targets].map(async (s) => {
+        const parsed = await this.loadParsed(s.sessionId, s.state === "running", 768 * 1024);
+        if (!parsed) return;
+        s.currentStep = parsed.currentStep;
+        s.currentTool = parsed.currentTool;
+        s.model = parsed.metrics.model;
+        s.progress = planProgress(parsed.plan);
+        s.outputTokens = parsed.metrics.outputTokens;
+        if (s.state === "running") s.tokPerSec = parsed.metrics.lastTokPerSec;
+        if (s.title.startsWith("Antigravity ") || s.title.startsWith("Conversation ")) {
+          const firstUser = parsed.steps.find((st) => st.kind === "user" && st.detail);
+          if (firstUser?.detail) s.title = firstUser.detail.slice(0, 60);
+        }
+      })
+    );
+  }
+
+  async getSessionDetail(nodeId: string, sessionId: string): Promise<SessionDetail | null> {
+    const known = this.lastKnown.get(sessionId);
+    const running = known?.state === "running";
+    const parsed = await this.loadParsed(sessionId, running, 3 * 1024 * 1024);
+    if (!parsed) return null;
+
+    return {
+      sessionId,
+      nodeId,
+      adapterType: this.type,
+      title: known?.title ?? `Antigravity ${sessionId.slice(0, 8)}`,
+      state: known?.state ?? "idle",
+      workspacePath: known?.workspacePath,
+      currentStep: parsed.currentStep,
+      plan: parsed.plan,
+      steps: parsed.steps,
+      metrics: parsed.metrics,
+      updatedAt: known?.updatedAt ?? new Date(parsed.lastActivityMs ?? Date.now()).toISOString(),
+      source: "transcript",
+    };
   }
 
   async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {
@@ -138,23 +248,16 @@ export class AntigravityAdapter implements AgentAdapter {
       tags: ["kivo"],
       prompt: [{ text: req.prompt }],
     };
-    if (projectId) {
-      payload.projectId = projectId;
-    }
+    if (projectId) payload.projectId = projectId;
 
     const res = await this.callConversationService<{ conversation?: AgyConversationWire }>(
       "CreateConversation",
       payload
     );
     const id = res?.conversation?.id ?? res?.conversation?.conversationId;
-    if (!id) {
-      throw new Error("Antigravity CreateConversation did not return a conversation ID");
-    }
+    if (!id) throw new Error("Antigravity CreateConversation did not return a conversation ID");
 
-    return {
-      sessionId: id,
-      message: "Dispatched new conversation to local Antigravity ConversationService",
-    };
+    return { sessionId: id, message: "已在本地 Antigravity 创建新会话" };
   }
 
   private async callConversationService<T = Record<string, unknown>>(
@@ -167,19 +270,16 @@ export class AntigravityAdapter implements AgentAdapter {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3000);
     try {
-      const response = await fetch(
-        `http://${address}/product.v1.ConversationService/${method}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrfToken,
-          },
-          body: JSON.stringify(body),
-          signal: controller.signal,
-        }
-      );
+      const response = await fetch(`http://${address}/product.v1.ConversationService/${method}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+          "x-antigravity-csrf-token": csrfToken,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
       if (!response.ok) return null;
       return (await response.json()) as T;
     } catch {
@@ -244,29 +344,28 @@ export class AntigravityAdapter implements AgentAdapter {
         entries
           .filter((e) => e.isDirectory() && !e.name.startsWith("."))
           .map(async (e) => {
-            const fullPath = path.join(brainDir, e.name);
-            const st = await fsp.stat(fullPath);
-            return { id: e.name, mtimeMs: st.mtimeMs, fullPath };
+            const transcript = this.transcriptPath(e.name);
+            let mtimeMs = 0;
+            try {
+              mtimeMs = (await fsp.stat(transcript)).mtimeMs;
+            } catch {
+              mtimeMs = (await fsp.stat(path.join(brainDir, e.name))).mtimeMs;
+            }
+            return { id: e.name, mtimeMs };
           })
       );
 
       stats.sort((a, b) => b.mtimeMs - a.mtimeMs);
-      const recent = stats.slice(0, this.maxSessions);
       const now = Date.now();
-
-      return recent.map((item) => {
-        const ageMs = now - item.mtimeMs;
-        const state: AgentState = ageMs < 90_000 ? "running" : "idle";
-        return {
-          sessionId: item.id,
-          nodeId,
-          adapterType: this.type,
-          title: `Antigravity ${item.id.slice(0, 8)}`,
-          state,
-          updatedAt: new Date(item.mtimeMs).toISOString(),
-          metadata: { source: "brain-dir" },
-        };
-      });
+      return stats.slice(0, this.maxSessions).map((item) => ({
+        sessionId: item.id,
+        nodeId,
+        adapterType: this.type,
+        title: `Antigravity ${item.id.slice(0, 8)}`,
+        state: (now - item.mtimeMs < 90_000 ? "running" : "idle") as AgentState,
+        updatedAt: new Date(item.mtimeMs).toISOString(),
+        metadata: { source: "brain-dir" },
+      }));
     } catch {
       return [];
     }

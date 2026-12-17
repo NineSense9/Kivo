@@ -1,6 +1,6 @@
 {
   "name": "kivo",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Calm multi-machine AI agent control plane and minimalist desktop companion",
   "type": "module",
@@ -11,7 +11,7 @@
   ],
   "scripts": {
     "build": "npm run build --workspace=@kivo/protocol && npm run build --workspace=@kivo/adapter-antigravity && npm run build --workspace=@kivo/adapter-dsh && npm run build --workspace=@kivo/adapter-codex && npm run build --workspace=@kivo/adapter-workbuddy && npm run build --workspace=@kivo/voice && npm run build --workspace=@kivo/daemon && npm run build --workspace=@kivo/cloud && npm run build --workspace=@kivo/antigravity-plugin && npm run build --workspace=@kivo/desktop-pet",
-    "test": "npm test --workspace=@kivo/protocol && npm test --workspace=@kivo/daemon && npm test --workspace=@kivo/cloud && npm test --workspace=@kivo/voice",
+    "test": "npm test --workspace=@kivo/protocol && npm test --workspace=@kivo/adapter-antigravity && npm test --workspace=@kivo/daemon && npm test --workspace=@kivo/cloud && npm test --workspace=@kivo/voice",
     "dev:daemon": "npm run dev --workspace=@kivo/daemon",
     "dev:cloud": "npm run dev --workspace=@kivo/cloud",
     "dev:ui": "npm run dev --workspace=@kivo/desktop-pet",

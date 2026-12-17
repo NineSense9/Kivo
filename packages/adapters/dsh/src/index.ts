@@ -10,7 +10,12 @@ import type {
   AgentSessionSnapshot,
   AgentState,
   DispatchTaskRequest,
+  SessionDetail,
 } from "@kivo/protocol";
+import { parseDshEvents } from "./events.js";
+import { readZstdTail } from "./zstd.js";
+
+export { parseDshEvents } from "./events.js";
 
 export interface DshAdapterOptions {
   dshBin?: string;
@@ -42,6 +47,7 @@ export class DshAdapter implements AgentAdapter {
   readonly displayName = "DeepSeek Harness (DSH)";
   private readonly maxSessions: number;
   private readonly managedRuns = new Map<string, ManagedDshRun>();
+  private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
   private readonly opts: DshAdapterOptions;
 
   constructor(options: DshAdapterOptions = {}) {
@@ -181,7 +187,77 @@ export class DshAdapter implements AgentAdapter {
       }
     }
 
-    return results.slice(0, this.maxSessions);
+    const final = results.slice(0, this.maxSessions);
+    await Promise.all(
+      final
+        .filter((s) => typeof s.metadata?.sessionDir === "string")
+        .slice(0, 4)
+        .map(async (s) => {
+          const parsed = await this.loadEvents(String(s.metadata?.sessionDir), s.state === "running");
+          if (!parsed) return;
+          s.currentStep = parsed.currentStep;
+          s.currentTool = parsed.currentTool;
+          s.model = parsed.metrics.model;
+          s.outputTokens = parsed.metrics.outputTokens || undefined;
+          if (s.state === "running") s.tokPerSec = parsed.metrics.lastTokPerSec;
+        })
+    );
+    for (const s of final) this.lastKnown.set(s.sessionId, s);
+    return final;
+  }
+
+  private async loadEvents(sessionDir: string, running: boolean) {
+    const file = path.join(sessionDir, "session.v4.jsonl.zstd");
+    if (!fs.existsSync(file)) return null;
+    try {
+      const text = await readZstdTail(file, 3 * 1024 * 1024);
+      if (!text) return null;
+      return parseDshEvents(text, { running });
+    } catch {
+      return null;
+    }
+  }
+
+  async getSessionDetail(nodeId: string, sessionId: string): Promise<SessionDetail | null> {
+    const known = this.lastKnown.get(sessionId);
+    const managed = this.managedRuns.get(sessionId);
+    if (managed) {
+      return {
+        sessionId,
+        nodeId,
+        adapterType: this.type,
+        title: managed.title,
+        state: managed.state,
+        workspacePath: managed.workspacePath,
+        currentStep: managed.summary,
+        plan: [],
+        steps: [
+          { id: "m0", kind: "user", title: "Kivo 派发任务", detail: managed.title, status: "done", startedAt: managed.startedAt },
+          { id: "m1", kind: "tool", tool: "dsh run", title: "DSH 执行中", detail: managed.summary, status: managed.state === "running" ? "running" : managed.state === "error" ? "error" : "done", startedAt: managed.startedAt },
+        ],
+        metrics: { outputTokens: 0, inputTokens: 0, tokPerSecHistory: [], stepCount: 2, toolCalls: 1, durationSec: Math.round((Date.parse(managed.updatedAt) - Date.parse(managed.startedAt)) / 1000) },
+        updatedAt: managed.updatedAt,
+        source: "kivo-managed",
+      };
+    }
+    const dir = typeof known?.metadata?.sessionDir === "string" ? known.metadata.sessionDir : undefined;
+    if (!dir) return null;
+    const parsed = await this.loadEvents(dir, known?.state === "running");
+    if (!parsed) return null;
+    return {
+      sessionId,
+      nodeId,
+      adapterType: this.type,
+      title: known?.title ?? sessionId,
+      state: known?.state ?? "idle",
+      workspacePath: known?.workspacePath ?? parsed.workspacePath,
+      currentStep: parsed.currentStep,
+      plan: [],
+      steps: parsed.steps,
+      metrics: parsed.metrics,
+      updatedAt: known?.updatedAt ?? new Date().toISOString(),
+      source: "dsh-session-log",
+    };
   }
 
   async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {

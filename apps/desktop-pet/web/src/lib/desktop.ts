@@ -1,0 +1,17 @@
+export interface KivoDesktopBridge {
+  isDesktop: true;
+  platform: string;
+  petClick(): void;
+  petDrag(dx: number, dy: number): void;
+  petMenu(): void;
+  setClickThrough(through: boolean): void;
+  openConsole(route?: string): void;
+  openCall(): void;
+  hidePopover(): void;
+  windowControl(action: "minimize" | "maximize" | "close"): void;
+  onCursor(cb: (v: { x: number; y: number }) => void): () => void;
+  onNavigate(cb: (route: string) => void): () => void;
+  onStartCall(cb: () => void): () => void;
+}
+
+export const desktop: KivoDesktopBridge | undefined = (window as unknown as { kivoDesktop?: KivoDesktopBridge }).kivoDesktop;

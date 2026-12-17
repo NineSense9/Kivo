@@ -1,0 +1,440 @@
+﻿import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { demoDetail, demoNodes } from "./demo";
+import { useSettings, wsUrl, type KivoSettings } from "./settings";
+import { hashQuery } from "./router";
+import type {
+  AgentEvent,
+  DispatchTaskRequest,
+  DispatchTaskResult,
+  LlmApiProtocol,
+  MachineNode,
+  NotificationRecord,
+  PolicyConfig,
+  SessionDetail,
+  VoiceStreamEvent,
+} from "./types";
+
+type LinkState = "connecting" | "online" | "offline";
+
+interface CloudSnapshot {
+  nodes: MachineNode[];
+  notifications?: NotificationRecord[];
+  majorEvents?: AgentEvent[];
+  policy?: PolicyConfig;
+  llmProfile?: { protocol: LlmApiProtocol; baseUrl: string; model: string; hasKey: boolean };
+  alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
+  offlineQueue?: unknown[];
+}
+
+interface LocalSnapshot {
+  node: MachineNode;
+  policy?: PolicyConfig;
+  cloudConnected?: boolean;
+  recentEvents?: AgentEvent[];
+}
+
+export interface LlmProfileInput {
+  protocol: LlmApiProtocol;
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+}
+
+export interface KivoContextValue {
+  settings: KivoSettings;
+  updateSettings: (patch: Partial<KivoSettings>) => void;
+  nodes: MachineNode[];
+  localNodeId?: string;
+  policy?: PolicyConfig;
+  events: AgentEvent[];
+  notifications: NotificationRecord[];
+  llmProfile?: CloudSnapshot["llmProfile"];
+  alertsConfigured?: CloudSnapshot["alertsConfigured"];
+  link: { local: LinkState; cloud: LinkState };
+  source: "cloud" | "local" | "demo" | "offline";
+  isDemo: boolean;
+  tick: number;
+  refresh: () => Promise<void>;
+  fetchDetail: (nodeId: string, adapterType: string, sessionId: string) => Promise<SessionDetail | null>;
+  dispatch: (req: DispatchTaskRequest) => Promise<DispatchTaskResult>;
+  resolveApproval: (nodeId: string, approvalId: string, allow: boolean) => Promise<void>;
+  savePolicy: (policy: PolicyConfig) => Promise<boolean>;
+  chat: (message: string) => Promise<string>;
+  voiceTurn: (text: string, onEvent: (ev: VoiceStreamEvent) => void, signal?: AbortSignal) => Promise<void>;
+  voiceInterrupt: () => Promise<void>;
+  applyModel: (p: LlmProfileInput) => Promise<boolean>;
+  testModel: (p: LlmProfileInput) => Promise<{ ok: boolean; firstTokenMs?: number; sample?: string; error?: string }>;
+  getAlerts: () => Promise<Record<string, unknown> | null>;
+  saveAlerts: (cfg: Record<string, string>) => Promise<boolean>;
+  testAlerts: () => Promise<number>;
+}
+
+const Ctx = createContext<KivoContextValue | null>(null);
+
+async function jsonFetch<T>(url: string, init?: RequestInit, timeoutMs = 8000): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      ...init,
+      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+      signal: init?.signal ?? controller.signal,
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok && res.status >= 500) throw new Error((data as { error?: string }).error ?? `HTTP ${res.status}`);
+    return data as T;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function useSocket(url: string, onMessage: (data: unknown) => void, enabled = true): LinkState {
+  const [state, setState] = useState<LinkState>("connecting");
+  const handler = useRef(onMessage);
+  handler.current = onMessage;
+
+  useEffect(() => {
+    if (!enabled) {
+      setState("offline");
+      return;
+    }
+    let ws: WebSocket | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
+    let attempt = 0;
+
+    const connect = () => {
+      if (closed) return;
+      try {
+        ws = new WebSocket(url);
+      } catch {
+        setState("offline");
+        timer = setTimeout(connect, 3000);
+        return;
+      }
+      ws.onopen = () => {
+        attempt = 0;
+        setState("online");
+      };
+      ws.onmessage = (ev) => {
+        try {
+          handler.current(JSON.parse(String(ev.data)));
+        } catch {
+          /* ignore */
+        }
+      };
+      ws.onclose = () => {
+        if (closed) return;
+        setState("offline");
+        attempt++;
+        timer = setTimeout(connect, Math.min(1500 * attempt, 8000));
+      };
+      ws.onerror = () => ws?.close();
+    };
+    connect();
+    return () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+      ws?.close();
+    };
+  }, [url, enabled]);
+
+  return state;
+}
+
+export function KivoProvider({ children }: { children: ReactNode }) {
+  const [settings, updateSettings] = useSettings();
+  const [local, setLocal] = useState<LocalSnapshot | null>(null);
+  const [cloud, setCloud] = useState<CloudSnapshot | null>(null);
+  const [localEvents, setLocalEvents] = useState<AgentEvent[]>([]);
+  const [tick, setTick] = useState(0);
+  const [bootGrace, setBootGrace] = useState(true);
+
+  useEffect(() => {
+    const t = setTimeout(() => setBootGrace(false), 1800);
+    const iv = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => {
+      clearTimeout(t);
+      clearInterval(iv);
+    };
+  }, []);
+
+  const localLink = useSocket(wsUrl(settings.localUrl, "/ws"), (data) => {
+    const msg = data as { type?: string; node?: MachineNode; policy?: PolicyConfig; cloudConnected?: boolean; event?: AgentEvent };
+    if (msg.type === "snapshot" && msg.node) {
+      setLocal({ node: msg.node, policy: msg.policy, cloudConnected: msg.cloudConnected });
+    } else if (msg.type === "event" && msg.event) {
+      setLocalEvents((prev) => [...prev.slice(-79), msg.event!]);
+    }
+  });
+
+  const cloudLink = useSocket(wsUrl(settings.cloudUrl, "/ws/console"), (data) => {
+    const msg = data as { type?: string } & CloudSnapshot;
+    if (msg.type === "cluster_snapshot") setCloud(msg);
+  });
+
+  // Seed recent events from the local REST endpoint once it's reachable.
+  useEffect(() => {
+    if (localLink !== "online") return;
+    jsonFetch<{ recentEvents?: AgentEvent[] }>(`${settings.localUrl}/api/state`)
+      .then((s) => s.recentEvents && setLocalEvents(s.recentEvents))
+      .catch(() => undefined);
+  }, [localLink, settings.localUrl]);
+
+  const anyOnline = localLink === "online" || cloudLink === "online";
+  const isDemo = hashQuery().get("demo") === "1" || settings.demoMode === "on" || (settings.demoMode === "auto" && !anyOnline && !bootGrace);
+
+  const nodes = useMemo<MachineNode[]>(() => {
+    if (isDemo) return demoNodes();
+    const cloudNodes = cloudLink === "online" ? (cloud?.nodes ?? []) : [];
+    if (cloudNodes.length > 0) {
+      if (local && localLink === "online" && !cloudNodes.some((n) => n.nodeId === local.node.nodeId)) {
+        return [local.node, ...cloudNodes];
+      }
+      return cloudNodes.map((n) => (local && localLink === "online" && n.nodeId === local.node.nodeId ? local.node : n));
+    }
+    return local && localLink === "online" ? [local.node] : [];
+    // tick keeps demo data animated
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDemo, cloud, local, cloudLink, localLink, isDemo ? tick : 0]);
+
+  const source: KivoContextValue["source"] = isDemo
+    ? "demo"
+    : cloudLink === "online" && (cloud?.nodes.length ?? 0) > 0
+      ? "cloud"
+      : localLink === "online"
+        ? "local"
+        : "offline";
+
+  const localNodeId = isDemo ? "studio-win32" : local?.node.nodeId;
+  const policy = local?.policy ?? cloud?.policy;
+
+  const events = useMemo(() => {
+    const merged = [...localEvents, ...(cloud?.majorEvents ?? [])];
+    const seen = new Set<string>();
+    return merged
+      .filter((e) => (seen.has(e.eventId) ? false : (seen.add(e.eventId), true)))
+      .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+      .slice(0, 60);
+  }, [localEvents, cloud?.majorEvents]);
+
+  const isLocalNode = useCallback(
+    (nodeId: string) => localLink === "online" && local?.node.nodeId === nodeId,
+    [localLink, local]
+  );
+
+  const refresh = useCallback(async () => {
+    if (localLink === "online") {
+      await jsonFetch(`${settings.localUrl}/api/discover`, { method: "POST" }).catch(() => undefined);
+    }
+    if (cloudLink === "online") {
+      const snap = await jsonFetch<CloudSnapshot>(`${settings.cloudUrl}/api/cluster`).catch(() => null);
+      if (snap) setCloud(snap);
+    }
+  }, [localLink, cloudLink, settings.localUrl, settings.cloudUrl]);
+
+  const fetchDetail = useCallback(
+    async (nodeId: string, adapterType: string, sessionId: string) => {
+      if (isDemo) return demoDetail(nodeId, adapterType, sessionId);
+      const enc = encodeURIComponent;
+      try {
+        if (isLocalNode(nodeId)) {
+          const d = await jsonFetch<SessionDetail & { error?: string }>(`${settings.localUrl}/api/sessions/${enc(adapterType)}/${enc(sessionId)}`);
+          return d.error ? null : d;
+        }
+        if (cloudLink === "online") {
+          const d = await jsonFetch<SessionDetail & { error?: string }>(`${settings.cloudUrl}/api/nodes/${enc(nodeId)}/sessions/${enc(adapterType)}/${enc(sessionId)}`);
+          return d.error ? null : d;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl]
+  );
+
+  const dispatch = useCallback(
+    async (req: DispatchTaskRequest): Promise<DispatchTaskResult> => {
+      if (isDemo) {
+        return { dispatched: false, requiresApproval: true, nodeId: req.nodeId ?? "", adapterType: req.adapterType, message: "演示模式：任务已进入审批队列（未真正执行）" };
+      }
+      const useLocal = req.nodeId ? isLocalNode(req.nodeId) : cloudLink !== "online";
+      const base = useLocal ? settings.localUrl : settings.cloudUrl;
+      return jsonFetch<DispatchTaskResult>(`${base}/api/dispatch`, { method: "POST", body: JSON.stringify(req) }, 15000);
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl]
+  );
+
+  const resolveApproval = useCallback(
+    async (nodeId: string, approvalId: string, allow: boolean) => {
+      if (isDemo) return;
+      const enc = encodeURIComponent;
+      const body = JSON.stringify({ allow, resolvedBy: "kivo-console" });
+      if (isLocalNode(nodeId)) {
+        await jsonFetch(`${settings.localUrl}/api/approvals/${enc(approvalId)}/resolve`, { method: "POST", body });
+      } else {
+        await jsonFetch(`${settings.cloudUrl}/api/approvals/${enc(nodeId)}/${enc(approvalId)}/resolve`, { method: "POST", body });
+      }
+      await refresh();
+    },
+    [isDemo, isLocalNode, settings.localUrl, settings.cloudUrl, refresh]
+  );
+
+  const savePolicy = useCallback(
+    async (p: PolicyConfig) => {
+      if (isDemo) return true;
+      const body = JSON.stringify(p);
+      const results = await Promise.all([
+        localLink === "online" ? jsonFetch(`${settings.localUrl}/api/policy`, { method: "PUT", body }).then(() => true).catch(() => false) : Promise.resolve(false),
+        cloudLink === "online" ? jsonFetch(`${settings.cloudUrl}/api/policy`, { method: "PUT", body }).then(() => true).catch(() => false) : Promise.resolve(false),
+      ]);
+      return results.some(Boolean);
+    },
+    [isDemo, localLink, cloudLink, settings.localUrl, settings.cloudUrl]
+  );
+
+  const chat = useCallback(
+    async (message: string) => {
+      if (cloudLink !== "online") {
+        return "Kivo 云端服务未连接。启动 `npm run dev:cloud` 后，就能用你自己配置的模型和我对话。";
+      }
+      const r = await jsonFetch<{ reply?: string; error?: string }>(`${settings.cloudUrl}/api/chat`, { method: "POST", body: JSON.stringify({ message }) }, 60000);
+      return r.reply ?? r.error ?? "（无回复）";
+    },
+    [cloudLink, settings.cloudUrl]
+  );
+
+  const voiceTurn = useCallback(
+    async (text: string, onEvent: (ev: VoiceStreamEvent) => void, signal?: AbortSignal) => {
+      if (cloudLink !== "online") {
+        onEvent({ type: "sentence", text: "云端服务还没有启动，我暂时只能听，不能回答你。" });
+        onEvent({ type: "done" });
+        return;
+      }
+      const res = await fetch(`${settings.cloudUrl}/api/voice/turn`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+        signal,
+      });
+      if (!res.body) return;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.startsWith("data:")) continue;
+          try {
+            onEvent(JSON.parse(line.slice(5).trim()) as VoiceStreamEvent);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    },
+    [cloudLink, settings.cloudUrl]
+  );
+
+  const voiceInterrupt = useCallback(async () => {
+    if (cloudLink !== "online") return;
+    await jsonFetch(`${settings.cloudUrl}/api/voice/interrupt`, { method: "POST" }).catch(() => undefined);
+  }, [cloudLink, settings.cloudUrl]);
+
+  const applyModel = useCallback(
+    async (p: LlmProfileInput) => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(`${settings.cloudUrl}/api/voice/config`, {
+        method: "POST",
+        body: JSON.stringify({ mode: "cascade", llm: { protocol: p.protocol, baseUrl: p.baseUrl, model: p.model, apiKey: p.apiKey } }),
+      }).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl]
+  );
+
+  const testModel = useCallback(
+    async (p: LlmProfileInput) => {
+      if (cloudLink !== "online") return { ok: false, error: "云端服务未连接（npm run dev:cloud）" };
+      return jsonFetch<{ ok: boolean; firstTokenMs?: number; sample?: string; error?: string }>(
+        `${settings.cloudUrl}/api/llm/test`,
+        { method: "POST", body: JSON.stringify({ llm: p }) },
+        30000
+      ).catch((e: Error) => ({ ok: false, error: e.message }));
+    },
+    [cloudLink, settings.cloudUrl]
+  );
+
+  const getAlerts = useCallback(async () => {
+    if (cloudLink !== "online") return null;
+    return jsonFetch<Record<string, unknown>>(`${settings.cloudUrl}/api/alerts/config`).catch(() => null);
+  }, [cloudLink, settings.cloudUrl]);
+
+  const saveAlerts = useCallback(
+    async (cfg: Record<string, string>) => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(`${settings.cloudUrl}/api/alerts/config`, { method: "PUT", body: JSON.stringify(cfg) }).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl]
+  );
+
+  const testAlerts = useCallback(async () => {
+    if (cloudLink !== "online") return 0;
+    const r = await jsonFetch<{ sent?: unknown[] }>(`${settings.cloudUrl}/api/alerts/test`, { method: "POST", body: JSON.stringify({ subject: "来自 Kivo 控制台的测试告警" }) }).catch(() => ({ sent: [] }));
+    return r.sent?.length ?? 0;
+  }, [cloudLink, settings.cloudUrl]);
+
+  const value: KivoContextValue = {
+    settings,
+    updateSettings,
+    nodes,
+    localNodeId,
+    policy: isDemo ? demoPolicy : policy,
+    events,
+    notifications: cloud?.notifications ?? [],
+    llmProfile: cloud?.llmProfile,
+    alertsConfigured: cloud?.alertsConfigured,
+    link: { local: localLink, cloud: cloudLink },
+    source,
+    isDemo,
+    tick,
+    refresh,
+    fetchDetail,
+    dispatch,
+    resolveApproval,
+    savePolicy,
+    chat,
+    voiceTurn,
+    voiceInterrupt,
+    applyModel,
+    testModel,
+    getAlerts,
+    saveAlerts,
+    testAlerts,
+  };
+
+  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+}
+
+const demoPolicy: PolicyConfig = {
+  tier: "copilot",
+  approvalTimeoutSec: 180,
+  escalateToIm: true,
+  escalateToEmail: true,
+  workspaceWhitelist: ["D:\\Kivo", "D:\\projects"],
+  commandBlacklist: ["rm -rf /", "git push --force", "format "],
+  rules: [],
+};
+
+export function useKivo(): KivoContextValue {
+  const v = useContext(Ctx);
+  if (!v) throw new Error("useKivo must be used inside <KivoProvider>");
+  return v;
+}

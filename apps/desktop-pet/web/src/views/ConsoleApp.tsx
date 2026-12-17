@@ -1,0 +1,122 @@
+import { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, Info } from "lucide-react";
+import { Sidebar } from "../components/Sidebar";
+import { Topbar } from "../components/Topbar";
+import { CallView } from "../components/CallView";
+import { groupAgents } from "../lib/aggregate";
+import { agentMeta } from "../lib/agents";
+import { desktop } from "../lib/desktop";
+import { useKivo } from "../lib/store";
+import { Overview } from "../pages/Overview";
+import { AgentDetail } from "../pages/AgentDetail";
+import { Dispatch } from "../pages/Dispatch";
+import { Approvals } from "../pages/Approvals";
+import { Chat } from "../pages/Chat";
+import { Devices } from "../pages/Devices";
+import { Models } from "../pages/Models";
+import { Policy } from "../pages/Policy";
+import { Alerts } from "../pages/Alerts";
+import { SettingsPage } from "../pages/Settings";
+
+const TITLES: Record<string, string> = {
+  "": "工作室总览",
+  dispatch: "派发任务",
+  approvals: "审批中心",
+  chat: "对话与呼叫",
+  devices: "设备",
+  models: "模型接入",
+  policy: "权限策略",
+  alerts: "告警通道",
+  settings: "偏好设置",
+};
+
+export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p: string) => void }) {
+  const { nodes, refresh, source, link } = useKivo();
+  const [calling, setCalling] = useState(false);
+  const groups = useMemo(() => groupAgents(nodes), [nodes]);
+  const approvals = groups.reduce((n, g) => n + g.approvals.length, 0);
+  const working = groups.filter((g) => g.active.length > 0).length;
+  const totalTps = groups.reduce((n, g) => n + g.tokPerSec, 0);
+
+  useEffect(() => {
+    const off1 = desktop?.onNavigate((r) => navigate(r));
+    const off2 = desktop?.onStartCall(() => setCalling(true));
+    return () => {
+      off1?.();
+      off2?.();
+    };
+  }, [navigate]);
+
+  const page = route[0] ?? "";
+  const crumbs = page === "agent" ? ["Agents", agentMeta(route[1] ?? "").name] : ["Kivo", TITLES[page] ?? "工作室总览"];
+
+  let content;
+  switch (page) {
+    case "agent":
+      content = <AgentDetail group={groups.find((g) => g.type === route[1])} navigate={navigate} />;
+      break;
+    case "dispatch":
+      content = <Dispatch groups={groups} navigate={navigate} />;
+      break;
+    case "approvals":
+      content = <Approvals />;
+      break;
+    case "chat":
+      content = <Chat onCall={() => setCalling(true)} navigate={navigate} />;
+      break;
+    case "devices":
+      content = <Devices />;
+      break;
+    case "models":
+      content = <Models />;
+      break;
+    case "policy":
+      content = <Policy />;
+      break;
+    case "alerts":
+      content = <Alerts />;
+      break;
+    case "settings":
+      content = <SettingsPage />;
+      break;
+    default:
+      content = <Overview groups={groups} navigate={navigate} onCall={() => setCalling(true)} />;
+  }
+
+  return (
+    <div className="app">
+      <Sidebar route={route} navigate={navigate} groups={groups} approvals={approvals} />
+      <main className="main">
+        <Topbar crumbs={crumbs} workingCount={working} totalTps={totalTps} onRefresh={() => void refresh()} onCall={() => setCalling(true)} />
+        <div className="page">
+          {source === "demo" && (
+            <div className="page-inner" style={{ animation: "none" }}>
+              <div className="banner info">
+                <Info />
+                <span className="grow">
+                  正在展示演示数据。启动本机节点 <code className="mono">npm run dev:daemon</code> 后会自动切换为你电脑上的真实 Agent。
+                </span>
+              </div>
+            </div>
+          )}
+          {source === "offline" && link.local !== "connecting" && (
+            <div className="page-inner" style={{ animation: "none" }}>
+              <div className="banner">
+                <AlertTriangle />
+                <span className="grow">未连接到 Kivo 节点或云端，正在重试…</span>
+              </div>
+            </div>
+          )}
+          <div key={route.join("/")}>{content}</div>
+        </div>
+      </main>
+      {calling && (
+        <div className="call-overlay" onClick={() => setCalling(false)}>
+          <div className="call-overlay-card" onClick={(e) => e.stopPropagation()}>
+            <CallView onClose={() => setCalling(false)} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

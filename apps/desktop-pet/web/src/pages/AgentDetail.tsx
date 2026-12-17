@@ -1,0 +1,386 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Bot,
+  Brain,
+  CheckCircle2,
+  Circle,
+  CircleDot,
+  Clock3,
+  Cpu,
+  FolderGit2,
+  Gauge,
+  Layers,
+  ListChecks,
+  MessageSquare,
+  MinusCircle,
+  RefreshCw,
+  Send,
+  ShieldAlert,
+  Sparkles,
+  Terminal,
+  User,
+  Wrench,
+  XCircle,
+  Zap,
+} from "lucide-react";
+import { AgentBot, Empty, Sparkline, StateDot, StatePill, TpsChip } from "../components/ui";
+import type { AgentGroup } from "../lib/aggregate";
+import { STATE_META } from "../lib/agents";
+import { basename, fmtDuration, fmtNum, fmtTps, relTime } from "../lib/format";
+import { useKivo } from "../lib/store";
+import type { PlanItem, SessionDetail, TimelineStep } from "../lib/types";
+
+interface Props {
+  group?: AgentGroup;
+  navigate: (path: string) => void;
+}
+
+const KIND_ICON: Record<string, typeof Bot> = {
+  user: User,
+  tool: Wrench,
+  phase: Layers,
+  thinking: Brain,
+  message: MessageSquare,
+  system: Sparkles,
+  approval: ShieldAlert,
+  error: XCircle,
+};
+
+function toolIcon(step: TimelineStep) {
+  if (step.kind !== "tool") return KIND_ICON[step.kind] ?? Circle;
+  const t = (step.tool ?? "").toLowerCase();
+  if (t.includes("command") || t.includes("shell") || t.includes("exec")) return Terminal;
+  if (t.includes("file") || t.includes("patch")) return FolderGit2;
+  if (t.includes("cua") || t.includes("mcp")) return Cpu;
+  return Wrench;
+}
+
+function PlanIcon({ status }: { status: PlanItem["status"] }) {
+  if (status === "done") return <CheckCircle2 style={{ color: "var(--ok)" }} />;
+  if (status === "in_progress") return <CircleDot style={{ color: "var(--run)" }} />;
+  if (status === "failed") return <XCircle style={{ color: "var(--err)" }} />;
+  if (status === "skipped") return <MinusCircle style={{ color: "var(--text-3)" }} />;
+  return <Circle style={{ color: "var(--text-3)" }} />;
+}
+
+export function AgentDetail({ group, navigate }: Props) {
+  const { fetchDetail, refresh, isDemo, tick } = useKivo();
+  const [selected, setSelected] = useState<string | undefined>();
+  const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+
+  const sessions = group?.sessions ?? [];
+  const current = sessions.find((s) => `${s.nodeId}:${s.sessionId}` === selected) ?? sessions[0];
+  const key = current ? `${current.nodeId}:${current.adapterType}:${current.sessionId}` : "";
+  const live = current?.state === "running" || current?.state === "thinking";
+
+  useEffect(() => {
+    setSelected(undefined);
+    setDetail(null);
+  }, [group?.type]);
+
+  useEffect(() => {
+    if (!current) return;
+    let alive = true;
+    const load = async (first: boolean) => {
+      if (first) setLoading(true);
+      const d = await fetchDetail(current.nodeId, current.adapterType, current.sessionId);
+      if (!alive) return;
+      setDetail(d);
+      setLoading(false);
+    };
+    void load(true);
+    const iv = live ? setInterval(() => void load(false), isDemo ? 1500 : 2500) : undefined;
+    return () => {
+      alive = false;
+      if (iv) clearInterval(iv);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, live]);
+
+  const steps = useMemo(() => {
+    const list = [...(detail?.steps ?? [])].reverse();
+    return showAll ? list : list.slice(0, 40);
+  }, [detail, showAll]);
+
+  if (!group) {
+    return (
+      <div className="page-inner">
+        <Empty title="没有找到这个 Agent" />
+      </div>
+    );
+  }
+
+  const meta = group.meta;
+  const m = detail?.metrics;
+  const liveTps = live ? (current?.tokPerSec ?? m?.lastTokPerSec) : undefined;
+  const plan = detail?.plan ?? [];
+  const planDone = plan.filter((p) => p.status === "done" || p.status === "skipped").length;
+  const nowTone = current?.state === "waiting_approval" || current?.state === "error" ? "warn" : live ? "running" : "idle";
+  void tick;
+
+  return (
+    <div className="page-inner">
+      <section className="card agent-hero" style={{ ["--accent" as string]: meta.accent }}>
+        <AgentBot type={group.type} state={group.state} size={96} lastActivityMs={group.lastActivityMs} tool={group.lead?.currentTool} step={group.lead?.currentStep} />
+        <div style={{ flex: 1, minWidth: 0, position: "relative" }}>
+          <div className="hstack" style={{ gap: 12 }}>
+            <div className="agent-hero-name">{meta.name}</div>
+            <StatePill state={group.state} />
+            <TpsChip value={group.tokPerSec} />
+          </div>
+          <div className="muted" style={{ marginTop: 4 }}>
+            {meta.vendor} · {meta.blurb}
+          </div>
+          <div className="agent-hero-tags">
+            {group.hosts.map((h) => (
+              <span key={h.node.nodeId} className="tag">
+                <span className={`dot ${h.node.online ? "ok" : "muted"}`} />
+                {h.node.displayName}
+              </span>
+            ))}
+            {group.hosts[0] && (
+              <>
+                <span className={`tag${group.hosts[0].adapter.capabilities.l1Watch ? " on" : ""}`}>
+                  <CheckCircle2 /> 实时监控
+                </span>
+                <span className={`tag${group.canDispatch ? " on" : ""}`}>
+                  {group.canDispatch ? <CheckCircle2 /> : <MinusCircle />} 远程派活
+                </span>
+              </>
+            )}
+            {!group.installed && <span className="tag">未在任何设备上检测到</span>}
+          </div>
+        </div>
+        <div className="page-actions" style={{ position: "relative" }}>
+          <button className="btn" onClick={() => void refresh()}>
+            <RefreshCw />
+            刷新
+          </button>
+          <button className="btn primary" disabled={!group.canDispatch} onClick={() => navigate(`/dispatch?agent=${group.type}`)} title={group.canDispatch ? "" : "该 Agent 暂不支持远程派活"}>
+            <Send />
+            派发任务
+          </button>
+        </div>
+      </section>
+
+      {sessions.length === 0 ? (
+        <div className="card">
+          <Empty icon={<AgentBot type={group.type} state="idle" size={64} />} title={group.installed ? "还没有会话记录" : `这台设备上没有 ${meta.name}`}>
+            {group.installed
+              ? "当这个 Agent 开始工作时，它的步骤、计划与输出速度会实时出现在这里。"
+              : "安装后，Kivo 会自动发现它并开始监控。也可以通过 Hook 把任意 Agent 的事件推送到 POST /api/hooks/<agent>。"}
+          </Empty>
+        </div>
+      ) : (
+        <div className="detail-layout">
+          <div className="card">
+            <div className="card-head" style={{ paddingBottom: 6 }}>
+              <div className="card-title">
+                <ListChecks />
+                会话
+              </div>
+              <span className="card-sub">{sessions.length} 个</span>
+            </div>
+            <div className="session-list">
+              {sessions.map((s) => {
+                const k = `${s.nodeId}:${s.sessionId}`;
+                const on = current && `${current.nodeId}:${current.sessionId}` === k;
+                const node = group.hosts.find((h) => h.node.nodeId === s.nodeId)?.node;
+                return (
+                  <button key={k} className={`session-item${on ? " active" : ""}`} onClick={() => setSelected(k)}>
+                    <span className="session-item-top">
+                      <StateDot state={s.state} />
+                      <span className="session-item-title truncate">{s.title}</span>
+                    </span>
+                    {s.currentStep && <span className="session-item-step truncate">{s.currentStep}</span>}
+                    <span className="session-item-meta">
+                      <span>{relTime(s.updatedAt)}</span>
+                      {node && group.hosts.length > 1 && <span>· {node.displayName}</span>}
+                      {s.progress && (
+                        <span className="num">
+                          · {s.progress.done}/{s.progress.total}
+                        </span>
+                      )}
+                      {s.tokPerSec && (s.state === "running" || s.state === "thinking") ? <span className="num" style={{ color: "#a5c8ff" }}>· {fmtTps(s.tokPerSec)} tok/s</span> : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div style={{ minWidth: 0 }}>
+            <div className={`now-step ${nowTone}`}>
+              {live ? <AgentBot type={group.type} state={current?.state ?? "running"} size={32} shadow={false} tool={current?.currentTool} step={detail?.currentStep ?? current?.currentStep} seed="now" /> : <AgentBot type={group.type} state={current?.state ?? "idle"} size={32} shadow={false} />}
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div className="now-step-label">{live ? "正在进行" : current?.state === "waiting_approval" ? "等待你的确认" : "最后一步"}</div>
+                <div className="now-step-title truncate">{detail?.currentStep ?? current?.currentStep ?? current?.title ?? "—"}</div>
+                <div className="muted hstack" style={{ gap: 12, marginTop: 4, fontSize: 12 }}>
+                  <span className="truncate" style={{ maxWidth: 360 }}>{current?.title}</span>
+                  {(detail?.workspacePath ?? current?.workspacePath) && (
+                    <span className="mono truncate dim" style={{ maxWidth: 260 }}>
+                      {detail?.workspacePath ?? current?.workspacePath}
+                    </span>
+                  )}
+                </div>
+              </div>
+              {current && <StatePill state={current.state} />}
+            </div>
+
+            <div className="grid g-4" style={{ marginBottom: 16 }}>
+              <div className="card metric" style={{ position: "relative" }}>
+                <div className="metric-label">
+                  <Gauge style={{ color: "#93c5fd" }} /> 输出速度
+                </div>
+                <div className="metric-value" style={{ color: liveTps ? "#cfe0ff" : undefined }}>
+                  {fmtTps(liveTps ?? m?.lastTokPerSec)}
+                  <small>tok/s</small>
+                </div>
+                <div className="metric-sub">
+                  <span>均 {fmtTps(m?.avgTokPerSec)}</span>
+                  <span>峰 {fmtTps(m?.peakTokPerSec)}</span>
+                </div>
+                <div className="metric-spark">
+                  <Sparkline data={m?.tokPerSecHistory ?? []} width={84} height={30} />
+                </div>
+              </div>
+              <div className="card metric">
+                <div className="metric-label">
+                  <Zap style={{ color: "#5eead4" }} /> 输出 Tokens
+                </div>
+                <div className="metric-value">{fmtNum(m?.outputTokens)}</div>
+                <div className="metric-sub">
+                  <span>输入 {fmtNum(m?.inputTokens)}</span>
+                  {m?.cacheReadTokens ? <span>缓存 {fmtNum(m.cacheReadTokens)}</span> : null}
+                </div>
+              </div>
+              <div className="card metric">
+                <div className="metric-label">
+                  <Wrench style={{ color: "#c4b5fd" }} /> 步骤 / 工具调用
+                </div>
+                <div className="metric-value">
+                  {m?.stepCount ?? "—"}
+                  <small>/ {m?.toolCalls ?? 0}</small>
+                </div>
+                <div className="metric-sub">
+                  <span>{plan.length ? `计划 ${planDone}/${plan.length}` : "无显式计划"}</span>
+                </div>
+              </div>
+              <div className="card metric">
+                <div className="metric-label">
+                  <Clock3 style={{ color: "#fcd34d" }} /> 运行时长
+                </div>
+                <div className="metric-value" style={{ fontSize: 22 }}>
+                  {m?.durationSec ? fmtDuration(m.durationSec * 1000) : "—"}
+                </div>
+                <div className="metric-sub truncate">
+                  <span className="truncate">{m?.model ?? current?.model ?? "模型未知"}</span>
+                </div>
+              </div>
+            </div>
+
+            {plan.length > 0 && (
+              <div className="card" style={{ marginBottom: 16 }}>
+                <div className="card-head">
+                  <div className="card-title">
+                    <ListChecks />
+                    任务计划
+                  </div>
+                  <span className="card-sub num">
+                    {planDone}/{plan.length} 完成
+                  </span>
+                </div>
+                <div className="plan-bar">
+                  <i style={{ width: `${(planDone / plan.length) * 100}%` }} />
+                </div>
+                <div className="plan">
+                  {plan.map((p, i) => (
+                    <div key={i} className={`plan-item ${p.status}`}>
+                      <PlanIcon status={p.status} />
+                      <span>{p.title}</span>
+                      {p.status === "in_progress" && (
+                        <span className="pill sm run" style={{ marginLeft: "auto" }}>
+                          进行中
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="card">
+              <div className="card-head">
+                <div className="card-title">
+                  <Layers />
+                  执行时间线
+                </div>
+                <span className="card-sub">
+                  {detail ? `最新在上 · 来源 ${detail.source}` : loading ? "读取中…" : ""}
+                </span>
+              </div>
+              {!detail && !loading ? (
+                <Empty title="这个会话暂时没有可读的步骤日志">
+                  {group.type === "workbuddy"
+                    ? "WorkBuddy 尚未公开步骤日志。可在其 Hooks 中把事件推送到 Kivo：POST http://127.0.0.1:4720/api/hooks/workbuddy"
+                    : "会话启动后会自动出现步骤。"}
+                </Empty>
+              ) : (
+                <div className="timeline">
+                  {steps.map((s) =>
+                    s.kind === "phase" ? (
+                      <div key={s.id} className="tl-phase-line">
+                        {s.title}
+                      </div>
+                    ) : (
+                      <TimelineRow key={s.id} step={s} />
+                    )
+                  )}
+                  {(detail?.steps.length ?? 0) > 40 && !showAll && (
+                    <button className="btn sm ghost" style={{ marginTop: 8 }} onClick={() => setShowAll(true)}>
+                      显示全部 {detail?.steps.length} 步
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TimelineRow({ step }: { step: TimelineStep }) {
+  const Icon = toolIcon(step);
+  return (
+    <div className={`tl-item k-${step.kind} st-${step.status}`}>
+      <span className={`tl-icon ${step.kind}`}>
+        <Icon />
+      </span>
+      <div style={{ minWidth: 0 }}>
+        <div className="tl-title">
+          <span className="truncate">{step.title}</span>
+          {step.status === "running" && <span className="pill sm run">执行中</span>}
+          {step.status === "error" && <span className="pill sm err">失败</span>}
+        </div>
+        {step.detail && <div className="tl-detail clamp2">{step.kind === "tool" && /[\\/]/.test(step.detail) && !step.detail.includes(" ") ? `${basename(step.detail)}  ·  ${step.detail}` : step.detail}</div>}
+      </div>
+      <div className="tl-meta">
+        <span>{relTime(step.startedAt)}</span>
+        {step.durationMs !== undefined && <span>{fmtDuration(step.durationMs)}</span>}
+        {step.tokPerSec ? (
+          <span style={{ color: "#a5c8ff" }}>
+            {fmtTps(step.tokPerSec)} tok/s
+          </span>
+        ) : step.outputTokens ? (
+          <span>{fmtNum(step.outputTokens)} tok</span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export { STATE_META };

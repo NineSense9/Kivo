@@ -1,0 +1,246 @@
+/* Kivo bot character animations */
+
+.kbot {
+  overflow: visible;
+  display: block;
+}
+
+/* Pixel bots: frames are toggled by generated @keyframes pxfN (step-end) */
+.pxbot {
+  display: block;
+  overflow: visible;
+  image-rendering: pixelated;
+}
+.pxbot .pxf {
+  visibility: hidden;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pxbot .pxf {
+    animation: none !important;
+  }
+  .pxbot .pxf:first-child {
+    visibility: visible;
+  }
+}
+.kbot * {
+  transform-box: fill-box;
+}
+
+.kb-shadow {
+  fill: rgba(0, 0, 0, 0.35);
+  transform-origin: center;
+  animation: kb-shadow 3.6s ease-in-out infinite;
+}
+
+.kb-float {
+  animation: kb-bob 3.6s ease-in-out infinite;
+}
+.kbot--running .kb-float {
+  animation-duration: 1.6s;
+}
+.kbot--running .kb-shadow {
+  animation-duration: 1.6s;
+}
+.kbot--thinking .kb-float {
+  animation: kb-tilt 3.2s ease-in-out infinite;
+}
+.kbot--waiting_approval .kb-float {
+  animation: kb-hop 1.3s ease-in-out infinite;
+}
+.kbot--waiting_approval .kb-shadow {
+  animation: kb-shadow-hop 1.3s ease-in-out infinite;
+}
+.kbot--error .kb-float {
+  animation: kb-shake 2.4s ease-in-out infinite;
+}
+.kbot--done .kb-float {
+  animation: kb-hop 2.2s ease-in-out infinite;
+}
+.kbot--sleeping .kb-float,
+.kbot--offline .kb-float {
+  animation: kb-breathe 5s ease-in-out infinite;
+}
+.kbot--offline {
+  filter: saturate(0.35) brightness(0.78);
+}
+.kbot--listening .kb-float,
+.kbot--speaking .kb-float {
+  animation: kb-bob 2.4s ease-in-out infinite;
+}
+
+@keyframes kb-bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-4px); }
+}
+@keyframes kb-shadow {
+  0%, 100% { transform: scaleX(1); opacity: 0.35; }
+  50% { transform: scaleX(0.86); opacity: 0.22; }
+}
+@keyframes kb-tilt {
+  0%, 100% { transform: translateY(-1px) rotate(-3deg); }
+  50% { transform: translateY(-4px) rotate(3deg); }
+}
+@keyframes kb-hop {
+  0%, 60%, 100% { transform: translateY(0); }
+  30% { transform: translateY(-9px); }
+}
+@keyframes kb-shadow-hop {
+  0%, 60%, 100% { transform: scaleX(1); opacity: 0.35; }
+  30% { transform: scaleX(0.7); opacity: 0.18; }
+}
+@keyframes kb-shake {
+  0%, 70%, 100% { transform: translateX(0) rotate(0); }
+  75% { transform: translateX(-2.5px) rotate(-3deg); }
+  80% { transform: translateX(2.5px) rotate(3deg); }
+  85% { transform: translateX(-2px) rotate(-2deg); }
+  90% { transform: translateX(2px) rotate(2deg); }
+}
+@keyframes kb-breathe {
+  0%, 100% { transform: translateY(1px) scale(1, 0.985); }
+  50% { transform: translateY(0) scale(1, 1); }
+}
+
+/* Eyes */
+.kb-eyes {
+  transition: transform 0.18s ease-out;
+}
+.kb-eye-open {
+  transform-origin: center;
+  animation: kb-blink 5.2s infinite;
+}
+.kbot--waiting_approval .kb-eye-open {
+  animation: kb-blink 3.4s infinite;
+}
+.kb-eye-scan {
+  animation: kb-scan 1.9s ease-in-out infinite;
+}
+@keyframes kb-blink {
+  0%, 93%, 100% { transform: scaleY(1); }
+  95.5% { transform: scaleY(0.08); }
+}
+@keyframes kb-scan {
+  0%, 100% { transform: translateX(-3.5px); }
+  45%, 55% { transform: translateX(3.5px); }
+}
+
+.kb-eye-glow {
+  opacity: 0.55;
+  animation: kb-glow 3.6s ease-in-out infinite;
+}
+.kbot--sleeping .kb-eye-glow,
+.kbot--offline .kb-eye-glow,
+.kbot--paused .kb-eye-glow {
+  opacity: 0.12;
+  animation: none;
+}
+.kbot--speaking .kb-eye-glow,
+.kbot--listening .kb-eye-glow {
+  opacity: 0.85;
+}
+@keyframes kb-glow {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 0.7; }
+}
+
+/* Antenna lamp */
+.kb-lamp-glow {
+  transform-origin: center;
+  animation: kb-lamp 2.8s ease-in-out infinite;
+}
+.kbot--running .kb-lamp-glow,
+.kbot--thinking .kb-lamp-glow {
+  animation-duration: 1s;
+}
+.kbot--waiting_approval .kb-lamp-glow,
+.kbot--error .kb-lamp-glow {
+  animation-duration: 0.7s;
+}
+.kbot--sleeping .kb-lamp-glow,
+.kbot--offline .kb-lamp-glow {
+  opacity: 0.15;
+  animation: none;
+}
+@keyframes kb-lamp {
+  0%, 100% { transform: scale(0.75); opacity: 0.45; }
+  50% { transform: scale(1.15); opacity: 1; }
+}
+
+/* Visor work bar */
+.kb-work-bar {
+  animation: kb-work 1.15s ease-in-out infinite;
+}
+@keyframes kb-work {
+  0% { transform: translateX(0); }
+  50% { transform: translateX(15px); }
+  100% { transform: translateX(0); }
+}
+
+/* Cheeks */
+.kb-cheek {
+  fill: #ff8fab;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+.kbot--done .kb-cheek,
+.kbot--idle .kb-cheek,
+.kbot--speaking .kb-cheek {
+  opacity: 0.32;
+}
+
+/* Decorations */
+.kb-think circle {
+  transform-origin: center;
+  animation: kb-think 1.5s ease-in-out infinite;
+}
+.kb-think circle:nth-child(2) { animation-delay: 0.2s; }
+.kb-think circle:nth-child(3) { animation-delay: 0.4s; }
+@keyframes kb-think {
+  0%, 100% { opacity: 0.25; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+.kb-alert {
+  transform-origin: center;
+  animation: kb-alert 1.3s ease-in-out infinite;
+}
+@keyframes kb-alert {
+  0%, 60%, 100% { transform: translateY(0) scale(1); }
+  30% { transform: translateY(-4px) scale(1.08); }
+}
+.kb-zzz text {
+  animation: kb-z 3s ease-in-out infinite;
+  opacity: 0;
+}
+.kb-zzz text:nth-child(2) {
+  animation-delay: 1.2s;
+}
+@keyframes kb-z {
+  0% { opacity: 0; transform: translate(0, 4px); }
+  30% { opacity: 0.9; }
+  100% { opacity: 0; transform: translate(6px, -10px); }
+}
+.kb-spark path {
+  transform-origin: center;
+  animation: kb-spark 1.8s ease-in-out infinite;
+}
+.kb-spark path:nth-child(2) {
+  animation-delay: 0.9s;
+}
+@keyframes kb-spark {
+  0%, 100% { opacity: 0; transform: scale(0.4) rotate(0deg); }
+  50% { opacity: 1; transform: scale(1) rotate(45deg); }
+}
+.kb-sweat {
+  animation: kb-sweat 2.4s ease-in infinite;
+}
+@keyframes kb-sweat {
+  0% { opacity: 0; transform: translateY(-2px); }
+  30% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(8px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kbot *,
+  .kbot {
+    animation: none !important;
+  }
+}

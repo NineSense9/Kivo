@@ -1,0 +1,114 @@
+import { Check, Clock3, FolderOpen, ShieldCheck, X } from "lucide-react";
+import { AgentBot, Empty, useToast } from "../components/ui";
+import { agentMeta } from "../lib/agents";
+import { fmtClock, relTime } from "../lib/format";
+import { useKivo } from "../lib/store";
+
+const ACTION_LABEL: Record<string, string> = {
+  read_status: "读取状态",
+  read_logs: "读取日志",
+  dispatch_task: "派发任务",
+  modify_files: "修改文件",
+  run_command: "执行命令",
+  git_push: "推送代码",
+  delete_files: "删除文件",
+  desktop_cua: "操控桌面",
+  cross_machine: "跨设备执行",
+};
+
+export function Approvals() {
+  const { nodes, resolveApproval, isDemo } = useKivo();
+  const [toast, showToast] = useToast();
+  const all = nodes.flatMap((n) => n.pendingApprovals.map((a) => ({ a, node: n })));
+  const pending = all.filter((x) => x.a.status === "pending");
+  const history = all.filter((x) => x.a.status !== "pending").slice(0, 20);
+
+  const act = async (nodeId: string, id: string, allow: boolean) => {
+    await resolveApproval(nodeId, id, allow);
+    showToast(isDemo ? "演示模式：操作未真正下发" : allow ? "已批准，任务继续执行" : "已拒绝");
+  };
+
+  return (
+    <div className="page-inner">
+      <div className="page-head">
+        <div>
+          <div className="page-title">审批中心</div>
+          <div className="page-desc">所有需要你点头的操作都在这里。超时未处理时会按「告警通道」升级提醒你。</div>
+        </div>
+      </div>
+
+      {pending.length === 0 ? (
+        <div className="card">
+          <Empty icon={<ShieldCheck style={{ width: 40, height: 40, color: "var(--ok)" }} />} title="没有待处理的审批">
+            Agent 触发敏感操作或越出白名单目录时，会在这里等你确认。
+          </Empty>
+        </div>
+      ) : (
+        <div className="stack">
+          {pending.map(({ a, node }) => {
+            const remain = Math.max(0, (Date.parse(a.expiresAt) - Date.now()) / 1000);
+            return (
+              <div key={a.approvalId} className="card card-pad" style={{ display: "grid", gridTemplateColumns: "64px minmax(0,1fr) auto", gap: 18, alignItems: "center", borderColor: "rgba(251,191,36,0.28)" }}>
+                <AgentBot type={a.adapterType} state="waiting_approval" size={60} shadow={false} />
+                <div style={{ minWidth: 0 }}>
+                  <div className="hstack" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontWeight: 800, fontSize: 15 }}>{a.title}</span>
+                    <span className="pill sm warn">{ACTION_LABEL[a.actionClass] ?? a.actionClass}</span>
+                  </div>
+                  <div className="muted" style={{ marginTop: 6 }}>{a.detail}</div>
+                  <div className="hstack dim" style={{ marginTop: 8, fontSize: 12, gap: 14 }}>
+                    <span>{agentMeta(a.adapterType).name} @ {node.displayName}</span>
+                    {a.targetPath && (
+                      <span className="hstack mono" style={{ gap: 4 }}>
+                        <FolderOpen style={{ width: 12, height: 12 }} />
+                        {a.targetPath}
+                      </span>
+                    )}
+                    <span className="hstack" style={{ gap: 4, color: remain < 60 ? "var(--warn)" : undefined }}>
+                      <Clock3 style={{ width: 12, height: 12 }} />
+                      {fmtClock(remain)} 后升级提醒
+                    </span>
+                  </div>
+                </div>
+                <div className="hstack">
+                  <button className="btn danger" onClick={() => void act(node.nodeId, a.approvalId, false)}>
+                    <X />
+                    拒绝
+                  </button>
+                  <button className="btn success" onClick={() => void act(node.nodeId, a.approvalId, true)}>
+                    <Check />
+                    批准
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {history.length > 0 && (
+        <div className="card" style={{ marginTop: 18 }}>
+          <div className="card-head">
+            <div className="card-title">处理记录</div>
+          </div>
+          <div style={{ padding: "8px 0" }}>
+            {history.map(({ a, node }) => (
+              <div key={a.approvalId} className="feed-item">
+                <AgentBot type={a.adapterType} state={a.status === "approved" ? "done" : "paused"} size={28} shadow={false} />
+                <div style={{ minWidth: 0 }}>
+                  <div className="feed-title truncate">{a.title}</div>
+                  <div className="feed-sub truncate">
+                    {node.displayName} · {a.status === "approved" ? "已批准" : a.status === "denied" ? "已拒绝" : "已超时"}
+                    {a.resolvedBy ? ` · ${a.resolvedBy}` : ""}
+                  </div>
+                </div>
+                <span className="dim" style={{ fontSize: 12 }}>{relTime(a.resolvedAt ?? a.createdAt)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {toast}
+    </div>
+  );
+}

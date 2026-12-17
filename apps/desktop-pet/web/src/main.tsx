@@ -1,0 +1,26 @@
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import "./styles/app.css";
+import "./styles/bot.css";
+import { KivoProvider } from "./lib/store";
+import { useHashRoute } from "./lib/router";
+import { ConsoleApp } from "./views/ConsoleApp";
+import { PetView } from "./views/PetView";
+import { PopoverView } from "./views/PopoverView";
+import { SpriteSheet } from "./components/pixel/SpriteSheet";
+
+function App() {
+  const [route, navigate] = useHashRoute();
+  if (route[0] === "pet") return <PetView />;
+  if (route[0] === "popover") return <PopoverView />;
+  if (route[0] === "sprites") return <SpriteSheet />;
+  return <ConsoleApp route={route} navigate={navigate} />;
+}
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <KivoProvider>
+      <App />
+    </KivoProvider>
+  </StrictMode>
+);

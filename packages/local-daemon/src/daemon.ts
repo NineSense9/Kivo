@@ -23,6 +23,8 @@ import {
   type PendingApproval,
   type PolicyConfig,
   type PolicyDecision,
+  type SessionDetail,
+  type TimelineStep,
   type WireMessage,
 } from "@kivo/protocol";
 
@@ -80,6 +82,7 @@ export class KivoLocalDaemon {
   private readonly policyFilePath?: string;
   private readonly adapters = new Map<AgentAdapterType, AgentAdapter>();
   private readonly hookSessions = new Map<string, AgentSessionSnapshot>();
+  private readonly hookTimelines = new Map<string, TimelineStep[]>();
   private readonly heldTasks = new Map<string, HeldTask>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly eventLog: AgentEvent[] = [];
@@ -439,6 +442,69 @@ export class KivoLocalDaemon {
     return { approval, dispatchResult };
   }
 
+  async getSessionDetail(adapterType: AgentAdapterType, sessionId: string): Promise<SessionDetail | null> {
+    const key = `${adapterType}:${sessionId}`;
+    const snapshot =
+      this.hookSessions.get(key) ??
+      this.polledSessions.find((s) => s.adapterType === adapterType && s.sessionId === sessionId);
+    const adapter = this.adapters.get(adapterType);
+    let detail: SessionDetail | null = null;
+    if (adapter?.getSessionDetail) {
+      try {
+        detail = await adapter.getSessionDetail(this.nodeId, sessionId);
+      } catch {
+        detail = null;
+      }
+    }
+    const hookSteps = this.hookTimelines.get(key) ?? [];
+    if (detail) {
+      if (hookSteps.length) {
+        detail.steps = [...detail.steps, ...hookSteps].sort(
+          (a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt)
+        );
+      }
+      return detail;
+    }
+    if (!snapshot && hookSteps.length === 0) return null;
+    const steps = hookSteps.length
+      ? hookSteps
+      : snapshot
+        ? [
+            {
+              id: "snap",
+              kind: "system" as const,
+              title: snapshot.currentStep ?? snapshot.summary ?? "会话状态",
+              detail: snapshot.workspacePath,
+              status: (snapshot.state === "running" ? "running" : "done") as TimelineStep["status"],
+              startedAt: snapshot.updatedAt,
+            },
+          ]
+        : [];
+    return {
+      sessionId,
+      nodeId: this.nodeId,
+      adapterType,
+      title: snapshot?.title ?? sessionId,
+      state: snapshot?.state ?? "idle",
+      workspacePath: snapshot?.workspacePath,
+      currentStep: snapshot?.currentStep ?? steps[steps.length - 1]?.title,
+      plan: [],
+      steps,
+      metrics: {
+        outputTokens: snapshot?.outputTokens ?? 0,
+        inputTokens: 0,
+        tokPerSecHistory: snapshot?.tokPerSec ? [snapshot.tokPerSec] : [],
+        lastTokPerSec: snapshot?.tokPerSec,
+        stepCount: steps.length,
+        toolCalls: steps.filter((s) => s.kind === "tool").length,
+        durationSec: 0,
+        model: snapshot?.model,
+      },
+      updatedAt: snapshot?.updatedAt ?? new Date().toISOString(),
+      source: hookSteps.length ? "hook" : "snapshot",
+    };
+  }
+
   ingestHook(
     adapterType: AgentAdapterType,
     body: {
@@ -450,6 +516,11 @@ export class KivoLocalDaemon {
       workspacePath?: string;
       approvalTitle?: string;
       approvalDetail?: string;
+      currentStep?: string;
+      tool?: string;
+      tokPerSec?: number;
+      outputTokens?: number;
+      model?: string;
     }
   ): AgentEvent {
     const sessionId = body.sessionId ?? `${adapterType}-hook-${Date.now()}`;
@@ -463,18 +534,44 @@ export class KivoLocalDaemon {
     }
 
     const nowIso = new Date().toISOString();
+    const key = `${adapterType}:${sessionId}`;
+    const previous = this.hookSessions.get(key);
     const snapshot: AgentSessionSnapshot = {
       sessionId,
       nodeId: this.nodeId,
       adapterType,
-      title: body.title ?? `${adapterType} · ${sessionId.slice(0, 12)}`,
-      workspacePath: body.workspacePath,
+      title: body.title ?? previous?.title ?? `${adapterType} · ${sessionId.slice(0, 12)}`,
+      workspacePath: body.workspacePath ?? previous?.workspacePath,
       state,
       summary: body.summary ?? body.event,
+      currentStep: body.currentStep ?? body.summary ?? body.event,
+      currentTool: body.tool ?? previous?.currentTool,
+      tokPerSec: typeof body.tokPerSec === "number" ? body.tokPerSec : previous?.tokPerSec,
+      outputTokens: typeof body.outputTokens === "number" ? body.outputTokens : previous?.outputTokens,
+      model: body.model ?? previous?.model,
       updatedAt: nowIso,
       metadata: { source: "hook" },
     };
-    this.hookSessions.set(`${adapterType}:${sessionId}`, snapshot);
+    this.hookSessions.set(key, snapshot);
+
+    const timeline = this.hookTimelines.get(key) ?? [];
+    const last = timeline[timeline.length - 1];
+    if (last && last.status === "running") {
+      last.status = state === "error" ? "error" : "done";
+      last.durationMs = Date.now() - Date.parse(last.startedAt);
+    }
+    timeline.push({
+      id: `h${Date.now()}-${timeline.length}`,
+      kind:
+        state === "waiting_approval" ? "approval" : state === "error" ? "error" : body.tool ? "tool" : "system",
+      tool: body.tool,
+      title: body.currentStep ?? body.title ?? body.event ?? state,
+      detail: body.summary,
+      status: state === "running" || state === "thinking" ? "running" : state === "error" ? "error" : "done",
+      startedAt: nowIso,
+      tokPerSec: body.tokPerSec,
+    });
+    this.hookTimelines.set(key, timeline.slice(-200));
 
     if (state === "waiting_approval") {
       const approvalId = `hook-apr-${crypto.randomUUID().slice(0, 8)}`;
@@ -569,6 +666,19 @@ export class KivoLocalDaemon {
           const adapter = this.adapters.get(msg.adapterType);
           await adapter?.abortSession?.(msg.sessionId);
           await this.refresh();
+        } else if (msg.type === "rpc_request" && msg.method === "session_detail") {
+          let reply: WireMessage;
+          try {
+            const result = await this.getSessionDetail(msg.params.adapterType, msg.params.sessionId);
+            reply = { type: "rpc_response", requestId: msg.requestId, result };
+          } catch (err) {
+            reply = {
+              type: "rpc_response",
+              requestId: msg.requestId,
+              error: err instanceof Error ? err.message : "session_detail failed",
+            };
+          }
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(reply));
         }
       } catch {
         // Ignore malformed cloud wire message
@@ -676,6 +786,20 @@ export class KivoLocalDaemon {
             return;
           }
           sendJson(res, 200, out);
+          return;
+        }
+
+        const detailMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)$/);
+        if (req.method === "GET" && detailMatch) {
+          const detail = await this.getSessionDetail(
+            decodeURIComponent(detailMatch[1]),
+            decodeURIComponent(detailMatch[2])
+          );
+          if (!detail) {
+            sendJson(res, 404, { error: "Session not found" });
+            return;
+          }
+          sendJson(res, 200, detail);
           return;
         }
 

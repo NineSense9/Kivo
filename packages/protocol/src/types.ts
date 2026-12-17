@@ -38,6 +38,11 @@ export interface AgentDiscoveryResult {
   notes?: string;
 }
 
+export interface SessionProgress {
+  done: number;
+  total: number;
+}
+
 export interface AgentSessionSnapshot {
   sessionId: string;
   nodeId: string;
@@ -49,7 +54,79 @@ export interface AgentSessionSnapshot {
   pid?: number;
   updatedAt: string;
   startedAt?: string;
+  /** Human readable label of the step the agent is currently executing. */
+  currentStep?: string;
+  /** Tool name of the current / last step, e.g. run_command, edit_file, cua. */
+  currentTool?: string;
+  /** Most recent measured output speed (tokens / second). */
+  tokPerSec?: number;
+  model?: string;
+  progress?: SessionProgress;
+  /** Output tokens observed in the recent log window. */
+  outputTokens?: number;
   metadata?: Record<string, unknown>;
+}
+
+// --- Session detail / execution timeline ---
+
+export type TimelineStepKind =
+  | "user"
+  | "phase"
+  | "thinking"
+  | "tool"
+  | "message"
+  | "system"
+  | "approval"
+  | "error";
+
+export interface TimelineStep {
+  id: string;
+  kind: TimelineStepKind;
+  title: string;
+  detail?: string;
+  tool?: string;
+  status: "done" | "running" | "error" | "pending";
+  startedAt: string;
+  durationMs?: number;
+  outputTokens?: number;
+  tokPerSec?: number;
+}
+
+export interface PlanItem {
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped" | "failed";
+}
+
+export interface SessionMetrics {
+  outputTokens: number;
+  inputTokens: number;
+  cacheReadTokens?: number;
+  lastTokPerSec?: number;
+  avgTokPerSec?: number;
+  peakTokPerSec?: number;
+  tokPerSecHistory: number[];
+  stepCount: number;
+  toolCalls: number;
+  durationSec: number;
+  model?: string;
+}
+
+export interface SessionDetail {
+  sessionId: string;
+  nodeId: string;
+  adapterType: AgentAdapterType;
+  title: string;
+  state: AgentState;
+  workspacePath?: string;
+  currentStep?: string;
+  /** Tool name of the current / last step, e.g. run_command, edit_file, cua. */
+  currentTool?: string;
+  plan: PlanItem[];
+  steps: TimelineStep[];
+  metrics: SessionMetrics;
+  updatedAt: string;
+  /** Where the detail came from, e.g. "transcript", "rollout", "hook", "snapshot". */
+  source: string;
 }
 
 export interface PendingApproval {
@@ -145,6 +222,7 @@ export interface AgentAdapter {
   discover(): Promise<AgentDiscoveryResult>;
   listSessions(nodeId: string): Promise<AgentSessionSnapshot[]>;
   subscribe?(nodeId: string, onEvent: (event: Omit<AgentEvent, "seq">) => void): () => void;
+  getSessionDetail?(nodeId: string, sessionId: string): Promise<SessionDetail | null>;
   dispatchTask?(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }>;
   respondApproval?(approvalId: string, allow: boolean, reason?: string): Promise<void>;
   abortSession?(sessionId: string): Promise<void>;
@@ -340,6 +418,18 @@ export type WireMessage =
       type: "abort_session";
       adapterType: AgentAdapterType;
       sessionId: string;
+    }
+  | {
+      type: "rpc_request";
+      requestId: string;
+      method: "session_detail";
+      params: { adapterType: AgentAdapterType; sessionId: string };
+    }
+  | {
+      type: "rpc_response";
+      requestId: string;
+      result?: unknown;
+      error?: string;
     }
   | {
       type: "ack";

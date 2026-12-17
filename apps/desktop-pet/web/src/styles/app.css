@@ -260,8 +260,8 @@ select {
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.14) inset, 0 0 0 1px rgba(255, 255, 255, 0.09) inset, 0 4px 12px -6px rgba(0, 0, 0, 0.6);
 }
 .agent-icon-antigravity {
-  background: linear-gradient(155deg, #252b3b 0%, #131722 100%);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.16) inset, 0 0 0 1px rgba(255, 255, 255, 0.11) inset, 0 4px 12px -6px rgba(0, 0, 0, 0.6);
+  background: linear-gradient(155deg, #ffffff 0%, #f1f4f9 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.95) inset, 0 0 0 1px rgba(15, 23, 42, 0.1) inset, 0 4px 12px -6px rgba(0, 0, 0, 0.55);
 }
 .agent-icon-dsh {
   background: linear-gradient(155deg, #ffffff 0%, #eaeef5 100%);

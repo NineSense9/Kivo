@@ -1,9 +1,14 @@
+const { spawn } = require("node:child_process");
 const fs = require("node:fs");
+const net = require("node:net");
 const path = require("node:path");
-const { app, BrowserWindow, ipcMain, Menu, screen } = require("electron");
+const { app, BrowserWindow, ipcMain, Menu, nativeImage, screen, Tray } = require("electron");
 
+const ROOT_DIR = path.resolve(__dirname, "..", "..", "..");
 const UI_FILE = path.join(__dirname, "..", "public", "index.html");
 const PRELOAD = path.join(__dirname, "preload.cjs");
+const ICON_ICO = path.join(__dirname, "..", "assets", "kivo.ico");
+const ICON_PNG = path.join(__dirname, "..", "assets", "kivo.png");
 const PET_SIZE = { width: 220, height: 230 };
 const POPOVER_SIZE = { width: 380, height: 600 };
 const MARGIN = 16;
@@ -11,8 +16,96 @@ const MARGIN = 16;
 let petWin = null;
 let popWin = null;
 let consoleWin = null;
+let tray = null;
 let popHiddenAt = 0;
 let cursorTimer = null;
+const managedChildren = [];
+
+function isPortOpen(port, host = "127.0.0.1") {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ port, host });
+    const done = (open) => {
+      sock.destroy();
+      resolve(open);
+    };
+    sock.setTimeout(400);
+    sock.once("connect", () => done(true));
+    sock.once("timeout", () => done(false));
+    sock.once("error", () => done(false));
+  });
+}
+
+function spawnHiddenNode(scriptRel, extraEnv = {}) {
+  const script = path.join(ROOT_DIR, scriptRel);
+  if (!fs.existsSync(script)) return null;
+  const child = spawn(process.execPath, [script], {
+    cwd: ROOT_DIR,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", ...extraEnv },
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  managedChildren.push(child);
+  child.on("exit", () => {
+    const i = managedChildren.indexOf(child);
+    if (i >= 0) managedChildren.splice(i, 1);
+  });
+  return child;
+}
+
+async function ensureBackendServices() {
+  if (!(process.argv.includes("--standalone") || process.env.KIVO_STANDALONE === "1")) return;
+  const cloudUp = await isPortOpen(4730);
+  if (!cloudUp) {
+    spawnHiddenNode("packages/cloud-server/dist/src/cli.js");
+    await new Promise((r) => setTimeout(r, 450));
+  }
+  const daemonUp = await isPortOpen(4720);
+  if (!daemonUp) {
+    spawnHiddenNode("packages/local-daemon/dist/src/cli.js", {
+      KIVO_CLOUD_URL: process.env.KIVO_CLOUD_URL || "ws://127.0.0.1:4730/ws/node",
+    });
+  }
+}
+
+function stopManagedServices() {
+  for (const child of managedChildren.splice(0)) {
+    try {
+      child.kill();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function appIconPath() {
+  if (fs.existsSync(ICON_ICO)) return ICON_ICO;
+  if (fs.existsSync(ICON_PNG)) return ICON_PNG;
+  return undefined;
+}
+
+function createTray() {
+  const iconFile = appIconPath();
+  if (!iconFile || tray) return;
+  const img = nativeImage.createFromPath(iconFile);
+  if (img.isEmpty()) return;
+  tray = new Tray(img);
+  tray.setToolTip("Kivo · Agent Studio");
+  const buildMenu = () =>
+    Menu.buildFromTemplate([
+      { label: "打开 Agent 工作室", click: () => openConsole("/") },
+      { label: "呼叫 Kivo", click: () => togglePopover(true) },
+      {
+        label: petWin?.isVisible() ? "隐藏桌宠" : "显示桌宠",
+        click: () => (petWin?.isVisible() ? petWin.hide() : petWin?.show()),
+      },
+      { type: "separator" },
+      { label: "偏好设置", click: () => openConsole("/settings") },
+      { type: "separator" },
+      { label: "退出 Kivo", click: () => app.quit() },
+    ]);
+  tray.on("click", () => openConsole("/"));
+  tray.on("right-click", () => tray.popUpContextMenu(buildMenu()));
+}
 
 const statePath = () => path.join(app.getPath("userData"), "kivo-window-state.json");
 
@@ -143,11 +236,15 @@ function openConsole(route = "/") {
     frame: false,
     backgroundColor: "#0a0d13",
     title: "Kivo · Agent Studio",
+    icon: appIconPath(),
     show: false,
     webPreferences: { preload: PRELOAD, contextIsolation: true, nodeIntegration: false },
   });
   load(consoleWin, route);
-  consoleWin.once("ready-to-show", () => consoleWin.show());
+  consoleWin.once("ready-to-show", () => {
+    consoleWin.show();
+    consoleWin.focus();
+  });
   consoleWin.on("close", () => {
     if (consoleWin && !consoleWin.isMaximized()) writeState({ console: consoleWin.getBounds() });
   });
@@ -178,7 +275,9 @@ if (!app.requestSingleInstanceLock()) {
     openConsole("/");
   });
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    await ensureBackendServices();
+    createTray();
     createPet();
     createPopover();
     if (process.argv.includes("--console") || process.env.KIVO_OPEN_CONSOLE === "1") openConsole("/");
@@ -217,5 +316,10 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on("before-quit", () => {
     if (cursorTimer) clearInterval(cursorTimer);
+    stopManagedServices();
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
   });
 }

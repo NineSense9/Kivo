@@ -1,12 +1,23 @@
 import { useState } from "react";
-import { ExternalLink, Link2, Palette, Sparkles } from "lucide-react";
+import { ExternalLink, Link2, Palette, Sparkles, Users } from "lucide-react";
 import { type BotBody, type BotMood } from "../components/KivoBot";
 import { KivoBlob } from "../components/KivoBlob";
 import { PixelBot } from "../components/pixel/PixelBot";
 import { ACTIVITY_LABEL, type PixelActivity } from "../components/pixel/sprites";
+import { SubagentOffice } from "../components/SubagentOffice";
 import { Switch } from "../components/ui";
 import { AGENT_ORDER, agentMeta } from "../lib/agents";
 import { useKivo } from "../lib/store";
+import type { SubagentSnapshot } from "../lib/types";
+
+const PREVIEW_SUBS: SubagentSnapshot[] = [
+  { id: "p-1", role: "前端重构", type: "self", state: "running", task: "编辑 AgentDetail.tsx", currentTool: "edit_file", startedAt: new Date(Date.now() - 95_000).toISOString() },
+  { id: "p-2", role: "单测验证", type: "self", state: "running", task: "npm test -- --run", currentTool: "run_command", startedAt: new Date(Date.now() - 62_000).toISOString() },
+  { id: "p-3", role: "界面巡检", type: "browser", state: "running", task: "浏览页面检查排版", currentTool: "browser", startedAt: new Date(Date.now() - 48_000).toISOString() },
+  { id: "p-4", role: "资料检索", type: "research", state: "running", task: "搜索最新 API 文档", currentTool: "search_web", startedAt: new Date(Date.now() - 120_000).toISOString() },
+  { id: "p-5", role: "架构推演", type: "self", state: "thinking", task: "评估多机同步边界", currentTool: "reasoning", startedAt: new Date(Date.now() - 35_000).toISOString() },
+  { id: "p-6", role: "代码复核", type: "research", state: "done", task: "全部用例通过 ✓", currentTool: "read_file", startedAt: new Date(Date.now() - 240_000).toISOString() },
+];
 
 const ACTIVITIES: PixelActivity[] = ["idle", "typing", "terminal", "searching", "reading", "operating", "thinking", "chatting", "waiting", "done", "error", "talking", "listening", "sleeping"];
 
@@ -35,6 +46,7 @@ export function SettingsPage() {
   const { settings, updateSettings } = useKivo();
   const [preview, setPreview] = useState<BotMood>("idle");
   const [pxPreview, setPxPreview] = useState<PixelActivity>("typing");
+  const [seatCount, setSeatCount] = useState<number>(4);
   const [amp, setAmp] = useState(0.5);
   const pixel = settings.botStyle === "pixel";
 
@@ -184,6 +196,23 @@ export function SettingsPage() {
           </div>
         </div>
       )}
+
+      <div className="card" style={{ marginBottom: 16, overflow: "hidden" }}>
+        <div className="card-head" style={{ paddingBottom: 12 }}>
+          <div className="card-title">
+            <Users />
+            子代理坐排办公动画预览
+          </div>
+          <div className="tl-tabs" role="tablist" aria-label="子代理工位数量">
+            {[2, 3, 4, 6].map((n) => (
+              <button key={n} className={`tl-tab${seatCount === n ? " on" : ""}`} onClick={() => setSeatCount(n)}>
+                {n} 个工位
+              </button>
+            ))}
+          </div>
+        </div>
+        <SubagentOffice adapterType="antigravity" subagents={PREVIEW_SUBS.slice(0, seatCount)} compact />
+      </div>
 
       <div className="grid g-2">
         <div className="card">

@@ -1530,7 +1530,11 @@ select {
 .suboffice-card {
   margin-bottom: 16px;
   overflow: hidden;
-  border-color: color-mix(in srgb, var(--accent, #60a5fa) 22%, var(--line-2));
+  border-color: color-mix(in srgb, var(--accent, #60a5fa) 24%, var(--line-2));
+}
+.suboffice-card.compact {
+  margin-bottom: 0;
+  border: 1px solid var(--line-1);
 }
 .suboffice-head {
   padding-bottom: 12px;
@@ -1538,131 +1542,145 @@ select {
 }
 .suboffice-floor {
   position: relative;
-  padding: 16px 16px 18px;
+  padding: 0 14px 16px;
   background:
-    radial-gradient(ellipse 80% 45% at 50% 0%, color-mix(in srgb, var(--accent, #60a5fa) 9%, transparent), transparent 70%),
-    linear-gradient(180deg, rgba(11, 15, 24, 0.9) 0%, rgba(16, 21, 33, 0.95) 100%);
+    repeating-linear-gradient(
+      90deg,
+      rgba(148, 163, 184, 0.025) 0 24px,
+      transparent 24px 48px
+    ),
+    linear-gradient(180deg, #0b0f19 0%, #101625 68%, #0d121e 68%, #090d16 100%);
   overflow-x: auto;
 }
-.suboffice-row {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(158px, 1fr);
-  gap: 10px;
+.suboffice-ceiling {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 4px;
+  background: linear-gradient(90deg, rgba(148, 163, 184, 0.06), rgba(148, 163, 184, 0.16), rgba(148, 163, 184, 0.06));
+  pointer-events: none;
 }
-.desk-unit {
+.suboffice-bench {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+  gap: 0;
   position: relative;
-  min-width: 158px;
+}
+.seat-bay {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 12px 10px 10px;
-  border-radius: 13px;
-  background: rgba(20, 26, 39, 0.62);
-  border: 1px solid var(--line-1);
-  overflow: hidden;
-  transition: border-color 0.2s ease, transform 0.2s var(--ease), background 0.2s ease;
+  padding: 20px 10px 10px;
+  border-right: 1px dashed rgba(148, 163, 184, 0.1);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.06);
+  transition: background 0.2s ease;
 }
-.desk-unit:hover {
-  border-color: var(--line-3);
-  transform: translateY(-2px);
+.seat-bay:last-child {
+  border-right: none;
 }
-.desk-unit.active {
-  border-color: color-mix(in srgb, var(--accent, #60a5fa) 46%, rgba(255, 255, 255, 0.1));
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent, #60a5fa) 10%, rgba(20, 26, 39, 0.85)), rgba(15, 20, 31, 0.9));
+.seat-bay:hover {
+  background: rgba(148, 163, 184, 0.04);
 }
-.desk-unit.done {
-  opacity: 0.78;
+.seat-bay.active {
+  background: radial-gradient(ellipse 90% 70% at 50% 45%, color-mix(in srgb, var(--accent, #60a5fa) 9%, transparent), transparent 72%);
 }
-.desk-spotlight {
+.seat-bay.done {
+  opacity: 0.82;
+}
+.seat-lamp {
   position: absolute;
-  top: -12px;
+  top: 0;
   left: 50%;
-  width: 120px;
-  height: 70px;
   transform: translateX(-50%);
-  background: radial-gradient(ellipse at 50% 0%, color-mix(in srgb, var(--accent, #60a5fa) 26%, transparent), transparent 72%);
-  opacity: 0.25;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   pointer-events: none;
 }
-.desk-unit.active .desk-spotlight {
-  opacity: 0.85;
+.seat-lamp-cord {
+  width: 1px;
+  height: 10px;
+  background: rgba(148, 163, 184, 0.35);
 }
-.desk-bubble {
+.seat-lamp-shade {
+  width: 14px;
+  height: 4px;
+  border-radius: 6px 6px 1px 1px;
+  background: #334155;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+.seat-bay.active .seat-lamp-shade {
+  background: color-mix(in srgb, var(--accent, #60a5fa) 55%, #475569);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent, #60a5fa) 75%, transparent);
+}
+.seat-lamp-cone {
+  width: 130px;
+  height: 92px;
+  margin-top: -1px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent, #60a5fa) 22%, transparent), transparent 85%);
+  clip-path: polygon(44% 0%, 56% 0%, 100% 100%, 0% 100%);
+  opacity: 0.18;
+}
+.seat-bay.active .seat-lamp-cone {
+  opacity: 0.65;
+}
+.seat-bubble {
   position: relative;
-  max-width: 100%;
-  padding: 3px 8px;
+  z-index: 2;
+  max-width: calc(100% - 8px);
+  padding: 3px 9px;
   border-radius: 999px;
-  background: rgba(10, 13, 20, 0.75);
+  background: rgba(10, 14, 23, 0.86);
   border: 1px solid var(--line-1);
   font-size: 10.8px;
   color: var(--text-1);
-  margin-bottom: 8px;
+  margin-bottom: 4px;
 }
-.desk-unit.active .desk-bubble {
-  border-color: color-mix(in srgb, var(--accent, #60a5fa) 38%, var(--line-2));
+.seat-bay.active .seat-bubble {
+  border-color: color-mix(in srgb, var(--accent, #60a5fa) 42%, var(--line-2));
   color: var(--text-0);
 }
-.workstation-scene {
-  position: relative;
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-  height: 64px;
-  width: 100%;
-  margin-bottom: 8px;
-}
-.workstation-bot {
-  position: relative;
-  z-index: 1;
-  margin-right: -12px;
-  margin-bottom: 3px;
-}
-.workstation-pc {
+.seat-stage {
   position: relative;
   z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 2px 0 4px;
 }
-.desk-pc {
+.seated-desk-svg {
   display: block;
-  image-rendering: pixelated;
 }
-.desk-pc.live .pc-blink {
-  animation: pc-blink 1s steps(2, end) infinite;
-}
-.desk-pc.live .pc-scan {
-  animation: pc-scan 1.6s ease-in-out infinite;
-}
-.desk-pc.live .pc-dot1 { animation: pc-blink 1.2s infinite 0s; }
-.desk-pc.live .pc-dot2 { animation: pc-blink 1.2s infinite 0.3s; }
-.desk-pc.live .pc-dot3 { animation: pc-blink 1.2s infinite 0.6s; }
-@keyframes pc-blink {
-  0%, 50% { opacity: 1; }
-  51%, 100% { opacity: 0.15; }
-}
-@keyframes pc-scan {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(3px); }
-}
-.desk-plate {
+.seat-plate {
+  position: relative;
+  z-index: 2;
   width: 100%;
-  padding-top: 7px;
-  border-top: 1px solid rgba(148, 163, 184, 0.1);
+  padding: 7px 8px 2px;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
-.desk-plate-top {
+.seat-plate-top {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
 }
-.desk-plate-role {
+.seat-plate-role {
   font-size: 12px;
   font-weight: 800;
   color: var(--text-0);
+  flex: 1;
+  min-width: 0;
 }
-.desk-plate-sub {
+.seat-idx {
+  font-size: 10.5px;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+.seat-plate-sub {
   display: flex;
   align-items: center;
   gap: 4px;

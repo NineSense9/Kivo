@@ -32,9 +32,9 @@ flowchart LR
     Gateway["Device Gateway (WSS 心跳 / 同步 / 离线队列)"]
     Brain["Cloud Brain (BYOK LLM + Tool Calling + 规则引擎)"]
     Voice["Voice Engine (流式级联 DeepSeek / 原生 Realtime)"]
-    IM["IM 通道 (企微 / 飞书 / Telegram)"]
-    Mail["邮件告警 (SMTP / Resend)"]
-    WebUI["Web / PWA 控制台与语音通话页"]
+    IM["独立轻量推送 (ntfy / Bark / 可选 Webhook)"]
+    Mail["邮件告警 (Resend / SMTP)"]
+    WebUI["独立控制台与对话/语音页 (后续扩展 iOS PWA)"]
     CloudDB["PostgreSQL / SQLite (状态快照 / 审计 / 规则)"]
 
     Gateway <--> Brain
@@ -237,9 +237,10 @@ export interface AgentAdapter {
   - 用户可自由填入 DeepSeek / OpenAI / Gemini / Anthropic / OpenAI-Compatible API Key。
   - 内置工具集：`list_nodes`、`list_sessions`、`get_session_detail`、`dispatch_task(node, agent, prompt)`、`approve_action`、`broadcast_task`、`send_email`。
   - 支持多机路由策略：显式指定主机（`node="home-pc"`）、按标签路由（`tag="gpu"`）、按能力自动选机（在线且装了目标 Agent）。
-- **消息通道与大事件告警引擎**：
-  - **双向 IM 适配器**：优先支持**飞书机器人（长连接模式，免备案/免公网回调配置）**、**企业微信**、**Telegram Bot**。
-  - **规则触发邮件（Event Rule Engine）**：支持用户自定义触发条件（如：长任务完成、任务失败重试耗尽、高危操作等待审批超时 N 分钟、主力机异常掉线超过 M 分钟），通过 SMTP / Resend 发送结构化摘要邮件（附快捷审批或 Web 控制台链接）。
+- **脱离大厂 IM 的独立交互与告警引擎**：
+  - **独立对话与语音通道**：Kivo 内置文字对话（`POST /api/chat`）与流式语音通话（`POST /api/voice/turn`），全部直连用户自选的多协议 BYOK 模型，不绑定飞书/企业微信。
+  - **独立轻量推送与邮件**：支持开源自托管 **ntfy**、**Bark**（适合 iOS 强提醒）与 **邮件（Resend / SMTP）** 在重大事件或审批超时时告警；飞书/企微/TG 仅作为可选社区 Webhook 插件。
+  - **移动端规划**：PC 端桌面悬浮伴侣与 Antigravity 插件优先落地，移动端及 iOS 浏览器「添加到主屏幕」PWA 放在后续阶段开发。
 
 ---
 

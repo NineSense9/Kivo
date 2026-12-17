@@ -1,12 +1,14 @@
 {
   "name": "kivo",
   "displayName": "Kivo Control Plane",
-  "version": "0.1.0",
-  "description": "Calm multi-machine AI agent control plane & minimalist orb embedded inside Antigravity.",
-  "mcpServers": {
-    "kivo": {
-      "command": "node",
-      "args": ["./dist/index.js"]
-    }
-  }
+  "description": "Calm multi-machine AI agent control plane and minimalist orb for orchestrating Antigravity, DSH, Codex, and WorkBuddy across devices.",
+  "version": "0.2.0",
+  "logo": "assets/logo.svg",
+  "author": "NineSense9",
+  "repository": "https://github.com/NineSense9/Kivo",
+  "suggestedPrompts": [
+    "Open Kivo control plane in the side pane",
+    "Check online machines and running sessions across Antigravity, DSH, Codex, and WorkBuddy",
+    "Dispatch a task to DSH through Kivo's permission engine"
+  ]
 }

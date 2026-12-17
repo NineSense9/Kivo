@@ -15,6 +15,7 @@
     "dev:daemon": "npm run dev --workspace=@kivo/daemon",
     "dev:cloud": "npm run dev --workspace=@kivo/cloud",
     "dev:ui": "npm run dev --workspace=@kivo/desktop-pet",
+    "dev:pet": "npm run dev:pet --workspace=@kivo/desktop-pet",
     "dev:plugin": "npm run dev --workspace=@kivo/antigravity-plugin"
   },
   "devDependencies": {

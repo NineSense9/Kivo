@@ -14,10 +14,9 @@ services:
       KIVO_LLM_MODEL: "${KIVO_LLM_MODEL:-deepseek-chat}"
       KIVO_LLM_API_KEY: "${KIVO_LLM_API_KEY:-}"
       KIVO_VOICE_MODE: "${KIVO_VOICE_MODE:-cascade}"
-      KIVO_SMTP_HOST: "${KIVO_SMTP_HOST:-}"
-      KIVO_SMTP_PORT: "${KIVO_SMTP_PORT:-465}"
-      KIVO_SMTP_USER: "${KIVO_SMTP_USER:-}"
-      KIVO_SMTP_PASS: "${KIVO_SMTP_PASS:-}"
+      KIVO_NTFY_URL: "${KIVO_NTFY_URL:-}"
+      KIVO_BARK_URL: "${KIVO_BARK_URL:-}"
+      KIVO_RESEND_API_KEY: "${KIVO_RESEND_API_KEY:-}"
       KIVO_ALERT_EMAIL: "${KIVO_ALERT_EMAIL:-}"
     volumes:
       - ..:/app

@@ -35,6 +35,24 @@
       overflow-x: hidden;
     }
 
+    body.floating-mode {
+      background: transparent !important;
+      overflow: hidden;
+    }
+    body.floating-mode .ambient-stage { display: none !important; }
+    body.floating-mode .orb-dock { right: 16px; bottom: 16px; }
+    body.floating-mode .panel { right: 16px; bottom: 88px; }
+    body.floating-mode .orb-trigger { -webkit-app-region: no-drag; }
+    body.floating-mode .drag-handle {
+      -webkit-app-region: drag;
+      cursor: grab;
+      font-size: 11px;
+      color: var(--muted);
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: rgba(255,255,255,0.05);
+    }
+
     /* Ambient hint behind floating orb when collapsed */
     .ambient-stage {
       min-height: 100vh;
@@ -420,7 +438,8 @@
       <button class="tab active" data-tab="overview">调度台</button>
       <button class="tab" data-tab="approvals">审批 <span id="approvalTabCount"></span></button>
       <button class="tab" data-tab="policy">权限分级</button>
-      <button class="tab" data-tab="voice">语音通话</button>
+      <button class="tab" data-tab="voice">对话与语音</button>
+      <button class="tab" data-tab="alerts">独立告警</button>
       <button class="tab" data-tab="skins">形象皮肤</button>
     </nav>
 
@@ -495,10 +514,10 @@
         </div>
       </div>
 
-      <!-- Tab 4: Voice Call (Multi-Protocol BYOK Cascade Streaming) -->
+      <!-- Tab 4: Standalone Chat & Voice Call (Multi-Protocol BYOK) -->
       <div id="tab-voice" class="tab-view hidden" style="display:flex;flex-direction:column;gap:10px;">
         <div class="card">
-          <div class="card-title">实时语音通话 · 自选模型与协议 (BYOK)</div>
+          <div class="card-title">独立文字对话 & 实时语音通话 · 自选模型与协议 (BYOK)</div>
           <div class="row">
             <select id="voiceProtocol" title="选择 API 协议">
               <option value="openai-chat">OpenAI Chat 兼容 (DeepSeek/通义/Kimi/中转)</option>
@@ -507,7 +526,7 @@
               <option value="gemini-generate">Google Gemini 原生协议</option>
               <option value="ollama-native">Ollama 本地原生 (免 Key)</option>
             </select>
-            <input id="voiceModel" class="input grow mono" value="deepseek-chat" placeholder="任意模型名 (如 deepseek-chat / gemini-2.5-flash)" />
+            <input id="voiceModel" class="input grow mono" value="deepseek-chat" placeholder="任意模型名" />
           </div>
           <div class="row">
             <input id="voiceBaseUrl" class="input grow mono" value="https://api.deepseek.com/v1" placeholder="自定义 API Base URL" />
@@ -519,17 +538,39 @@
           <div class="row" style="margin-top:4px;">
             <button class="btn btn-primary" id="toggleCallBtn">接通语音通话</button>
             <button class="btn btn-danger" id="bargeInBtn">插话打断 (Barge-in)</button>
-            <span class="card-meta" id="voiceStatus">待机 · 需先启动 Cloud (:4730)</span>
+            <span class="card-meta" id="voiceStatus">独立直连 Cloud (:4730) · 脱离大厂 IM</span>
           </div>
         </div>
 
         <div class="voice-log" id="voiceLog">
-          <div class="msg-kivo">你好，我是 Kivo。支持自由添加任意大模型 API 并自选协议；接通语音或在下方发一句即可体验流式朗读与随时打断。</div>
+          <div class="msg-kivo">你好，我是 Kivo。无需绑定飞书/企微，你可以直接在这里和我文字交流或接通实时语音，模型与协议完全由你自选。</div>
         </div>
 
         <div class="row">
-          <input id="voiceTextInput" class="input grow" placeholder="没开麦克风也可直接发一句测试流式朗读..." />
-          <button class="btn btn-primary" id="sendVoiceTextBtn">发送</button>
+          <input id="voiceTextInput" class="input grow" placeholder="输入消息：点「文字发送」静默对话，点「语音回复」边生成边朗读..." />
+          <button class="btn" id="sendChatTextBtn">文字发送</button>
+          <button class="btn btn-primary" id="sendVoiceTextBtn">语音回复</button>
+        </div>
+      </div>
+
+      <!-- Tab 5: Standalone Alerts (ntfy / Bark / Email — Zero Big-Tech IM) -->
+      <div id="tab-alerts" class="tab-view hidden" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="card">
+          <div class="card-title">独立推送与邮件告警（不依赖飞书 / 企微）</div>
+          <div class="card-meta">重大事件或审批超时时，通过你自托管的轻量推送或邮件直接提醒你。</div>
+          <input id="ntfyUrlInput" class="input mono" placeholder="ntfy 推送地址 (如 https://ntfy.sh/your-secret-topic 或自托管地址)" />
+          <input id="barkUrlInput" class="input mono" placeholder="Bark 推送地址 (如 https://api.day.app/your-key, 留给 iOS 强提醒)" />
+          <div class="row">
+            <input id="alertEmailInput" class="input grow mono" placeholder="告警接收邮箱 (如 you@example.com)" />
+            <input id="resendKeyInput" class="input grow mono" type="password" placeholder="Resend API Key (可选)" />
+          </div>
+          <div class="row" style="justify-content:space-between;margin-top:4px;">
+            <span class="card-meta" id="alertsStatusMsg"></span>
+            <div class="row">
+              <button class="btn" id="testAlertBtn">发送测试告警</button>
+              <button class="btn btn-primary" id="saveAlertsBtn">保存告警通道</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -584,6 +625,9 @@
       collapsed = next;
       $("controlPanel").classList.toggle("collapsed", collapsed);
       $("ambientStage").classList.toggle("dimmed", !collapsed);
+      if (window.kivoDesktop && typeof window.kivoDesktop.setExpanded === "function") {
+        window.kivoDesktop.setExpanded(!collapsed);
+      }
     }
 
     function renderSkin() {
@@ -944,10 +988,61 @@
     };
 
     $("bargeInBtn").onclick = () => triggerBargeIn();
+    $("sendChatTextBtn").onclick = async () => {
+      const text = $("voiceTextInput").value.trim();
+      if (!text) return;
+      $("voiceTextInput").value = "";
+      appendVoiceMsg("user", text);
+      const replyEl = appendVoiceMsg("kivo", "...");
+      try {
+        const res = await fetch(`${ENDPOINTS.cloud.http}/api/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: text }),
+        });
+        const data = await res.json();
+        replyEl.textContent = data.reply || data.error || "无返回";
+      } catch {
+        replyEl.textContent = "无法连接 Cloud (:4730)";
+      }
+    };
     $("sendVoiceTextBtn").onclick = () => {
       const text = $("voiceTextInput").value;
       $("voiceTextInput").value = "";
       void sendVoiceUtterance(text);
+    };
+
+    $("saveAlertsBtn").onclick = async () => {
+      try {
+        const res = await fetch(`${ENDPOINTS.cloud.http}/api/alerts/config`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ntfyUrl: $("ntfyUrlInput").value.trim(),
+            barkUrl: $("barkUrlInput").value.trim(),
+            alertEmail: $("alertEmailInput").value.trim(),
+            resendApiKey: $("resendKeyInput").value.trim(),
+          }),
+        });
+        const data = await res.json();
+        $("alertsStatusMsg").textContent = data.ok ? "独立告警通道已保存 ✓" : "保存失败";
+      } catch {
+        $("alertsStatusMsg").textContent = "未连接 Cloud (:4730)";
+      }
+    };
+
+    $("testAlertBtn").onclick = async () => {
+      try {
+        const res = await fetch(`${ENDPOINTS.cloud.http}/api/alerts/test`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ subject: "来自 Kivo 控制台的测试告警" }),
+        });
+        const data = await res.json();
+        $("alertsStatusMsg").textContent = `已触发 ${(data.sent || []).length} 条告警记录`;
+      } catch {
+        $("alertsStatusMsg").textContent = "未连接 Cloud (:4730)";
+      }
     };
 
     $("toggleCallBtn").onclick = () => {
@@ -983,6 +1078,13 @@
       btn.onclick = () => { currentSkin = btn.dataset.skin; renderSkin(); };
     });
     $("customSvgInput").oninput = () => { if (currentSkin === "custom") renderSkin(); };
+
+    // Floating desktop shell detection (transparent always-on-top mode)
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get("floating") === "1" || window.kivoDesktop) {
+      document.body.classList.add("floating-mode");
+      setCollapsed(true);
+    }
 
     // Boot
     renderSkin();

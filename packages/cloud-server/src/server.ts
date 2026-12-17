@@ -14,16 +14,24 @@ import {
   type VoiceConfig,
   type WireMessage,
 } from "@kivo/protocol";
-import { CascadeVoiceSession, createDefaultVoiceConfig } from "@kivo/voice";
+import { CascadeVoiceSession, createDefaultVoiceConfig, streamLlmTokens } from "@kivo/voice";
 
 export interface NotificationRecord {
   id: string;
-  channel: "email" | "im";
+  channel: "email" | "ntfy" | "bark" | "webhook";
   timestamp: string;
   subject: string;
   body: string;
   delivered: boolean;
   note?: string;
+}
+
+export interface AlertChannelConfig {
+  ntfyUrl?: string;
+  barkUrl?: string;
+  resendApiKey?: string;
+  alertEmail?: string;
+  webhookUrl?: string;
 }
 
 export interface KivoCloudOptions {
@@ -32,9 +40,7 @@ export interface KivoCloudOptions {
   authToken?: string;
   initialPolicy?: PolicyConfig;
   voiceConfig?: Partial<VoiceConfig>;
-  resendApiKey?: string;
-  alertEmail?: string;
-  imWebhookUrl?: string;
+  alerts?: AlertChannelConfig;
 }
 
 async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
@@ -61,9 +67,6 @@ export class KivoCloudServer {
   private readonly host: string;
   private readonly port: number;
   private readonly authToken: string;
-  private readonly resendApiKey?: string;
-  private readonly alertEmail?: string;
-  private readonly imWebhookUrl?: string;
 
   private readonly nodes = new Map<string, MachineNode>();
   private readonly nodeSockets = new Map<string, WebSocket>();
@@ -71,10 +74,12 @@ export class KivoCloudServer {
   private readonly majorEvents: AgentEvent[] = [];
   private readonly notifications: NotificationRecord[] = [];
   private readonly pendingDispatchResolvers = new Map<string, (res: DispatchTaskResult) => void>();
+  private readonly chatHistory: Array<{ role: "user" | "assistant"; content: string }> = [];
 
   private policy: PolicyConfig;
   private voiceConfig: VoiceConfig;
   private voiceSession: CascadeVoiceSession;
+  private alerts: AlertChannelConfig;
   private server?: http.Server;
   private nodeWss?: WebSocketServer;
   private consoleWss?: WebSocketServer;
@@ -86,9 +91,13 @@ export class KivoCloudServer {
     this.policy = options.initialPolicy ?? createDefaultPolicyConfig("copilot");
     this.voiceConfig = createDefaultVoiceConfig(options.voiceConfig);
     this.voiceSession = new CascadeVoiceSession(this.voiceConfig);
-    this.resendApiKey = options.resendApiKey ?? process.env.KIVO_RESEND_API_KEY;
-    this.alertEmail = options.alertEmail ?? process.env.KIVO_ALERT_EMAIL;
-    this.imWebhookUrl = options.imWebhookUrl ?? process.env.KIVO_IM_WEBHOOK_URL;
+    this.alerts = {
+      ntfyUrl: options.alerts?.ntfyUrl ?? process.env.KIVO_NTFY_URL,
+      barkUrl: options.alerts?.barkUrl ?? process.env.KIVO_BARK_URL,
+      resendApiKey: options.alerts?.resendApiKey ?? process.env.KIVO_RESEND_API_KEY,
+      alertEmail: options.alerts?.alertEmail ?? process.env.KIVO_ALERT_EMAIL,
+      webhookUrl: options.alerts?.webhookUrl ?? process.env.KIVO_WEBHOOK_URL,
+    };
   }
 
   getAddress(): { host: string; port: number } {
@@ -109,6 +118,18 @@ export class KivoCloudServer {
       notifications: this.notifications.slice(-20),
       policy: this.policy,
       voiceMode: this.voiceConfig.mode,
+      llmProfile: {
+        protocol: this.voiceConfig.llm.protocol,
+        baseUrl: this.voiceConfig.llm.baseUrl,
+        model: this.voiceConfig.llm.model,
+        hasKey: Boolean(this.voiceConfig.llm.apiKey),
+      },
+      alertsConfigured: {
+        ntfy: Boolean(this.alerts.ntfyUrl),
+        bark: Boolean(this.alerts.barkUrl),
+        email: Boolean(this.alerts.resendApiKey && this.alerts.alertEmail),
+        webhook: Boolean(this.alerts.webhookUrl),
+      },
     };
   }
 
@@ -116,8 +137,12 @@ export class KivoCloudServer {
     const nodes = [...this.nodes.values()];
     if (nodes.length === 0) return "当前还没有在线的本地客户端节点。";
     const online = nodes.filter((n) => n.online);
-    const active = nodes.flatMap((n) => n.sessions).filter((s) => s.state === "running" || s.state === "thinking");
-    const approvals = nodes.flatMap((n) => n.pendingApprovals).filter((a) => a.status === "pending");
+    const active = nodes
+      .flatMap((n) => n.sessions)
+      .filter((s) => s.state === "running" || s.state === "thinking");
+    const approvals = nodes
+      .flatMap((n) => n.pendingApprovals)
+      .filter((a) => a.status === "pending");
     const parts = [
       `共登记 ${nodes.length} 台机器，其中 ${online.length} 台在线`,
       `${active.length} 个 Agent 任务正在运行`,
@@ -125,9 +150,9 @@ export class KivoCloudServer {
     if (approvals.length > 0) {
       parts.push(`有 ${approvals.length} 项待审批操作需要你确认`);
     }
-    if (this.offlineQueue.some((t) => t.status === "queued")) {
-      const qCount = this.offlineQueue.filter((t) => t.status === "queued").length;
-      parts.push(`另有 ${qCount} 条任务在离线队列等待机器上线`);
+    const queuedCount = this.offlineQueue.filter((t) => t.status === "queued").length;
+    if (queuedCount > 0) {
+      parts.push(`另有 ${queuedCount} 条任务在离线队列等待机器上线`);
     }
     return parts.join("，") + "。";
   }
@@ -142,34 +167,89 @@ export class KivoCloudServer {
     }
   }
 
-  private async notifyMajorEvent(subject: string, body: string): Promise<void> {
+  async notifyMajorEvent(subject: string, body: string): Promise<NotificationRecord[]> {
     const now = new Date().toISOString();
+    const sent: NotificationRecord[] = [];
 
+    // 1. Self-hosted ntfy (zero big-tech IM dependency)
+    if (this.alerts.ntfyUrl) {
+      let delivered = false;
+      let note = "";
+      try {
+        const res = await fetch(this.alerts.ntfyUrl, {
+          method: "POST",
+          headers: { Title: `Kivo: ${subject}`, Priority: "high" },
+          body,
+        });
+        delivered = res.ok;
+        note = res.ok ? "Sent via ntfy" : `ntfy HTTP ${res.status}`;
+      } catch (err) {
+        note = err instanceof Error ? err.message : "ntfy delivery error";
+      }
+      const rec: NotificationRecord = {
+        id: crypto.randomUUID(),
+        channel: "ntfy",
+        timestamp: now,
+        subject,
+        body,
+        delivered,
+        note,
+      };
+      this.notifications.push(rec);
+      sent.push(rec);
+    }
+
+    // 2. Self-hosted or cloud Bark (lightweight iOS alert)
+    if (this.alerts.barkUrl) {
+      let delivered = false;
+      let note = "";
+      try {
+        const endpoint = `${this.alerts.barkUrl.replace(/\/+$/, "")}/${encodeURIComponent(`Kivo · ${subject}`)}/${encodeURIComponent(body.slice(0, 240))}`;
+        const res = await fetch(endpoint, { method: "GET" });
+        delivered = res.ok;
+        note = res.ok ? "Sent via Bark" : `Bark HTTP ${res.status}`;
+      } catch (err) {
+        note = err instanceof Error ? err.message : "Bark delivery error";
+      }
+      const rec: NotificationRecord = {
+        id: crypto.randomUUID(),
+        channel: "bark",
+        timestamp: now,
+        subject,
+        body,
+        delivered,
+        note,
+      };
+      this.notifications.push(rec);
+      sent.push(rec);
+    }
+
+    // 3. Independent Email (Resend / SMTP gateway)
     if (this.policy.escalateToEmail) {
       let delivered = false;
-      let note = "Logged locally (set KIVO_RESEND_API_KEY + KIVO_ALERT_EMAIL for live email)";
-      if (this.resendApiKey && this.alertEmail) {
+      let note = "Recorded in Kivo alert log (configure Resend API Key + Alert Email to send real emails)";
+      if (this.alerts.resendApiKey && this.alerts.alertEmail) {
         try {
           const res = await fetch("https://api.resend.com/emails", {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              Authorization: `Bearer ${this.resendApiKey}`,
+              Authorization: `Bearer ${this.alerts.resendApiKey}`,
             },
             body: JSON.stringify({
               from: "Kivo Alerts <alerts@kivo.local>",
-              to: [this.alertEmail],
+              to: [this.alerts.alertEmail],
               subject: `[Kivo] ${subject}`,
               text: body,
             }),
           });
           delivered = res.ok;
-          note = res.ok ? "Sent via Resend" : `Resend HTTP ${res.status}`;
+          note = res.ok ? "Sent via Resend email" : `Resend HTTP ${res.status}`;
         } catch (err) {
           note = err instanceof Error ? err.message : "Email delivery error";
         }
       }
-      this.notifications.push({
+      const rec: NotificationRecord = {
         id: crypto.randomUUID(),
         channel: "email",
         timestamp: now,
@@ -177,33 +257,77 @@ export class KivoCloudServer {
         body,
         delivered,
         note,
-      });
+      };
+      this.notifications.push(rec);
+      sent.push(rec);
     }
 
-    if (this.policy.escalateToIm && this.imWebhookUrl) {
+    // 4. Optional generic webhook
+    if (this.alerts.webhookUrl) {
       let delivered = false;
       let note = "";
       try {
-        const res = await fetch(this.imWebhookUrl, {
+        const res = await fetch(this.alerts.webhookUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ msg_type: "text", content: { text: `[Kivo] ${subject}\n${body}` } }),
+          body: JSON.stringify({ source: "kivo", subject, body, timestamp: now }),
         });
         delivered = res.ok;
-        note = res.ok ? "Delivered to IM webhook" : `IM HTTP ${res.status}`;
+        note = res.ok ? "Delivered to custom webhook" : `Webhook HTTP ${res.status}`;
       } catch (err) {
-        note = err instanceof Error ? err.message : "IM webhook error";
+        note = err instanceof Error ? err.message : "Webhook delivery error";
       }
-      this.notifications.push({
+      const rec: NotificationRecord = {
         id: crypto.randomUUID(),
-        channel: "im",
+        channel: "webhook",
         timestamp: now,
         subject,
         body,
         delivered,
         note,
-      });
+      };
+      this.notifications.push(rec);
+      sent.push(rec);
     }
+
+    this.broadcastCluster();
+    return sent;
+  }
+
+  async handleStandaloneChat(message: string): Promise<{ reply: string; protocol: string; model: string }> {
+    const context = this.buildSpokenClusterSummary();
+    const needsKey = this.voiceConfig.llm.protocol !== "ollama-native";
+
+    if (needsKey && !this.voiceConfig.llm.apiKey) {
+      const reply = `${context}\n\n（当前未配置模型 API Key；你可以在「模型与语音」中任选协议并填入自己的 API Key，即可直接让 Kivo 用任意模型和你文字/语音对话。）`;
+      this.chatHistory.push({ role: "user", content: message }, { role: "assistant", content: reply });
+      return { reply, protocol: this.voiceConfig.llm.protocol, model: this.voiceConfig.llm.model };
+    }
+
+    const messages = [
+      {
+        role: "system" as const,
+        content: `你是 Kivo，用户的独立多机多 Agent 控制面总管家。请结合当前实时多机状态简洁、清晰地回答用户问题。\n\n[实时集群状态]\n${context}`,
+      },
+      ...this.chatHistory.slice(-10),
+      { role: "user" as const, content: message },
+    ];
+
+    let reply = "";
+    for await (const token of streamLlmTokens({
+      protocol: this.voiceConfig.llm.protocol,
+      baseUrl: this.voiceConfig.llm.baseUrl,
+      apiKey: this.voiceConfig.llm.apiKey,
+      model: this.voiceConfig.llm.model,
+      extraHeaders: this.voiceConfig.llm.extraHeaders,
+      messages,
+      maxTokens: 600,
+    })) {
+      reply += token;
+    }
+
+    this.chatHistory.push({ role: "user", content: message }, { role: "assistant", content: reply });
+    return { reply, protocol: this.voiceConfig.llm.protocol, model: this.voiceConfig.llm.model };
   }
 
   private resolveTargetNode(request: DispatchTaskRequest): MachineNode | undefined {
@@ -374,7 +498,11 @@ export class KivoCloudServer {
         if (req.method === "POST" && url.pathname === "/api/dispatch") {
           const body = (await readJsonBody(req)) as DispatchTaskRequest;
           const result = await this.dispatchTask(body);
-          sendJson(res, result.dispatched || result.queued || result.requiresApproval ? 200 : 403, result);
+          sendJson(
+            res,
+            result.dispatched || result.queued || result.requiresApproval ? 200 : 403,
+            result
+          );
           return;
         }
 
@@ -382,7 +510,11 @@ export class KivoCloudServer {
         if (req.method === "POST" && aprMatch) {
           const nodeId = decodeURIComponent(aprMatch[1]);
           const approvalId = decodeURIComponent(aprMatch[2]);
-          const body = (await readJsonBody(req)) as { allow: boolean; resolvedBy?: string; reason?: string };
+          const body = (await readJsonBody(req)) as {
+            allow: boolean;
+            resolvedBy?: string;
+            reason?: string;
+          };
           const sock = this.nodeSockets.get(nodeId);
           if (!sock || sock.readyState !== WebSocket.OPEN) {
             sendJson(res, 409, { error: `Node ${nodeId} is offline` });
@@ -400,6 +532,57 @@ export class KivoCloudServer {
           return;
         }
 
+        if (req.method === "POST" && url.pathname === "/api/chat") {
+          const body = (await readJsonBody(req)) as { message?: string };
+          if (!body.message?.trim()) {
+            sendJson(res, 400, { error: "message is required" });
+            return;
+          }
+          const result = await this.handleStandaloneChat(body.message.trim());
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/alerts/config") {
+          sendJson(res, 200, {
+            ntfyUrl: this.alerts.ntfyUrl ?? "",
+            barkUrl: this.alerts.barkUrl ?? "",
+            alertEmail: this.alerts.alertEmail ?? "",
+            webhookUrl: this.alerts.webhookUrl ?? "",
+            hasResendKey: Boolean(this.alerts.resendApiKey),
+          });
+          return;
+        }
+
+        if (req.method === "PUT" && url.pathname === "/api/alerts/config") {
+          const body = (await readJsonBody(req)) as AlertChannelConfig;
+          this.alerts = {
+            ntfyUrl: body.ntfyUrl !== undefined ? body.ntfyUrl.trim() || undefined : this.alerts.ntfyUrl,
+            barkUrl: body.barkUrl !== undefined ? body.barkUrl.trim() || undefined : this.alerts.barkUrl,
+            alertEmail:
+              body.alertEmail !== undefined ? body.alertEmail.trim() || undefined : this.alerts.alertEmail,
+            resendApiKey:
+              body.resendApiKey !== undefined && body.resendApiKey.trim()
+                ? body.resendApiKey.trim()
+                : this.alerts.resendApiKey,
+            webhookUrl:
+              body.webhookUrl !== undefined ? body.webhookUrl.trim() || undefined : this.alerts.webhookUrl,
+          };
+          this.broadcastCluster();
+          sendJson(res, 200, { ok: true, alertsConfigured: this.getClusterSnapshot().alertsConfigured });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/alerts/test") {
+          const body = (await readJsonBody(req)) as { subject?: string; body?: string };
+          const sent = await this.notifyMajorEvent(
+            body.subject ?? "Kivo 独立告警通道测试",
+            body.body ?? this.buildSpokenClusterSummary()
+          );
+          sendJson(res, 200, { ok: true, sent });
+          return;
+        }
+
         if (req.method === "POST" && url.pathname === "/api/voice/config") {
           const body = (await readJsonBody(req)) as Partial<VoiceConfig>;
           this.voiceConfig = createDefaultVoiceConfig({
@@ -408,6 +591,7 @@ export class KivoCloudServer {
             llm: { ...this.voiceConfig.llm, ...(body.llm ?? {}) },
           });
           this.voiceSession = new CascadeVoiceSession(this.voiceConfig);
+          this.broadcastCluster();
           sendJson(res, 200, {
             ok: true,
             mode: this.voiceConfig.mode,
@@ -441,18 +625,6 @@ export class KivoCloudServer {
             res.write(`data: ${JSON.stringify(ev)}\n\n`);
           }
           res.end();
-          return;
-        }
-
-        const imMatch = url.pathname.match(/^\/api\/webhooks\/im\/([^/]+)$/);
-        if (req.method === "POST" && imMatch) {
-          const body = (await readJsonBody(req)) as { text?: string };
-          const reply = this.buildSpokenClusterSummary();
-          sendJson(res, 200, {
-            channel: decodeURIComponent(imMatch[1]),
-            received: body.text ?? "",
-            reply,
-          });
           return;
         }
 
@@ -492,7 +664,11 @@ export class KivoCloudServer {
           const msg = JSON.parse(raw.toString("utf8")) as WireMessage;
           if (msg.type === "hello") {
             if (this.authToken && msg.token !== this.authToken) {
-              const errMsg: WireMessage = { type: "error", code: "UNAUTHORIZED", message: "Invalid cloud token" };
+              const errMsg: WireMessage = {
+                type: "error",
+                code: "UNAUTHORIZED",
+                message: "Invalid cloud token",
+              };
               ws.send(JSON.stringify(errMsg));
               ws.close();
               return;
@@ -519,7 +695,11 @@ export class KivoCloudServer {
               this.broadcastCluster();
             }
           } else if (msg.type === "event") {
-            if (msg.event.severity === "critical" || msg.event.kind === "major_event" || msg.event.kind === "approval_requested") {
+            if (
+              msg.event.severity === "critical" ||
+              msg.event.kind === "major_event" ||
+              msg.event.kind === "approval_requested"
+            ) {
               this.majorEvents.push(msg.event);
               if (this.majorEvents.length > 100) this.majorEvents.shift();
               void this.notifyMajorEvent(

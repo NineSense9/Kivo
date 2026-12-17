@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <radialGradient id="kivoBg" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#090b10"/>
+    </radialGradient>
+    <radialGradient id="kivoCore" cx="35%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </radialGradient>
+  </defs>
+  <circle cx="64" cy="64" r="50" fill="url(#kivoBg)" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="3"/>
+  <circle cx="64" cy="64" r="38" fill="none" stroke="#818cf8" stroke-opacity="0.35" stroke-width="1.5" stroke-dasharray="18 10"/>
+  <circle cx="64" cy="64" r="19" fill="url(#kivoCore)"/>
+  <circle cx="96" cy="44" r="5" fill="#34d399"/>
+  <circle cx="34" cy="86" r="4" fill="#38bdf8"/>
+  <circle cx="90" cy="92" r="3.5" fill="#f59e0b"/>
+</svg>

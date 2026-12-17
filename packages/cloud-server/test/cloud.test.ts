@@ -133,6 +133,26 @@ test("multi-machine online tracking, offline task queueing, and automatic flush 
 
     await waitFor(() => laptopAdapter.prompts.length === 1);
     assert.equal(laptopAdapter.prompts[0], "Sync notes on wake");
+
+    // 5. Standalone native chat & alert test work with zero big-tech IM dependency
+    const chatRes = await fetch(`${httpUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "现在几台机子在线？" }),
+    });
+    assert.equal(chatRes.status, 200);
+    const chatJson = (await chatRes.json()) as { reply: string };
+    assert.ok(chatJson.reply.includes("2 台在线"));
+
+    const alertRes = await fetch(`${httpUrl}/api/alerts/test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ subject: "Test Alert" }),
+    });
+    assert.equal(alertRes.status, 200);
+    const alertJson = (await alertRes.json()) as { ok: boolean; sent: unknown[] };
+    assert.equal(alertJson.ok, true);
+    assert.ok(alertJson.sent.length >= 1);
   } finally {
     await homeDaemon.stop();
     await laptopDaemon.stop();

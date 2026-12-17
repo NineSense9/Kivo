@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "kivo_control_plane": {
+      "command": "node",
+      "args": [
+        "D:/Kivo/packages/antigravity-plugin/dist/index.js"
+      ]
+    }
+  }
+}

@@ -15,7 +15,7 @@
 - **L1 监控 + L2 远程派活**：通过开放的 `Agent Adapter Protocol` 首发适配 Antigravity、DSH、Codex、WorkBuddy，统一状态机与审批流。
 - **用户自定义权限矩阵**：内置 `Observer`（只读）/ `Co-Pilot`（半托管）/ `Autopilot`（全托管）三档预设 + `机器 × Agent × 动作 × 路径` 细粒度规则，云端与本地双端独立校验。
 - **BYOK 多协议模型接入**：用户可自由添加任意大模型 API 并自选协议（`openai-chat` / `openai-responses` / `anthropic-messages` / `gemini-generate` / `ollama-native`），不绑定单一模型厂商。
-- **低成本实时语音“打电话”**：支持 **Mode A 全流式级联**（WebRTC 回声消除 + VAD 随时打断 + 流式 ASR + **任意用户自配文本模型流式分句** + 流式 TTS，首音约 0.8–1.5s，成本极低）与 **Mode B 原生 Realtime** 双模式切换。
+- **100% 脱离大厂 IM**：不依赖飞书/企业微信，自带独立文字对话 + 实时语音通话 + 开源轻量推送（`ntfy` / `Bark`）+ 大事件邮件告警（移动端与 iOS「添加到主屏幕」PWA 规划在后续阶段）。
 - **双前端形态**：支持独立桌面悬浮伴侣（`apps/desktop-pet`）与 Antigravity 内嵌 MCP App 侧边栏插件（`packages/antigravity-plugin`）。
 
 ---

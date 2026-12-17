@@ -18,7 +18,7 @@ Modern AI workflows rarely live inside one tool or one machine. You might run An
 - **L1 Monitoring + L2 Orchestration**: Unified state machine (`offline | idle | thinking | running | waiting_approval | paused | done | error`), live approvals, window focus, and remote task dispatch via pluggable adapters.
 - **User-Defined Permission Matrix**: Three built-in tiers (`Observer` / `Co-Pilot` / `Autopilot`) plus fine-grained `Machine × Agent × Action × Path` rules, enforced on **both** cloud and local node (defense-in-depth).
 - **Multi-Protocol BYOK Model Registry**: Plug in **any** LLM API key and pick the exact protocol you want (`openai-chat`, `openai-responses`, `anthropic-messages`, `gemini-generate`, or `ollama-native`).
-- **Low-Cost Real-Time Voice ("Call Your Agents")**: Supports both **Cascaded Streaming Mode** (WebRTC AEC + VAD + Streaming ASR + **any BYOK fast-TTFT text LLM** + Streaming TTS, ~0.8–1.5s latency with barge-in at pennies/hour) and **Native Realtime Mode** (Gemini Live / OpenAI Realtime).
+- **Zero Big-Tech IM Lock-in**: Built-in standalone chat + real-time voice + self-hosted push alerts (`ntfy` / `Bark`) + major-event email alerts (mobile / iOS Add-to-Home-Screen PWA planned for a later phase).
 - **Dual Frontend**: Standalone floating desktop companion (`apps/desktop-pet`) **and** native Antigravity MCP App sidebar plugin (`packages/antigravity-plugin`) backed by the same local hub.
 
 ---

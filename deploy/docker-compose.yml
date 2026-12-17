@@ -1,0 +1,28 @@
+services:
+  kivo-cloud:
+    image: node:22-alpine
+    container_name: kivo-cloud
+    working_dir: /app
+    restart: unless-stopped
+    ports:
+      - "${KIVO_CLOUD_PORT:-4730}:4730"
+    environment:
+      KIVO_CLOUD_PORT: "4730"
+      KIVO_CLOUD_TOKEN: "${KIVO_CLOUD_TOKEN:-change-me-in-production}"
+      KIVO_LLM_PROTOCOL: "${KIVO_LLM_PROTOCOL:-openai-chat}"
+      KIVO_LLM_BASE_URL: "${KIVO_LLM_BASE_URL:-https://api.deepseek.com/v1}"
+      KIVO_LLM_MODEL: "${KIVO_LLM_MODEL:-deepseek-chat}"
+      KIVO_LLM_API_KEY: "${KIVO_LLM_API_KEY:-}"
+      KIVO_VOICE_MODE: "${KIVO_VOICE_MODE:-cascade}"
+      KIVO_SMTP_HOST: "${KIVO_SMTP_HOST:-}"
+      KIVO_SMTP_PORT: "${KIVO_SMTP_PORT:-465}"
+      KIVO_SMTP_USER: "${KIVO_SMTP_USER:-}"
+      KIVO_SMTP_PASS: "${KIVO_SMTP_PASS:-}"
+      KIVO_ALERT_EMAIL: "${KIVO_ALERT_EMAIL:-}"
+    volumes:
+      - ..:/app
+      - kivo_cloud_data:/app/data
+    command: ["sh", "-c", "npm install && npm run build && node packages/cloud-server/dist/cli.js"]
+
+volumes:
+  kivo_cloud_data:

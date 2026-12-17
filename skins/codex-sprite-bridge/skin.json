@@ -1,0 +1,15 @@
+{
+  "id": "codex-sprite-bridge",
+  "name": "Codex 8x9 Sprite Bridge",
+  "version": "0.1.0",
+  "author": "Kivo",
+  "kind": "codex-spritesheet",
+  "entry": "./pet.png",
+  "description": "Drop any Codex-compatible 8x9 pet spritesheet (pet.json + atlas PNG) here to map Kivo agent states to animated sprite rows.",
+  "spriteMeta": {
+    "columns": 8,
+    "rows": 9,
+    "frameWidth": 128,
+    "frameHeight": 128
+  }
+}

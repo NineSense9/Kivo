@@ -1,0 +1,16 @@
+node_modules/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+.env
+.env.local
+.env.*.local
+*.log
+.DS_Store
+Thumbs.db
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+target/

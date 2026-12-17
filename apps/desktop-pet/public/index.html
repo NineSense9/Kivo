@@ -1,0 +1,993 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kivo — Multi-Agent Control Plane</title>
+  <style>
+    :root {
+      --bg: #090b10;
+      --surface: rgba(17, 20, 28, 0.92);
+      --surface-2: rgba(26, 31, 44, 0.85);
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #eef1f7;
+      --muted: #8b95a9;
+      --idle: #9aa7ff;
+      --running: #38bdf8;
+      --approval: #f59e0b;
+      --error: #f43f5e;
+      --done: #34d399;
+      --radius: 16px;
+      --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--font);
+      background: radial-gradient(circle at 80% 85%, rgba(56, 189, 248, 0.08), transparent 45%),
+                  radial-gradient(circle at 20% 20%, rgba(154, 167, 255, 0.07), transparent 45%),
+                  var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    /* Ambient hint behind floating orb when collapsed */
+    .ambient-stage {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 32px;
+      text-align: center;
+      transition: opacity 0.25s ease;
+    }
+    .ambient-stage.dimmed { opacity: 0.22; pointer-events: none; }
+    .ambient-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,0.03);
+      margin-bottom: 14px;
+    }
+    .ambient-stage h1 { font-size: 28px; font-weight: 600; letter-spacing: -0.03em; margin-bottom: 8px; }
+    .ambient-stage p { color: var(--muted); max-width: 480px; font-size: 14px; line-height: 1.6; }
+
+    /* Floating Kivo Avatar Dock (Bottom-Right) */
+    .orb-dock {
+      position: fixed;
+      right: 28px;
+      bottom: 28px;
+      z-index: 100;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 10px;
+    }
+
+    .orb-toast {
+      max-width: 260px;
+      padding: 9px 13px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      backdrop-filter: blur(18px);
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--text);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+      display: none;
+    }
+    .orb-toast.visible { display: block; }
+
+    .orb-trigger {
+      position: relative;
+      width: 60px;
+      height: 60px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: radial-gradient(circle at 32% 28%, rgba(255,255,255,0.18), rgba(15,18,28,0.96) 68%);
+      box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55), 0 0 24px var(--orb-glow, rgba(154,167,255,0.28));
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.3s ease;
+    }
+    .orb-trigger:hover { transform: scale(1.06); }
+
+    .orb-trigger[data-state="idle"] { --orb-accent: var(--idle); --orb-glow: rgba(154,167,255,0.28); }
+    .orb-trigger[data-state="running"],
+    .orb-trigger[data-state="thinking"] { --orb-accent: var(--running); --orb-glow: rgba(56,189,248,0.42); }
+    .orb-trigger[data-state="waiting_approval"] { --orb-accent: var(--approval); --orb-glow: rgba(245,158,11,0.5); }
+    .orb-trigger[data-state="error"] { --orb-accent: var(--error); --orb-glow: rgba(244,63,94,0.5); }
+    .orb-trigger[data-state="done"] { --orb-accent: var(--done); --orb-glow: rgba(52,211,153,0.36); }
+    .orb-trigger[data-state="offline"] { --orb-accent: #64748b; --orb-glow: rgba(100,116,139,0.2); }
+
+    .orb-core {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 35%, #ffffff, var(--orb-accent, var(--idle)) 70%);
+      animation: breathe 3.4s ease-in-out infinite;
+    }
+    .orb-trigger[data-state="running"] .orb-core,
+    .orb-trigger[data-state="thinking"] .orb-core {
+      animation: pulse-fast 1.2s ease-in-out infinite;
+    }
+    .orb-ring {
+      position: absolute;
+      inset: -5px;
+      border-radius: 50%;
+      border: 1.5px solid transparent;
+      border-top-color: var(--orb-accent, var(--idle));
+      opacity: 0.7;
+      animation: spin 7s linear infinite;
+      pointer-events: none;
+    }
+    .orb-trigger[data-state="running"] .orb-ring { animation-duration: 1.8s; opacity: 0.95; }
+
+    /* Minimalist Grok-style Bot skin */
+    .bot-face {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .bot-eye {
+      width: 7px;
+      height: 11px;
+      border-radius: 99px;
+      background: var(--orb-accent, var(--idle));
+      box-shadow: 0 0 10px var(--orb-accent, var(--idle));
+      animation: blink 4.5s infinite;
+    }
+
+    .orb-badge {
+      position: absolute;
+      top: -4px;
+      right: -4px;
+      min-width: 20px;
+      height: 20px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--approval);
+      color: #0b0d12;
+      font-size: 11px;
+      font-weight: 700;
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+    .orb-badge.visible { display: inline-flex; }
+
+    @keyframes breathe { 0%,100% { transform: scale(0.92); opacity: 0.88; } 50% { transform: scale(1.06); opacity: 1; } }
+    @keyframes pulse-fast { 0%,100% { transform: scale(0.86); } 50% { transform: scale(1.12); } }
+    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    @keyframes blink { 0%,92%,100% { transform: scaleY(1); } 96% { transform: scaleY(0.15); } }
+
+    /* Progressive-Disclosure Control Plane Drawer */
+    .panel {
+      position: fixed;
+      right: 28px;
+      bottom: 102px;
+      width: min(680px, calc(100vw - 32px));
+      max-height: calc(100vh - 130px);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 20px;
+      backdrop-filter: blur(24px);
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.65);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      z-index: 99;
+      transform-origin: bottom right;
+      transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .panel.collapsed {
+      opacity: 0;
+      transform: translateY(14px) scale(0.96);
+      pointer-events: none;
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--running);
+      box-shadow: 0 0 12px var(--running);
+    }
+    .brand-title { font-weight: 650; font-size: 15px; letter-spacing: -0.02em; }
+    .brand-sub { font-size: 11px; color: var(--muted); }
+
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .endpoint-select, .input, select, textarea {
+      background: rgba(255,255,255,0.04);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 9px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-family: inherit;
+      outline: none;
+    }
+    .endpoint-select:focus, .input:focus, select:focus, textarea:focus {
+      border-color: rgba(56, 189, 248, 0.6);
+    }
+
+    .btn {
+      border: 1px solid var(--border-strong);
+      background: rgba(255,255,255,0.06);
+      color: var(--text);
+      border-radius: 9px;
+      padding: 6px 11px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .btn:hover { background: rgba(255,255,255,0.12); }
+    .btn-primary {
+      background: linear-gradient(135deg, #38bdf8, #818cf8);
+      color: #06080f;
+      font-weight: 600;
+      border: none;
+    }
+    .btn-danger { background: rgba(244, 63, 94, 0.18); border-color: rgba(244, 63, 94, 0.45); color: #fda4af; }
+    .btn-success { background: rgba(52, 211, 153, 0.18); border-color: rgba(52, 211, 153, 0.45); color: #6ee7b7; }
+
+    /* Machine Pills */
+    .machines-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+    }
+    .machine-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,0.03);
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .machine-pill.active { border-color: rgba(56,189,248,0.6); color: var(--text); background: rgba(56,189,248,0.12); }
+    .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--done); }
+    .status-dot.offline { background: #64748b; }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      gap: 4px;
+      padding: 8px 18px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .tab {
+      padding: 8px 12px;
+      font-size: 12px;
+      color: var(--muted);
+      background: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      cursor: pointer;
+    }
+    .tab.active { color: var(--text); border-bottom-color: var(--running); font-weight: 500; }
+
+    .panel-body {
+      padding: 16px 18px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 560px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .card-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .card-title { font-size: 13px; font-weight: 600; }
+    .card-meta { font-size: 11px; color: var(--muted); }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      background: rgba(255,255,255,0.06);
+      color: var(--muted);
+    }
+    .pill.running { background: rgba(56,189,248,0.16); color: #7dd3fc; }
+    .pill.waiting_approval { background: rgba(245,158,11,0.18); color: #fcd34d; }
+    .pill.error { background: rgba(244,63,94,0.18); color: #fda4af; }
+    .pill.done { background: rgba(52,211,153,0.16); color: #6ee7b7; }
+
+    .dispatch-box {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,0.025);
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .grow { flex: 1; min-width: 140px; }
+
+    .tier-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .tier-card {
+      padding: 10px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,0.03);
+      cursor: pointer;
+      text-align: left;
+    }
+    .tier-card.active { border-color: var(--running); background: rgba(56,189,248,0.12); }
+    .tier-card h4 { font-size: 13px; margin-bottom: 4px; }
+    .tier-card p { font-size: 11px; color: var(--muted); line-height: 1.4; }
+
+    .voice-log {
+      min-height: 120px;
+      max-height: 200px;
+      overflow-y: auto;
+      padding: 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(0,0,0,0.28);
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .msg-user { align-self: flex-end; background: rgba(56,189,248,0.18); padding: 6px 10px; border-radius: 10px; }
+    .msg-kivo { align-self: flex-start; background: rgba(255,255,255,0.07); padding: 6px 10px; border-radius: 10px; }
+
+    .hidden { display: none !important; }
+    .mono { font-family: var(--mono); }
+  </style>
+</head>
+<body>
+  <div class="ambient-stage" id="ambientStage">
+    <div class="ambient-badge">
+      <span class="status-dot" id="ambientDot"></span>
+      <span id="ambientStatusText">Kivo Calm Mode · 点击右下角光球展开多机调度台</span>
+    </div>
+    <h1>Kivo</h1>
+    <p>平时以极简光球安静停靠屏幕角落，点击即可展开多机 Antigravity / DSH / Codex / WorkBuddy 调度台、自定义权限与低成本 DeepSeek 实时语音通话。</p>
+  </div>
+
+  <!-- Progressive-Disclosure Control Plane -->
+  <section class="panel" id="controlPanel" aria-label="Kivo Control Plane">
+    <header class="panel-header">
+      <div class="brand">
+        <div class="brand-dot" id="headerDot"></div>
+        <div>
+          <div class="brand-title">Kivo Control Plane</div>
+          <div class="brand-sub" id="connectionSub">Connecting...</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <select class="endpoint-select" id="modeSelect" title="Switch local daemon or cloud control plane">
+          <option value="local">Local Daemon (:4720)</option>
+          <option value="cloud">Cloud Cluster (:4730)</option>
+        </select>
+        <button class="btn" id="refreshBtn">刷新探测</button>
+        <button class="btn" id="collapseBtn">收起为光球</button>
+      </div>
+    </header>
+
+    <div class="machines-bar" id="machinesBar"></div>
+
+    <nav class="tabs" id="tabsBar">
+      <button class="tab active" data-tab="overview">调度台</button>
+      <button class="tab" data-tab="approvals">审批 <span id="approvalTabCount"></span></button>
+      <button class="tab" data-tab="policy">权限分级</button>
+      <button class="tab" data-tab="voice">语音通话</button>
+      <button class="tab" data-tab="skins">形象皮肤</button>
+    </nav>
+
+    <div class="panel-body">
+      <!-- Tab 1: Overview & L2 Dispatch -->
+      <div id="tab-overview" class="tab-view" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="dispatch-box">
+          <div class="card-title">L2 快捷派活</div>
+          <div class="row">
+            <select id="dispatchNode" class="grow"></select>
+            <select id="dispatchAgent">
+              <option value="antigravity">Antigravity</option>
+              <option value="dsh">DSH</option>
+              <option value="codex">Codex</option>
+              <option value="workbuddy">WorkBuddy</option>
+            </select>
+            <input id="dispatchWorkspace" class="input grow mono" placeholder="工作目录 (可选, 如 D:\Kivo)" />
+          </div>
+          <div class="row">
+            <input id="dispatchPrompt" class="input grow" placeholder="输入任务指令，由 Kivo 权限引擎校验并路由执行..." />
+            <button class="btn btn-primary" id="dispatchBtn">派发</button>
+          </div>
+          <div class="card-meta" id="dispatchFeedback"></div>
+        </div>
+
+        <div>
+          <div class="card-meta" style="margin-bottom:8px;">已发现 Agent 适配器</div>
+          <div class="grid-2" id="adaptersGrid"></div>
+        </div>
+
+        <div>
+          <div class="card-meta" style="margin-bottom:8px;">实时会话列表</div>
+          <div style="display:flex;flex-direction:column;gap:8px;" id="sessionsList"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Approvals -->
+      <div id="tab-approvals" class="tab-view hidden" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="card-meta">所有等待你确认的操作都会汇总于此；超时后将按权限配置升级推送到 IM / 邮件。</div>
+        <div id="approvalsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+
+      <!-- Tab 3: User-Configurable Policy -->
+      <div id="tab-policy" class="tab-view hidden" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="tier-grid" id="tierGrid">
+          <button class="tier-card" data-tier="observer">
+            <h4>Tier 0 · 只读观察</h4>
+            <p>仅监控状态、汇总与告警，禁止任何远程写入与派活。</p>
+          </button>
+          <button class="tier-card" data-tier="copilot">
+            <h4>Tier 1 · 半托管 (推荐)</h4>
+            <p>白名单目录内常规任务放行，高危与越界动作必弹审批。</p>
+          </button>
+          <button class="tier-card" data-tier="autopilot">
+            <h4>Tier 2 · 全托管</h4>
+            <p>白名单工作区内全自动放行，仅拦截硬性命令黑名单。</p>
+          </button>
+        </div>
+
+        <div class="card">
+          <div class="card-title">工作区白名单（每行一个路径，留空表示不限）</div>
+          <textarea id="whitelistInput" rows="3" class="mono" placeholder="D:\Kivo&#10;D:\projects"></textarea>
+          <div class="row" style="margin-top:6px;">
+            <label class="card-meta"><input type="checkbox" id="escalateIm" checked /> 超时升级推送至 IM</label>
+            <label class="card-meta"><input type="checkbox" id="escalateEmail" checked /> 大事件发送邮件</label>
+            <label class="card-meta">超时(秒) <input id="timeoutInput" class="input" style="width:72px;" type="number" value="180" /></label>
+          </div>
+          <div class="row" style="justify-content:flex-end;margin-top:6px;">
+            <span class="card-meta" id="policySavedMsg"></span>
+            <button class="btn btn-primary" id="savePolicyBtn">保存权限配置</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Voice Call (Multi-Protocol BYOK Cascade Streaming) -->
+      <div id="tab-voice" class="tab-view hidden" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="card">
+          <div class="card-title">实时语音通话 · 自选模型与协议 (BYOK)</div>
+          <div class="row">
+            <select id="voiceProtocol" title="选择 API 协议">
+              <option value="openai-chat">OpenAI Chat 兼容 (DeepSeek/通义/Kimi/中转)</option>
+              <option value="openai-responses">OpenAI Responses API</option>
+              <option value="anthropic-messages">Anthropic Messages (Claude)</option>
+              <option value="gemini-generate">Google Gemini 原生协议</option>
+              <option value="ollama-native">Ollama 本地原生 (免 Key)</option>
+            </select>
+            <input id="voiceModel" class="input grow mono" value="deepseek-chat" placeholder="任意模型名 (如 deepseek-chat / gemini-2.5-flash)" />
+          </div>
+          <div class="row">
+            <input id="voiceBaseUrl" class="input grow mono" value="https://api.deepseek.com/v1" placeholder="自定义 API Base URL" />
+          </div>
+          <div class="row">
+            <input id="voiceApiKey" class="input grow mono" type="password" placeholder="API Key (Ollama 本地可留空)" />
+            <button class="btn" id="saveVoiceCfgBtn">应用模型配置</button>
+          </div>
+          <div class="row" style="margin-top:4px;">
+            <button class="btn btn-primary" id="toggleCallBtn">接通语音通话</button>
+            <button class="btn btn-danger" id="bargeInBtn">插话打断 (Barge-in)</button>
+            <span class="card-meta" id="voiceStatus">待机 · 需先启动 Cloud (:4730)</span>
+          </div>
+        </div>
+
+        <div class="voice-log" id="voiceLog">
+          <div class="msg-kivo">你好，我是 Kivo。支持自由添加任意大模型 API 并自选协议；接通语音或在下方发一句即可体验流式朗读与随时打断。</div>
+        </div>
+
+        <div class="row">
+          <input id="voiceTextInput" class="input grow" placeholder="没开麦克风也可直接发一句测试流式朗读..." />
+          <button class="btn btn-primary" id="sendVoiceTextBtn">发送</button>
+        </div>
+      </div>
+
+      <!-- Tab 5: Custom Avatar Skins -->
+      <div id="tab-skins" class="tab-view hidden" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="card">
+          <div class="card-title">内置极简形象 & 自定义皮肤接口 (Avatar Skin API)</div>
+          <div class="row">
+            <button class="btn" data-skin="orb">极简光球 (Dot 风格)</button>
+            <button class="btn" data-skin="bot">极简机器人 (Grok 风格)</button>
+            <button class="btn" data-skin="custom">自定义 SVG 皮肤</button>
+          </div>
+          <textarea id="customSvgInput" rows="4" class="mono" placeholder="粘贴任意自定义 SVG 代码（可选），实时替换右下角桌宠形象..."></textarea>
+          <div class="card-meta">也支持挂载 <code>skins/codex-sprite-bridge/skin.json</code> 兼容 Codex 8×9 精灵图规范。</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Minimalist Floating Orb / Pet Dock -->
+  <div class="orb-dock">
+    <div class="orb-toast" id="orbToast"></div>
+    <button class="orb-trigger" id="orbTrigger" data-state="idle" title="点击展开 / 收起 Kivo 调度台">
+      <div class="orb-ring"></div>
+      <div id="orbSkinMount"><div class="orb-core"></div></div>
+      <span class="orb-badge" id="orbBadge">0</span>
+    </button>
+  </div>
+
+  <script>
+    const ENDPOINTS = {
+      local: { http: "http://127.0.0.1:4720", ws: "ws://127.0.0.1:4720/ws" },
+      cloud: { http: "http://127.0.0.1:4730", ws: "ws://127.0.0.1:4730/ws/console" },
+    };
+
+    let mode = "local";
+    let collapsed = false;
+    let selectedNodeId = "all";
+    let currentSkin = "orb";
+    let nodes = [];
+    let visual = { aggregateState: "idle", onlineNodes: 0, totalNodes: 0, activeSessions: 0, pendingApprovals: 0 };
+    let policy = { tier: "copilot", workspaceWhitelist: [], escalateToIm: true, escalateToEmail: true, approvalTimeoutSec: 180 };
+    let ws = null;
+    let callActive = false;
+    let recognition = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function activeBase() { return ENDPOINTS[mode].http; }
+
+    function setCollapsed(next) {
+      collapsed = next;
+      $("controlPanel").classList.toggle("collapsed", collapsed);
+      $("ambientStage").classList.toggle("dimmed", !collapsed);
+    }
+
+    function renderSkin() {
+      const mount = $("orbSkinMount");
+      if (currentSkin === "orb") {
+        mount.innerHTML = '<div class="orb-core"></div>';
+      } else if (currentSkin === "bot") {
+        mount.innerHTML = '<div class="bot-face"><span class="bot-eye"></span><span class="bot-eye"></span></div>';
+      } else {
+        const raw = $("customSvgInput").value.trim();
+        mount.innerHTML = raw || '<div class="orb-core"></div>';
+      }
+    }
+
+    function renderAll() {
+      const orb = $("orbTrigger");
+      orb.dataset.state = visual.aggregateState || "idle";
+
+      const badge = $("orbBadge");
+      const badgeCount = visual.pendingApprovals || 0;
+      badge.textContent = String(badgeCount);
+      badge.classList.toggle("visible", badgeCount > 0);
+      $("approvalTabCount").textContent = badgeCount > 0 ? `(${badgeCount})` : "";
+
+      const toast = $("orbToast");
+      if (collapsed && badgeCount > 0) {
+        toast.textContent = `有 ${badgeCount} 项操作等待你的审批，点击处理`;
+        toast.classList.add("visible");
+      } else {
+        toast.classList.remove("visible");
+      }
+
+      $("ambientStatusText").textContent =
+        `Kivo · ${visual.onlineNodes}/${visual.totalNodes} 台在线 · ${visual.activeSessions} 个活跃任务 · 状态: ${visual.aggregateState}`;
+
+      // Machines bar
+      const bar = $("machinesBar");
+      const allBtn = `<button class="machine-pill ${selectedNodeId === "all" ? "active" : ""}" data-node="all">全部机器 (${nodes.length})</button>`;
+      const nodeBtns = nodes.map((n) => `
+        <button class="machine-pill ${selectedNodeId === n.nodeId ? "active" : ""}" data-node="${n.nodeId}">
+          <span class="status-dot ${n.online ? "" : "offline"}"></span>
+          ${n.displayName} (${n.sessions.length})
+        </button>
+      `).join("");
+      bar.innerHTML = allBtn + nodeBtns;
+      bar.querySelectorAll(".machine-pill").forEach((el) => {
+        el.onclick = () => { selectedNodeId = el.dataset.node; renderAll(); };
+      });
+
+      // Dispatch node selector
+      const sel = $("dispatchNode");
+      const prev = sel.value;
+      sel.innerHTML = nodes.map((n) =>
+        `<option value="${n.nodeId}">${n.displayName} ${n.online ? "(在线)" : "(离线排队)"}</option>`
+      ).join("") || '<option value="">等待节点连接...</option>';
+      if (prev && nodes.some((n) => n.nodeId === prev)) sel.value = prev;
+
+      const visibleNodes = selectedNodeId === "all" ? nodes : nodes.filter((n) => n.nodeId === selectedNodeId);
+
+      // Adapters
+      const adapters = visibleNodes.flatMap((n) => (n.adapters || []).map((a) => ({ ...a, nodeName: n.displayName })));
+      $("adaptersGrid").innerHTML = adapters.map((a) => `
+        <div class="card">
+          <div class="card-row">
+            <div class="card-title">${a.displayName}</div>
+            <span class="pill ${a.running ? "running" : a.installed ? "done" : ""}">
+              ${a.running ? "运行中" : a.installed ? "已就绪" : "未安装"}
+            </span>
+          </div>
+          <div class="card-meta">${a.nodeName} · L1:${a.capabilities.l1Watch ? "✓" : "–"} · L2派活:${a.capabilities.l2Dispatch ? "✓" : "–"}</div>
+          ${a.notes ? `<div class="card-meta">${a.notes}</div>` : ""}
+        </div>
+      `).join("") || '<div class="card-meta">暂无已发现适配器</div>';
+
+      // Sessions
+      const sessions = visibleNodes.flatMap((n) => (n.sessions || []).map((s) => ({ ...s, nodeName: n.displayName })));
+      $("sessionsList").innerHTML = sessions.slice(0, 20).map((s) => `
+        <div class="card">
+          <div class="card-row">
+            <div class="card-title">${escapeHtml(s.title)}</div>
+            <span class="pill ${s.state}">${s.state}</span>
+          </div>
+          <div class="card-meta">${s.nodeName} · ${s.adapterType}${s.workspacePath ? ` · <span class="mono">${escapeHtml(s.workspacePath)}</span>` : ""}</div>
+          ${s.summary ? `<div class="card-meta">${escapeHtml(s.summary)}</div>` : ""}
+        </div>
+      `).join("") || '<div class="card-meta">当前没有活跃会话</div>';
+
+      // Approvals
+      const approvals = visibleNodes.flatMap((n) => (n.pendingApprovals || []).map((a) => ({ ...a, nodeName: n.displayName })));
+      $("approvalsList").innerHTML = approvals.map((a) => `
+        <div class="card">
+          <div class="card-row">
+            <div class="card-title">${escapeHtml(a.title)}</div>
+            <span class="pill ${a.status === "pending" ? "waiting_approval" : a.status === "approved" ? "done" : "error"}">${a.status}</span>
+          </div>
+          <div class="card-meta">${a.nodeName} · ${a.adapterType} · ${a.actionClass}</div>
+          <div class="card-meta">${escapeHtml(a.detail)}</div>
+          ${a.status === "pending" ? `
+            <div class="row" style="margin-top:4px;">
+              <button class="btn btn-success" onclick="window.__kivoResolve('${a.nodeId}','${a.approvalId}',true)">批准执行</button>
+              <button class="btn btn-danger" onclick="window.__kivoResolve('${a.nodeId}','${a.approvalId}',false)">拒绝</button>
+            </div>
+          ` : ""}
+        </div>
+      `).join("") || '<div class="card-meta">暂无待处理审批</div>';
+
+      // Policy UI sync
+      document.querySelectorAll(".tier-card").forEach((el) => {
+        el.classList.toggle("active", el.dataset.tier === policy.tier);
+      });
+      $("whitelistInput").value = (policy.workspaceWhitelist || []).join("\n");
+      $("escalateIm").checked = Boolean(policy.escalateToIm);
+      $("escalateEmail").checked = Boolean(policy.escalateToEmail);
+      $("timeoutInput").value = String(policy.approvalTimeoutSec ?? 180);
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+    }
+
+    function connectWs() {
+      if (ws) { try { ws.close(); } catch {} }
+      $("connectionSub").textContent = `Connecting to ${ENDPOINTS[mode].ws}...`;
+      ws = new WebSocket(ENDPOINTS[mode].ws);
+      ws.onopen = () => {
+        $("connectionSub").textContent = mode === "local" ? "Connected · Local Node Daemon" : "Connected · Cloud Control Plane";
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data.type === "snapshot" && data.node) {
+            nodes = [data.node];
+            visual = data.visual;
+            policy = data.policy || policy;
+            renderAll();
+          } else if (data.type === "cluster_snapshot") {
+            nodes = data.nodes || [];
+            visual = data.visual || visual;
+            policy = data.policy || policy;
+            renderAll();
+          }
+        } catch {}
+      };
+      ws.onclose = () => {
+        $("connectionSub").textContent = "Disconnected · Click 刷新探测 to retry";
+      };
+    }
+
+    async function fetchState() {
+      try {
+        const path = mode === "local" ? "/api/state" : "/api/cluster";
+        const res = await fetch(activeBase() + path);
+        const data = await res.json();
+        if (mode === "local" && data.node) {
+          nodes = [data.node];
+        } else {
+          nodes = data.nodes || [];
+        }
+        visual = data.visual || visual;
+        policy = data.policy || policy;
+        renderAll();
+      } catch (err) {
+        $("connectionSub").textContent = `Offline (${mode === "local" ? "请先运行 npm run dev:daemon" : "请先运行 npm run dev:cloud"})`;
+      }
+    }
+
+    window.__kivoResolve = async (nodeId, approvalId, allow) => {
+      const url = mode === "local"
+        ? `${activeBase()}/api/approvals/${encodeURIComponent(approvalId)}/resolve`
+        : `${activeBase()}/api/approvals/${encodeURIComponent(nodeId)}/${encodeURIComponent(approvalId)}/resolve`;
+      await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ allow, resolvedBy: "kivo-ui" }),
+      });
+      await fetchState();
+    };
+
+    // Voice Call (DeepSeek Cascade Streaming + Browser SpeechSynthesis + Barge-in)
+    function appendVoiceMsg(role, text) {
+      const div = document.createElement("div");
+      div.className = role === "user" ? "msg-user" : "msg-kivo";
+      div.textContent = text;
+      $("voiceLog").appendChild(div);
+      $("voiceLog").scrollTop = $("voiceLog").scrollHeight;
+      return div;
+    }
+
+    function speakSentence(sentence) {
+      if (!("speechSynthesis" in window) || !sentence) return;
+      const u = new SpeechSynthesisUtterance(sentence);
+      u.lang = "zh-CN";
+      u.rate = 1.08;
+      window.speechSynthesis.speak(u);
+    }
+
+    async function triggerBargeIn() {
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      try {
+        await fetch(`${ENDPOINTS.cloud.http}/api/voice/interrupt`, { method: "POST" });
+      } catch {}
+    }
+
+    async function sendVoiceUtterance(text) {
+      if (!text.trim()) return;
+      await triggerBargeIn();
+      appendVoiceMsg("user", text);
+      const replyEl = appendVoiceMsg("kivo", "...");
+      $("voiceStatus").textContent = "思考并流式语音合成中...";
+      try {
+        const res = await fetch(`${ENDPOINTS.cloud.http}/api/voice/turn`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        let assembled = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (!line.startsWith("data:")) continue;
+            const ev = JSON.parse(line.slice(5).trim());
+            if (ev.type === "sentence" && ev.text) {
+              assembled += ev.text;
+              replyEl.textContent = assembled;
+              speakSentence(ev.text);
+            } else if (ev.type === "done") {
+              $("voiceStatus").textContent = ev.ttftMs ? `首字延迟 ${ev.ttftMs}ms · 待机` : "通话待机";
+            } else if (ev.type === "error") {
+              replyEl.textContent = `错误: ${ev.error}`;
+              $("voiceStatus").textContent = "语音出错";
+            }
+          }
+        }
+      } catch (err) {
+        replyEl.textContent = "无法连接 Cloud 语音服务 (请先运行 npm run dev:cloud)";
+        $("voiceStatus").textContent = "未连接 Cloud (:4730)";
+      }
+    }
+
+    // Event bindings
+    $("orbTrigger").onclick = () => setCollapsed(!collapsed);
+    $("orbToast").onclick = () => { setCollapsed(false); switchTab("approvals"); };
+    $("collapseBtn").onclick = () => setCollapsed(true);
+    $("modeSelect").onchange = (e) => { mode = e.target.value; selectedNodeId = "all"; fetchState(); connectWs(); };
+    $("refreshBtn").onclick = async () => {
+      if (mode === "local") {
+        try { await fetch(`${activeBase()}/api/discover`, { method: "POST" }); } catch {}
+      }
+      await fetchState();
+    };
+
+    function switchTab(name) {
+      document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+      document.querySelectorAll(".tab-view").forEach((v) => v.classList.toggle("hidden", v.id !== `tab-${name}`));
+    }
+    $("tabsBar").querySelectorAll(".tab").forEach((t) => {
+      t.onclick = () => switchTab(t.dataset.tab);
+    });
+
+    $("dispatchBtn").onclick = async () => {
+      const prompt = $("dispatchPrompt").value.trim();
+      if (!prompt) return;
+      const body = {
+        nodeId: $("dispatchNode").value || undefined,
+        adapterType: $("dispatchAgent").value,
+        workspacePath: $("dispatchWorkspace").value.trim() || undefined,
+        prompt,
+        source: "pet",
+      };
+      $("dispatchFeedback").textContent = "校验权限并路由中...";
+      try {
+        const res = await fetch(`${activeBase()}/api/dispatch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        $("dispatchFeedback").textContent = data.message || JSON.stringify(data);
+        $("dispatchPrompt").value = "";
+        await fetchState();
+      } catch (err) {
+        $("dispatchFeedback").textContent = `发送失败: ${err.message}`;
+      }
+    };
+
+    document.querySelectorAll(".tier-card").forEach((el) => {
+      el.onclick = () => {
+        policy.tier = el.dataset.tier;
+        document.querySelectorAll(".tier-card").forEach((c) => c.classList.toggle("active", c.dataset.tier === policy.tier));
+      };
+    });
+
+    $("savePolicyBtn").onclick = async () => {
+      const next = {
+        tier: policy.tier,
+        workspaceWhitelist: $("whitelistInput").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+        escalateToIm: $("escalateIm").checked,
+        escalateToEmail: $("escalateEmail").checked,
+        approvalTimeoutSec: Number($("timeoutInput").value) || 180,
+      };
+      try {
+        const res = await fetch(`${activeBase()}/api/policy`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(next),
+        });
+        policy = await res.json();
+        $("policySavedMsg").textContent = "已保存并实时生效 ✓";
+        setTimeout(() => ($("policySavedMsg").textContent = ""), 2500);
+      } catch {
+        $("policySavedMsg").textContent = "保存失败（请确认服务在线）";
+      }
+    };
+
+    const PROTOCOL_DEFAULTS = {
+      "openai-chat": { baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+      "openai-responses": { baseUrl: "https://api.openai.com/v1", model: "gpt-4.1-mini" },
+      "anthropic-messages": { baseUrl: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5" },
+      "gemini-generate": { baseUrl: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash" },
+      "ollama-native": { baseUrl: "http://127.0.0.1:11434", model: "qwen2.5:7b" },
+    };
+
+    $("voiceProtocol").onchange = (e) => {
+      const def = PROTOCOL_DEFAULTS[e.target.value];
+      if (def) {
+        $("voiceBaseUrl").value = def.baseUrl;
+        $("voiceModel").value = def.model;
+      }
+    };
+
+    $("saveVoiceCfgBtn").onclick = async () => {
+      try {
+        const res = await fetch(`${ENDPOINTS.cloud.http}/api/voice/config`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "cascade",
+            llm: {
+              protocol: $("voiceProtocol").value,
+              baseUrl: $("voiceBaseUrl").value.trim(),
+              model: $("voiceModel").value.trim(),
+              apiKey: $("voiceApiKey").value.trim(),
+            },
+          }),
+        });
+        const data = await res.json();
+        $("voiceStatus").textContent = data.ok ? `已切换 ${data.protocol} · ${data.model}` : "配置失败";
+      } catch {
+        $("voiceStatus").textContent = "未连接 Cloud (:4730)";
+      }
+    };
+
+    $("bargeInBtn").onclick = () => triggerBargeIn();
+    $("sendVoiceTextBtn").onclick = () => {
+      const text = $("voiceTextInput").value;
+      $("voiceTextInput").value = "";
+      void sendVoiceUtterance(text);
+    };
+
+    $("toggleCallBtn").onclick = () => {
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!callActive) {
+        if (!SpeechRec) {
+          $("voiceStatus").textContent = "当前浏览器不支持 WebSpeech 识别，可直接在下方文字框测试流式语音";
+          return;
+        }
+        recognition = new SpeechRec();
+        recognition.lang = "zh-CN";
+        recognition.continuous = true;
+        recognition.interimResults = false;
+        recognition.onresult = (e) => {
+          const transcript = e.results[e.results.length - 1][0].transcript;
+          void sendVoiceUtterance(transcript);
+        };
+        recognition.onend = () => { if (callActive) recognition.start(); };
+        recognition.start();
+        callActive = true;
+        $("toggleCallBtn").textContent = "挂断通话";
+        $("voiceStatus").textContent = "通话中 · 直接开口说话即可";
+      } else {
+        callActive = false;
+        recognition?.stop();
+        void triggerBargeIn();
+        $("toggleCallBtn").textContent = "接通语音通话";
+        $("voiceStatus").textContent = "已挂断";
+      }
+    };
+
+    document.querySelectorAll("[data-skin]").forEach((btn) => {
+      btn.onclick = () => { currentSkin = btn.dataset.skin; renderSkin(); };
+    });
+    $("customSvgInput").oninput = () => { if (currentSkin === "custom") renderSkin(); };
+
+    // Boot
+    renderSkin();
+    fetchState();
+    connectWs();
+  </script>
+</body>
+</html>

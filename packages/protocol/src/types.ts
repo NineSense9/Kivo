@@ -1,0 +1,352 @@
+export type AgentState =
+  | "offline"
+  | "idle"
+  | "thinking"
+  | "running"
+  | "waiting_approval"
+  | "paused"
+  | "done"
+  | "error";
+
+export type BuiltinAdapterType =
+  | "antigravity"
+  | "dsh"
+  | "codex"
+  | "workbuddy"
+  | "claude-code"
+  | "cursor";
+
+export type AgentAdapterType = BuiltinAdapterType | (string & {});
+
+export interface AdapterCapabilities {
+  l1Watch: boolean;
+  l2Dispatch: boolean;
+  l2Approve: boolean;
+  l2Abort: boolean;
+  l2FocusWindow: boolean;
+}
+
+export interface AgentDiscoveryResult {
+  type: AgentAdapterType;
+  displayName: string;
+  installed: boolean;
+  running: boolean;
+  version?: string;
+  installPath?: string;
+  dataDir?: string;
+  capabilities: AdapterCapabilities;
+  notes?: string;
+}
+
+export interface AgentSessionSnapshot {
+  sessionId: string;
+  nodeId: string;
+  adapterType: AgentAdapterType;
+  title: string;
+  workspacePath?: string;
+  state: AgentState;
+  summary?: string;
+  pid?: number;
+  updatedAt: string;
+  startedAt?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface PendingApproval {
+  approvalId: string;
+  nodeId: string;
+  adapterType: AgentAdapterType;
+  sessionId?: string;
+  actionClass: ActionClass;
+  title: string;
+  detail: string;
+  command?: string;
+  targetPath?: string;
+  createdAt: string;
+  expiresAt: string;
+  status: "pending" | "approved" | "denied" | "expired";
+  escalatedToIm?: boolean;
+  escalatedToEmail?: boolean;
+  resolvedBy?: string;
+  resolvedAt?: string;
+}
+
+export interface MachineNode {
+  nodeId: string;
+  displayName: string;
+  hostname: string;
+  osPlatform: string;
+  arch: string;
+  online: boolean;
+  lastHeartbeatAt: string;
+  tags: string[];
+  adapters: AgentDiscoveryResult[];
+  sessions: AgentSessionSnapshot[];
+  pendingApprovals: PendingApproval[];
+}
+
+export interface DispatchTaskRequest {
+  requestId?: string;
+  nodeId?: string;
+  nodeTag?: string;
+  adapterType: AgentAdapterType;
+  prompt: string;
+  title?: string;
+  workspacePath?: string;
+  model?: string;
+  source?: "pet" | "plugin" | "web" | "im" | "voice" | "cloud";
+}
+
+export interface DispatchTaskResult {
+  dispatched: boolean;
+  queued?: boolean;
+  requiresApproval?: boolean;
+  approvalId?: string;
+  nodeId: string;
+  adapterType: AgentAdapterType;
+  sessionId?: string;
+  message: string;
+}
+
+export interface OfflineTask {
+  taskId: string;
+  targetNodeId: string;
+  request: DispatchTaskRequest;
+  createdAt: string;
+  status: "queued" | "dispatched" | "failed" | "cancelled";
+  lastError?: string;
+}
+
+export interface AgentEvent {
+  seq: number;
+  eventId: string;
+  timestamp: string;
+  nodeId: string;
+  adapterType: AgentAdapterType;
+  kind:
+    | "session_upsert"
+    | "session_removed"
+    | "state_changed"
+    | "approval_requested"
+    | "approval_resolved"
+    | "major_event"
+    | "adapter_health";
+  sessionId?: string;
+  state?: AgentState;
+  title?: string;
+  summary?: string;
+  severity?: "info" | "warning" | "critical";
+  payload?: Record<string, unknown>;
+}
+
+export interface AgentAdapter {
+  readonly type: AgentAdapterType;
+  readonly displayName: string;
+  discover(): Promise<AgentDiscoveryResult>;
+  listSessions(nodeId: string): Promise<AgentSessionSnapshot[]>;
+  subscribe?(nodeId: string, onEvent: (event: Omit<AgentEvent, "seq">) => void): () => void;
+  dispatchTask?(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }>;
+  respondApproval?(approvalId: string, allow: boolean, reason?: string): Promise<void>;
+  abortSession?(sessionId: string): Promise<void>;
+  focusSession?(sessionId: string): Promise<void>;
+}
+
+// --- Permission Policy Types ---
+
+export type PermissionTier = "observer" | "copilot" | "autopilot";
+
+export type ActionClass =
+  | "read_status"
+  | "read_logs"
+  | "dispatch_task"
+  | "modify_files"
+  | "run_command"
+  | "git_push"
+  | "delete_files"
+  | "desktop_cua"
+  | "cross_machine";
+
+export type PolicyDecision = "allow" | "require_approval" | "deny";
+
+export interface PermissionRule {
+  id: string;
+  name?: string;
+  scopeNode: string; // "*" or specific nodeId
+  scopeAgent: AgentAdapterType | "*";
+  actionClass: ActionClass | "*";
+  pathPrefix?: string;
+  commandPattern?: string;
+  decision: PolicyDecision;
+  priority?: number;
+}
+
+export interface PolicyConfig {
+  tier: PermissionTier;
+  approvalTimeoutSec: number;
+  escalateToIm: boolean;
+  escalateToEmail: boolean;
+  workspaceWhitelist: string[];
+  commandBlacklist: string[];
+  rules: PermissionRule[];
+}
+
+export interface PolicyEvaluationRequest {
+  nodeId: string;
+  adapterType: AgentAdapterType;
+  actionClass: ActionClass;
+  workspacePath?: string;
+  command?: string;
+}
+
+export interface PolicyEvaluationResult {
+  decision: PolicyDecision;
+  reason: string;
+  matchedRuleId?: string;
+  tierApplied: PermissionTier;
+}
+
+// --- Custom Avatar / Skin API ---
+
+export interface AvatarVisualState {
+  aggregateState: AgentState;
+  onlineNodes: number;
+  totalNodes: number;
+  activeSessions: number;
+  pendingApprovals: number;
+  errorCount: number;
+  voiceActive: boolean;
+  voiceAmplitude: number; // 0..1
+  latestHeadline?: string;
+}
+
+export interface AvatarSkinManifest {
+  id: string;
+  name: string;
+  version: string;
+  author?: string;
+  kind: "orb" | "svg" | "lottie" | "codex-spritesheet" | "custom-iframe";
+  entry: string;
+  description?: string;
+  spriteMeta?: {
+    columns: number;
+    rows: number;
+    frameWidth: number;
+    frameHeight: number;
+  };
+}
+
+// --- Multi-Protocol BYOK LLM Provider & Dual-Mode Voice Types ---
+
+export type LlmApiProtocol =
+  | "openai-chat"
+  | "openai-responses"
+  | "anthropic-messages"
+  | "gemini-generate"
+  | "ollama-native";
+
+export interface LlmProviderProfile {
+  id: string;
+  name: string;
+  protocol: LlmApiProtocol;
+  baseUrl: string;
+  apiKey?: string;
+  model: string;
+  extraHeaders?: Record<string, string>;
+}
+
+export type VoiceMode = "cascade" | "realtime";
+
+export interface VoiceConfig {
+  mode: VoiceMode;
+  idleHangupSec: number;
+  bargeInEnabled: boolean;
+  llm: {
+    protocol: LlmApiProtocol;
+    baseUrl: string;
+    apiKey?: string;
+    model: string;
+    extraHeaders?: Record<string, string>;
+    systemPrompt?: string;
+  };
+  providers?: LlmProviderProfile[];
+  activeProviderId?: string;
+  asr?: {
+    provider: "browser-webspeech" | "funasr-local" | "openai-whisper" | "volcengine" | "deepgram";
+    endpoint?: string;
+    apiKey?: string;
+    language?: string;
+  };
+  tts?: {
+    provider: "browser-speech" | "edge-tts" | "kokoro-local" | "cosyvoice" | "openai-tts";
+    endpoint?: string;
+    apiKey?: string;
+    voice?: string;
+  };
+  realtime?: {
+    provider: "gemini-live" | "openai-realtime" | "volcengine-realtime";
+    apiKey?: string;
+    model?: string;
+    voice?: string;
+  };
+}
+
+// --- Cloud <-> Daemon Wire Protocol ---
+
+export type WireMessage =
+  | {
+      type: "hello";
+      token: string;
+      node: Omit<MachineNode, "online">;
+      lastSeq: number;
+    }
+  | {
+      type: "heartbeat";
+      nodeId: string;
+      timestamp: string;
+      lastSeq: number;
+      activeSessions: number;
+    }
+  | {
+      type: "state_sync";
+      nodeId: string;
+      lastSeq: number;
+      adapters: AgentDiscoveryResult[];
+      sessions: AgentSessionSnapshot[];
+      pendingApprovals: PendingApproval[];
+    }
+  | {
+      type: "event";
+      event: AgentEvent;
+    }
+  | {
+      type: "dispatch_task";
+      taskId: string;
+      request: DispatchTaskRequest;
+      cloudDecision: PolicyDecision;
+    }
+  | {
+      type: "dispatch_result";
+      taskId: string;
+      result: DispatchTaskResult;
+    }
+  | {
+      type: "approval_response";
+      approvalId: string;
+      allow: boolean;
+      resolvedBy: string;
+      reason?: string;
+    }
+  | {
+      type: "abort_session";
+      adapterType: AgentAdapterType;
+      sessionId: string;
+    }
+  | {
+      type: "ack";
+      seq: number;
+    }
+  | {
+      type: "error";
+      code: string;
+      message: string;
+    };

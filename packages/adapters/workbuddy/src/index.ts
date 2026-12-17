@@ -1,0 +1,166 @@
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type {
+  AgentAdapter,
+  AgentDiscoveryResult,
+  AgentSessionSnapshot,
+  AgentState,
+} from "@kivo/protocol";
+
+export interface WorkBuddyAdapterOptions {
+  workbuddyHome?: string;
+  maxSessions?: number;
+}
+
+interface WorkBuddySessionFile {
+  pid?: number;
+  lastHeartbeat?: number | string;
+  sessionId?: string;
+  cwd?: string;
+  startedAt?: number | string;
+  updatedAt?: number | string;
+  kind?: string;
+  mode?: string;
+  version?: string;
+  hostname?: string;
+}
+
+function isPidAlive(pid: number | undefined): boolean {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    // EPERM means process exists but owned by another user/elevation
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function toIso(value: number | string | undefined, fallbackMs: number): string {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const ms = value > 1e12 ? value : value * 1000;
+    return new Date(ms).toISOString();
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    if (!Number.isNaN(parsed)) return new Date(parsed).toISOString();
+  }
+  return new Date(fallbackMs).toISOString();
+}
+
+export class WorkBuddyAdapter implements AgentAdapter {
+  readonly type = "workbuddy" as const;
+  readonly displayName = "WorkBuddy";
+  private readonly homeDir: string;
+  private readonly maxSessions: number;
+
+  constructor(options: WorkBuddyAdapterOptions = {}) {
+    this.homeDir =
+      options.workbuddyHome ??
+      process.env.KIVO_WORKBUDDY_HOME ??
+      path.join(os.homedir(), ".workbuddy");
+    this.maxSessions = options.maxSessions ?? 15;
+  }
+
+  async discover(): Promise<AgentDiscoveryResult> {
+    const hasHome = fs.existsSync(this.homeDir);
+    const roamingDir = process.env.APPDATA
+      ? path.join(process.env.APPDATA, "WorkBuddy")
+      : undefined;
+    const hasRoaming = Boolean(roamingDir && fs.existsSync(roamingDir));
+    const installed = hasHome || hasRoaming;
+
+    const sessions = installed ? await this.listSessions("local-probe") : [];
+    const latestVersion = sessions.find((s) => typeof s.metadata?.version === "string")?.metadata
+      ?.version as string | undefined;
+    const running = sessions.some((s) => s.state === "running");
+
+    return {
+      type: this.type,
+      displayName: this.displayName,
+      installed,
+      running,
+      version: latestVersion,
+      dataDir: hasHome ? this.homeDir : roamingDir,
+      capabilities: {
+        l1Watch: installed,
+        l2Dispatch: false,
+        l2Approve: false,
+        l2Abort: false,
+        l2FocusWindow: false,
+      },
+      notes: installed
+        ? "Live PID + heartbeat session observer ready (supports Kivo webhook hooks)"
+        : "WorkBuddy directory not detected on this machine",
+    };
+  }
+
+  async listSessions(nodeId: string): Promise<AgentSessionSnapshot[]> {
+    const sessionsDir = path.join(this.homeDir, "sessions");
+    if (!fs.existsSync(sessionsDir)) return [];
+
+    try {
+      const files = (await fsp.readdir(sessionsDir)).filter((f) => f.endsWith(".json"));
+      const records: Array<{ sortMs: number; snapshot: AgentSessionSnapshot }> = [];
+      const now = Date.now();
+
+      for (const file of files) {
+        const fullPath = path.join(sessionsDir, file);
+        try {
+          const st = await fsp.stat(fullPath);
+          const raw = await fsp.readFile(fullPath, "utf8");
+          const data = JSON.parse(raw) as WorkBuddySessionFile;
+          const alive = isPidAlive(data.pid);
+
+          const hbIso = toIso(data.lastHeartbeat ?? data.updatedAt, st.mtimeMs);
+          const hbMs = Date.parse(hbIso);
+          const recentHeartbeat = !Number.isNaN(hbMs) && now - hbMs < 120_000;
+
+          let state: AgentState = "idle";
+          if (alive && recentHeartbeat) {
+            state = "running";
+          } else if (alive) {
+            state = "idle";
+          } else {
+            state = "done";
+          }
+
+          const workspaceName = data.cwd ? path.basename(data.cwd) : undefined;
+          const sessionId = data.sessionId ?? path.basename(file, ".json");
+
+          records.push({
+            sortMs: !Number.isNaN(hbMs) ? hbMs : st.mtimeMs,
+            snapshot: {
+              sessionId,
+              nodeId,
+              adapterType: this.type,
+              title: workspaceName
+                ? `WorkBuddy · ${workspaceName}`
+                : `WorkBuddy ${sessionId.slice(0, 8)}`,
+              workspacePath: data.cwd,
+              state,
+              summary: data.mode ? `Mode: ${data.mode}` : undefined,
+              pid: data.pid,
+              startedAt: toIso(data.startedAt, st.birthtimeMs),
+              updatedAt: hbIso,
+              metadata: {
+                kind: data.kind,
+                version: data.version,
+                pidAlive: alive,
+              },
+            },
+          });
+        } catch {
+          // Skip invalid session json
+        }
+      }
+
+      records.sort((a, b) => b.sortMs - a.sortMs);
+      return records.slice(0, this.maxSessions).map((r) => r.snapshot);
+    } catch {
+      return [];
+    }
+  }
+}

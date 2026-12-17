@@ -1,0 +1,12 @@
+{
+  "name": "kivo",
+  "displayName": "Kivo Control Plane",
+  "version": "0.1.0",
+  "description": "Calm multi-machine AI agent control plane & minimalist orb embedded inside Antigravity.",
+  "mcpServers": {
+    "kivo": {
+      "command": "node",
+      "args": ["./dist/index.js"]
+    }
+  }
+}

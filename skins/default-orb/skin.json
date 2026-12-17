@@ -1,0 +1,9 @@
+{
+  "id": "default-orb",
+  "name": "Kivo Minimalist Orb",
+  "version": "0.1.0",
+  "author": "Kivo",
+  "kind": "orb",
+  "entry": "./orb.svg",
+  "description": "Calm Dot/Grok-inspired luminous orb with orbital machine indicators and live voice pulse."
+}

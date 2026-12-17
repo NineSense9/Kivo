@@ -1,0 +1,17 @@
+{
+  "name": "@kivo/antigravity-plugin",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "bin": {
+    "kivo-mcp": "./dist/index.js"
+  },
+  "dependencies": {
+    "@kivo/protocol": "*",
+    "@modelcontextprotocol/sdk": "^1.12.1"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "node dist/index.js"
+  }
+}

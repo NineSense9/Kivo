@@ -1,0 +1,32 @@
+{
+  "name": "@kivo/daemon",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "bin": {
+    "kivo-daemon": "./dist/src/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "dependencies": {
+    "@kivo/adapter-antigravity": "*",
+    "@kivo/adapter-codex": "*",
+    "@kivo/adapter-dsh": "*",
+    "@kivo/adapter-workbuddy": "*",
+    "@kivo/protocol": "*",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "node dist/src/cli.js",
+    "test": "node --test dist/test/*.test.js"
+  }
+}

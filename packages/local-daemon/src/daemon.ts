@@ -1,0 +1,748 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { WebSocket, WebSocketServer } from "ws";
+import {
+  buildAvatarVisualState,
+  createDefaultPolicyConfig,
+  evaluatePolicy,
+  mergeLocalAndCloudDecisions,
+  type ActionClass,
+  type AgentAdapter,
+  type AgentAdapterType,
+  type AgentDiscoveryResult,
+  type AgentEvent,
+  type AgentSessionSnapshot,
+  type AgentState,
+  type DispatchTaskRequest,
+  type DispatchTaskResult,
+  type MachineNode,
+  type PendingApproval,
+  type PolicyConfig,
+  type PolicyDecision,
+  type WireMessage,
+} from "@kivo/protocol";
+
+export interface KivoDaemonOptions {
+  port?: number;
+  host?: string;
+  nodeId?: string;
+  displayName?: string;
+  tags?: string[];
+  pollIntervalMs?: number;
+  policyFilePath?: string;
+  initialPolicy?: PolicyConfig;
+  adapters?: AgentAdapter[];
+  cloudUrl?: string;
+  cloudToken?: string;
+}
+
+interface HeldTask {
+  approval: PendingApproval;
+  request: DispatchTaskRequest;
+}
+
+function defaultNodeId(): string {
+  const host = os.hostname().toLowerCase().replace(/[^a-z0-9-_]/g, "-");
+  return `${host}-${os.platform()}`;
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  });
+  res.end(JSON.stringify(payload));
+}
+
+export class KivoLocalDaemon {
+  readonly nodeId: string;
+  readonly displayName: string;
+  readonly tags: string[];
+  private readonly host: string;
+  private readonly port: number;
+  private readonly pollIntervalMs: number;
+  private readonly policyFilePath?: string;
+  private readonly adapters = new Map<AgentAdapterType, AgentAdapter>();
+  private readonly hookSessions = new Map<string, AgentSessionSnapshot>();
+  private readonly heldTasks = new Map<string, HeldTask>();
+  private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private readonly eventLog: AgentEvent[] = [];
+
+  private policy: PolicyConfig;
+  private discoveredAdapters: AgentDiscoveryResult[] = [];
+  private polledSessions: AgentSessionSnapshot[] = [];
+  private seq = 0;
+
+  private server?: http.Server;
+  private wss?: WebSocketServer;
+  private pollTimer?: NodeJS.Timeout;
+  private cloudWs?: WebSocket;
+  private cloudHeartbeatTimer?: NodeJS.Timeout;
+  private cloudReconnectTimer?: NodeJS.Timeout;
+  private cloudConnected = false;
+  private cloudUrl?: string;
+  private cloudToken?: string;
+  private stopped = false;
+
+  constructor(options: KivoDaemonOptions = {}) {
+    this.host = options.host ?? "127.0.0.1";
+    this.port = options.port ?? Number(process.env.KIVO_DAEMON_PORT ?? 4720);
+    this.nodeId = options.nodeId ?? process.env.KIVO_NODE_ID ?? defaultNodeId();
+    this.displayName = options.displayName ?? process.env.KIVO_NODE_NAME ?? os.hostname();
+    this.tags = options.tags ?? (process.env.KIVO_NODE_TAGS?.split(",").map((s) => s.trim()).filter(Boolean) ?? [os.platform()]);
+    this.pollIntervalMs = options.pollIntervalMs ?? 5000;
+    this.policyFilePath = options.policyFilePath;
+    this.policy = options.initialPolicy ?? createDefaultPolicyConfig("copilot");
+    this.cloudUrl = options.cloudUrl ?? process.env.KIVO_CLOUD_URL;
+    this.cloudToken = options.cloudToken ?? process.env.KIVO_CLOUD_TOKEN;
+
+    for (const adapter of options.adapters ?? []) {
+      this.adapters.set(adapter.type, adapter);
+    }
+  }
+
+  registerAdapter(adapter: AgentAdapter): void {
+    this.adapters.set(adapter.type, adapter);
+  }
+
+  getAddress(): { host: string; port: number } {
+    const addr = this.server?.address();
+    if (addr && typeof addr === "object") {
+      return { host: this.host, port: addr.port };
+    }
+    return { host: this.host, port: this.port };
+  }
+
+  getPolicy(): PolicyConfig {
+    return this.policy;
+  }
+
+  async updatePolicy(next: Partial<PolicyConfig>): Promise<PolicyConfig> {
+    this.policy = {
+      ...this.policy,
+      ...next,
+      workspaceWhitelist: next.workspaceWhitelist ?? this.policy.workspaceWhitelist,
+      commandBlacklist: next.commandBlacklist ?? this.policy.commandBlacklist,
+      rules: next.rules ?? this.policy.rules,
+    };
+    if (this.policyFilePath) {
+      await fsp.mkdir(path.dirname(this.policyFilePath), { recursive: true });
+      await fsp.writeFile(this.policyFilePath, JSON.stringify(this.policy, null, 2), "utf8");
+    }
+    this.broadcastSnapshot();
+    return this.policy;
+  }
+
+  getNodeSnapshot(): MachineNode {
+    const mergedSessions = new Map<string, AgentSessionSnapshot>();
+    for (const s of this.polledSessions) {
+      mergedSessions.set(`${s.adapterType}:${s.sessionId}`, s);
+    }
+    for (const s of this.hookSessions.values()) {
+      mergedSessions.set(`${s.adapterType}:${s.sessionId}`, s);
+    }
+
+    const sessions = [...mergedSessions.values()].sort(
+      (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+    );
+
+    return {
+      nodeId: this.nodeId,
+      displayName: this.displayName,
+      hostname: os.hostname(),
+      osPlatform: os.platform(),
+      arch: os.arch(),
+      online: true,
+      lastHeartbeatAt: new Date().toISOString(),
+      tags: this.tags,
+      adapters: this.discoveredAdapters,
+      sessions,
+      pendingApprovals: [...this.pendingApprovals.values()],
+    };
+  }
+
+  async refresh(): Promise<MachineNode> {
+    const adapters = [...this.adapters.values()];
+    const discoveries = await Promise.all(
+      adapters.map(async (adapter) => {
+        try {
+          return await adapter.discover();
+        } catch (err) {
+          return {
+            type: adapter.type,
+            displayName: adapter.displayName,
+            installed: false,
+            running: false,
+            capabilities: {
+              l1Watch: false,
+              l2Dispatch: false,
+              l2Approve: false,
+              l2Abort: false,
+              l2FocusWindow: false,
+            },
+            notes: err instanceof Error ? err.message : "Discovery failed",
+          } satisfies AgentDiscoveryResult;
+        }
+      })
+    );
+    this.discoveredAdapters = discoveries;
+
+    const allSessions: AgentSessionSnapshot[] = [];
+    for (const adapter of adapters) {
+      try {
+        const list = await adapter.listSessions(this.nodeId);
+        allSessions.push(...list);
+      } catch {
+        // Ignore single-adapter listing errors
+      }
+    }
+    this.polledSessions = allSessions;
+
+    // Expire overdue pending approvals
+    const nowMs = Date.now();
+    for (const approval of this.pendingApprovals.values()) {
+      if (approval.status === "pending" && Date.parse(approval.expiresAt) <= nowMs) {
+        approval.status = "expired";
+        this.emitEvent({
+          adapterType: approval.adapterType,
+          kind: "major_event",
+          severity: "warning",
+          sessionId: approval.sessionId,
+          title: `Approval expired: ${approval.title}`,
+          summary: `Approval ${approval.approvalId} timed out on ${this.displayName}`,
+          payload: { approvalId: approval.approvalId },
+        });
+      }
+    }
+
+    this.broadcastSnapshot();
+    this.syncToCloud();
+    return this.getNodeSnapshot();
+  }
+
+  private emitEvent(partial: Omit<AgentEvent, "seq" | "eventId" | "timestamp" | "nodeId">): AgentEvent {
+    this.seq += 1;
+    const event: AgentEvent = {
+      seq: this.seq,
+      eventId: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      nodeId: this.nodeId,
+      ...partial,
+    };
+    this.eventLog.push(event);
+    if (this.eventLog.length > 200) {
+      this.eventLog.shift();
+    }
+
+    const msg = JSON.stringify({ type: "event", event });
+    if (this.wss) {
+      for (const client of this.wss.clients) {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(msg);
+        }
+      }
+    }
+    if (this.cloudWs && this.cloudWs.readyState === WebSocket.OPEN) {
+      const wire: WireMessage = { type: "event", event };
+      this.cloudWs.send(JSON.stringify(wire));
+    }
+    return event;
+  }
+
+  private broadcastSnapshot(): void {
+    const node = this.getNodeSnapshot();
+    const visual = buildAvatarVisualState([node]);
+    const payload = JSON.stringify({
+      type: "snapshot",
+      node,
+      visual,
+      policy: this.policy,
+      cloudConnected: this.cloudConnected,
+    });
+    if (this.wss) {
+      for (const client of this.wss.clients) {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(payload);
+        }
+      }
+    }
+  }
+
+  async dispatchTask(
+    request: DispatchTaskRequest,
+    cloudDecision: PolicyDecision = "allow"
+  ): Promise<DispatchTaskResult> {
+    const actionClass: ActionClass =
+      request.nodeId && request.nodeId !== this.nodeId ? "cross_machine" : "dispatch_task";
+
+    const localEval = evaluatePolicy(this.policy, {
+      nodeId: this.nodeId,
+      adapterType: request.adapterType,
+      actionClass,
+      workspacePath: request.workspacePath,
+      command: request.prompt,
+    });
+    const finalDecision = mergeLocalAndCloudDecisions(cloudDecision, localEval.decision);
+
+    if (finalDecision === "deny") {
+      return {
+        dispatched: false,
+        nodeId: this.nodeId,
+        adapterType: request.adapterType,
+        message: `Denied by policy: ${localEval.reason}`,
+      };
+    }
+
+    if (finalDecision === "require_approval") {
+      const approvalId = `apr-${crypto.randomUUID().slice(0, 8)}`;
+      const now = Date.now();
+      const approval: PendingApproval = {
+        approvalId,
+        nodeId: this.nodeId,
+        adapterType: request.adapterType,
+        actionClass,
+        title: request.title ?? `Dispatch to ${request.adapterType}`,
+        detail: `${localEval.reason} — Prompt: ${request.prompt.slice(0, 140)}`,
+        targetPath: request.workspacePath,
+        createdAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + this.policy.approvalTimeoutSec * 1000).toISOString(),
+        status: "pending",
+      };
+      this.pendingApprovals.set(approvalId, approval);
+      this.heldTasks.set(approvalId, { approval, request });
+
+      this.emitEvent({
+        adapterType: request.adapterType,
+        kind: "approval_requested",
+        severity: "warning",
+        state: "waiting_approval",
+        title: approval.title,
+        summary: approval.detail,
+        payload: { approval },
+      });
+      this.broadcastSnapshot();
+      this.syncToCloud();
+
+      return {
+        dispatched: false,
+        requiresApproval: true,
+        approvalId,
+        nodeId: this.nodeId,
+        adapterType: request.adapterType,
+        message: `Waiting for user approval (${approvalId}): ${localEval.reason}`,
+      };
+    }
+
+    return this.executeDispatch(request);
+  }
+
+  private async executeDispatch(request: DispatchTaskRequest): Promise<DispatchTaskResult> {
+    const adapter = this.adapters.get(request.adapterType);
+    if (!adapter) {
+      return {
+        dispatched: false,
+        nodeId: this.nodeId,
+        adapterType: request.adapterType,
+        message: `Adapter "${request.adapterType}" is not registered on ${this.displayName}`,
+      };
+    }
+    if (!adapter.dispatchTask) {
+      return {
+        dispatched: false,
+        nodeId: this.nodeId,
+        adapterType: request.adapterType,
+        message: `Adapter "${request.adapterType}" is L1-only and does not support programmatic dispatch`,
+      };
+    }
+
+    try {
+      const res = await adapter.dispatchTask(request);
+      this.emitEvent({
+        adapterType: request.adapterType,
+        kind: "state_changed",
+        severity: "info",
+        sessionId: res.sessionId,
+        state: "running",
+        title: request.title ?? request.prompt.slice(0, 48),
+        summary: res.message ?? "Dispatched task",
+      });
+      await this.refresh();
+      return {
+        dispatched: true,
+        nodeId: this.nodeId,
+        adapterType: request.adapterType,
+        sessionId: res.sessionId,
+        message: res.message ?? "Task dispatched",
+      };
+    } catch (err) {
+      return {
+        dispatched: false,
+        nodeId: this.nodeId,
+        adapterType: request.adapterType,
+        message: err instanceof Error ? err.message : "Failed to dispatch task",
+      };
+    }
+  }
+
+  async resolveApproval(
+    approvalId: string,
+    allow: boolean,
+    resolvedBy = "local-user",
+    reason?: string
+  ): Promise<{ approval?: PendingApproval; dispatchResult?: DispatchTaskResult }> {
+    const approval = this.pendingApprovals.get(approvalId);
+    if (!approval || approval.status !== "pending") {
+      return { approval };
+    }
+
+    approval.status = allow ? "approved" : "denied";
+    approval.resolvedBy = resolvedBy;
+    approval.resolvedAt = new Date().toISOString();
+
+    this.emitEvent({
+      adapterType: approval.adapterType,
+      kind: "approval_resolved",
+      severity: "info",
+      sessionId: approval.sessionId,
+      title: `${allow ? "Approved" : "Denied"}: ${approval.title}`,
+      summary: reason ?? `Resolved by ${resolvedBy}`,
+      payload: { approvalId, allow, resolvedBy },
+    });
+
+    const held = this.heldTasks.get(approvalId);
+    let dispatchResult: DispatchTaskResult | undefined;
+    if (held) {
+      this.heldTasks.delete(approvalId);
+      if (allow) {
+        dispatchResult = await this.executeDispatch(held.request);
+      }
+    }
+
+    this.broadcastSnapshot();
+    this.syncToCloud();
+    return { approval, dispatchResult };
+  }
+
+  ingestHook(
+    adapterType: AgentAdapterType,
+    body: {
+      event?: string;
+      sessionId?: string;
+      title?: string;
+      state?: AgentState;
+      summary?: string;
+      workspacePath?: string;
+      approvalTitle?: string;
+      approvalDetail?: string;
+    }
+  ): AgentEvent {
+    const sessionId = body.sessionId ?? `${adapterType}-hook-${Date.now()}`;
+    const eventName = (body.event ?? "").toLowerCase();
+    let state: AgentState = body.state ?? "running";
+    if (!body.state) {
+      if (eventName.includes("permission") || eventName.includes("approval")) state = "waiting_approval";
+      else if (eventName.includes("stop") || eventName.includes("end") || eventName.includes("done")) state = "done";
+      else if (eventName.includes("err") || eventName.includes("fail")) state = "error";
+      else if (eventName.includes("idle")) state = "idle";
+    }
+
+    const nowIso = new Date().toISOString();
+    const snapshot: AgentSessionSnapshot = {
+      sessionId,
+      nodeId: this.nodeId,
+      adapterType,
+      title: body.title ?? `${adapterType} · ${sessionId.slice(0, 12)}`,
+      workspacePath: body.workspacePath,
+      state,
+      summary: body.summary ?? body.event,
+      updatedAt: nowIso,
+      metadata: { source: "hook" },
+    };
+    this.hookSessions.set(`${adapterType}:${sessionId}`, snapshot);
+
+    if (state === "waiting_approval") {
+      const approvalId = `hook-apr-${crypto.randomUUID().slice(0, 8)}`;
+      const now = Date.now();
+      this.pendingApprovals.set(approvalId, {
+        approvalId,
+        nodeId: this.nodeId,
+        adapterType,
+        sessionId,
+        actionClass: "run_command",
+        title: body.approvalTitle ?? `${adapterType} requires confirmation`,
+        detail: body.approvalDetail ?? body.summary ?? "Agent requested user permission via hook",
+        targetPath: body.workspacePath,
+        createdAt: nowIso,
+        expiresAt: new Date(now + this.policy.approvalTimeoutSec * 1000).toISOString(),
+        status: "pending",
+      });
+    }
+
+    const emitted = this.emitEvent({
+      adapterType,
+      kind: state === "error" ? "major_event" : "state_changed",
+      severity: state === "error" ? "critical" : state === "waiting_approval" ? "warning" : "info",
+      sessionId,
+      state,
+      title: snapshot.title,
+      summary: snapshot.summary,
+    });
+    this.broadcastSnapshot();
+    this.syncToCloud();
+    return emitted;
+  }
+
+  private syncToCloud(): void {
+    if (!this.cloudWs || this.cloudWs.readyState !== WebSocket.OPEN) return;
+    const node = this.getNodeSnapshot();
+    const msg: WireMessage = {
+      type: "state_sync",
+      nodeId: this.nodeId,
+      lastSeq: this.seq,
+      adapters: node.adapters,
+      sessions: node.sessions,
+      pendingApprovals: node.pendingApprovals,
+    };
+    this.cloudWs.send(JSON.stringify(msg));
+  }
+
+  private connectToCloud(backoffMs = 1500): void {
+    if (this.stopped || !this.cloudUrl) return;
+    const ws = new WebSocket(this.cloudUrl);
+    this.cloudWs = ws;
+
+    ws.on("open", () => {
+      this.cloudConnected = true;
+      const node = this.getNodeSnapshot();
+      const { online: _omit, ...rest } = node;
+      const hello: WireMessage = {
+        type: "hello",
+        token: this.cloudToken ?? "",
+        node: rest,
+        lastSeq: this.seq,
+      };
+      ws.send(JSON.stringify(hello));
+      this.broadcastSnapshot();
+
+      this.cloudHeartbeatTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          const snap = this.getNodeSnapshot();
+          const hb: WireMessage = {
+            type: "heartbeat",
+            nodeId: this.nodeId,
+            timestamp: new Date().toISOString(),
+            lastSeq: this.seq,
+            activeSessions: snap.sessions.filter((s) => s.state === "running" || s.state === "thinking")
+              .length,
+          };
+          ws.send(JSON.stringify(hb));
+        }
+      }, 12_000);
+    });
+
+    ws.on("message", async (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString("utf8")) as WireMessage;
+        if (msg.type === "dispatch_task") {
+          const result = await this.dispatchTask(msg.request, msg.cloudDecision);
+          const reply: WireMessage = { type: "dispatch_result", taskId: msg.taskId, result };
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(reply));
+        } else if (msg.type === "approval_response") {
+          await this.resolveApproval(msg.approvalId, msg.allow, msg.resolvedBy, msg.reason);
+        } else if (msg.type === "abort_session") {
+          const adapter = this.adapters.get(msg.adapterType);
+          await adapter?.abortSession?.(msg.sessionId);
+          await this.refresh();
+        }
+      } catch {
+        // Ignore malformed cloud wire message
+      }
+    });
+
+    ws.on("close", () => {
+      this.cloudConnected = false;
+      if (this.cloudHeartbeatTimer) clearInterval(this.cloudHeartbeatTimer);
+      this.broadcastSnapshot();
+      if (!this.stopped) {
+        const nextBackoff = Math.min(backoffMs * 1.6, 30_000);
+        this.cloudReconnectTimer = setTimeout(() => this.connectToCloud(nextBackoff), backoffMs);
+      }
+    });
+
+    ws.on("error", () => {
+      // Close event handles reconnect
+    });
+  }
+
+  async start(): Promise<{ host: string; port: number }> {
+    this.stopped = false;
+    if (this.policyFilePath && fs.existsSync(this.policyFilePath)) {
+      try {
+        const saved = JSON.parse(await fsp.readFile(this.policyFilePath, "utf8")) as Partial<PolicyConfig>;
+        this.policy = { ...this.policy, ...saved };
+      } catch {
+        // Fall back to default policy
+      }
+    }
+
+    this.server = http.createServer(async (req, res) => {
+      if (req.method === "OPTIONS") {
+        sendJson(res, 204, {});
+        return;
+      }
+
+      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+      try {
+        if (req.method === "GET" && url.pathname === "/api/health") {
+          sendJson(res, 200, {
+            ok: true,
+            nodeId: this.nodeId,
+            displayName: this.displayName,
+            cloudConnected: this.cloudConnected,
+            seq: this.seq,
+          });
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/state") {
+          const node = this.getNodeSnapshot();
+          sendJson(res, 200, {
+            node,
+            visual: buildAvatarVisualState([node]),
+            policy: this.policy,
+            cloudConnected: this.cloudConnected,
+            recentEvents: this.eventLog.slice(-30),
+          });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/discover") {
+          const node = await this.refresh();
+          sendJson(res, 200, { node, visual: buildAvatarVisualState([node]) });
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/policy") {
+          sendJson(res, 200, this.policy);
+          return;
+        }
+
+        if (req.method === "PUT" && url.pathname === "/api/policy") {
+          const body = (await readJsonBody(req)) as Partial<PolicyConfig>;
+          const updated = await this.updatePolicy(body);
+          sendJson(res, 200, updated);
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/dispatch") {
+          const body = (await readJsonBody(req)) as DispatchTaskRequest;
+          if (!body.adapterType || !body.prompt) {
+            sendJson(res, 400, { error: "adapterType and prompt are required" });
+            return;
+          }
+          const result = await this.dispatchTask(body);
+          const status = result.dispatched ? 200 : result.requiresApproval ? 202 : 403;
+          sendJson(res, status, result);
+          return;
+        }
+
+        const approveMatch = url.pathname.match(/^\/api\/approvals\/([^/]+)\/resolve$/);
+        if (req.method === "POST" && approveMatch) {
+          const body = (await readJsonBody(req)) as { allow: boolean; resolvedBy?: string; reason?: string };
+          const out = await this.resolveApproval(
+            decodeURIComponent(approveMatch[1]),
+            Boolean(body.allow),
+            body.resolvedBy ?? "local-ui",
+            body.reason
+          );
+          if (!out.approval) {
+            sendJson(res, 404, { error: "Approval not found" });
+            return;
+          }
+          sendJson(res, 200, out);
+          return;
+        }
+
+        const abortMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)\/abort$/);
+        if (req.method === "POST" && abortMatch) {
+          const adapter = this.adapters.get(decodeURIComponent(abortMatch[1]));
+          await adapter?.abortSession?.(decodeURIComponent(abortMatch[2]));
+          await this.refresh();
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+
+        const hookMatch = url.pathname.match(/^\/api\/hooks\/([^/]+)$/);
+        if (req.method === "POST" && hookMatch) {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const event = this.ingestHook(decodeURIComponent(hookMatch[1]), body);
+          sendJson(res, 200, { ok: true, event });
+          return;
+        }
+
+        sendJson(res, 404, { error: "Not found" });
+      } catch (err) {
+        sendJson(res, 500, { error: err instanceof Error ? err.message : "Internal error" });
+      }
+    });
+
+    this.wss = new WebSocketServer({ server: this.server, path: "/ws" });
+    this.wss.on("connection", (ws) => {
+      const node = this.getNodeSnapshot();
+      ws.send(
+        JSON.stringify({
+          type: "snapshot",
+          node,
+          visual: buildAvatarVisualState([node]),
+          policy: this.policy,
+          cloudConnected: this.cloudConnected,
+        })
+      );
+    });
+
+    await new Promise<void>((resolve) => {
+      this.server!.listen(this.port, this.host, () => resolve());
+    });
+
+    await this.refresh();
+    if (this.pollIntervalMs > 0) {
+      this.pollTimer = setInterval(() => {
+        void this.refresh();
+      }, this.pollIntervalMs);
+    }
+
+    if (this.cloudUrl) {
+      this.connectToCloud();
+    }
+
+    return this.getAddress();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.cloudHeartbeatTimer) clearInterval(this.cloudHeartbeatTimer);
+    if (this.cloudReconnectTimer) clearTimeout(this.cloudReconnectTimer);
+    this.cloudWs?.close();
+    this.wss?.close();
+    if (this.server) {
+      await new Promise<void>((resolve) => this.server!.close(() => resolve()));
+    }
+  }
+}

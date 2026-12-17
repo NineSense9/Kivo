@@ -11,7 +11,7 @@ import { useKivo } from "../lib/store";
 const ACTIVITIES: PixelActivity[] = ["idle", "typing", "terminal", "searching", "reading", "operating", "thinking", "chatting", "waiting", "done", "error", "talking", "listening", "sleeping"];
 
 const BODIES: Array<{ id: BotBody; name: string; swatch: string }> = [
-  { id: "pearl", name: "珍珠白", swatch: "linear-gradient(180deg,#fff,#cdd5e3)" },
+  { id: "pearl", name: "珍珠白", swatch: "linear-gradient(180deg,#fbfdff,#d8e1ec)" },
   { id: "obsidian", name: "曜石黑", swatch: "linear-gradient(180deg,#46506a,#1c2131)" },
   { id: "mint", name: "薄荷", swatch: "linear-gradient(180deg,#f3fffc,#b4e6da)" },
   { id: "sakura", name: "樱粉", swatch: "linear-gradient(180deg,#fff7f9,#f1c4d0)" },
@@ -147,7 +147,7 @@ export function SettingsPage() {
             <div className="setting-row">
               <div>
                 <div className="setting-name">眼睛跟随鼠标</div>
-                <div className="setting-desc">桌面形象的眼睛会看向你的鼠标指针。</div>
+                <div className="setting-desc">桌面团子的眼睛会看向你的鼠标指针。</div>
               </div>
               <Switch on={settings.eyeTracking} onChange={(v) => updateSettings({ eyeTracking: v })} />
             </div>

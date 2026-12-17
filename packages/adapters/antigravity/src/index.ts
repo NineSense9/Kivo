@@ -8,6 +8,7 @@ import {
   type AgentDiscoveryResult,
   type AgentSessionSnapshot,
   type AgentState,
+  type AgentQuota,
   type DispatchTaskRequest,
   type SessionDetail,
 } from "@kivo/protocol";
@@ -232,6 +233,78 @@ export class AntigravityAdapter implements AgentAdapter {
       updatedAt: known?.updatedAt ?? new Date(parsed.lastActivityMs ?? Date.now()).toISOString(),
       source: "transcript",
     };
+  }
+
+  async getQuota(): Promise<AgentQuota | null> {
+    const { address, csrfToken } = this.getLsConfig();
+    if (!address || !csrfToken) {
+      return { adapterType: this.type, items: [], updatedAt: new Date().toISOString(), source: "language-server", note: "需要在 Antigravity 环境中运行节点（提供 ANTIGRAVITY_LS_ADDRESS / CSRF）才能读取额度" };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch(`http://${address}/exa.language_server_pb.LanguageServerService/GetUserStatus`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-codeium-csrf-token": csrfToken },
+        body: "{}",
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as {
+        userStatus?: {
+          email?: string;
+          planStatus?: {
+            planInfo?: { planName?: string; monthlyPromptCredits?: number; monthlyFlowCredits?: number };
+            availablePromptCredits?: number;
+            availableFlowCredits?: number;
+          };
+          cascadeModelConfigData?: {
+            clientModelConfigs?: Array<{ label?: string; quotaInfo?: { remainingFraction?: number; resetTime?: string } }>;
+          };
+        };
+      };
+      const us = data.userStatus ?? {};
+      const ps = us.planStatus ?? {};
+      const items: AgentQuota["items"] = [];
+      // Group variants of the same model family that share one quota bucket, e.g. "Gemini 4 Neon (High/Low)".
+      const groups = new Map<string, { base: string; variants: string[]; fraction: number; reset?: string }>();
+      for (const m of us.cascadeModelConfigData?.clientModelConfigs ?? []) {
+        if (!m.label || !m.quotaInfo) continue;
+        const fraction = typeof m.quotaInfo.remainingFraction === "number" ? m.quotaInfo.remainingFraction : 1;
+        const base = m.label.replace(/\s*\(.*\)\s*$/, "").trim();
+        const variant = m.label.match(/\(([^)]*)\)\s*$/)?.[1];
+        const key = `${base}|${fraction.toFixed(4)}|${m.quotaInfo.resetTime ?? ""}`;
+        const g = groups.get(key) ?? { base, variants: [], fraction, reset: m.quotaInfo.resetTime };
+        if (variant && !g.variants.includes(variant)) g.variants.push(variant);
+        groups.set(key, g);
+      }
+      for (const g of groups.values()) {
+        items.push({
+          label: g.variants.length ? `${g.base} (${g.variants.join(" / ")})` : g.base,
+          remainingFraction: g.fraction,
+          resetAt: g.reset,
+        });
+      }
+      items.sort((a, b) => (a.remainingFraction ?? 1) - (b.remainingFraction ?? 1));
+      const credits = (label: string, available?: number, monthly?: number) => {
+        if (typeof available !== "number" || typeof monthly !== "number" || monthly <= 0) return;
+        items.push({ label, remaining: available, total: monthly, remainingFraction: Math.min(1, available / monthly), unit: "credits" });
+      };
+      credits("Prompt Credits", ps.availablePromptCredits, ps.planInfo?.monthlyPromptCredits);
+      credits("Flow Credits", ps.availableFlowCredits, ps.planInfo?.monthlyFlowCredits);
+      return {
+        adapterType: this.type,
+        plan: ps.planInfo?.planName,
+        account: us.email,
+        items,
+        updatedAt: new Date().toISOString(),
+        source: "language-server",
+      };
+    } catch (err) {
+      return { adapterType: this.type, items: [], updatedAt: new Date().toISOString(), source: "language-server", error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {

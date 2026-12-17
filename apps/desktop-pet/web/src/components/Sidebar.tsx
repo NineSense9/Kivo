@@ -10,7 +10,7 @@ import {
   ShieldCheck,
   ShieldHalf,
 } from "lucide-react";
-import { KivoAvatar, AgentBot, StateDot, TpsChip } from "./ui";
+import { AgentBot, AgentIcon, GlowDot, KivoAvatar, StateDot } from "./ui";
 import type { AgentGroup } from "../lib/aggregate";
 import { STATE_META } from "../lib/agents";
 import { relTime } from "../lib/format";
@@ -24,7 +24,7 @@ interface SidebarProps {
 }
 
 export function Sidebar({ route, navigate, groups, approvals }: SidebarProps) {
-  const { nodes, source, link } = useKivo();
+  const { settings, nodes, source, link } = useKivo();
   const page = route[0] ?? "";
   const activeAgent = page === "agent" ? route[1] : undefined;
   const working = groups.filter((g) => g.active.length > 0).length;
@@ -51,7 +51,7 @@ export function Sidebar({ route, navigate, groups, approvals }: SidebarProps) {
   return (
     <aside className="sidebar">
       <div className="sb-brand">
-        <KivoAvatar mood={working > 0 ? "running" : "idle"} activity={working > 0 ? "chatting" : "idle"} size={32} shadow={false} />
+        <KivoAvatar mood={working > 0 ? "running" : "idle"} size={34} shadow={false} />
         <div>
           <div className="sb-brand-name">Kivo</div>
           <div className="sb-brand-sub">Agent Studio</div>
@@ -90,26 +90,27 @@ export function Sidebar({ route, navigate, groups, approvals }: SidebarProps) {
               className={`agent-row${activeAgent === g.type ? " active" : ""}${g.installed ? "" : " not-installed"}`}
               style={{ ["--accent" as string]: g.meta.accent }}
               onClick={() => navigate(`/agent/${g.type}`)}
+              title={`${g.meta.name} · ${STATE_META[g.state].label}`}
             >
-              <span className="agent-row-bot">
-                <AgentBot type={g.type} state={g.state} size={32} lastActivityMs={g.lastActivityMs} shadow={false} tool={g.lead?.currentTool} step={g.lead?.currentStep} />
-              </span>
+              <AgentIcon type={g.type} size={34} />
               <span style={{ minWidth: 0 }}>
-                <span className="agent-row-name truncate" style={{ display: "block" }}>
-                  {g.meta.name}
+                <span className="agent-row-name-line">
+                  <span className="agent-row-name truncate">{g.meta.name}</span>
+                  {g.tokPerSec > 0 && <span className="agent-row-tps">{Math.round(g.tokPerSec)} t/s</span>}
                 </span>
                 <span className="agent-row-sub">
-                  <StateDot state={g.state} />
+                  {settings.agentIndicator === "bot" && <StateDot state={g.state} />}
                   <span className="truncate">{sub}</span>
                 </span>
               </span>
-              {g.tokPerSec > 0 ? (
-                <TpsChip value={g.tokPerSec} compact />
-              ) : g.approvals.length > 0 ? (
-                <span className="nav-badge">{g.approvals.length}</span>
-              ) : g.sessions.length > 0 ? (
-                <span className="nav-badge soft">{g.sessions.length}</span>
-              ) : null}
+              <span className="agent-indicator">
+                {settings.agentIndicator === "dot" ? (
+                  <GlowDot state={g.state} progress={g.active.length > 0 ? g.lead?.progress : undefined} />
+                ) : (
+                  <AgentBot type={g.type} state={g.state} size={32} lastActivityMs={g.lastActivityMs} shadow={false} tool={g.lead?.currentTool} step={g.lead?.currentStep} />
+                )}
+                {g.approvals.length > 0 && <span className="nav-badge">{g.approvals.length}</span>}
+              </span>
             </button>
           );
         })}

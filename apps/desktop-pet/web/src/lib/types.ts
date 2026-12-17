@@ -178,6 +178,27 @@ export interface SessionDetail {
   source: string;
 }
 
+export interface QuotaItem {
+  label: string;
+  remainingFraction?: number;
+  remaining?: number;
+  total?: number;
+  unit?: string;
+  resetAt?: string;
+  note?: string;
+}
+
+export interface AgentQuota {
+  adapterType: string;
+  plan?: string;
+  account?: string;
+  items: QuotaItem[];
+  updatedAt: string;
+  source: string;
+  note?: string;
+  error?: string;
+}
+
 export interface NotificationRecord {
   id: string;
   channel: string;

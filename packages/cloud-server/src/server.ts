@@ -472,7 +472,8 @@ export class KivoCloudServer {
   private requestNodeRpc(
     nodeId: string,
     adapterType: string,
-    sessionId: string
+    sessionId: string,
+    method: "session_detail" | "quota" = "session_detail"
   ): Promise<{ result?: unknown; error?: string }> {
     const sock = this.nodeSockets.get(nodeId);
     if (!sock || sock.readyState !== WebSocket.OPEN) {
@@ -491,7 +492,7 @@ export class KivoCloudServer {
       const wire: WireMessage = {
         type: "rpc_request",
         requestId,
-        method: "session_detail",
+        method,
         params: { adapterType, sessionId },
       };
       sock.send(JSON.stringify(wire));
@@ -559,6 +560,15 @@ export class KivoCloudServer {
           };
           sock.send(JSON.stringify(wire));
           sendJson(res, 200, { ok: true, forwarded: true });
+          return;
+        }
+
+        const nodeQuotaMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/quota\/([^/]+)$/);
+        if (req.method === "GET" && nodeQuotaMatch) {
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeQuotaMatch[1]), decodeURIComponent(nodeQuotaMatch[2]), "", "quota");
+          if (out.error) sendJson(res, 502, { error: out.error });
+          else if (!out.result) sendJson(res, 404, { error: "Quota not supported" });
+          else sendJson(res, 200, out.result);
           return;
         }
 

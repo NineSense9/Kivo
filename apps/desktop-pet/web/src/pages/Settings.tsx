@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ExternalLink, Link2, Palette, Sparkles } from "lucide-react";
-import { KivoBot, type BotBody, type BotMood } from "../components/KivoBot";
+import { type BotBody, type BotMood } from "../components/KivoBot";
+import { KivoBlob } from "../components/KivoBlob";
 import { PixelBot } from "../components/pixel/PixelBot";
 import { ACTIVITY_LABEL, type PixelActivity } from "../components/pixel/sprites";
 import { Switch } from "../components/ui";
@@ -25,15 +26,10 @@ const MOODS: Array<{ id: BotMood; label: string }> = [
   { id: "waiting_approval", label: "等审批" },
   { id: "done", label: "完成" },
   { id: "error", label: "出错" },
-  { id: "sleeping", label: "睡觉" },
+  { id: "listening", label: "聆听" },
   { id: "speaking", label: "说话" },
+  { id: "sleeping", label: "睡觉" },
 ];
-
-function KivoAvatarPreview({ pixel, mood, activity, amp }: { pixel: boolean; mood: BotMood; activity: PixelActivity; amp: number }) {
-  const { settings } = useKivo();
-  if (pixel) return <PixelBot activity={activity} size={160} accent={settings.botAccent} body={settings.botBody} />;
-  return <KivoBot mood={mood} size={150} accent={settings.botAccent} body={settings.botBody} amplitude={amp} />;
-}
 
 export function SettingsPage() {
   const { settings, updateSettings } = useKivo();
@@ -69,20 +65,14 @@ export function SettingsPage() {
               setAmp(Math.min(1, Math.abs(e.clientY - r.top - r.height / 2) / (r.height / 2)));
             }}
           >
-            <KivoAvatarPreview pixel={pixel} mood={preview} activity={pxPreview} amp={amp} />
+            <KivoBlob mood={preview} size={170} accent={settings.botAccent} body={settings.botBody} amplitude={amp} />
           </div>
           <div className="chips" style={{ justifyContent: "center" }}>
-            {pixel
-              ? ACTIVITIES.map((a) => (
-                  <button key={a} className={`chip${pxPreview === a ? " on" : ""}`} onClick={() => setPxPreview(a)}>
-                    {ACTIVITY_LABEL[a]}
-                  </button>
-                ))
-              : MOODS.map((m) => (
-                  <button key={m.id} className={`chip${preview === m.id ? " on" : ""}`} onClick={() => setPreview(m.id)}>
-                    {m.label}
-                  </button>
-                ))}
+            {MOODS.map((m) => (
+              <button key={m.id} className={`chip${preview === m.id ? " on" : ""}`} onClick={() => setPreview(m.id)}>
+                {m.label}
+              </button>
+            ))}
           </div>
         </div>
 
@@ -96,7 +86,7 @@ export function SettingsPage() {
           <div style={{ padding: "6px 0" }}>
             <div className="setting-row">
               <div>
-                <div className="setting-name">形象风格</div>
+                <div className="setting-name">Agent 小机器人风格</div>
                 <div className="setting-desc">像素风会根据 Agent 正在做的事播放不同的逐帧动画。</div>
               </div>
               <div className="seg">
@@ -110,8 +100,22 @@ export function SettingsPage() {
             </div>
             <div className="setting-row">
               <div>
+                <div className="setting-name">侧栏进度指示</div>
+                <div className="setting-desc">左侧 Agent 列表右边显示小机器人，或一个带进度环的小光点。</div>
+              </div>
+              <div className="seg">
+                <button className={settings.agentIndicator === "bot" ? "on" : ""} onClick={() => updateSettings({ agentIndicator: "bot" })}>
+                  机器人
+                </button>
+                <button className={settings.agentIndicator === "dot" ? "on" : ""} onClick={() => updateSettings({ agentIndicator: "dot" })}>
+                  光点
+                </button>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div>
                 <div className="setting-name">机身配色</div>
-                <div className="setting-desc">Kivo 和各 Agent 小机器人共用的机身材质。</div>
+                <div className="setting-desc">Kivo 本体和各 Agent 小机器人共用的配色。</div>
               </div>
               <div className="hstack">
                 {BODIES.map((b) => (
@@ -121,8 +125,8 @@ export function SettingsPage() {
             </div>
             <div className="setting-row">
               <div>
-                <div className="setting-name">眼睛颜色</div>
-                <div className="setting-desc">Kivo 本体的眼睛与耳朵颜色（各 Agent 保持品牌色）。</div>
+                <div className="setting-name">光晕颜色</div>
+                <div className="setting-desc">Kivo 本体的光晕与点缀色（各 Agent 保持品牌色）。</div>
               </div>
               <div className="hstack" style={{ gap: 8 }}>
                 {ACCENTS.map((c) => (

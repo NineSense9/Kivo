@@ -216,6 +216,30 @@ export interface AgentEvent {
   payload?: Record<string, unknown>;
 }
 
+// --- Quota / remaining usage ---
+
+export interface QuotaItem {
+  label: string;
+  /** 0..1 remaining share when known. */
+  remainingFraction?: number;
+  remaining?: number;
+  total?: number;
+  unit?: string;
+  resetAt?: string;
+  note?: string;
+}
+
+export interface AgentQuota {
+  adapterType: AgentAdapterType;
+  plan?: string;
+  account?: string;
+  items: QuotaItem[];
+  updatedAt: string;
+  source: string;
+  note?: string;
+  error?: string;
+}
+
 export interface AgentAdapter {
   readonly type: AgentAdapterType;
   readonly displayName: string;
@@ -223,6 +247,7 @@ export interface AgentAdapter {
   listSessions(nodeId: string): Promise<AgentSessionSnapshot[]>;
   subscribe?(nodeId: string, onEvent: (event: Omit<AgentEvent, "seq">) => void): () => void;
   getSessionDetail?(nodeId: string, sessionId: string): Promise<SessionDetail | null>;
+  getQuota?(): Promise<AgentQuota | null>;
   dispatchTask?(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }>;
   respondApproval?(approvalId: string, allow: boolean, reason?: string): Promise<void>;
   abortSession?(sessionId: string): Promise<void>;
@@ -422,8 +447,8 @@ export type WireMessage =
   | {
       type: "rpc_request";
       requestId: string;
-      method: "session_detail";
-      params: { adapterType: AgentAdapterType; sessionId: string };
+      method: "session_detail" | "quota";
+      params: { adapterType: AgentAdapterType; sessionId?: string };
     }
   | {
       type: "rpc_response";

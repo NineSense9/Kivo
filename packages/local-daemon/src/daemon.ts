@@ -15,6 +15,7 @@ import {
   type AgentAdapterType,
   type AgentDiscoveryResult,
   type AgentEvent,
+  type AgentQuota,
   type AgentSessionSnapshot,
   type AgentState,
   type DispatchTaskRequest,
@@ -27,6 +28,7 @@ import {
   type TimelineStep,
   type WireMessage,
 } from "@kivo/protocol";
+import { extractAgentIcons, ICON_DIR } from "./icons.js";
 
 export interface KivoDaemonOptions {
   port?: number;
@@ -83,6 +85,7 @@ export class KivoLocalDaemon {
   private readonly adapters = new Map<AgentAdapterType, AgentAdapter>();
   private readonly hookSessions = new Map<string, AgentSessionSnapshot>();
   private readonly hookTimelines = new Map<string, TimelineStep[]>();
+  private readonly quotaCache = new Map<string, { at: number; quota: AgentQuota | null }>();
   private readonly heldTasks = new Map<string, HeldTask>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly eventLog: AgentEvent[] = [];
@@ -442,6 +445,21 @@ export class KivoLocalDaemon {
     return { approval, dispatchResult };
   }
 
+  async getQuota(adapterType: AgentAdapterType, force = false): Promise<AgentQuota | null> {
+    const cached = this.quotaCache.get(adapterType);
+    if (!force && cached && Date.now() - cached.at < 60_000) return cached.quota;
+    const adapter = this.adapters.get(adapterType);
+    if (!adapter?.getQuota) return null;
+    let quota: AgentQuota | null = null;
+    try {
+      quota = await adapter.getQuota();
+    } catch (err) {
+      quota = { adapterType, items: [], updatedAt: new Date().toISOString(), source: "adapter", error: err instanceof Error ? err.message : String(err) };
+    }
+    this.quotaCache.set(adapterType, { at: Date.now(), quota });
+    return quota;
+  }
+
   async getSessionDetail(adapterType: AgentAdapterType, sessionId: string): Promise<SessionDetail | null> {
     const key = `${adapterType}:${sessionId}`;
     const snapshot =
@@ -666,16 +684,19 @@ export class KivoLocalDaemon {
           const adapter = this.adapters.get(msg.adapterType);
           await adapter?.abortSession?.(msg.sessionId);
           await this.refresh();
-        } else if (msg.type === "rpc_request" && msg.method === "session_detail") {
+        } else if (msg.type === "rpc_request") {
           let reply: WireMessage;
           try {
-            const result = await this.getSessionDetail(msg.params.adapterType, msg.params.sessionId);
+            const result =
+              msg.method === "quota"
+                ? await this.getQuota(msg.params.adapterType)
+                : await this.getSessionDetail(msg.params.adapterType, msg.params.sessionId ?? "");
             reply = { type: "rpc_response", requestId: msg.requestId, result };
           } catch (err) {
             reply = {
               type: "rpc_response",
               requestId: msg.requestId,
-              error: err instanceof Error ? err.message : "session_detail failed",
+              error: err instanceof Error ? err.message : "rpc failed",
             };
           }
           if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(reply));
@@ -789,6 +810,33 @@ export class KivoLocalDaemon {
           return;
         }
 
+        const iconMatch = url.pathname.match(/^\/api\/icons\/([a-z0-9_-]+)$/i);
+        if (req.method === "GET" && iconMatch) {
+          const file = path.join(ICON_DIR, `${iconMatch[1].toLowerCase()}.png`);
+          if (!fs.existsSync(file)) {
+            sendJson(res, 404, { error: "No icon" });
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": "image/png",
+            "Cache-Control": "public, max-age=86400",
+            "Access-Control-Allow-Origin": "*",
+          });
+          fs.createReadStream(file).pipe(res);
+          return;
+        }
+
+        const quotaMatch = url.pathname.match(/^\/api\/quota\/([^/]+)$/);
+        if (req.method === "GET" && quotaMatch) {
+          const quota = await this.getQuota(decodeURIComponent(quotaMatch[1]), url.searchParams.get("refresh") === "1");
+          if (!quota) {
+            sendJson(res, 404, { error: "Quota not supported" });
+            return;
+          }
+          sendJson(res, 200, quota);
+          return;
+        }
+
         const detailMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)$/);
         if (req.method === "GET" && detailMatch) {
           const detail = await this.getSessionDetail(
@@ -827,6 +875,7 @@ export class KivoLocalDaemon {
     });
 
     this.wss = new WebSocketServer({ server: this.server, path: "/ws" });
+    void extractAgentIcons().catch(() => undefined);
     this.wss.on("connection", (ws) => {
       const node = this.getNodeSnapshot();
       ws.send(

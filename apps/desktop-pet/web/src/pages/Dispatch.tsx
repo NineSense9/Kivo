@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { CheckCircle2, FolderOpen, Info, Send, ShieldCheck } from "lucide-react";
-import { AgentBot, useToast } from "../components/ui";
+import { AgentIcon, useToast } from "../components/ui";
 import type { AgentGroup } from "../lib/aggregate";
 import { hashQuery } from "../lib/router";
 import { useKivo } from "../lib/store";
@@ -75,7 +75,9 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                     setNodeId(g.hosts.find((h) => h.adapter.capabilities.l2Dispatch)?.node.nodeId);
                   }}
                 >
-                  <AgentBot type={g.type} state={g.canDispatch ? (agent === g.type ? "running" : "idle") : "offline"} size={52} shadow={false} />
+                  <span style={{ opacity: g.canDispatch ? 1 : 0.5, filter: g.canDispatch ? undefined : "grayscale(1)" }}>
+                    <AgentIcon type={g.type} size={44} />
+                  </span>
                   <span className="choice-name">{g.meta.name}</span>
                   <span className="choice-sub">{g.canDispatch ? `${g.hosts.length} 台设备` : "仅监控"}</span>
                 </button>

@@ -23,7 +23,8 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
-import { AgentBot, Empty, Sparkline, StateDot, StatePill, TpsChip } from "../components/ui";
+import { AgentBot, AgentIcon, Empty, Sparkline, StateDot, StatePill, TpsChip } from "../components/ui";
+import { QuotaCard } from "../components/QuotaCard";
 import type { AgentGroup } from "../lib/aggregate";
 import { STATE_META } from "../lib/agents";
 import { basename, fmtDuration, fmtNum, fmtTps, relTime } from "../lib/format";
@@ -126,6 +127,7 @@ export function AgentDetail({ group, navigate }: Props) {
         <AgentBot type={group.type} state={group.state} size={96} lastActivityMs={group.lastActivityMs} tool={group.lead?.currentTool} step={group.lead?.currentStep} />
         <div style={{ flex: 1, minWidth: 0, position: "relative" }}>
           <div className="hstack" style={{ gap: 12 }}>
+            <AgentIcon type={group.type} size={34} />
             <div className="agent-hero-name">{meta.name}</div>
             <StatePill state={group.state} />
             <TpsChip value={group.tokPerSec} />
@@ -164,6 +166,8 @@ export function AgentDetail({ group, navigate }: Props) {
           </button>
         </div>
       </section>
+
+      {group.installed && <QuotaCard group={group} />}
 
       {sessions.length === 0 ? (
         <div className="card">

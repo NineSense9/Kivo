@@ -1,9 +1,10 @@
 ﻿import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { demoDetail, demoNodes } from "./demo";
+import { demoDetail, demoNodes, demoQuota } from "./demo";
 import { useSettings, wsUrl, type KivoSettings } from "./settings";
 import { hashQuery } from "./router";
 import type {
   AgentEvent,
+  AgentQuota,
   DispatchTaskRequest,
   DispatchTaskResult,
   LlmApiProtocol,
@@ -56,6 +57,7 @@ export interface KivoContextValue {
   tick: number;
   refresh: () => Promise<void>;
   fetchDetail: (nodeId: string, adapterType: string, sessionId: string) => Promise<SessionDetail | null>;
+  fetchQuota: (nodeId: string, adapterType: string, refresh?: boolean) => Promise<AgentQuota | null>;
   dispatch: (req: DispatchTaskRequest) => Promise<DispatchTaskResult>;
   resolveApproval: (nodeId: string, approvalId: string, allow: boolean) => Promise<void>;
   savePolicy: (policy: PolicyConfig) => Promise<boolean>;
@@ -255,6 +257,27 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl]
   );
 
+  const fetchQuota = useCallback(
+    async (nodeId: string, adapterType: string, refreshNow = false) => {
+      if (isDemo) return demoQuota(adapterType);
+      const enc = encodeURIComponent;
+      try {
+        if (isLocalNode(nodeId)) {
+          const q = await jsonFetch<AgentQuota & { error?: string }>(`${settings.localUrl}/api/quota/${enc(adapterType)}${refreshNow ? "?refresh=1" : ""}`, undefined, 15000);
+          return (q as { items?: unknown }).items ? q : null;
+        }
+        if (cloudLink === "online") {
+          const q = await jsonFetch<AgentQuota>(`${settings.cloudUrl}/api/nodes/${enc(nodeId)}/quota/${enc(adapterType)}`, undefined, 15000);
+          return (q as { items?: unknown }).items ? q : null;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl]
+  );
+
   const dispatch = useCallback(
     async (req: DispatchTaskRequest): Promise<DispatchTaskResult> => {
       if (isDemo) {
@@ -407,6 +430,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     tick,
     refresh,
     fetchDetail,
+    fetchQuota,
     dispatch,
     resolveApproval,
     savePolicy,

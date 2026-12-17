@@ -6,6 +6,7 @@ export interface KivoSettings {
   cloudUrl: string;
   userName: string;
   botStyle: "pixel" | "vector";
+  agentIndicator: "bot" | "dot";
   botBody: BotBody;
   botAccent: string;
   petSize: number;
@@ -20,6 +21,7 @@ export const DEFAULT_SETTINGS: KivoSettings = {
   cloudUrl: "http://127.0.0.1:4730",
   userName: "",
   botStyle: "pixel",
+  agentIndicator: "bot",
   botBody: "pearl",
   botAccent: "#67e8f9",
   petSize: 96,

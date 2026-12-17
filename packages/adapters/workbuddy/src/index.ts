@@ -5,6 +5,7 @@ import path from "node:path";
 import type {
   AgentAdapter,
   AgentDiscoveryResult,
+  AgentQuota,
   AgentSessionSnapshot,
   AgentState,
 } from "@kivo/protocol";
@@ -94,6 +95,16 @@ export class WorkBuddyAdapter implements AgentAdapter {
       notes: installed
         ? "Live PID + heartbeat session observer ready (supports Kivo webhook hooks)"
         : "WorkBuddy directory not detected on this machine",
+    };
+  }
+
+  async getQuota(): Promise<AgentQuota | null> {
+    return {
+      adapterType: this.type,
+      items: [],
+      updatedAt: new Date().toISOString(),
+      source: "workbuddy",
+      note: "WorkBuddy 暂未在本地公开额度信息，可在 WorkBuddy 客户端内查看。",
     };
   }
 

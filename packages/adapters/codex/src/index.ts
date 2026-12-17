@@ -10,6 +10,7 @@ import {
   type AgentDiscoveryResult,
   type AgentSessionSnapshot,
   type AgentState,
+  type AgentQuota,
   type DispatchTaskRequest,
   type SessionDetail,
 } from "@kivo/protocol";
@@ -46,6 +47,20 @@ interface RolloutCacheEntry {
   size: number;
   running: boolean;
   parsed: ParsedRollout;
+}
+
+interface CodexRateWindow {
+  used_percent?: number;
+  window_minutes?: number;
+  resets_at?: number;
+  resets_in_seconds?: number;
+}
+
+interface CodexRateLimits {
+  primary?: CodexRateWindow | null;
+  secondary?: CodexRateWindow | null;
+  credits?: { has_credits?: boolean; unlimited?: boolean; balance?: string | number } | null;
+  plan_type?: string;
 }
 
 export class CodexAdapter implements AgentAdapter {
@@ -300,6 +315,67 @@ export class CodexAdapter implements AgentAdapter {
       updatedAt: known?.updatedAt ?? new Date(parsed.lastActivityMs ?? Date.now()).toISOString(),
       source: "rollout",
     };
+  }
+
+  async getQuota(): Promise<AgentQuota | null> {
+    await this.buildRolloutIndex();
+    const files = [...this.rolloutIndex.values()]
+      .map((f) => {
+        try {
+          return { f, m: fs.statSync(f).mtimeMs };
+        } catch {
+          return { f, m: 0 };
+        }
+      })
+      .sort((a, b) => b.m - a.m)
+      .slice(0, 12);
+
+    for (const { f } of files) {
+      let text = "";
+      try {
+        text = f.endsWith(".zst") ? await readZstdTail(f, 3 * 1024 * 1024) : await this.readPlainTail(f, 3 * 1024 * 1024);
+      } catch {
+        continue;
+      }
+      const lines = text.split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (!lines[i].includes('"rate_limits":{')) continue;
+        try {
+          const o = JSON.parse(lines[i]) as { timestamp?: string; payload?: { rate_limits?: CodexRateLimits } };
+          const rl = o.payload?.rate_limits;
+          if (!rl) continue;
+          const items: AgentQuota["items"] = [];
+          const win = (label: string, w?: CodexRateWindow | null) => {
+            if (!w || typeof w.used_percent !== "number") return;
+            const minutes = w.window_minutes ?? 0;
+            const name = minutes >= 7 * 24 * 60 - 1 ? "每周额度" : minutes >= 24 * 60 ? `${Math.round(minutes / 1440)} 天额度` : minutes > 0 ? `${Math.round(minutes / 60)} 小时额度` : label;
+            const resetAt =
+              typeof w.resets_at === "number"
+                ? new Date(w.resets_at * 1000).toISOString()
+                : typeof w.resets_in_seconds === "number" && o.timestamp
+                  ? new Date(Date.parse(o.timestamp) + w.resets_in_seconds * 1000).toISOString()
+                  : undefined;
+            items.push({ label: name, remainingFraction: Math.max(0, 1 - w.used_percent / 100), resetAt, note: `已用 ${w.used_percent}%` });
+          };
+          win("主额度", rl.primary);
+          win("次额度", rl.secondary);
+          if (rl.credits && (rl.credits.has_credits || rl.credits.unlimited)) {
+            items.push({ label: "Credits", remaining: Number(rl.credits.balance ?? 0), unit: "credits", note: rl.credits.unlimited ? "不限量" : undefined });
+          }
+          return {
+            adapterType: this.type,
+            plan: rl.plan_type ? rl.plan_type.toUpperCase() : undefined,
+            items,
+            updatedAt: o.timestamp ?? new Date().toISOString(),
+            source: "rollout rate_limits",
+            note: "来自最近一次 Codex 会话上报的速率限制",
+          };
+        } catch {
+          continue;
+        }
+      }
+    }
+    return { adapterType: this.type, items: [], updatedAt: new Date().toISOString(), source: "rollout rate_limits", note: "最近的 Codex 会话里没有额度记录，用一次 Codex 后会自动出现" };
   }
 
   async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {

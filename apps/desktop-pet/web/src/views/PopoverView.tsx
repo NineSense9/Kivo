@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronUp, LayoutDashboard, Laptop, MessageSquareText, MoreHorizontal, Phone, Server } from "lucide-react";
 import { CallView } from "../components/CallView";
-import { AgentBot, KivoAvatar, TpsChip } from "../components/ui";
+import { AgentIcon, KivoAvatar, TpsChip } from "../components/ui";
 import { clusterMood, groupAgents } from "../lib/aggregate";
 import { STATE_META } from "../lib/agents";
 import { desktop } from "../lib/desktop";
@@ -74,7 +74,7 @@ export function PopoverView() {
                 .filter((g) => g.active.length > 0 || g.approvals.length > 0)
                 .map((g) => (
                   <button key={g.type} className="pop-row" onClick={() => open(`/agent/${g.type}`)}>
-                    <AgentBot type={g.type} state={g.state} size={32} shadow={false} tool={g.lead?.currentTool} step={g.lead?.currentStep} />
+                    <AgentIcon type={g.type} size={32} />
                     <span style={{ minWidth: 0 }}>
                       <span className="pop-row-title truncate" style={{ display: "block" }}>{g.meta.name}</span>
                       <span className="pop-row-sub truncate" style={{ display: "block" }}>

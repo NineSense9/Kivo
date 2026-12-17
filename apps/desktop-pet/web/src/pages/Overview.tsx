@@ -1,5 +1,5 @@
 import { Activity, ArrowUpRight, Gauge, MonitorSmartphone, Phone, Send, ShieldAlert, Zap } from "lucide-react";
-import { AgentBot, OsIcon, Sparkline, StateDot, TpsChip } from "../components/ui";
+import { AgentBot, AgentIcon, OsIcon, Sparkline, StateDot, TpsChip } from "../components/ui";
 import { ACTIVITY_LABEL } from "../components/pixel/sprites";
 import { activityFor } from "../lib/activity";
 import type { AgentGroup } from "../lib/aggregate";
@@ -115,7 +115,10 @@ export function Overview({ groups, navigate, onCall }: Props) {
                 <div className="desk-spot" />
                 <AgentBot type={g.type} state={g.state} size={96} lastActivityMs={g.lastActivityMs} tool={g.lead?.currentTool} step={g.lead?.currentStep} />
                 <div className="desk-pad" />
-                <div className="desk-name">{g.meta.name}</div>
+                <div className="desk-name hstack" style={{ gap: 8, justifyContent: "center" }}>
+                  <AgentIcon type={g.type} size={20} />
+                  {g.meta.name}
+                </div>
                 <div className="desk-meta">
                   {g.installed
                     ? `${ACTIVITY_LABEL[activityFor(g.state, { tool: g.lead?.currentTool, step: g.lead?.currentStep, lastActivityMs: g.lastActivityMs })]} · ${g.hosts.length} 台设备 · ${g.sessions.length} 个会话`
@@ -228,7 +231,7 @@ export function Overview({ groups, navigate, onCall }: Props) {
                 }))
             ).map((row) => (
               <div className="feed-item" key={row.key}>
-                <AgentBot type={row.type} state={row.state} size={32} shadow={false} seed={row.key} />
+                <AgentIcon type={row.type} size={30} />
                 <div style={{ minWidth: 0 }}>
                   <div className="feed-title truncate">{row.title}</div>
                   <div className="feed-sub truncate">{row.sub}</div>

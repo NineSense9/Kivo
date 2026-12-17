@@ -1,4 +1,4 @@
-﻿import type { MachineNode, PlanItem, SessionDetail, TimelineStep } from "./types";
+﻿import type { AgentQuota, MachineNode, PlanItem, SessionDetail, TimelineStep } from "./types";
 
 const ago = (sec: number) => new Date(Date.now() - sec * 1000).toISOString();
 const wobble = (base: number, amp: number, phase: number) =>
@@ -79,6 +79,43 @@ const AGY_PLAN: PlanItem[] = [
 
 function steps(defs: Array<Omit<TimelineStep, "id" | "startedAt"> & { at: number }>): TimelineStep[] {
   return defs.map((d, i) => ({ ...d, id: `demo-${i}`, startedAt: ago(d.at) }));
+}
+
+export function demoQuota(adapterType: string): AgentQuota {
+  const inHours = (h: number) => new Date(Date.now() + h * 3600_000).toISOString();
+  const now = new Date().toISOString();
+  switch (adapterType) {
+    case "antigravity":
+      return {
+        adapterType,
+        plan: "Pro",
+        account: "you@example.com",
+        updatedAt: now,
+        source: "demo",
+        items: [
+          { label: "Claude Opus 5.5 (High / Medium)", remainingFraction: 0.41, resetAt: inHours(3.2) },
+          { label: "Gemini 4 Neon (XHigh / High / Low)", remainingFraction: 0.86, resetAt: inHours(3.2) },
+          { label: "Gemini Flash", remainingFraction: 1, resetAt: inHours(3.2) },
+          { label: "Prompt Credits", remaining: 420, total: 500, remainingFraction: 0.84, unit: "credits" },
+        ],
+      };
+    case "codex":
+      return {
+        adapterType,
+        plan: "PRO",
+        updatedAt: now,
+        source: "demo",
+        note: "来自最近一次 Codex 会话上报的速率限制",
+        items: [
+          { label: "5 小时额度", remainingFraction: 0.62, resetAt: inHours(1.6), note: "已用 38%" },
+          { label: "每周额度", remainingFraction: 0.95, resetAt: inHours(98), note: "已用 5%" },
+        ],
+      };
+    case "dsh":
+      return { adapterType, plan: "DeepSeek API", updatedAt: now, source: "demo", items: [{ label: "账户余额 (CNY)", remaining: 48.6, unit: "¥", note: "充值 40.00 · 赠送 8.60" }] };
+    default:
+      return { adapterType, items: [], updatedAt: now, source: "demo", note: "WorkBuddy 暂未在本地公开额度信息，可在 WorkBuddy 客户端内查看。" };
+  }
 }
 
 export function demoDetail(nodeId: string, adapterType: string, sessionId: string): SessionDetail | null {

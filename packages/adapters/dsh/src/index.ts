@@ -7,6 +7,7 @@ import path from "node:path";
 import type {
   AgentAdapter,
   AgentDiscoveryResult,
+  AgentQuota,
   AgentSessionSnapshot,
   AgentState,
   DispatchTaskRequest,
@@ -315,6 +316,57 @@ export class DshAdapter implements AgentAdapter {
     });
 
     return { sessionId, message: `Spawned DSH task in ${cwd}` };
+  }
+
+  async getQuota(): Promise<AgentQuota | null> {
+    const now = new Date().toISOString();
+    if (process.env.KIVO_DSH_BALANCE === "off") {
+      return { adapterType: this.type, items: [], updatedAt: now, source: "deepseek balance", note: "已通过 KIVO_DSH_BALANCE=off 关闭余额查询" };
+    }
+    // Use the key DSH itself is configured with; it is only sent to api.deepseek.com.
+    let key = process.env.DEEPSEEK_API_KEY;
+    if (!key) {
+      try {
+        const raw = await fsp.readFile(path.join(os.homedir(), ".dsh", ".credentials.yaml"), "utf8");
+        const m = raw.match(/^\s*DEEPSEEK_API_KEY\s*:\s*["']?([^"'\s#]+)/m);
+        key = m?.[1];
+      } catch {
+        key = undefined;
+      }
+    }
+    if (!key) {
+      return { adapterType: this.type, items: [], updatedAt: now, source: "deepseek balance", note: "未找到 DSH 的 DeepSeek API Key，无法查询余额" };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch("https://api.deepseek.com/user/balance", {
+        headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`DeepSeek 返回 HTTP ${res.status}`);
+      const data = (await res.json()) as {
+        is_available?: boolean;
+        balance_infos?: Array<{ currency?: string; total_balance?: string; granted_balance?: string; topped_up_balance?: string }>;
+      };
+      const items: AgentQuota["items"] = (data.balance_infos ?? []).map((b) => ({
+        label: `账户余额 (${b.currency ?? ""})`,
+        remaining: Number(b.total_balance ?? 0),
+        unit: b.currency === "CNY" ? "¥" : b.currency === "USD" ? "$" : (b.currency ?? ""),
+        note: `充值 ${b.topped_up_balance ?? "0"} · 赠送 ${b.granted_balance ?? "0"}`,
+      }));
+      return {
+        adapterType: this.type,
+        plan: data.is_available === false ? "余额不足" : "DeepSeek API",
+        items,
+        updatedAt: now,
+        source: "deepseek balance",
+      };
+    } catch (err) {
+      return { adapterType: this.type, items: [], updatedAt: now, source: "deepseek balance", error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async abortSession(sessionId: string): Promise<void> {

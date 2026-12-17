@@ -1,5 +1,5 @@
 import { Copy, Plus, ShieldCheck, ShieldOff } from "lucide-react";
-import { AgentBot, OsIcon, useToast } from "../components/ui";
+import { AgentIcon, OsIcon, StateDot, useToast } from "../components/ui";
 import { relTime } from "../lib/format";
 import { useKivo } from "../lib/store";
 
@@ -45,8 +45,11 @@ export function Devices() {
                 {n.adapters.filter((a) => a.installed).map((a) => {
                   const st = n.sessions.find((s) => s.adapterType === a.type && (s.state === "running" || s.state === "thinking"))?.state;
                   return (
-                    <span key={a.type} title={a.displayName}>
-                      <AgentBot type={a.type} state={n.online ? (st ?? "idle") : "offline"} size={34} shadow={false} />
+                    <span key={a.type} title={a.displayName} className="hstack" style={{ gap: 4, position: "relative" }}>
+                      <AgentIcon type={a.type} size={30} />
+                      <span style={{ position: "absolute", right: -2, bottom: -2 }}>
+                        <StateDot state={n.online ? (st ?? "idle") : "offline"} />
+                      </span>
                     </span>
                   );
                 })}

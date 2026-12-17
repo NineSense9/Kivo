@@ -1,9 +1,10 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { Apple, Laptop, Monitor, Server } from "lucide-react";
 import { KivoBot, type BotMood } from "./KivoBot";
+import { KivoBlob } from "./KivoBlob";
 import { PixelBot } from "./pixel/PixelBot";
 import type { PixelActivity } from "./pixel/sprites";
-import { activityFor, activityForMood } from "../lib/activity";
+import { activityFor } from "../lib/activity";
 import { agentMeta, moodFor, STATE_META } from "../lib/agents";
 import { fmtTps } from "../lib/format";
 import type { AgentState } from "../lib/types";
@@ -124,14 +125,13 @@ export function AgentBot({
   return <KivoBot mood={mood} size={size} accent={meta.accent} body={settings.botBody} look={look} shadow={shadow ?? size > 48} />;
 }
 
-/** The main Kivo character (pet, popover, call, chat). */
+/** The main Kivo character (pet, popover, call, chat): a round mochi with tiny eyes. */
 export function KivoAvatar({
   mood,
   size = 64,
   look,
   amplitude,
   shadow,
-  activity,
 }: {
   mood: BotMood;
   size?: number;
@@ -141,10 +141,50 @@ export function KivoAvatar({
   activity?: PixelActivity;
 }) {
   const { settings } = useKivo();
-  if (settings.botStyle === "pixel") {
-    return <PixelBot activity={activity ?? activityForMood(mood)} size={size} accent={settings.botAccent} body={settings.botBody} look={look} seed="kivo" />;
-  }
-  return <KivoBot mood={mood} size={size} accent={settings.botAccent} body={settings.botBody} look={look} amplitude={amplitude} shadow={shadow} />;
+  return <KivoBlob mood={mood} size={size} accent={settings.botAccent} body={settings.botBody} look={look} amplitude={amplitude} shadow={shadow ?? size > 48} />;
+}
+
+/** The real app icon of an agent client (extracted by the local node), with a monogram fallback. */
+export function AgentIcon({ type, size = 32 }: { type: string; size?: number }) {
+  const { settings } = useKivo();
+  const [failed, setFailed] = useState(false);
+  const meta = agentMeta(type);
+  useEffect(() => setFailed(false), [type, settings.localUrl]);
+  return (
+    <span className="agent-icon" style={{ width: size, height: size, borderRadius: Math.round(size * 0.28), ["--accent" as string]: meta.accent }}>
+      {failed ? (
+        <span className="agent-icon-mono" style={{ fontSize: Math.round(size * 0.36) }}>
+          {meta.short.slice(0, 2)}
+        </span>
+      ) : (
+        <img src={`${settings.localUrl}/api/icons/${type}`} alt={meta.name} draggable={false} onError={() => setFailed(true)} />
+      )}
+    </span>
+  );
+}
+
+/** A small glowing dot with a progress ring around it. */
+export function GlowDot({ state, progress, size = 26 }: { state: AgentState; progress?: { done: number; total: number }; size?: number }) {
+  const tone = STATE_META[state].tone;
+  const color =
+    tone === "run" ? "#60a5fa" : tone === "think" ? "#b39dff" : tone === "warn" ? "#fbbf24" : tone === "err" ? "#f87171" : tone === "ok" ? "#34d399" : tone === "idle" ? "#94a3b8" : "#4b5567";
+  const r = 10;
+  const c = 2 * Math.PI * r;
+  const frac = progress && progress.total > 0 ? progress.done / progress.total : undefined;
+  const live = tone === "run" || tone === "think" || tone === "warn";
+  return (
+    <svg className={`glow-dot${live ? " live" : ""}`} width={size} height={size} viewBox="0 0 26 26" style={{ ["--dot" as string]: color }}>
+      <circle cx="13" cy="13" r={r} fill="none" stroke="rgba(148,163,184,0.16)" strokeWidth="2" />
+      {frac !== undefined && (
+        <circle cx="13" cy="13" r={r} fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeDasharray={`${c * frac} ${c}`} transform="rotate(-90 13 13)" />
+      )}
+      {frac === undefined && live && (
+        <circle className="glow-dot-spin" cx="13" cy="13" r={r} fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeDasharray={`${c * 0.28} ${c}`} />
+      )}
+      <circle className="glow-dot-halo" cx="13" cy="13" r="6.5" fill={color} opacity="0.25" />
+      <circle cx="13" cy="13" r="3.6" fill={color} />
+    </svg>
+  );
 }
 
 export function OsIcon({ platform, tags }: { platform: string; tags?: string[] }) {

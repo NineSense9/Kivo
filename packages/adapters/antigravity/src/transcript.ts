@@ -7,6 +7,7 @@ import {
   unwrapString,
   type PlanItem,
   type SessionMetrics,
+  type SubagentSnapshot,
   type TimelineStep,
 } from "@kivo/protocol";
 
@@ -33,6 +34,7 @@ interface TranscriptRecord {
 export interface ParsedTranscript {
   steps: TimelineStep[];
   plan: PlanItem[];
+  subagents: SubagentSnapshot[];
   metrics: SessionMetrics;
   currentStep?: string;
   currentTool?: string;
@@ -141,6 +143,20 @@ export function parseAntigravityTranscript(
   let lastMs = Number.NaN;
   // Every tool call produces exactly one GENERIC result record, in order.
   const pendingResults: Array<TimelineStep | null> = [];
+  const pendingSubagents: Array<SubagentSnapshot | null> = [];
+  const subagents: SubagentSnapshot[] = [];
+  const subagentById = new Map<string, SubagentSnapshot>();
+  let subSeq = 0;
+
+  const inferSubTool = (type?: string, role?: string): string | undefined => {
+    const s = `${type ?? ""} ${role ?? ""}`.toLowerCase();
+    if (s.includes("browser") || s.includes("web") || s.includes("cua")) return "browser";
+    if (s.includes("research") || s.includes("search")) return "search_web";
+    if (s.includes("review") || s.includes("audit") || s.includes("read")) return "read_file";
+    if (s.includes("test") || s.includes("verify") || s.includes("build") || s.includes("shell")) return "run_command";
+    if (s.includes("image")) return "image_gen";
+    return "edit_file";
+  };
 
   for (let i = 0; i < records.length; i++) {
     const r = records[i];
@@ -201,6 +217,7 @@ export function parseAntigravityTranscript(
           const parsed = parsePlanItems(args.steps);
           if (parsed.length) plan = parsed;
           pendingResults.push(null);
+          pendingSubagents.push(null);
           return;
         }
         if (name === "update_focus") {
@@ -216,8 +233,74 @@ export function parseAntigravityTranscript(
             });
           }
           pendingResults.push(null);
+          pendingSubagents.push(null);
           return;
         }
+
+        let createdSub: SubagentSnapshot | null = null;
+        if (name === "invoke_subagent") {
+          const role = unwrapString(args.Role) ?? unwrapString(args.TypeName) ?? `子代理 ${++subSeq}`;
+          const typeName = unwrapString(args.TypeName);
+          const task = snippet(unwrapString(args.Prompt), 100);
+          createdSub = {
+            id: `sub-${r.step_index ?? i}-${k}`,
+            role,
+            type: typeName,
+            state: "running",
+            task,
+            currentTool: inferSubTool(typeName, role),
+            startedAt: iso,
+            updatedAt: iso,
+          };
+          subagents.push(createdSub);
+        } else if (name === "swarm") {
+          const action = unwrapString(args.action);
+          const workerName = unwrapString(args.name);
+          if (action === "add" && workerName) {
+            const brief = snippet(unwrapString(args.brief), 100);
+            const sub: SubagentSnapshot = {
+              id: `swarm-${workerName}`,
+              role: workerName,
+              type: "swarm",
+              state: "running",
+              task: brief,
+              currentTool: inferSubTool("swarm", workerName),
+              startedAt: iso,
+              updatedAt: iso,
+            };
+            subagents.push(sub);
+            subagentById.set(workerName, sub);
+          } else if (action === "kill" && workerName) {
+            const existing = subagentById.get(workerName);
+            if (existing) {
+              existing.state = "done";
+              existing.updatedAt = iso;
+            }
+          }
+        } else if (name === "send_message") {
+          const to = unwrapString(args.Recipient);
+          const msg = snippet(unwrapString(args.Message), 90);
+          const existing = to ? subagentById.get(to) : undefined;
+          if (existing) {
+            existing.state = "running";
+            if (msg) existing.task = msg;
+            existing.updatedAt = iso;
+          }
+        } else if (name === "manage_subagents") {
+          const action = unwrapString(args.Action);
+          if (action === "kill_all") {
+            for (const sub of subagents) if (sub.state === "running") { sub.state = "done"; sub.updatedAt = iso; }
+          } else if (action === "kill") {
+            const rawIds = String(args.ConversationIds ?? "");
+            for (const sub of subagents) {
+              if (rawIds.includes(sub.id)) {
+                sub.state = "done";
+                sub.updatedAt = iso;
+              }
+            }
+          }
+        }
+
         metrics.toolCalls += 1;
         const step: TimelineStep = {
           id: `s${r.step_index}-${k}`,
@@ -233,9 +316,23 @@ export function parseAntigravityTranscript(
         attachedTokens = true;
         steps.push(step);
         pendingResults.push(step);
+        pendingSubagents.push(createdSub);
       });
     } else if (r.type === "GENERIC") {
       const step = pendingResults.shift();
+      const sub = pendingSubagents.shift();
+      if (sub && r.content) {
+        const cidMatch = r.content.match(/"conversationId"\s*:\s*"([0-9a-f-]+)"/i);
+        if (cidMatch) {
+          sub.id = cidMatch[1];
+          subagentById.set(sub.id, sub);
+        }
+        const status = (r.status ?? "").toUpperCase();
+        if (status.includes("ERROR") || status.includes("FAIL")) {
+          sub.state = "error";
+          sub.updatedAt = iso;
+        }
+      }
       if (step) {
         const status = (r.status ?? "").toUpperCase();
         const failed =
@@ -256,6 +353,14 @@ export function parseAntigravityTranscript(
         startedAt: iso,
       });
     } else if (r.type === "SYSTEM_MESSAGE") {
+      const senderMatch = (r.content ?? "").match(/sender=([0-9a-f-]{8,})/i);
+      if (senderMatch) {
+        const sub = subagentById.get(senderMatch[1]);
+        if (sub) {
+          sub.state = "done";
+          sub.updatedAt = iso;
+        }
+      }
       steps.push({
         id: `s${r.step_index}`,
         kind: "system",
@@ -269,6 +374,7 @@ export function parseAntigravityTranscript(
 
   if (!opts.running) {
     for (const s of steps) if (s.status === "running") s.status = "done";
+    for (const sub of subagents) if (sub.state === "running") sub.state = "done";
   }
 
   const maxSteps = opts.maxSteps ?? 160;
@@ -282,6 +388,7 @@ export function parseAntigravityTranscript(
   return {
     steps: trimmed,
     plan,
+    subagents: subagents.slice(-12),
     metrics: finalizeMetrics(metrics, steps, ratedOutput, ratedMs, firstMs, lastMs),
     currentStep,
     currentTool: (runningStep ?? [...trimmed].reverse().find((s) => s.kind === "tool"))?.tool,

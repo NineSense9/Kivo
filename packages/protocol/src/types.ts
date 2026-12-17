@@ -64,7 +64,20 @@ export interface AgentSessionSnapshot {
   progress?: SessionProgress;
   /** Output tokens observed in the recent log window. */
   outputTokens?: number;
+  /** Number of currently running subagents spawned by this session. */
+  activeSubagents?: number;
   metadata?: Record<string, unknown>;
+}
+
+export interface SubagentSnapshot {
+  id: string;
+  role: string;
+  type?: string;
+  state: AgentState;
+  task?: string;
+  currentTool?: string;
+  startedAt: string;
+  updatedAt?: string;
 }
 
 // --- Session detail / execution timeline ---
@@ -123,6 +136,7 @@ export interface SessionDetail {
   currentTool?: string;
   plan: PlanItem[];
   steps: TimelineStep[];
+  subagents?: SubagentSnapshot[];
   metrics: SessionMetrics;
   updatedAt: string;
   /** Where the detail came from, e.g. "transcript", "rollout", "hook", "snapshot". */

@@ -204,6 +204,8 @@ export class AntigravityAdapter implements AgentAdapter {
         s.model = parsed.metrics.model;
         s.progress = planProgress(parsed.plan);
         s.outputTokens = parsed.metrics.outputTokens;
+        const activeSub = parsed.subagents.filter((sub) => sub.state === "running" || sub.state === "thinking").length;
+        if (activeSub > 0) s.activeSubagents = activeSub;
         if (s.state === "running") s.tokPerSec = parsed.metrics.lastTokPerSec;
         if (s.title.startsWith("Antigravity ") || s.title.startsWith("Conversation ")) {
           const firstUser = parsed.steps.find((st) => st.kind === "user" && st.detail);
@@ -219,6 +221,20 @@ export class AntigravityAdapter implements AgentAdapter {
     const parsed = await this.loadParsed(sessionId, running, 3 * 1024 * 1024);
     if (!parsed) return null;
 
+    const subagents = await Promise.all(
+      parsed.subagents.map(async (sub) => {
+        if (sub.state !== "running" || !/^[0-9a-f-]{16,}$/i.test(sub.id)) return sub;
+        const child = await this.loadParsed(sub.id, true, 96 * 1024);
+        if (!child) return sub;
+        return {
+          ...sub,
+          task: child.currentStep ?? sub.task,
+          currentTool: child.currentTool ?? sub.currentTool,
+          updatedAt: child.lastActivityMs ? new Date(child.lastActivityMs).toISOString() : sub.updatedAt,
+        };
+      })
+    );
+
     return {
       sessionId,
       nodeId,
@@ -227,8 +243,10 @@ export class AntigravityAdapter implements AgentAdapter {
       state: known?.state ?? "idle",
       workspacePath: known?.workspacePath,
       currentStep: parsed.currentStep,
+      currentTool: parsed.currentTool,
       plan: parsed.plan,
       steps: parsed.steps,
+      subagents,
       metrics: parsed.metrics,
       updatedAt: known?.updatedAt ?? new Date(parsed.lastActivityMs ?? Date.now()).toISOString(),
       source: "transcript",

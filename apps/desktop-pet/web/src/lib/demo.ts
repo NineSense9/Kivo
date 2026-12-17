@@ -128,8 +128,15 @@ export function demoDetail(nodeId: string, adapterType: string, sessionId: strin
 
   let timeline: TimelineStep[];
   let plan: PlanItem[] = [];
+  let subagents: SessionDetail["subagents"] = undefined;
   if (adapterType === "antigravity" && session.state === "running") {
     plan = AGY_PLAN;
+    subagents = [
+      { id: "sub-ui", role: "前端重构", type: "self", state: "running", task: "编辑 AgentDetail.tsx 与时间线样式", currentTool: "edit_file", startedAt: ago(180), updatedAt: ago(2) },
+      { id: "sub-test", role: "单测验证", type: "self", state: "running", task: "npm test --workspace=@kivo/daemon", currentTool: "run_command", startedAt: ago(110), updatedAt: ago(4) },
+      { id: "sub-browser", role: "界面巡检", type: "browser", state: "running", task: "截图检查派发页与工位排版", currentTool: "browser", startedAt: ago(65), updatedAt: ago(3) },
+      { id: "sub-research", role: "代码调研", type: "research", state: "done", task: "梳理 Codex CLI 本地启动参数", currentTool: "search_web", startedAt: ago(420), updatedAt: ago(210) },
+    ];
     timeline = steps([
       { kind: "user", title: "用户指令", detail: "把控制台做成 Agent 工作室：左侧 Agent 列表，点进去看任务进度和 tok 速度", status: "done", at: 1260 },
       { kind: "phase", title: "Parsing real agent steps and tok/s", status: "done", at: 1180 },
@@ -168,6 +175,7 @@ export function demoDetail(nodeId: string, adapterType: string, sessionId: strin
     currentStep: session.currentStep,
     plan,
     steps: timeline,
+    subagents,
     metrics: {
       outputTokens: session.outputTokens ?? 48_200,
       inputTokens: 1_203_000,

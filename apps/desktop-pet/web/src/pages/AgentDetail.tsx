@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import { AgentBot, AgentIcon, Empty, Sparkline, StateDot, StatePill, TpsChip } from "../components/ui";
 import { QuotaCard } from "../components/QuotaCard";
+import { SubagentOffice } from "../components/SubagentOffice";
 import type { AgentGroup } from "../lib/aggregate";
 import { STATE_META } from "../lib/agents";
 import { basename, fmtDuration, fmtNum, fmtTps, relTime } from "../lib/format";
@@ -143,6 +144,31 @@ export function AgentDetail({ group, navigate }: Props) {
   const plan = detail?.plan ?? [];
   const planDone = plan.filter((p) => p.status === "done" || p.status === "skipped").length;
   const nowTone = current?.state === "waiting_approval" || current?.state === "error" ? "warn" : live ? "running" : "idle";
+
+  // Show either explicit subagents spawned by this session, or parallel running sessions of the same agent.
+  const officeWorkers = useMemo(() => {
+    if (detail?.subagents && detail.subagents.length > 0) {
+      return { list: detail.subagents, subtitle: "实时同步每个子代理的工位状态与当前工具" };
+    }
+    const parallel = sessions.filter((s) => s.state === "running" || s.state === "thinking");
+    if (parallel.length >= 2) {
+      return {
+        list: parallel.map((s) => ({
+          id: `${s.nodeId}:${s.sessionId}`,
+          role: s.title.slice(0, 18),
+          type: "parallel",
+          state: s.state,
+          task: s.currentStep ?? s.title,
+          currentTool: s.currentTool,
+          startedAt: s.startedAt ?? s.updatedAt,
+          updatedAt: s.updatedAt,
+        })),
+        subtitle: `${parallel.length} 个并行会话同时运行中`,
+      };
+    }
+    return { list: [], subtitle: undefined };
+  }, [detail?.subagents, sessions]);
+
   void tick;
 
   return (
@@ -258,20 +284,24 @@ export function AgentDetail({ group, navigate }: Props) {
             </div>
 
             <div className="grid g-4" style={{ marginBottom: 16 }}>
-              <div className="card metric" style={{ position: "relative" }}>
+              <div className="card metric">
                 <div className="metric-label">
                   <Gauge style={{ color: "#93c5fd" }} /> 输出速度
                 </div>
-                <div className="metric-value" style={{ color: liveTps ? "#cfe0ff" : undefined }}>
-                  {fmtTps(liveTps ?? m?.lastTokPerSec)}
-                  <small>tok/s</small>
+                <div className="metric-speed-row">
+                  <div className="metric-value" style={{ color: liveTps ? "#cfe0ff" : undefined }}>
+                    {fmtTps(liveTps ?? m?.lastTokPerSec)}
+                    <small>tok/s</small>
+                  </div>
+                  {(m?.tokPerSecHistory?.length ?? 0) >= 2 && (
+                    <div className="metric-spark-inline">
+                      <Sparkline data={m?.tokPerSecHistory ?? []} width={68} height={24} />
+                    </div>
+                  )}
                 </div>
                 <div className="metric-sub">
                   <span>均 {fmtTps(m?.avgTokPerSec)}</span>
                   <span>峰 {fmtTps(m?.peakTokPerSec)}</span>
-                </div>
-                <div className="metric-spark">
-                  <Sparkline data={m?.tokPerSecHistory ?? []} width={84} height={30} />
                 </div>
               </div>
               <div className="card metric">
@@ -308,6 +338,10 @@ export function AgentDetail({ group, navigate }: Props) {
                 </div>
               </div>
             </div>
+
+            {officeWorkers.list.length > 0 && (
+              <SubagentOffice adapterType={group.type} subagents={officeWorkers.list} subtitle={officeWorkers.subtitle} />
+            )}
 
             {plan.length > 0 && (
               <div className="card" style={{ marginBottom: 16 }}>

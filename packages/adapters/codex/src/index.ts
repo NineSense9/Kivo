@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -33,6 +33,7 @@ interface CodexIndexRecord {
 
 interface ManagedCodexRun {
   sessionId: string;
+  threadId?: string;
   title: string;
   workspacePath?: string;
   state: AgentState;
@@ -75,6 +76,8 @@ export class CodexAdapter implements AgentAdapter {
   private rolloutIndexBuiltAt = 0;
   private readonly rolloutCache = new Map<string, RolloutCacheEntry>();
   private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
+  private cachedCli: string | null | undefined;
+  private cliCheckedAt = 0;
 
   constructor(options: CodexAdapterOptions = {}) {
     this.opts = options;
@@ -82,25 +85,86 @@ export class CodexAdapter implements AgentAdapter {
     this.maxSessions = options.maxSessions ?? 15;
   }
 
-  private findCodexCli(): string | undefined {
+  private async findWindowsStoreCodexCli(): Promise<string | undefined> {
+    if (process.platform !== "win32") return undefined;
+    return new Promise((resolve) => {
+      execFile(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$p = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($p) { Write-Output $p.InstallLocation }",
+        ],
+        { windowsHide: true, timeout: 6000 },
+        (_err, stdout) => {
+          const loc = (stdout ?? "").trim().split(/\r?\n/)[0]?.trim();
+          if (!loc) return resolve(undefined);
+          for (const rel of [
+            path.join("app", "resources", "codex.exe"),
+            path.join("resources", "codex.exe"),
+            "codex.exe",
+          ]) {
+            const full = path.join(loc, rel);
+            if (fs.existsSync(full)) return resolve(full);
+          }
+          resolve(undefined);
+        }
+      );
+    });
+  }
+
+  private async findCodexCli(): Promise<string | undefined> {
     if (this.opts.codexBin && fs.existsSync(this.opts.codexBin)) return this.opts.codexBin;
     if (process.env.KIVO_CODEX_BIN && fs.existsSync(process.env.KIVO_CODEX_BIN)) {
       return process.env.KIVO_CODEX_BIN;
     }
+    if (this.cachedCli && fs.existsSync(this.cachedCli)) return this.cachedCli;
+    if (this.cachedCli === null && Date.now() - this.cliCheckedAt < 60_000) return undefined;
+
     const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
     const names = process.platform === "win32" ? ["codex.exe", "codex.cmd"] : ["codex"];
     for (const dir of pathDirs) {
       for (const name of names) {
         const candidate = path.join(dir, name);
-        if (fs.existsSync(candidate)) return candidate;
+        if (fs.existsSync(candidate)) {
+          this.cachedCli = candidate;
+          this.cliCheckedAt = Date.now();
+          return candidate;
+        }
       }
     }
-    return undefined;
+
+    const extraCandidates =
+      process.platform === "win32"
+        ? [
+            path.join(process.env.APPDATA ?? "", "npm", "codex.cmd"),
+            path.join(os.homedir(), ".cargo", "bin", "codex.exe"),
+            path.join(os.homedir(), ".local", "bin", "codex.exe"),
+          ]
+        : [
+            "/Applications/Codex.app/Contents/Resources/codex",
+            "/opt/homebrew/bin/codex",
+            "/usr/local/bin/codex",
+            path.join(os.homedir(), ".local", "bin", "codex"),
+          ];
+    for (const c of extraCandidates) {
+      if (c && fs.existsSync(c)) {
+        this.cachedCli = c;
+        this.cliCheckedAt = Date.now();
+        return c;
+      }
+    }
+
+    const storeCli = await this.findWindowsStoreCodexCli();
+    this.cachedCli = storeCli ?? null;
+    this.cliCheckedAt = Date.now();
+    return storeCli;
   }
 
   async discover(): Promise<AgentDiscoveryResult> {
     const hasHome = fs.existsSync(this.codexHome);
-    const cli = this.findCodexCli();
+    const cli = await this.findCodexCli();
     const installed = hasHome || Boolean(cli);
     const sessions = installed ? await this.listSessions("local-probe") : [];
     const running = sessions.some((s) => s.state === "running" || s.state === "thinking");
@@ -329,6 +393,8 @@ export class CodexAdapter implements AgentAdapter {
         s.model = parsed.metrics.model ?? prevKnown?.model;
         s.progress = planProgress(parsed.plan);
         s.outputTokens = parsed.metrics.outputTokens || prevKnown?.outputTokens;
+        const activeSub = parsed.subagents.filter((sub) => sub.state === "running" || sub.state === "thinking").length;
+        if (activeSub > 0) s.activeSubagents = activeSub;
         s.workspacePath = s.workspacePath ?? parsed.workspacePath ?? prevKnown?.workspacePath;
         if (parsed.lastActivityMs) {
           const prev = Date.parse(s.updatedAt) || 0;
@@ -381,8 +447,10 @@ export class CodexAdapter implements AgentAdapter {
       state: parsed.inferredState,
       workspacePath: known?.workspacePath ?? parsed.workspacePath,
       currentStep: parsed.currentStep,
+      currentTool: parsed.currentTool,
       plan: parsed.plan,
       steps: parsed.steps,
+      subagents: parsed.subagents,
       metrics: parsed.metrics,
       updatedAt: new Date(bestTs).toISOString(),
       source: "rollout",
@@ -451,21 +519,23 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {
-    const cli = this.findCodexCli();
+    const cli = await this.findCodexCli();
     if (!cli) {
-      throw new Error("Codex CLI not found on PATH. Set KIVO_CODEX_BIN to enable Codex dispatch.");
+      throw new Error("未检测到 Codex CLI（可安装 Codex 桌面端或设置环境变量 KIVO_CODEX_BIN）。");
     }
 
     const sessionId = `kivo-codex-${crypto.randomUUID().slice(0, 8)}`;
     const cwd = req.workspacePath && fs.existsSync(req.workspacePath) ? req.workspacePath : process.cwd();
     const nowIso = new Date().toISOString();
+    const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cli);
 
-    const child = spawn(cli, ["exec", req.prompt], {
+    const child = spawn(cli, ["exec", "--cd", cwd, "--skip-git-repo-check", "--json", "-"], {
       cwd,
-      shell: process.platform === "win32",
-      stdio: ["ignore", "pipe", "pipe"],
+      shell: isBatch,
+      stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
+    child.stdin?.end(req.prompt, "utf8");
 
     const record: ManagedCodexRun = {
       sessionId,
@@ -479,14 +549,45 @@ export class CodexAdapter implements AgentAdapter {
     };
     this.managedRuns.set(sessionId, record);
 
+    let outBuf = "";
+    const handleLine = (raw: string) => {
+      const line = raw.trim();
+      if (!line) return;
+      try {
+        const ev = JSON.parse(line) as {
+          type?: string;
+          thread_id?: string;
+          item?: { type?: string; text?: string; command?: string };
+          error?: { message?: string };
+          message?: string;
+        };
+        if (ev.thread_id) record.threadId = ev.thread_id;
+        if (ev.item?.text) record.summary = ev.item.text.slice(0, 240);
+        else if (ev.item?.command) record.summary = `执行命令：${ev.item.command.slice(0, 180)}`;
+        else if (ev.item?.type === "reasoning") record.summary = "Codex 思考中…";
+        else if (ev.error?.message) record.summary = ev.error.message.slice(0, 240);
+        else if (ev.message) record.summary = ev.message.slice(0, 240);
+      } catch {
+        record.summary = line.slice(-240);
+      }
+      record.updatedAt = new Date().toISOString();
+    };
+
     child.stdout?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8").trim();
-      if (text) {
-        record.summary = text.slice(-240);
+      outBuf += chunk.toString("utf8");
+      const lines = outBuf.split(/\r?\n/);
+      outBuf = lines.pop() ?? "";
+      for (const l of lines) handleLine(l);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      const errTxt = chunk.toString("utf8").trim();
+      if (errTxt && record.summary === "由 Kivo 启动的 Codex 任务") {
+        record.summary = errTxt.slice(-240);
         record.updatedAt = new Date().toISOString();
       }
     });
     child.on("close", (code) => {
+      if (outBuf.trim()) handleLine(outBuf);
       record.state = code === 0 ? "done" : "error";
       record.updatedAt = new Date().toISOString();
       record.child = undefined;

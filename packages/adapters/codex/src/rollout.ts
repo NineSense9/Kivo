@@ -8,12 +8,14 @@ import {
   type AgentState,
   type PlanItem,
   type SessionMetrics,
+  type SubagentSnapshot,
   type TimelineStep,
 } from "@kivo/protocol";
 
 export interface ParsedRollout {
   steps: TimelineStep[];
   plan: PlanItem[];
+  subagents: SubagentSnapshot[];
   metrics: SessionMetrics;
   activeTurn: boolean;
   inferredState: AgentState;
@@ -63,6 +65,9 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
   const byCall = new Map<string, TimelineStep>();
   const metrics = emptyMetrics();
   let plan: PlanItem[] = [];
+  const subagents: SubagentSnapshot[] = [];
+  const subByCall = new Map<string, SubagentSnapshot>();
+  let subSeq = 0;
   let workspacePath: string | undefined;
   let ratedOutput = 0;
   let ratedMs = 0;
@@ -178,6 +183,31 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
           if (items.length) plan = items;
           continue;
         }
+        if (name === "spawn_agent" || name === "multi_agent" || name === "collab_agent") {
+          const role = String(args.nickname ?? args.role ?? args.agent_type ?? `子代理 ${++subSeq}`);
+          const task = snippet(args.message ?? args.prompt ?? rawInput, 100);
+          const sub: SubagentSnapshot = {
+            id: String(p.call_id ?? `csub-${n}`),
+            role,
+            type: typeof args.agent_type === "string" ? args.agent_type : "codex-worker",
+            state: "running",
+            task,
+            currentTool: role.toLowerCase().includes("explore") || role.toLowerCase().includes("search") ? "search_web" : "edit_file",
+            startedAt: iso,
+            updatedAt: iso,
+          };
+          subagents.push(sub);
+          const cid = String(p.call_id ?? p.id ?? "");
+          if (cid) subByCall.set(cid, sub);
+        } else if (name === "close_agent") {
+          const targetId = String(args.id ?? args.agent_id ?? "");
+          for (const sub of subagents) {
+            if (!targetId || sub.id === targetId) {
+              sub.state = "done";
+              sub.updatedAt = iso;
+            }
+          }
+        }
         metrics.toolCalls += 1;
         const { title, detail } = commandTitle(name, args, rawInput);
         const step: TimelineStep = { id: `c${n}`, kind: "tool", tool: name, title, detail, status: "running", startedAt: iso };
@@ -187,7 +217,13 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
         lastThinkingId = undefined;
       } else if (ptype === "function_call_output" || ptype === "custom_tool_call_output") {
         implicitActive = true;
-        const step = byCall.get(String(p.call_id ?? ""));
+        const cid = String(p.call_id ?? "");
+        const sub = subByCall.get(cid);
+        if (sub && typeof p.output === "string") {
+          const idMatch = p.output.match(/"(?:agent_id|id)"\s*:\s*"([^"]+)"/i);
+          if (idMatch) sub.id = idMatch[1];
+        }
+        const step = byCall.get(cid);
         if (step) {
           if (step.status === "running") step.status = "done";
           const start = Date.parse(step.startedAt);
@@ -219,6 +255,7 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
 
   if (!isLive) {
     for (const s of steps) if (s.status === "running") s.status = "done";
+    for (const sub of subagents) if (sub.state === "running") sub.state = "done";
   }
 
   const trimmed = steps.slice(-(opts.maxSteps ?? 160));
@@ -245,6 +282,7 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
   return {
     steps: trimmed,
     plan,
+    subagents: subagents.slice(-12),
     metrics: finalizeMetrics(metrics, steps, ratedOutput, ratedMs, firstMs, lastMs),
     activeTurn: activeTurn || implicitActive,
     inferredState,

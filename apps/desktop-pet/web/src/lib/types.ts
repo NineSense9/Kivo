@@ -45,7 +45,19 @@ export interface AgentSessionSnapshot {
   model?: string;
   progress?: { done: number; total: number };
   outputTokens?: number;
+  activeSubagents?: number;
   metadata?: Record<string, unknown>;
+}
+
+export interface SubagentSnapshot {
+  id: string;
+  role: string;
+  type?: string;
+  state: AgentState;
+  task?: string;
+  currentTool?: string;
+  startedAt: string;
+  updatedAt?: string;
 }
 
 export type ActionClass =
@@ -171,8 +183,10 @@ export interface SessionDetail {
   state: AgentState;
   workspacePath?: string;
   currentStep?: string;
+  currentTool?: string;
   plan: PlanItem[];
   steps: TimelineStep[];
+  subagents?: SubagentSnapshot[];
   metrics: SessionMetrics;
   updatedAt: string;
   source: string;

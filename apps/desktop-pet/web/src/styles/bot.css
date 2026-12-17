@@ -238,7 +238,7 @@
   100% { opacity: 0; transform: translateY(8px); }
 }
 
-/* ============ Kivo blob (main character) ============ */
+/* ============ Kivo bean (main character) ============ */
 .kblob {
   display: block;
   overflow: visible;
@@ -250,21 +250,21 @@
   filter: saturate(0.3) brightness(0.8);
 }
 .kblob-shadow {
-  fill: rgba(0, 0, 0, 0.3);
+  fill: rgba(0, 0, 0, 0.24);
   transform-origin: center;
-  animation: kblob-shadow 3.4s ease-in-out infinite;
+  animation: kblob-shadow 7.5s ease-in-out infinite;
 }
 .kblob-squish {
   transform-origin: 50% 100%;
-  animation: kblob-breathe 3.4s ease-in-out infinite;
-  transition: transform 0.08s linear;
+  animation: kblob-breathe 7.5s ease-in-out infinite;
+  transition: transform 0.12s linear;
 }
 .kblob--running .kblob-squish {
-  animation-duration: 1.4s;
+  animation-duration: 4.2s;
 }
 .kblob--sleeping .kblob-squish,
 .kblob--offline .kblob-squish {
-  animation-duration: 5s;
+  animation-duration: 9s;
 }
 .kblob--speaking .kblob-squish {
   animation: none;
@@ -272,136 +272,61 @@
 .kblob-hop {
   transform-origin: 50% 100%;
 }
-.kblob--waiting_approval .kblob-hop {
-  animation: kblob-hop 1.2s ease-in-out infinite;
-}
-.kblob--done .kblob-hop {
-  animation: kblob-hop 2s ease-in-out infinite;
-}
 .kblob--error .kblob-hop {
-  animation: kblob-wobble 2.2s ease-in-out infinite;
+  animation: kblob-wobble 3.2s ease-in-out infinite;
 }
 .kblob--thinking .kblob-hop {
-  animation: kblob-tilt 3s ease-in-out infinite;
+  animation: kblob-tilt 7s ease-in-out infinite;
 }
 .kblob-eyes {
-  transition: transform 0.2s ease-out;
+  transition: transform 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .kblob-eye-open {
   transform-origin: center;
-  animation: kblob-blink 4.8s infinite;
+  animation: kblob-blink 7.8s infinite;
 }
-.kblob-cheek {
-  opacity: 0.32;
-}
-.kblob--done .kblob-cheek,
-.kblob--speaking .kblob-cheek {
-  opacity: 0.55;
-}
-.kblob--offline .kblob-cheek,
-.kblob--error .kblob-cheek {
-  opacity: 0.12;
-}
-.kblob-aura {
-  opacity: 0;
-  transition: opacity 0.4s ease;
-}
-.kblob--running .kblob-aura,
-.kblob--listening .kblob-aura,
-.kblob--speaking .kblob-aura,
-.kblob--thinking .kblob-aura {
-  opacity: 1;
-  animation: kblob-aura 2.2s ease-in-out infinite;
-}
-.kblob-rings circle {
+.kblob-signal {
+  opacity: 0.88;
   transform-origin: center;
-  animation: kblob-ring 2.4s ease-out infinite;
-  opacity: 0;
 }
-.kblob-rings circle:nth-child(2) {
-  animation-delay: 1.2s;
+.kblob--running .kblob-signal,
+.kblob--thinking .kblob-signal,
+.kblob--listening .kblob-signal,
+.kblob--speaking .kblob-signal {
+  animation: kblob-signal-pulse 2.8s ease-in-out infinite;
 }
-.kblob-orbit {
-  transform-origin: 60px 64px;
-  transform-box: view-box;
-  animation: kblob-orbit 1.6s linear infinite;
+.kblob--waiting_approval .kblob-signal {
+  animation: kblob-signal-pulse 1.2s ease-in-out infinite;
 }
-.kblob-orbit circle:nth-child(2) {
-  transform: rotate(-28deg);
-  transform-origin: 60px 64px;
-  transform-box: view-box;
-}
-.kblob-orbit circle:nth-child(3) {
-  transform: rotate(-56deg);
-  transform-origin: 60px 64px;
-  transform-box: view-box;
-}
-.kblob-bulb {
-  transform-origin: center;
-  animation: kblob-bulb 2s ease-in-out infinite;
-}
-.kblob-alert {
-  transform-origin: center;
-  animation: kb-alert 1.2s ease-in-out infinite;
-}
-.kblob-zzz text {
-  animation: kb-z 3s ease-in-out infinite;
-  opacity: 0;
-}
-.kblob-zzz text:nth-child(2) {
-  animation-delay: 1.2s;
-}
-.kblob-spark path {
-  transform-origin: center;
-  animation: kb-spark 1.8s ease-in-out infinite;
-}
-.kblob-spark path:nth-child(2) {
-  animation-delay: 0.9s;
-}
-.kblob-sweat {
-  animation: kb-sweat 2.4s ease-in infinite;
+.kblob--offline .kblob-signal {
+  opacity: 0.2;
+  animation: none;
 }
 @keyframes kblob-breathe {
-  0%, 100% { transform: scale(1.025, 0.965); }
-  50% { transform: scale(0.99, 1.015); }
+  0%, 100% { transform: scale(1.006, 0.996); }
+  50% { transform: scale(0.998, 1.004); }
 }
 @keyframes kblob-shadow {
-  0%, 100% { transform: scaleX(1.04); opacity: 0.32; }
-  50% { transform: scaleX(0.96); opacity: 0.24; }
-}
-@keyframes kblob-hop {
-  0%, 55%, 100% { transform: translateY(0) scale(1, 1); }
-  20% { transform: translateY(0) scale(1.08, 0.9); }
-  35% { transform: translateY(-12px) scale(0.95, 1.06); }
+  0%, 100% { transform: scaleX(1.02); opacity: 0.24; }
+  50% { transform: scaleX(0.97); opacity: 0.17; }
 }
 @keyframes kblob-wobble {
   0%, 70%, 100% { transform: rotate(0); }
-  78% { transform: rotate(-6deg); }
-  86% { transform: rotate(5deg); }
-  93% { transform: rotate(-3deg); }
+  78% { transform: rotate(-2deg); }
+  86% { transform: rotate(2deg); }
+  93% { transform: rotate(-1deg); }
 }
 @keyframes kblob-tilt {
-  0%, 100% { transform: rotate(-4deg); }
-  50% { transform: rotate(4deg); }
+  0%, 100% { transform: rotate(-1.2deg); }
+  50% { transform: rotate(1.2deg); }
 }
 @keyframes kblob-blink {
-  0%, 92%, 100% { transform: scaleY(1); }
-  95% { transform: scaleY(0.1); }
+  0%, 94%, 100% { transform: scaleY(1); }
+  96% { transform: scaleY(0.15); }
 }
-@keyframes kblob-aura {
-  0%, 100% { opacity: 0.55; }
-  50% { opacity: 1; }
-}
-@keyframes kblob-ring {
-  from { opacity: 0.7; transform: scale(0.85); }
-  to { opacity: 0; transform: scale(1.25); }
-}
-@keyframes kblob-orbit {
-  to { transform: rotate(360deg); }
-}
-@keyframes kblob-bulb {
-  0%, 100% { transform: translateY(0); opacity: 0.95; }
-  50% { transform: translateY(-3px); opacity: 1; }
+@keyframes kblob-signal-pulse {
+  0%, 100% { opacity: 0.48; transform: scaleY(0.86); }
+  50% { opacity: 1; transform: scaleY(1.06); }
 }
 
 @media (prefers-reduced-motion: reduce) {

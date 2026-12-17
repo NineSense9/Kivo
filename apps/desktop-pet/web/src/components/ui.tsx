@@ -125,7 +125,7 @@ export function AgentBot({
   return <KivoBot mood={mood} size={size} accent={meta.accent} body={settings.botBody} look={look} shadow={shadow ?? size > 48} />;
 }
 
-/** The main Kivo character (pet, popover, call, chat): a round mochi with tiny eyes. */
+/** The main Kivo character (pet, popover, call, chat): a soft bean with a cyan mark. */
 export function KivoAvatar({
   mood,
   size = 64,

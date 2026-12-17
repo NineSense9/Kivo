@@ -23,6 +23,7 @@ export function PetView() {
   const [hover, setHover] = useState(false);
   const [flash, setFlash] = useState(false);
   const drag = useRef<{ x: number; y: number; moved: boolean; id: number } | null>(null);
+  const lastCursorAt = useRef(Date.now());
   const prevMood = useRef(mood);
 
   useEffect(() => {
@@ -36,15 +37,48 @@ export function PetView() {
       setLook({ x: 0, y: 0 });
       return;
     }
-    if (desktop) return desktop.onCursor((v) => setLook(v));
+    if (desktop) return desktop.onCursor((v) => {
+      lastCursorAt.current = Date.now();
+      setLook(v);
+    });
     const on = (e: MouseEvent) => {
       const cx = window.innerWidth / 2;
       const cy = window.innerHeight - settings.petSize * 0.6;
+      lastCursorAt.current = Date.now();
       setLook({ x: Math.max(-1, Math.min(1, (e.clientX - cx) / 300)), y: Math.max(-1, Math.min(1, (e.clientY - cy) / 300)) });
     };
     window.addEventListener("mousemove", on);
     return () => window.removeEventListener("mousemove", on);
   }, [settings.eyeTracking, settings.petSize]);
+
+  // When the desktop is quiet, let the bean slowly look around on its own.
+  useEffect(() => {
+    if (hover || !["idle", "sleeping", "offline"].includes(mood)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelled = false;
+    const directions = [
+      { x: 0, y: 0 },
+      { x: -0.55, y: 0.02 },
+      { x: 0.5, y: -0.05 },
+      { x: 0.02, y: -0.45 },
+      { x: -0.02, y: 0.38 },
+      { x: 0, y: 0 },
+    ];
+    const schedule = () => {
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        if (Date.now() - lastCursorAt.current > 3500) {
+          setLook(directions[Math.floor(Math.random() * directions.length)]);
+        }
+        schedule();
+      }, 1700 + Math.random() * 2600);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [mood, hover]);
 
   // briefly show the bubble when something important happens
   useEffect(() => {

@@ -259,18 +259,30 @@
   animation: kblob-breathe 7.5s ease-in-out infinite;
   transition: transform 0.12s linear;
 }
+.kblob-hop {
+  transform-origin: 50% 100%;
+  animation: kblob-idle-float 4.8s ease-in-out infinite;
+}
 .kblob--running .kblob-squish {
   animation-duration: 4.2s;
+}
+.kblob--running .kblob-hop {
+  animation-duration: 2.8s;
 }
 .kblob--sleeping .kblob-squish,
 .kblob--offline .kblob-squish {
   animation-duration: 9s;
 }
+.kblob--sleeping .kblob-hop,
+.kblob--offline .kblob-hop {
+  animation-duration: 8.5s;
+}
 .kblob--speaking .kblob-squish {
   animation: none;
 }
-.kblob-hop {
-  transform-origin: 50% 100%;
+.kblob--speaking .kblob-hop,
+.kblob--listening .kblob-hop {
+  animation-duration: 2.8s;
 }
 .kblob--error .kblob-hop {
   animation: kblob-wobble 3.2s ease-in-out infinite;
@@ -303,8 +315,14 @@
   animation: none;
 }
 @keyframes kblob-breathe {
-  0%, 100% { transform: scale(1.006, 0.996); }
-  50% { transform: scale(0.998, 1.004); }
+  0%, 100% { transform: scale(1.018, 0.986); }
+  50% { transform: scale(0.984, 1.016); }
+}
+@keyframes kblob-idle-float {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-1.1deg); }
+  25% { transform: translate3d(-1.2px, -1.5px, 0) rotate(-0.45deg); }
+  50% { transform: translate3d(0, -5px, 0) rotate(1.1deg); }
+  75% { transform: translate3d(1.2px, -1.5px, 0) rotate(0.3deg); }
 }
 @keyframes kblob-shadow {
   0%, 100% { transform: scaleX(1.02); opacity: 0.24; }

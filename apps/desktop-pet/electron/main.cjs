@@ -2,7 +2,7 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
-const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, screen, Tray } = require("electron");
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, screen, Tray } = require("electron");
 
 const ROOT_DIR = path.resolve(__dirname, "..", "..", "..");
 const UI_FILE = path.join(__dirname, "..", "public", "index.html");
@@ -93,7 +93,7 @@ function createTray() {
   const buildMenu = () =>
     Menu.buildFromTemplate([
       { label: "打开 Agent 工作室", click: () => openConsole("/") },
-      { label: "呼叫 Kivo", click: () => togglePopover(true) },
+      { label: "呼叫 Kivo (Alt+K)", click: () => togglePopover(true) },
       {
         label: petWin?.isVisible() ? "隐藏桌宠" : "显示桌宠",
         click: () => (petWin?.isVisible() ? petWin.hide() : petWin?.show()),
@@ -280,6 +280,11 @@ if (!app.requestSingleInstanceLock()) {
     createTray();
     createPet();
     createPopover();
+    try {
+      globalShortcut.register("Alt+K", () => togglePopover(false));
+    } catch {
+      /* ignore if hotkey is claimed by another app */
+    }
     if (process.argv.includes("--console") || process.env.KIVO_OPEN_CONSOLE === "1") openConsole("/");
 
     ipcMain.on("kivo:pet-click", () => togglePopover(false));
@@ -313,6 +318,20 @@ if (!app.requestSingleInstanceLock()) {
       const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
       return res.canceled ? null : (res.filePaths[0] ?? null);
     });
+    ipcMain.on("kivo:notify", (_e, payload) => {
+      if (!Notification.isSupported()) return;
+      const title = typeof payload?.title === "string" && payload.title.trim() ? payload.title.trim() : "Kivo 提醒";
+      const body = typeof payload?.body === "string" ? payload.body.trim() : "";
+      const route = typeof payload?.route === "string" && payload.route ? payload.route : "/";
+      const n = new Notification({
+        title,
+        body,
+        icon: appIconPath(),
+        silent: false,
+      });
+      n.on("click", () => openConsole(route));
+      n.show();
+    });
     ipcMain.on("kivo:window", (e, action) => {
       const win = BrowserWindow.fromWebContents(e.sender);
       if (!win) return;
@@ -327,6 +346,11 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on("before-quit", () => {
+    try {
+      globalShortcut.unregisterAll();
+    } catch {
+      /* ignore */
+    }
     if (cursorTimer) clearInterval(cursorTimer);
     stopManagedServices();
     if (tray) {

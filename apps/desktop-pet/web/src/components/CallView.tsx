@@ -268,7 +268,7 @@ export function CallView({ onClose, compact }: { onClose?: () => void; compact?:
     <div className={`call${live ? " is-live" : ""}`} style={{ ["--call-accent" as string]: settings.botAccent }}>
       <div className="call-top">
         <span className="tag" title="当前通话模型">
-          <span className={`dot ${llmProfile ? "ok" : "warn"}`} />
+          <span className={`dot ${llmProfile && (llmProfile.hasKey || llmProfile.protocol === "ollama-native") ? "ok" : "warn"}`} />
           {llmProfile ? llmProfile.model : "未连接云端模型"}
         </span>
         {onClose && (
@@ -304,7 +304,7 @@ export function CallView({ onClose, compact }: { onClose?: () => void; compact?:
           <input
             className="input"
             autoFocus
-            placeholder="输入要说的话，回车发送"
+            placeholder={phase === "speaking" ? "输入并回车可直接打断插话…" : "输入要说的话，回车发送"}
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {

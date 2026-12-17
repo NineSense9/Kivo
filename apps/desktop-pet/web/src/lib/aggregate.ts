@@ -13,6 +13,7 @@ export interface AgentGroup {
   approvals: PendingApproval[];
   lead?: AgentSessionSnapshot;
   tokPerSec: number;
+  activeSubagents: number;
   lastActivityMs?: number;
   canDispatch: boolean;
 }
@@ -73,6 +74,7 @@ export function groupAgents(nodes: MachineNode[]): AgentGroup[] {
       approvals,
       lead: active[0] ?? sessions[0],
       tokPerSec: active.reduce((sum, s) => sum + (s.tokPerSec ?? 0), 0),
+      activeSubagents: active.reduce((sum, s) => sum + (s.activeSubagents ?? 0), 0),
       lastActivityMs,
       canDispatch: hosts.some((h) => h.adapter.capabilities.l2Dispatch),
     });

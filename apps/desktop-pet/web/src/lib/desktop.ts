@@ -8,6 +8,7 @@ export interface KivoDesktopBridge {
   openConsole(route?: string): void;
   openCall(): void;
   hidePopover(): void;
+  notify?(payload: { title: string; body?: string; route?: string }): void;
   pickDirectory?(defaultPath?: string): Promise<string | null>;
   windowControl(action: "minimize" | "maximize" | "close"): void;
   onCursor(cb: (v: { x: number; y: number }) => void): () => void;

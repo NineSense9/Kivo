@@ -130,6 +130,11 @@ export function Overview({ groups, navigate, onCall }: Props) {
                     {STATE_META[g.state].label}
                   </span>
                   <TpsChip value={g.tokPerSec} />
+                  {g.activeSubagents > 0 && (
+                    <span className="pill sm run" title={`${g.activeSubagents} 个子代理正在并行工作`}>
+                      +{g.activeSubagents} 子代理
+                    </span>
+                  )}
                   {g.lead?.progress && g.active.length > 0 && (
                     <span className="tag num">
                       {g.lead.progress.done}/{g.lead.progress.total}

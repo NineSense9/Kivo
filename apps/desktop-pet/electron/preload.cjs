@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld("kivoDesktop", {
   openConsole: (route) => ipcRenderer.send("kivo:open-console", route || "/"),
   openCall: () => ipcRenderer.send("kivo:open-call"),
   hidePopover: () => ipcRenderer.send("kivo:hide-popover"),
+  notify: (payload) => ipcRenderer.send("kivo:notify", payload),
   pickDirectory: (defaultPath) => ipcRenderer.invoke("kivo:pick-directory", defaultPath),
   windowControl: (action) => ipcRenderer.send("kivo:window", action),
   onCursor: (cb) => subscribe("kivo:cursor", cb),

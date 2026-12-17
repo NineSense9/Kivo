@@ -1,8 +1,23 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CheckCircle2, Cpu, Pencil, Plug, Plus, Trash2, X, Zap } from "lucide-react";
 import { Empty, useToast } from "../components/ui";
 import { PRESETS, PROTOCOLS, protocolLabel, useModelProfiles, type ModelProfile } from "../lib/models";
 import { useKivo } from "../lib/store";
+
+function inferProviderId(baseUrl: string, protocol: string): string {
+  const u = baseUrl.toLowerCase();
+  if (u.includes("deepseek")) return "deepseek";
+  if (u.includes("dashscope") || u.includes("aliyuncs")) return "qwen";
+  if (u.includes("moonshot")) return "kimi";
+  if (u.includes("bigmodel")) return "glm";
+  if (u.includes("volces")) return "doubao";
+  if (u.includes("api.openai.com")) return "openai";
+  if (u.includes("anthropic")) return "anthropic";
+  if (u.includes("generativelanguage")) return "gemini";
+  if (u.includes("openrouter")) return "openrouter";
+  if (protocol === "ollama-native" || u.includes("11434")) return "ollama";
+  return "custom";
+}
 
 function Logo({ name, color }: { name: string; color: string }) {
   const light = ["#e5e7eb", "#e9edf5"].includes(color);
@@ -21,10 +36,35 @@ export function Models() {
   const [results, setResults] = useState<Record<string, string>>({});
   const [toast, showToast] = useToast();
 
+  // Auto-sync a clean card from Cloud's persisted config when local browser storage doesn't have it yet
+  useEffect(() => {
+    if (!llmProfile || (!llmProfile.hasKey && llmProfile.protocol !== "ollama-native")) return;
+    const match = profiles.find(
+      (p) => p.protocol === llmProfile.protocol && p.baseUrl === llmProfile.baseUrl && p.model === llmProfile.model
+    );
+    if (match) {
+      if (activeId !== match.id) setActive(match.id);
+      return;
+    }
+    const provider = inferProviderId(llmProfile.baseUrl, llmProfile.protocol);
+    const preset = PRESETS.find((x) => x.id === provider);
+    const synced: ModelProfile = {
+      id: `cloud-${provider}-${llmProfile.model}`,
+      name: preset?.name ?? "云端模型",
+      provider,
+      protocol: llmProfile.protocol,
+      baseUrl: llmProfile.baseUrl,
+      model: llmProfile.model,
+      apiKey: "",
+    };
+    upsert(synced);
+    setActive(synced.id);
+  }, [llmProfile, profiles, activeId, upsert, setActive]);
+
   const activate = async (p: ModelProfile) => {
     setActive(p.id);
     const ok = await applyModel(p);
-    showToast(ok ? `已切换到 ${p.name} · ${p.model}` : "已设为默认（云端未连接，连接后自动生效）");
+    showToast(ok ? `已切换到 ${p.name || p.model} · ${p.model}` : "已设为默认（云端未连接，连接后自动生效）");
   };
 
   const runTest = async (p: ModelProfile) => {
@@ -54,7 +94,11 @@ export function Models() {
           <Plug />
           <span className="grow">
             云端当前使用：<b>{llmProfile.model}</b> · {protocolLabel(llmProfile.protocol)} · {llmProfile.baseUrl}
-            {!llmProfile.hasKey && llmProfile.protocol !== "ollama-native" && "（缺少 API Key）"}
+            {llmProfile.hasKey
+              ? `（已持久化 Key${llmProfile.keyHint ? ` ${llmProfile.keyHint}` : ""}）`
+              : llmProfile.protocol !== "ollama-native"
+                ? "（缺少 API Key）"
+                : "（本地免 Key）"}
           </span>
         </div>
       )}
@@ -76,6 +120,20 @@ export function Models() {
           {profiles.map((p) => {
             const preset = PRESETS.find((x) => x.id === p.provider) ?? PRESETS[PRESETS.length - 1];
             const isActive = p.id === activeId;
+            const isCloudMatched = Boolean(
+              llmProfile &&
+                llmProfile.hasKey &&
+                llmProfile.protocol === p.protocol &&
+                llmProfile.baseUrl === p.baseUrl &&
+                llmProfile.model === p.model
+            );
+            const keyBadge = p.apiKey
+              ? "Key 已填写"
+              : isCloudMatched
+                ? `云端已保存 Key${llmProfile?.keyHint ? ` (${llmProfile.keyHint})` : ""}`
+                : p.protocol === "ollama-native"
+                  ? "免 Key"
+                  : "未填 Key";
             return (
               <div key={p.id} className={`card model-card${isActive ? " active" : ""}`}>
                 <div className="hstack" style={{ gap: 12 }}>
@@ -95,7 +153,7 @@ export function Models() {
                 </div>
                 <div className="hstack" style={{ gap: 6, flexWrap: "wrap" }}>
                   <span className="tag">{protocolLabel(p.protocol)}</span>
-                  <span className="tag">{p.apiKey ? "Key 已填写" : p.protocol === "ollama-native" ? "免 Key" : "未填 Key"}</span>
+                  <span className="tag">{keyBadge}</span>
                 </div>
                 <div className="mono dim truncate" style={{ fontSize: 11.5 }}>{p.baseUrl}</div>
                 {results[p.id] && <div style={{ fontSize: 12, color: results[p.id].startsWith("✓") ? "var(--ok)" : "var(--err)" }}>{results[p.id]}</div>}
@@ -127,10 +185,16 @@ export function Models() {
         <ModelEditor
           initial={editing}
           onClose={() => setEditing(null)}
-          onSave={(p) => {
+          onSave={async (p, makeActive) => {
             upsert(p);
             setEditing(null);
-            showToast("已保存");
+            if (makeActive) {
+              setActive(p.id);
+              const ok = await applyModel(p);
+              showToast(ok ? `已保存并启用 ${p.name || p.model}（重启自动生效）` : "已保存到本地（云端未连接）");
+            } else {
+              showToast("已保存");
+            }
           }}
         />
       )}
@@ -139,7 +203,15 @@ export function Models() {
   );
 }
 
-function ModelEditor({ initial, onClose, onSave }: { initial: ModelProfile; onClose: () => void; onSave: (p: ModelProfile) => void }) {
+function ModelEditor({
+  initial,
+  onClose,
+  onSave,
+}: {
+  initial: ModelProfile;
+  onClose: () => void;
+  onSave: (p: ModelProfile, makeActive: boolean) => void | Promise<void>;
+}) {
   const [p, setP] = useState<ModelProfile>(initial);
   const set = (patch: Partial<ModelProfile>) => setP((x) => ({ ...x, ...patch }));
   return (
@@ -199,14 +271,17 @@ function ModelEditor({ initial, onClose, onSave }: { initial: ModelProfile; onCl
               <input className="input mono" type="password" placeholder={p.protocol === "ollama-native" ? "本地模型可留空" : "sk-…"} value={p.apiKey ?? ""} onChange={(e) => set({ apiKey: e.target.value })} />
             </div>
           </div>
-          <div className="field-hint">API Key 只保存在本机浏览器存储与你自托管的 Kivo 云端，不会发送给任何第三方。</div>
+          <div className="field-hint">API Key 会持久化保存在本机用户目录 ~/.kivo/cloud-config.json（不会写入代码仓库或发送给第三方）。编辑现有模型时留空 Key 将保留云端已存密钥。</div>
         </div>
         <div className="modal-foot">
           <button className="btn ghost" onClick={onClose}>
             取消
           </button>
-          <button className="btn primary" disabled={!p.baseUrl || !p.model} onClick={() => onSave(p)}>
-            保存
+          <button className="btn" disabled={!p.baseUrl || !p.model} onClick={() => void onSave(p, false)}>
+            仅保存
+          </button>
+          <button className="btn primary" disabled={!p.baseUrl || !p.model} onClick={() => void onSave(p, true)}>
+            保存并启用
           </button>
         </div>
       </div>

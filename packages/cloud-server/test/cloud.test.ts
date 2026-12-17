@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { createDefaultPolicyConfig, type AgentAdapter } from "@kivo/protocol";
 import { KivoLocalDaemon } from "@kivo/daemon";
 import { KivoCloudServer } from "../src/server.js";
@@ -157,5 +160,100 @@ test("multi-machine online tracking, offline task queueing, and automatic flush 
     await homeDaemon.stop();
     await laptopDaemon.stop();
     await cloud.stop();
+  }
+});
+
+test("cloud config persists voiceConfig, policy, alerts across restarts and streams chat SSE", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-cloud-test-"));
+  const cfgPath = path.join(tmpDir, "cloud-config.json");
+
+  const cloud1 = new KivoCloudServer({ port: 0, configFilePath: cfgPath });
+  const addr1 = await cloud1.start();
+  const base1 = `http://${addr1.host}:${addr1.port}`;
+
+  try {
+    const vcRes = await fetch(`${base1}/api/voice/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "cascade",
+        llm: {
+          protocol: "openai-chat",
+          baseUrl: "https://api.deepseek.com/v1",
+          model: "deepseek-chat",
+          apiKey: "sk-test-1234567890abcdef",
+        },
+      }),
+    });
+    assert.equal(vcRes.status, 200);
+    const vcJson = (await vcRes.json()) as { ok: boolean; hasKey: boolean; keyHint?: string };
+    assert.equal(vcJson.ok, true);
+    assert.equal(vcJson.hasKey, true);
+    assert.equal(vcJson.keyHint, "sk-tes…cdef");
+
+    // Re-updating model name without resending key should keep saved apiKey on same endpoint
+    const vcRes2 = await fetch(`${base1}/api/voice/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        llm: {
+          protocol: "openai-chat",
+          baseUrl: "https://api.deepseek.com/v1",
+          model: "deepseek-reasoner",
+          apiKey: "",
+        },
+      }),
+    });
+    const vcJson2 = (await vcRes2.json()) as { hasKey: boolean; model: string };
+    assert.equal(vcJson2.hasKey, true);
+    assert.equal(vcJson2.model, "deepseek-reasoner");
+
+    await fetch(`${base1}/api/policy`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tier: "autopilot" }),
+    });
+    await fetch(`${base1}/api/alerts/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ntfyUrl: "https://ntfy.sh/kivo-unit-test" }),
+    });
+  } finally {
+    await cloud1.stop();
+  }
+
+  // Restart a fresh KivoCloudServer pointing to the same configFilePath
+  const cloud2 = new KivoCloudServer({ port: 0, configFilePath: cfgPath });
+  const addr2 = await cloud2.start();
+  const base2 = `http://${addr2.host}:${addr2.port}`;
+  try {
+    const snap = cloud2.getClusterSnapshot();
+    assert.equal(snap.llmProfile.model, "deepseek-reasoner");
+    assert.equal(snap.llmProfile.hasKey, true);
+    assert.equal(snap.llmProfile.keyHint, "sk-tes…cdef");
+    assert.equal(snap.policy.tier, "autopilot");
+    assert.equal(snap.alertsConfigured.ntfy, true);
+
+    // Clear key and verify streaming SSE fallback + reset endpoint
+    await fetch(`${base2}/api/voice/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clearApiKey: true }),
+    });
+    const streamRes = await fetch(`${base2}/api/chat/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "状态如何？" }),
+    });
+    assert.equal(streamRes.status, 200);
+    const sseText = await streamRes.text();
+    assert.ok(sseText.includes('"type":"token"'));
+    assert.ok(sseText.includes('"type":"done"'));
+
+    const resetRes = await fetch(`${base2}/api/chat/reset`, { method: "POST" });
+    assert.equal(resetRes.status, 200);
+  } finally {
+    await cloud2.stop();
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

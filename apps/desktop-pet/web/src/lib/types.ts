@@ -252,3 +252,23 @@ export interface VoiceStreamEvent {
   ttftMs?: number;
   error?: string;
 }
+
+export interface ChatActionOutcome {
+  type: "dispatch" | "resolve_approval";
+  ok: boolean;
+  status: "dispatched" | "queued" | "requires_approval" | "resolved" | "denied" | "error";
+  summary: string;
+  detail?: string;
+  approvalId?: string;
+}
+
+export interface ChatStreamEvent {
+  type: "token" | "action" | "done" | "error";
+  text?: string;
+  action?: ChatActionOutcome;
+  reply?: string;
+  actions?: ChatActionOutcome[];
+  protocol?: string;
+  model?: string;
+  error?: string;
+}

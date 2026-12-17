@@ -5,6 +5,7 @@ import { hashQuery } from "./router";
 import type {
   AgentEvent,
   AgentQuota,
+  ChatStreamEvent,
   DispatchTaskRequest,
   DispatchTaskResult,
   LlmApiProtocol,
@@ -14,6 +15,7 @@ import type {
   SessionDetail,
   VoiceStreamEvent,
 } from "./types";
+import { desktop } from "./desktop";
 
 type LinkState = "connecting" | "online" | "offline";
 
@@ -22,7 +24,7 @@ interface CloudSnapshot {
   notifications?: NotificationRecord[];
   majorEvents?: AgentEvent[];
   policy?: PolicyConfig;
-  llmProfile?: { protocol: LlmApiProtocol; baseUrl: string; model: string; hasKey: boolean };
+  llmProfile?: { protocol: LlmApiProtocol; baseUrl: string; model: string; hasKey: boolean; keyHint?: string };
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
 }
@@ -62,6 +64,8 @@ export interface KivoContextValue {
   resolveApproval: (nodeId: string, approvalId: string, allow: boolean) => Promise<void>;
   savePolicy: (policy: PolicyConfig) => Promise<boolean>;
   chat: (message: string) => Promise<string>;
+  chatStream: (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal) => Promise<void>;
+  resetChat: () => Promise<void>;
   voiceTurn: (text: string, onEvent: (ev: VoiceStreamEvent) => void, signal?: AbortSignal) => Promise<void>;
   voiceInterrupt: () => Promise<void>;
   applyModel: (p: LlmProfileInput) => Promise<boolean>;
@@ -162,12 +166,38 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const seenEventIds = useRef<Set<string>>(new Set());
+  const eventSeeded = useRef(false);
+
+  const maybeNotifyEvent = useCallback((ev: AgentEvent) => {
+    if (!desktop?.notify) return;
+    // Only the always-resident pet window dispatches OS toasts so Console + Popover never duplicate them.
+    if (!window.location.hash.startsWith("#/pet")) return;
+    if (seenEventIds.current.has(ev.eventId)) return;
+    seenEventIds.current.add(ev.eventId);
+    if (!eventSeeded.current) return;
+    if (ev.kind === "approval_requested" || ev.state === "waiting_approval") {
+      desktop.notify({
+        title: `需要你审批 · ${ev.adapterType}`,
+        body: ev.title ?? ev.summary ?? "有 Agent 正在等待你确认操作",
+        route: "/approvals",
+      });
+    } else if (ev.severity === "critical" || ev.state === "error") {
+      desktop.notify({
+        title: `Agent 执行异常 · ${ev.adapterType}`,
+        body: ev.title ?? ev.summary ?? "请检查任务执行详情",
+        route: `/agent/${ev.adapterType}`,
+      });
+    }
+  }, []);
+
   const localLink = useSocket(wsUrl(settings.localUrl, "/ws"), (data) => {
     const msg = data as { type?: string; node?: MachineNode; policy?: PolicyConfig; cloudConnected?: boolean; event?: AgentEvent };
     if (msg.type === "snapshot" && msg.node) {
       setLocal({ node: msg.node, policy: msg.policy, cloudConnected: msg.cloudConnected });
     } else if (msg.type === "event" && msg.event) {
       setLocalEvents((prev) => [...prev.slice(-79), msg.event!]);
+      maybeNotifyEvent(msg.event);
     }
   });
 
@@ -180,8 +210,16 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (localLink !== "online") return;
     jsonFetch<{ recentEvents?: AgentEvent[] }>(`${settings.localUrl}/api/state`)
-      .then((s) => s.recentEvents && setLocalEvents(s.recentEvents))
-      .catch(() => undefined);
+      .then((s) => {
+        if (s.recentEvents) {
+          for (const ev of s.recentEvents) seenEventIds.current.add(ev.eventId);
+          setLocalEvents(s.recentEvents);
+        }
+        eventSeeded.current = true;
+      })
+      .catch(() => {
+        eventSeeded.current = true;
+      });
   }, [localLink, settings.localUrl]);
 
   const anyOnline = localLink === "online" || cloudLink === "online";
@@ -329,6 +367,52 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     [cloudLink, settings.cloudUrl]
   );
 
+  const chatStream = useCallback(
+    async (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal) => {
+      if (cloudLink !== "online") {
+        const msg = "Kivo 云端服务未连接。启动 `npm run dev:cloud` 后，就能用你自己配置的模型和我对话。";
+        onEvent({ type: "token", text: msg });
+        onEvent({ type: "done", reply: msg, actions: [] });
+        return;
+      }
+      const res = await fetch(`${settings.cloudUrl}/api/chat/stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message }),
+        signal,
+      });
+      if (!res.ok) {
+        onEvent({ type: "error", error: `HTTP ${res.status}` });
+        return;
+      }
+      if (!res.body) return;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.startsWith("data:")) continue;
+          try {
+            onEvent(JSON.parse(line.slice(5).trim()) as ChatStreamEvent);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    },
+    [cloudLink, settings.cloudUrl]
+  );
+
+  const resetChat = useCallback(async () => {
+    if (cloudLink !== "online") return;
+    await jsonFetch(`${settings.cloudUrl}/api/chat/reset`, { method: "POST" }).catch(() => undefined);
+  }, [cloudLink, settings.cloudUrl]);
+
   const voiceTurn = useCallback(
     async (text: string, onEvent: (ev: VoiceStreamEvent) => void, signal?: AbortSignal) => {
       if (cloudLink !== "online") {
@@ -435,6 +519,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     resolveApproval,
     savePolicy,
     chat,
+    chatStream,
+    resetChat,
     voiceTurn,
     voiceInterrupt,
     applyModel,

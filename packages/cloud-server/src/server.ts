@@ -1,10 +1,14 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
 import http from "node:http";
+import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   buildAvatarVisualState,
   createDefaultPolicyConfig,
   evaluatePolicy,
+  type AgentAdapterType,
   type AgentEvent,
   type DispatchTaskRequest,
   type DispatchTaskResult,
@@ -34,13 +38,58 @@ export interface AlertChannelConfig {
   webhookUrl?: string;
 }
 
+export interface ChatActionOutcome {
+  type: "dispatch" | "resolve_approval";
+  ok: boolean;
+  status: "dispatched" | "queued" | "requires_approval" | "resolved" | "denied" | "error";
+  summary: string;
+  detail?: string;
+  approvalId?: string;
+}
+
+export interface ChatStreamEvent {
+  type: "token" | "action" | "done" | "error";
+  text?: string;
+  action?: ChatActionOutcome;
+  reply?: string;
+  actions?: ChatActionOutcome[];
+  protocol?: string;
+  model?: string;
+  error?: string;
+}
+
+interface PersistedCloudConfig {
+  policy?: PolicyConfig;
+  voiceConfig?: Partial<VoiceConfig>;
+  alerts?: AlertChannelConfig;
+}
+
 export interface KivoCloudOptions {
   port?: number;
   host?: string;
   authToken?: string;
+  configFilePath?: string | false;
   initialPolicy?: PolicyConfig;
   voiceConfig?: Partial<VoiceConfig>;
   alerts?: AlertChannelConfig;
+}
+
+function maskApiKey(key?: string): string | undefined {
+  if (!key) return undefined;
+  const trimmed = key.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= 10) return "••••";
+  return `${trimmed.slice(0, 6)}…${trimmed.slice(-4)}`;
+}
+
+const ACTION_TAG_OPEN = "<kivo_action>";
+
+function trailingPrefixLength(text: string, marker: string): number {
+  const maxCheck = Math.min(text.length, marker.length - 1);
+  for (let len = maxCheck; len > 0; len--) {
+    if (text.endsWith(marker.slice(0, len))) return len;
+  }
+  return 0;
 }
 
 async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
@@ -67,6 +116,7 @@ export class KivoCloudServer {
   private readonly host: string;
   private readonly port: number;
   private readonly authToken: string;
+  private readonly configFilePath?: string;
 
   private readonly nodes = new Map<string, MachineNode>();
   private readonly nodeSockets = new Map<string, WebSocket>();
@@ -89,16 +139,50 @@ export class KivoCloudServer {
     this.host = options.host ?? "0.0.0.0";
     this.port = options.port ?? Number(process.env.KIVO_CLOUD_PORT ?? 4730);
     this.authToken = options.authToken ?? process.env.KIVO_CLOUD_TOKEN ?? "";
-    this.policy = options.initialPolicy ?? createDefaultPolicyConfig("copilot");
-    this.voiceConfig = createDefaultVoiceConfig(options.voiceConfig);
+    this.configFilePath = typeof options.configFilePath === "string" ? options.configFilePath : undefined;
+
+    let saved: PersistedCloudConfig = {};
+    if (this.configFilePath && fs.existsSync(this.configFilePath)) {
+      try {
+        saved = JSON.parse(fs.readFileSync(this.configFilePath, "utf8")) as PersistedCloudConfig;
+      } catch {
+        saved = {};
+      }
+    }
+
+    this.policy = options.initialPolicy ?? (saved.policy ? { ...createDefaultPolicyConfig("copilot"), ...saved.policy } : createDefaultPolicyConfig("copilot"));
+    const mergedVoice: Partial<VoiceConfig> = {
+      ...(saved.voiceConfig ?? {}),
+      ...(options.voiceConfig ?? {}),
+      llm: {
+        ...(saved.voiceConfig?.llm ?? {}),
+        ...(options.voiceConfig?.llm ?? {}),
+      } as VoiceConfig["llm"],
+    };
+    this.voiceConfig = createDefaultVoiceConfig(mergedVoice);
     this.voiceSession = new CascadeVoiceSession(this.voiceConfig);
     this.alerts = {
-      ntfyUrl: options.alerts?.ntfyUrl ?? process.env.KIVO_NTFY_URL,
-      barkUrl: options.alerts?.barkUrl ?? process.env.KIVO_BARK_URL,
-      resendApiKey: options.alerts?.resendApiKey ?? process.env.KIVO_RESEND_API_KEY,
-      alertEmail: options.alerts?.alertEmail ?? process.env.KIVO_ALERT_EMAIL,
-      webhookUrl: options.alerts?.webhookUrl ?? process.env.KIVO_WEBHOOK_URL,
+      ntfyUrl: options.alerts?.ntfyUrl ?? saved.alerts?.ntfyUrl ?? process.env.KIVO_NTFY_URL,
+      barkUrl: options.alerts?.barkUrl ?? saved.alerts?.barkUrl ?? process.env.KIVO_BARK_URL,
+      resendApiKey: options.alerts?.resendApiKey ?? saved.alerts?.resendApiKey ?? process.env.KIVO_RESEND_API_KEY,
+      alertEmail: options.alerts?.alertEmail ?? saved.alerts?.alertEmail ?? process.env.KIVO_ALERT_EMAIL,
+      webhookUrl: options.alerts?.webhookUrl ?? saved.alerts?.webhookUrl ?? process.env.KIVO_WEBHOOK_URL,
     };
+  }
+
+  private async persistConfig(): Promise<void> {
+    if (!this.configFilePath) return;
+    try {
+      await fsp.mkdir(path.dirname(this.configFilePath), { recursive: true });
+      const payload: PersistedCloudConfig = {
+        policy: this.policy,
+        voiceConfig: this.voiceConfig,
+        alerts: this.alerts,
+      };
+      await fsp.writeFile(this.configFilePath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+    } catch {
+      // Non-fatal: keep running in memory even if disk is read-only
+    }
   }
 
   getAddress(): { host: string; port: number } {
@@ -124,6 +208,7 @@ export class KivoCloudServer {
         baseUrl: this.voiceConfig.llm.baseUrl,
         model: this.voiceConfig.llm.model,
         hasKey: Boolean(this.voiceConfig.llm.apiKey),
+        keyHint: maskApiKey(this.voiceConfig.llm.apiKey),
       },
       alertsConfigured: {
         ntfy: Boolean(this.alerts.ntfyUrl),
@@ -156,6 +241,68 @@ export class KivoCloudServer {
       parts.push(`另有 ${queuedCount} 条任务在离线队列等待机器上线`);
     }
     return parts.join("，") + "。";
+  }
+
+  buildDetailedClusterContext(): string {
+    const lines: string[] = [this.buildSpokenClusterSummary()];
+    const nodes = [...this.nodes.values()];
+    if (nodes.length === 0) return lines[0];
+
+    lines.push(`当前权限档位：${this.policy.tier}（审批超时 ${this.policy.approvalTimeoutSec}s）。`);
+
+    for (const node of nodes.slice(0, 6)) {
+      const installed = node.adapters
+        .filter((a) => a.installed)
+        .map((a) => `${a.displayName}(${a.type}${a.capabilities.l2Dispatch ? ",可派活" : ",仅监控"})`);
+      lines.push(
+        `设备 ${node.displayName} [nodeId=${node.nodeId}, ${node.online ? "在线" : "离线"}, ${node.osPlatform}]：` +
+          (installed.length ? installed.join("、") : "暂无已安装 Agent")
+      );
+    }
+
+    const allSessions = nodes.flatMap((n) => n.sessions.map((s) => ({ node: n, s })));
+    const active = allSessions.filter(({ s }) => s.state === "running" || s.state === "thinking" || s.state === "waiting_approval" || s.state === "error");
+    if (active.length > 0) {
+      lines.push("正在运行/需关注会话：");
+      for (const { node, s } of active.slice(0, 8)) {
+        const subCount = s.activeSubagents ?? 0;
+        const speed = s.tokPerSec ? ` ${s.tokPerSec.toFixed(1)} tok/s` : "";
+        const subText = subCount > 0 ? `，${subCount}个活跃子代理` : "";
+        const cwd = s.workspacePath ? `，目录 ${s.workspacePath}` : "";
+        lines.push(`- ${s.adapterType}@${node.displayName} [${s.state}${speed}${subText}]：${s.title.slice(0, 48)}${s.currentStep ? ` -> ${s.currentStep.slice(0, 56)}` : ""}${cwd}`);
+      }
+    }
+
+    const recentIdle = allSessions
+      .filter(({ s }) => s.state !== "running" && s.state !== "thinking" && s.state !== "waiting_approval" && s.state !== "error")
+      .sort((a, b) => Date.parse(b.s.updatedAt) - Date.parse(a.s.updatedAt))
+      .slice(0, 5);
+    if (recentIdle.length > 0) {
+      lines.push("近期已完成/空闲会话：");
+      for (const { node, s } of recentIdle) {
+        const cwd = s.workspacePath ? ` (${s.workspacePath})` : "";
+        lines.push(`- ${s.adapterType}@${node.displayName} [${s.state}]：${s.title.slice(0, 42)}${cwd}`);
+      }
+    }
+
+    const approvals = nodes.flatMap((n) =>
+      n.pendingApprovals
+        .filter((a) => a.status === "pending")
+        .map((a) => ({ node: n, a }))
+    );
+    if (approvals.length > 0) {
+      lines.push("待审批列表：");
+      for (const { node, a } of approvals.slice(0, 6)) {
+        lines.push(`- [${a.approvalId}] ${a.adapterType}@${node.displayName}(nodeId=${node.nodeId})：${a.title} — ${a.detail.slice(0, 80)}`);
+      }
+    }
+
+    const queued = this.offlineQueue.filter((t) => t.status === "queued");
+    if (queued.length > 0) {
+      lines.push(`离线排队任务：${queued.length} 条（${queued.slice(0, 3).map((q) => `${q.request.adapterType}@${q.targetNodeId}`).join("、")}）。`);
+    }
+
+    return lines.join("\n");
   }
 
   private broadcastCluster(): void {
@@ -295,40 +442,221 @@ export class KivoCloudServer {
     return sent;
   }
 
-  async handleStandaloneChat(message: string): Promise<{ reply: string; protocol: string; model: string }> {
+  private buildChatSystemPrompt(): string {
+    const context = this.buildDetailedClusterContext();
+    return [
+      "你是 Kivo，用户的独立多机多 Agent 控制面总管家。",
+      "请结合下方实时多机集群数据，用自然、简洁、准确的中文回答用户问题。",
+      "若用户明确要求给某个支持派活的 Agent 派发任务，或明确要求批准/拒绝某个待审批项，请在回答末尾追加一行动作标签（普通问答、闲聊或查询状态时严禁输出标签）：",
+      '- 派发任务：<kivo_action>{"type":"dispatch","adapterType":"codex|antigravity|dsh|workbuddy","prompt":"具体任务说明","workspacePath":"可选目录","nodeId":"可选设备ID"}</kivo_action>',
+      '- 处理审批：<kivo_action>{"type":"resolve_approval","approvalId":"apr-xxxx","nodeId":"可选设备ID","allow":true}</kivo_action>',
+      "输出动作标签前先简短说明即将提交什么操作（系统会自动执行并附带真实策略校验结果，切勿编造执行结果）。",
+      "",
+      "[实时集群状态]",
+      context,
+    ].join("\n");
+  }
+
+  private async executeChatActions(rawReply: string): Promise<{ cleanReply: string; actions: ChatActionOutcome[] }> {
+    const matches = [...rawReply.matchAll(/<kivo_action>\s*([\s\S]*?)\s*<\/kivo_action>/gi)];
+    const cleanReply = rawReply.replace(/<kivo_action>[\s\S]*?<\/kivo_action>/gi, "").trim();
+    if (matches.length === 0) {
+      return { cleanReply, actions: [] };
+    }
+
+    const validAdapters = new Set<AgentAdapterType>(["antigravity", "dsh", "codex", "workbuddy", "custom"]);
+    const actions: ChatActionOutcome[] = [];
+
+    for (const m of matches.slice(0, 2)) {
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(m[1]) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      if (parsed.type === "dispatch") {
+        const adapterType = String(parsed.adapterType ?? "") as AgentAdapterType;
+        const prompt = String(parsed.prompt ?? "").trim();
+        if (!validAdapters.has(adapterType) || !prompt) continue;
+        const result = await this.dispatchTask({
+          adapterType,
+          prompt,
+          workspacePath: typeof parsed.workspacePath === "string" && parsed.workspacePath.trim() ? parsed.workspacePath.trim() : undefined,
+          nodeId: typeof parsed.nodeId === "string" && parsed.nodeId.trim() ? parsed.nodeId.trim() : undefined,
+          title: typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim() : undefined,
+        });
+        const status: ChatActionOutcome["status"] = result.dispatched
+          ? "dispatched"
+          : result.requiresApproval
+            ? "requires_approval"
+            : result.queued
+              ? "queued"
+              : "denied";
+        actions.push({
+          type: "dispatch",
+          ok: Boolean(result.dispatched || result.queued || result.requiresApproval),
+          status,
+          summary: result.dispatched
+            ? `已派发给 ${adapterType} @ ${result.nodeId}`
+            : result.requiresApproval
+              ? `任务已进入审批队列（${result.approvalId ?? "待审批"}）`
+              : result.queued
+                ? `目标设备离线，已加入离线队列（${result.nodeId}）`
+                : `派发未通过：${result.message ?? "策略拒绝"}`,
+          detail: result.message,
+          approvalId: result.approvalId,
+        });
+      } else if (parsed.type === "resolve_approval") {
+        const approvalId = String(parsed.approvalId ?? "").trim();
+        if (!approvalId) continue;
+        const allow = Boolean(parsed.allow);
+        let nodeId = typeof parsed.nodeId === "string" ? parsed.nodeId.trim() : "";
+        if (!nodeId) {
+          for (const node of this.nodes.values()) {
+            if (node.pendingApprovals.some((a) => a.approvalId === approvalId)) {
+              nodeId = node.nodeId;
+              break;
+            }
+          }
+        }
+        const sock = nodeId ? this.nodeSockets.get(nodeId) : undefined;
+        if (!nodeId || !sock || sock.readyState !== WebSocket.OPEN) {
+          actions.push({
+            type: "resolve_approval",
+            ok: false,
+            status: "error",
+            summary: `未找到在线节点以处理审批 ${approvalId}`,
+            approvalId,
+          });
+          continue;
+        }
+        const wire: WireMessage = {
+          type: "approval_response",
+          approvalId,
+          allow,
+          resolvedBy: "kivo-chat",
+          reason: "Triggered via Kivo Chat",
+        };
+        sock.send(JSON.stringify(wire));
+        actions.push({
+          type: "resolve_approval",
+          ok: true,
+          status: "resolved",
+          summary: `已${allow ? "批准" : "拒绝"}审批 ${approvalId}`,
+          approvalId,
+        });
+      }
+    }
+
+    return { cleanReply, actions };
+  }
+
+  resetChatHistory(): void {
+    this.chatHistory.length = 0;
+    this.voiceSession = new CascadeVoiceSession(this.voiceConfig);
+  }
+
+  async *streamStandaloneChat(message: string): AsyncGenerator<ChatStreamEvent, void, void> {
     const context = this.buildSpokenClusterSummary();
     const needsKey = this.voiceConfig.llm.protocol !== "ollama-native";
 
     if (needsKey && !this.voiceConfig.llm.apiKey) {
-      const reply = `${context}\n\n（当前未配置模型 API Key；你可以在「模型与语音」中任选协议并填入自己的 API Key，即可直接让 Kivo 用任意模型和你文字/语音对话。）`;
+      const reply = `${context}\n\n（当前未配置模型 API Key；你可以在「模型接入」中任选协议并填入自己的 API Key，即可直接让 Kivo 用任意模型和你文字/语音对话。）`;
       this.chatHistory.push({ role: "user", content: message }, { role: "assistant", content: reply });
-      return { reply, protocol: this.voiceConfig.llm.protocol, model: this.voiceConfig.llm.model };
+      yield { type: "token", text: reply };
+      yield { type: "done", reply, actions: [], protocol: this.voiceConfig.llm.protocol, model: this.voiceConfig.llm.model };
+      return;
     }
 
     const messages = [
-      {
-        role: "system" as const,
-        content: `你是 Kivo，用户的独立多机多 Agent 控制面总管家。请结合当前实时多机状态简洁、清晰地回答用户问题。\n\n[实时集群状态]\n${context}`,
-      },
-      ...this.chatHistory.slice(-10),
+      { role: "system" as const, content: this.buildChatSystemPrompt() },
+      ...this.chatHistory.slice(-12),
       { role: "user" as const, content: message },
     ];
 
-    let reply = "";
-    for await (const token of streamLlmTokens({
-      protocol: this.voiceConfig.llm.protocol,
-      baseUrl: this.voiceConfig.llm.baseUrl,
-      apiKey: this.voiceConfig.llm.apiKey,
-      model: this.voiceConfig.llm.model,
-      extraHeaders: this.voiceConfig.llm.extraHeaders,
-      messages,
-      maxTokens: 600,
-    })) {
-      reply += token;
-    }
+    let rawReply = "";
+    let pendingBuf = "";
+    let inActionTag = false;
 
-    this.chatHistory.push({ role: "user", content: message }, { role: "assistant", content: reply });
-    return { reply, protocol: this.voiceConfig.llm.protocol, model: this.voiceConfig.llm.model };
+    try {
+      for await (const token of streamLlmTokens({
+        protocol: this.voiceConfig.llm.protocol,
+        baseUrl: this.voiceConfig.llm.baseUrl,
+        apiKey: this.voiceConfig.llm.apiKey,
+        model: this.voiceConfig.llm.model,
+        extraHeaders: this.voiceConfig.llm.extraHeaders,
+        messages,
+        maxTokens: 700,
+      })) {
+        rawReply += token;
+        if (inActionTag) continue;
+
+        pendingBuf += token;
+        const markerIdx = pendingBuf.indexOf(ACTION_TAG_OPEN);
+        if (markerIdx >= 0) {
+          const visible = pendingBuf.slice(0, markerIdx);
+          if (visible) yield { type: "token", text: visible };
+          pendingBuf = "";
+          inActionTag = true;
+          continue;
+        }
+
+        const hold = trailingPrefixLength(pendingBuf, ACTION_TAG_OPEN);
+        const safeLen = pendingBuf.length - hold;
+        if (safeLen > 0) {
+          yield { type: "token", text: pendingBuf.slice(0, safeLen) };
+          pendingBuf = pendingBuf.slice(safeLen);
+        }
+      }
+
+      if (!inActionTag && pendingBuf) {
+        yield { type: "token", text: pendingBuf };
+      }
+
+      const { cleanReply, actions } = await this.executeChatActions(rawReply);
+      for (const action of actions) {
+        yield { type: "action", action };
+      }
+
+      const historyText = actions.length > 0
+        ? `${cleanReply}\n${actions.map((a) => `[执行结果] ${a.summary}`).join("\n")}`.trim()
+        : cleanReply;
+      this.chatHistory.push({ role: "user", content: message }, { role: "assistant", content: historyText });
+      yield {
+        type: "done",
+        reply: cleanReply,
+        actions,
+        protocol: this.voiceConfig.llm.protocol,
+        model: this.voiceConfig.llm.model,
+      };
+    } catch (err) {
+      yield { type: "error", error: err instanceof Error ? err.message : "Chat stream failed" };
+    }
+  }
+
+  async handleStandaloneChat(
+    message: string
+  ): Promise<{ reply: string; protocol: string; model: string; actions?: ChatActionOutcome[] }> {
+    let finalReply = "";
+    const actions: ChatActionOutcome[] = [];
+    for await (const ev of this.streamStandaloneChat(message)) {
+      if (ev.type === "error") {
+        throw new Error(ev.error ?? "Chat failed");
+      }
+      if (ev.type === "action" && ev.action) {
+        actions.push(ev.action);
+      }
+      if (ev.type === "done") {
+        finalReply = ev.reply ?? finalReply;
+      }
+    }
+    return {
+      reply: finalReply,
+      protocol: this.voiceConfig.llm.protocol,
+      model: this.voiceConfig.llm.model,
+      ...(actions.length > 0 ? { actions } : {}),
+    };
   }
 
   private resolveTargetNode(request: DispatchTaskRequest): MachineNode | undefined {
@@ -521,6 +849,7 @@ export class KivoCloudServer {
         if (req.method === "PUT" && url.pathname === "/api/policy") {
           const body = (await readJsonBody(req)) as Partial<PolicyConfig>;
           this.policy = { ...this.policy, ...body };
+          await this.persistConfig();
           this.broadcastCluster();
           sendJson(res, 200, this.policy);
           return;
@@ -591,7 +920,17 @@ export class KivoCloudServer {
 
         if (req.method === "POST" && url.pathname === "/api/llm/test") {
           const body = (await readJsonBody(req)) as { llm?: Partial<VoiceConfig["llm"]> };
-          const llm = { ...this.voiceConfig.llm, ...(body.llm ?? {}) };
+          const incoming = body.llm ?? {};
+          const sameEndpoint =
+            (!incoming.baseUrl || incoming.baseUrl === this.voiceConfig.llm.baseUrl) &&
+            (!incoming.protocol || incoming.protocol === this.voiceConfig.llm.protocol);
+          const apiKey =
+            incoming.apiKey && incoming.apiKey.trim()
+              ? incoming.apiKey.trim()
+              : sameEndpoint
+                ? this.voiceConfig.llm.apiKey
+                : undefined;
+          const llm = { ...this.voiceConfig.llm, ...incoming, apiKey };
           const started = Date.now();
           try {
             let sample = "";
@@ -627,6 +966,31 @@ export class KivoCloudServer {
           return;
         }
 
+        if (req.method === "POST" && url.pathname === "/api/chat/stream") {
+          const body = (await readJsonBody(req)) as { message?: string };
+          if (!body.message?.trim()) {
+            sendJson(res, 400, { error: "message is required" });
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+            "Access-Control-Allow-Origin": "*",
+          });
+          for await (const ev of this.streamStandaloneChat(body.message.trim())) {
+            res.write(`data: ${JSON.stringify(ev)}\n\n`);
+          }
+          res.end();
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/chat/reset") {
+          this.resetChatHistory();
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+
         if (req.method === "GET" && url.pathname === "/api/alerts/config") {
           sendJson(res, 200, {
             ntfyUrl: this.alerts.ntfyUrl ?? "",
@@ -652,6 +1016,7 @@ export class KivoCloudServer {
             webhookUrl:
               body.webhookUrl !== undefined ? body.webhookUrl.trim() || undefined : this.alerts.webhookUrl,
           };
+          await this.persistConfig();
           this.broadcastCluster();
           sendJson(res, 200, { ok: true, alertsConfigured: this.getClusterSnapshot().alertsConfigured });
           return;
@@ -668,19 +1033,35 @@ export class KivoCloudServer {
         }
 
         if (req.method === "POST" && url.pathname === "/api/voice/config") {
-          const body = (await readJsonBody(req)) as Partial<VoiceConfig>;
+          const body = (await readJsonBody(req)) as Partial<VoiceConfig> & { clearApiKey?: boolean };
+          const incomingLlm: Partial<VoiceConfig["llm"]> = body.llm ?? {};
+          const nextBaseUrl = incomingLlm.baseUrl ?? this.voiceConfig.llm.baseUrl;
+          const nextProtocol = incomingLlm.protocol ?? this.voiceConfig.llm.protocol;
+          const sameEndpoint =
+            nextBaseUrl === this.voiceConfig.llm.baseUrl &&
+            nextProtocol === this.voiceConfig.llm.protocol;
+          const resolvedKey = body.clearApiKey
+            ? undefined
+            : incomingLlm.apiKey && incomingLlm.apiKey.trim()
+              ? incomingLlm.apiKey.trim()
+              : sameEndpoint
+                ? this.voiceConfig.llm.apiKey
+                : incomingLlm.apiKey;
           this.voiceConfig = createDefaultVoiceConfig({
             ...this.voiceConfig,
             ...body,
-            llm: { ...this.voiceConfig.llm, ...(body.llm ?? {}) },
+            llm: { ...this.voiceConfig.llm, ...incomingLlm, apiKey: resolvedKey },
           });
           this.voiceSession = new CascadeVoiceSession(this.voiceConfig);
+          await this.persistConfig();
           this.broadcastCluster();
           sendJson(res, 200, {
             ok: true,
             mode: this.voiceConfig.mode,
             protocol: this.voiceConfig.llm.protocol,
             model: this.voiceConfig.llm.model,
+            hasKey: Boolean(this.voiceConfig.llm.apiKey),
+            keyHint: maskApiKey(this.voiceConfig.llm.apiKey),
           });
           return;
         }
@@ -704,7 +1085,7 @@ export class KivoCloudServer {
             Connection: "keep-alive",
             "Access-Control-Allow-Origin": "*",
           });
-          const summary = this.buildSpokenClusterSummary();
+          const summary = this.buildDetailedClusterContext();
           for await (const ev of this.voiceSession.streamTurn(utterance, summary)) {
             res.write(`data: ${JSON.stringify(ev)}\n\n`);
           }

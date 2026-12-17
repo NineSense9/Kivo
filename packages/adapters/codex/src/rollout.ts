@@ -5,6 +5,7 @@ import {
   parsePlanItems,
   round1,
   snippet,
+  type AgentState,
   type PlanItem,
   type SessionMetrics,
   type TimelineStep,
@@ -14,6 +15,8 @@ export interface ParsedRollout {
   steps: TimelineStep[];
   plan: PlanItem[];
   metrics: SessionMetrics;
+  activeTurn: boolean;
+  inferredState: AgentState;
   currentStep?: string;
   currentTool?: string;
   workspacePath?: string;
@@ -35,7 +38,7 @@ function contentText(content: unknown): string | undefined {
     .trim();
 }
 
-function commandTitle(name: string, args: Record<string, unknown>): { title: string; detail?: string } {
+function commandTitle(name: string, args: Record<string, unknown>, rawInput?: unknown): { title: string; detail?: string } {
   const cmd = args.command ?? args.cmd;
   if (Array.isArray(cmd)) {
     const joined = cmd.map(String).join(" ");
@@ -44,14 +47,18 @@ function commandTitle(name: string, args: Record<string, unknown>): { title: str
     return { title: "执行命令", detail: snippet(shown, 160) };
   }
   if (typeof cmd === "string") return { title: "执行命令", detail: snippet(cmd, 160) };
+  if (name === "exec" || name === "shell" || name === "shell_command") {
+    const raw = typeof rawInput === "string" ? rawInput.trim() : undefined;
+    return { title: "执行命令", detail: snippet(raw, 160) };
+  }
   if (name === "apply_patch") return { title: "应用代码补丁" };
   if (name === "update_plan") return { title: "更新任务计划" };
   if (name === "view_image") return { title: "查看图片", detail: snippet(args.path, 120) };
   const first = Object.values(args).find((v) => typeof v === "string") as string | undefined;
-  return { title: name.replace(/_/g, " "), detail: snippet(first, 120) };
+  return { title: name.replace(/_/g, " "), detail: snippet(first ?? (typeof rawInput === "string" ? rawInput : undefined), 120) };
 }
 
-export function parseCodexRollout(text: string, opts: { running: boolean; maxSteps?: number }): ParsedRollout {
+export function parseCodexRollout(text: string, opts: { running?: boolean; maxSteps?: number; nowMs?: number } = {}): ParsedRollout {
   const steps: TimelineStep[] = [];
   const byCall = new Map<string, TimelineStep>();
   const metrics = emptyMetrics();
@@ -63,6 +70,8 @@ export function parseCodexRollout(text: string, opts: { running: boolean; maxSte
   let lastMs = Number.NaN;
   let boundaryMs = Number.NaN;
   let lastThinkingId: string | undefined;
+  let activeTurn = false;
+  let lastReasoningText: string | undefined;
   let n = 0;
 
   for (const raw of text.split(/\r?\n/)) {
@@ -102,10 +111,21 @@ export function parseCodexRollout(text: string, opts: { running: boolean; maxSte
         steps.push({ id: `c${n}`, kind: "message", title: "回复用户", detail: snippet(p.message, 160), status: "done", startedAt: iso });
         lastThinkingId = undefined;
       } else if (ptype === "task_started") {
+        activeTurn = true;
+        lastReasoningText = undefined;
+        lastThinkingId = undefined;
         steps.push({ id: `c${n}`, kind: "phase", title: "开始新一轮任务", status: "done", startedAt: iso });
         boundaryMs = ts;
-      } else if (ptype === "task_complete") {
-        steps.push({ id: `c${n}`, kind: "phase", title: "本轮任务完成", status: "done", startedAt: iso });
+      } else if (ptype === "task_complete" || ptype === "turn_aborted" || ptype === "thread_closed") {
+        activeTurn = false;
+        for (const s of steps) if (s.status === "running") s.status = "done";
+        steps.push({
+          id: `c${n}`,
+          kind: "phase",
+          title: ptype === "turn_aborted" ? "本轮任务已中断" : "本轮任务完成",
+          status: "done",
+          startedAt: iso,
+        });
       } else if (ptype === "token_count") {
         const info = (p.info ?? {}) as Record<string, Record<string, number> | undefined>;
         const last = info.last_token_usage;
@@ -129,15 +149,19 @@ export function parseCodexRollout(text: string, opts: { running: boolean; maxSte
       } else if (ptype === "exec_command_end") {
         const callId = String(p.call_id ?? "");
         const step = byCall.get(callId);
-        if (step && typeof p.exit_code === "number" && p.exit_code !== 0) step.status = "error";
+        if (step) {
+          step.status = typeof p.exit_code === "number" && p.exit_code !== 0 ? "error" : "done";
+        }
       }
       continue;
     }
 
     if (line.type === "response_item") {
       if (ptype === "function_call" || ptype === "custom_tool_call" || ptype === "local_shell_call") {
+        activeTurn = true;
         const name = String(p.name ?? (ptype === "local_shell_call" ? "shell" : "tool"));
-        const argsRaw = parseJsonLoose(p.arguments ?? p.input ?? p.action);
+        const rawInput = p.arguments ?? p.input ?? p.action;
+        const argsRaw = parseJsonLoose(rawInput);
         const args = argsRaw && typeof argsRaw === "object" ? (argsRaw as Record<string, unknown>) : {};
         if (name === "update_plan") {
           const items = parsePlanItems(args.plan);
@@ -145,7 +169,7 @@ export function parseCodexRollout(text: string, opts: { running: boolean; maxSte
           continue;
         }
         metrics.toolCalls += 1;
-        const { title, detail } = commandTitle(name, args);
+        const { title, detail } = commandTitle(name, args, rawInput);
         const step: TimelineStep = { id: `c${n}`, kind: "tool", tool: name, title, detail, status: "running", startedAt: iso };
         steps.push(step);
         const callId = String(p.call_id ?? p.id ?? "");
@@ -159,33 +183,61 @@ export function parseCodexRollout(text: string, opts: { running: boolean; maxSte
           if (Number.isFinite(ts) && Number.isFinite(start)) step.durationMs = Math.max(0, ts - start);
         }
       } else if (ptype === "reasoning") {
+        const rawSummary = contentText(p.summary)?.replace(/\*\*/g, "").trim();
+        if (rawSummary) lastReasoningText = snippet(rawSummary, 140);
         if (!lastThinkingId) {
           lastThinkingId = `c${n}`;
-          const summary = contentText(p.summary);
-          steps.push({ id: lastThinkingId, kind: "thinking", title: "推理", detail: snippet(summary, 140), status: "done", startedAt: iso });
+          steps.push({ id: lastThinkingId, kind: "thinking", title: "推理", detail: snippet(rawSummary, 140), status: "done", startedAt: iso });
+        } else if (rawSummary) {
+          const prev = steps.find((s) => s.id === lastThinkingId);
+          if (prev) prev.detail = snippet(rawSummary, 140);
         }
       } else if (ptype === "message" && p.role === "assistant") {
-        // agent_message events already cover visible replies
+        const txt = contentText(p.content);
+        if (txt && steps[steps.length - 1]?.kind !== "message") {
+          steps.push({ id: `c${n}`, kind: "message", title: "回复用户", detail: snippet(txt, 160), status: "done", startedAt: iso });
+        }
       }
     }
   }
 
-  if (!opts.running) {
+  const now = opts.nowMs ?? Date.now();
+  const recentEnough = Number.isFinite(lastMs) ? now - lastMs < 10 * 60_000 : false;
+  const isLive = Boolean(opts.running) || (activeTurn && recentEnough);
+
+  if (!isLive) {
     for (const s of steps) if (s.status === "running") s.status = "done";
   }
+
   const trimmed = steps.slice(-(opts.maxSteps ?? 160));
-  const running = [...trimmed].reverse().find((s) => s.status === "running");
+  const runningTool = [...trimmed].reverse().find((s) => s.status === "running");
   const lastTool = [...trimmed].reverse().find((s) => s.kind === "tool" || s.kind === "phase");
   const currentPlan = plan.find((p) => p.status === "in_progress");
+
+  const inferredState: AgentState = !isLive ? "idle" : runningTool ? "running" : "thinking";
+
+  const currentStep =
+    inferredState === "running"
+      ? (runningTool?.detail ?? runningTool?.title ?? currentPlan?.title ?? lastTool?.title)
+      : inferredState === "thinking"
+        ? (lastReasoningText ? `推理：${lastReasoningText}` : currentPlan?.title ?? "正在思考与生成回复…")
+        : (currentPlan?.title ?? lastTool?.title);
+
+  const currentTool =
+    inferredState === "running"
+      ? runningTool?.tool
+      : inferredState === "thinking"
+        ? "reasoning"
+        : [...trimmed].reverse().find((s) => s.kind === "tool" || s.kind === "thinking")?.tool;
 
   return {
     steps: trimmed,
     plan,
     metrics: finalizeMetrics(metrics, steps, ratedOutput, ratedMs, firstMs, lastMs),
-    currentStep: opts.running
-      ? (running?.detail ?? running?.title ?? currentPlan?.title ?? lastTool?.title)
-      : (currentPlan?.title ?? lastTool?.title),
-    currentTool: (running ?? [...trimmed].reverse().find((s) => s.kind === "tool" || s.kind === "thinking"))?.tool ?? (running?.kind === "thinking" ? "reasoning" : undefined),
+    activeTurn,
+    inferredState,
+    currentStep,
+    currentTool,
     workspacePath,
     lastActivityMs: Number.isFinite(lastMs) ? lastMs : undefined,
   };

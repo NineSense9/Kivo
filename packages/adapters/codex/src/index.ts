@@ -45,7 +45,8 @@ interface ManagedCodexRun {
 interface RolloutCacheEntry {
   mtimeMs: number;
   size: number;
-  running: boolean;
+  maxBytes: number;
+  checkedAt: number;
   parsed: ParsedRollout;
 }
 
@@ -102,7 +103,7 @@ export class CodexAdapter implements AgentAdapter {
     const cli = this.findCodexCli();
     const installed = hasHome || Boolean(cli);
     const sessions = installed ? await this.listSessions("local-probe") : [];
-    const running = sessions.some((s) => s.state === "running");
+    const running = sessions.some((s) => s.state === "running" || s.state === "thinking");
 
     return {
       type: this.type,
@@ -124,8 +125,39 @@ export class CodexAdapter implements AgentAdapter {
     };
   }
 
+  private async scanTodayRollouts(): Promise<string[]> {
+    const todayIds: string[] = [];
+    const d = new Date();
+    const dates = [d, new Date(d.getTime() - 24 * 3600_000)];
+    for (const dt of dates) {
+      const dir = path.join(
+        this.codexHome,
+        "sessions",
+        String(dt.getFullYear()),
+        String(dt.getMonth() + 1).padStart(2, "0"),
+        String(dt.getDate()).padStart(2, "0")
+      );
+      let entries: fs.Dirent[];
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (!e.isFile() || !e.name.startsWith("rollout-") || !/\.jsonl(\.zst)?$/.test(e.name)) continue;
+        const m = e.name.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+        if (m) {
+          const id = m[1].toLowerCase();
+          this.rolloutIndex.set(id, path.join(dir, e.name));
+          todayIds.push(id);
+        }
+      }
+    }
+    return todayIds;
+  }
+
   private async buildRolloutIndex(force = false): Promise<void> {
-    if (!force && Date.now() - this.rolloutIndexBuiltAt < 60_000) return;
+    if (!force && Date.now() - this.rolloutIndexBuiltAt < 15_000) return;
     const index = new Map<string, string>();
     const walk = async (dir: string, depth: number) => {
       if (depth > 5) return;
@@ -150,7 +182,7 @@ export class CodexAdapter implements AgentAdapter {
     this.rolloutIndexBuiltAt = Date.now();
   }
 
-  private async loadRollout(sessionId: string, running: boolean, maxBytes: number): Promise<ParsedRollout | null> {
+  private async loadRollout(sessionId: string, maxBytes: number): Promise<ParsedRollout | null> {
     await this.buildRolloutIndex();
     let file = this.rolloutIndex.get(sessionId.toLowerCase());
     if (!file) {
@@ -166,14 +198,17 @@ export class CodexAdapter implements AgentAdapter {
       return null;
     }
     const cached = this.rolloutCache.get(file);
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.running === running) {
+    // Note: on Windows NTFS, an open append-only .jsonl handle grows st.size while st.mtimeMs stays frozen.
+    // Re-parse whenever size or mtime changes, or every 5s while a turn is active (to refresh staleness / open buffers).
+    const sameFile = cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.maxBytes >= maxBytes;
+    if (sameFile && (!cached.parsed.activeTurn || Date.now() - cached.checkedAt < 5_000)) {
       return cached.parsed;
     }
     try {
       const text = file.endsWith(".zst") ? await readZstdTail(file, maxBytes) : await this.readPlainTail(file, maxBytes);
       if (!text) return null;
-      const parsed = parseCodexRollout(text, { running });
-      this.rolloutCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, running, parsed });
+      const parsed = parseCodexRollout(text);
+      this.rolloutCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, maxBytes, checkedAt: Date.now(), parsed });
       return parsed;
     } catch {
       return null;
@@ -228,7 +263,6 @@ export class CodexAdapter implements AgentAdapter {
           }
         }
 
-        const now = Date.now();
         const sorted = [...dedup.values()].sort(
           (a, b) => (b.updated_at ? Date.parse(b.updated_at) : 0) - (a.updated_at ? Date.parse(a.updated_at) : 0)
         );
@@ -236,13 +270,12 @@ export class CodexAdapter implements AgentAdapter {
         for (const rec of sorted.slice(0, this.maxSessions)) {
           const id = rec.id ?? "unknown";
           if (this.managedRuns.has(id)) continue;
-          const ts = rec.updated_at ? Date.parse(rec.updated_at) : 0;
           results.push({
             sessionId: id,
             nodeId,
             adapterType: this.type,
             title: rec.thread_name || `Codex ${id.slice(0, 8)}`,
-            state: (ts > 0 && now - ts < 90_000 ? "running" : "idle") as AgentState,
+            state: "idle",
             updatedAt: rec.updated_at ?? new Date().toISOString(),
             metadata: { source: "session_index.jsonl" },
           });
@@ -252,24 +285,54 @@ export class CodexAdapter implements AgentAdapter {
       }
     }
 
-    // Enrich the most recently active sessions with live step / speed info.
-    const recent = results
-      .filter((s) => !s.metadata?.managedByKivo && Date.now() - Date.parse(s.updatedAt) < 30 * 60_000)
-      .slice(0, 3);
+    // Also pick up any rollout files from today/yesterday not yet indexed in session_index.jsonl.
+    const todayIds = await this.scanTodayRollouts();
+    const seen = new Set(results.map((r) => r.sessionId.toLowerCase()));
+    for (const id of todayIds) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      results.unshift({
+        sessionId: id,
+        nodeId,
+        adapterType: this.type,
+        title: `Codex ${id.slice(0, 8)}`,
+        state: "idle",
+        updatedAt: new Date().toISOString(),
+        metadata: { source: "rollout-scan" },
+      });
+    }
+
+    // Always inspect the most recent rollouts + today's rollouts for true live state and timestamps.
+    // session_index.jsonl only records thread creation time, and Windows NTFS freezes mtime while a handle is open.
+    const todaySet = new Set(todayIds);
+    const toInspect = results
+      .filter((s) => !s.metadata?.managedByKivo)
+      .filter((s, idx) => idx < 5 || todaySet.has(s.sessionId.toLowerCase()))
+      .slice(0, 8);
+
     await Promise.all(
-      recent.map(async (s) => {
-        const parsed = await this.loadRollout(s.sessionId, s.state === "running", 1024 * 1024);
+      toInspect.map(async (s) => {
+        const prevKnown = this.lastKnown.get(s.sessionId);
+        const parsed = await this.loadRollout(s.sessionId, 1024 * 1024);
         if (!parsed) return;
+        s.state = parsed.inferredState;
         s.currentStep = parsed.currentStep;
         s.currentTool = parsed.currentTool;
-        s.model = parsed.metrics.model;
+        s.model = parsed.metrics.model ?? prevKnown?.model;
         s.progress = planProgress(parsed.plan);
-        s.outputTokens = parsed.metrics.outputTokens;
-        s.workspacePath = s.workspacePath ?? parsed.workspacePath;
-        if (s.state === "running") s.tokPerSec = parsed.metrics.lastTokPerSec;
+        s.outputTokens = parsed.metrics.outputTokens || prevKnown?.outputTokens;
+        s.workspacePath = s.workspacePath ?? parsed.workspacePath ?? prevKnown?.workspacePath;
+        if (parsed.lastActivityMs) {
+          const prev = Date.parse(s.updatedAt) || 0;
+          s.updatedAt = new Date(Math.max(prev, parsed.lastActivityMs)).toISOString();
+        }
+        if (s.state === "running" || s.state === "thinking") {
+          s.tokPerSec = parsed.metrics.lastTokPerSec ?? prevKnown?.tokPerSec;
+        }
       })
     );
 
+    results.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     const final = results.slice(0, this.maxSessions);
     for (const s of final) this.lastKnown.set(s.sessionId, s);
     return final;
@@ -298,21 +361,22 @@ export class CodexAdapter implements AgentAdapter {
       };
     }
 
-    const running = known?.state === "running";
-    const parsed = await this.loadRollout(sessionId, running, 4 * 1024 * 1024);
+    const parsed = await this.loadRollout(sessionId, 4 * 1024 * 1024);
     if (!parsed) return null;
+    const prevTs = known?.updatedAt ? Date.parse(known.updatedAt) : 0;
+    const bestTs = Math.max(prevTs || 0, parsed.lastActivityMs ?? 0) || Date.now();
     return {
       sessionId,
       nodeId,
       adapterType: this.type,
       title: known?.title ?? `Codex ${sessionId.slice(0, 8)}`,
-      state: known?.state ?? "idle",
+      state: parsed.inferredState,
       workspacePath: known?.workspacePath ?? parsed.workspacePath,
       currentStep: parsed.currentStep,
       plan: parsed.plan,
       steps: parsed.steps,
       metrics: parsed.metrics,
-      updatedAt: known?.updatedAt ?? new Date(parsed.lastActivityMs ?? Date.now()).toISOString(),
+      updatedAt: new Date(bestTs).toISOString(),
       source: "rollout",
     };
   }

@@ -10,6 +10,7 @@ import path from "node:path";
  */
 
 export const ICON_DIR = path.join(os.homedir(), ".kivo", "icons");
+const ICON_CACHE_VERSION = "v2";
 
 const PS_SCRIPT = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
@@ -63,7 +64,7 @@ function FromFile([string]$file, [string]$dest) {
   if (-not (Test-Path $file)) { return $false }
   $ext = [IO.Path]::GetExtension($file).ToLower()
   try {
-    if ($ext -eq '.png') { $img = [System.Drawing.Image]::FromFile($file); Save $img $dest; $img.Dispose(); return $true }
+    if ($ext -eq '.png') { $img = [System.Drawing.Image]::FromFile($file); $bmp = New-Object System.Drawing.Bitmap $img; $img.Dispose(); Save (Crop $bmp) $dest; $bmp.Dispose(); return $true }
     if ($ext -eq '.ico') {
       foreach ($s in 256, 128, 64, 48) { try { $ic = New-Object System.Drawing.Icon $file, $s, $s; $bmp = $ic.ToBitmap(); if ($bmp.Width -ge 32) { Save (Crop $bmp) $dest; return $true } } catch {} }
     }
@@ -72,9 +73,14 @@ function FromFile([string]$file, [string]$dest) {
   return $false
 }
 
-function Largest([string[]]$dirs, [string]$pattern) {
+function Largest([string[]]$dirs, [string]$pattern, [bool]$allowUnplated = $false) {
   $files = foreach ($d in $dirs) { if ($d -and (Test-Path $d)) { Get-ChildItem $d -Recurse -Depth 2 -Filter $pattern -ErrorAction SilentlyContinue } }
-  ($files | Where-Object { $_.Name -notmatch 'contrast|light|unplated' } | Sort-Object Length -Descending | Select-Object -First 1).FullName
+  $filtered = if ($allowUnplated) {
+    $files | Where-Object { $_.Name -notmatch 'contrast|lightunplated' }
+  } else {
+    $files | Where-Object { $_.Name -notmatch 'contrast|light|unplated' }
+  }
+  ($filtered | Sort-Object Length -Descending | Select-Object -First 1).FullName
 }
 
 function ShortcutTarget([string]$name) {
@@ -105,13 +111,14 @@ if ($wbExe) {
   if ((FromFile $logo $dest) -or (FromFile $wbExe $dest)) { $result.workbuddy = $dest }
 }
 
-# Codex (Microsoft Store / MSIX package)
+# Codex (Microsoft Store / MSIX package — prefer crisp unplated 256px icon over padded Start tile)
 $pkg = Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1
 if ($pkg) {
   $loc = $pkg.InstallLocation
-  $logo = Largest @((Join-Path $loc 'Assets'), (Join-Path $loc 'assets'), (Join-Path $loc 'images')) '*Square44x44Logo*targetsize-256*.png'
-  if (-not $logo) { $logo = Largest @((Join-Path $loc 'Assets'), (Join-Path $loc 'assets'), (Join-Path $loc 'images')) '*Square150x150Logo*.png' }
-  if (-not $logo) { $logo = Largest @((Join-Path $loc 'Assets'), (Join-Path $loc 'assets'), (Join-Path $loc 'images')) '*Logo*.png' }
+  $logo = Largest @((Join-Path $loc 'Assets'), (Join-Path $loc 'assets'), (Join-Path $loc 'images')) '*Square44x44Logo*targetsize-256*unplated*.png' $true
+  if (-not $logo) { $logo = Largest @((Join-Path $loc 'Assets'), (Join-Path $loc 'assets'), (Join-Path $loc 'images')) '*Square44x44Logo*targetsize-256*.png' $true }
+  if (-not $logo) { $logo = Largest @((Join-Path $loc 'Assets'), (Join-Path $loc 'assets'), (Join-Path $loc 'images')) '*Square150x150Logo*.png' $false }
+  if (-not $logo) { $logo = Largest @((Join-Path $loc 'Assets'), (Join-Path $loc 'assets'), (Join-Path $loc 'images')) '*Logo*.png' $false }
   $dest = Join-Path $dir 'codex.png'
   $exe = Get-ChildItem $loc -Recurse -Depth 2 -Filter 'Codex.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
   if ((FromFile $logo $dest) -or ($exe -and (FromFile $exe.FullName $dest))) { $result.codex = $dest }
@@ -139,16 +146,27 @@ function runPowerShell(script: string, args: string[]): Promise<string> {
 export async function extractAgentIcons(force = false): Promise<Record<string, string>> {
   if (process.platform !== "win32") return listCachedIcons();
   await fsp.mkdir(ICON_DIR, { recursive: true });
-  const cached = await listCachedIcons();
-  const fresh = Object.values(cached).some((file) => {
+  const verFile = path.join(ICON_DIR, ".version");
+  const verMatch = (() => {
     try {
-      return Date.now() - fs.statSync(file).mtimeMs < 7 * 24 * 3600_000;
+      return fs.readFileSync(verFile, "utf8").trim() === ICON_CACHE_VERSION;
     } catch {
       return false;
     }
-  });
+  })();
+  const cached = await listCachedIcons();
+  const fresh =
+    verMatch &&
+    Object.values(cached).some((file) => {
+      try {
+        return Date.now() - fs.statSync(file).mtimeMs < 7 * 24 * 3600_000;
+      } catch {
+        return false;
+      }
+    });
   if (!force && fresh && Object.keys(cached).length > 0) return cached;
   const out = await runPowerShell(PS_SCRIPT, [ICON_DIR]);
+  await fsp.writeFile(verFile, ICON_CACHE_VERSION, "utf8").catch(() => undefined);
   try {
     const parsed = JSON.parse(out.trim().split(/\r?\n/).pop() ?? "{}") as Record<string, string>;
     return { ...cached, ...parsed };

@@ -256,8 +256,27 @@ select {
   place-items: center;
   flex-shrink: 0;
   overflow: hidden;
-  background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 30%, #1c2333), #141a26);
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06) inset, 0 4px 12px -6px rgba(0, 0, 0, 0.6);
+  background: linear-gradient(155deg, #212736 0%, #121621 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.14) inset, 0 0 0 1px rgba(255, 255, 255, 0.09) inset, 0 4px 12px -6px rgba(0, 0, 0, 0.6);
+}
+.agent-icon-antigravity {
+  background: linear-gradient(155deg, #252b3b 0%, #131722 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.16) inset, 0 0 0 1px rgba(255, 255, 255, 0.11) inset, 0 4px 12px -6px rgba(0, 0, 0, 0.6);
+}
+.agent-icon-dsh {
+  background: linear-gradient(155deg, #5d7bff 0%, #4462f2 55%, #344ed8 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.28) inset, 0 0 0 1px rgba(255, 255, 255, 0.14) inset, 0 4px 12px -6px rgba(52, 78, 216, 0.55);
+}
+.agent-icon-codex {
+  background: linear-gradient(155deg, #20232b 0%, #0c0e13 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.15) inset, 0 0 0 1px rgba(255, 255, 255, 0.10) inset, 0 4px 12px -6px rgba(0, 0, 0, 0.65);
+}
+.agent-icon.fullbleed {
+  background: transparent;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08) inset, 0 4px 12px -6px rgba(0, 0, 0, 0.5);
+}
+.agent-icon svg {
+  display: block;
 }
 .agent-icon img {
   width: 100%;

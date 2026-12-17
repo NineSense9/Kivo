@@ -264,8 +264,8 @@ select {
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.16) inset, 0 0 0 1px rgba(255, 255, 255, 0.11) inset, 0 4px 12px -6px rgba(0, 0, 0, 0.6);
 }
 .agent-icon-dsh {
-  background: linear-gradient(155deg, #5d7bff 0%, #4462f2 55%, #344ed8 100%);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.28) inset, 0 0 0 1px rgba(255, 255, 255, 0.14) inset, 0 4px 12px -6px rgba(52, 78, 216, 0.55);
+  background: linear-gradient(155deg, #ffffff 0%, #eaeef5 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.9) inset, 0 0 0 1px rgba(15, 23, 42, 0.12) inset, 0 4px 12px -6px rgba(0, 0, 0, 0.55);
 }
 .agent-icon-codex {
   background: linear-gradient(155deg, #20232b 0%, #0c0e13 100%);

@@ -3,6 +3,8 @@ import {
   Bot,
   Brain,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Circle,
   CircleDot,
   Clock3,
@@ -11,7 +13,9 @@ import {
   Gauge,
   Layers,
   ListChecks,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   MinusCircle,
   RefreshCw,
   Send,
@@ -69,7 +73,10 @@ export function AgentDetail({ group, navigate }: Props) {
   const [selected, setSelected] = useState<string | undefined>();
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [loading, setLoading] = useState(false);
-  const [showAll, setShowAll] = useState(false);
+  const [limit, setLimit] = useState(20);
+  const [tlFilter, setTlFilter] = useState<"key" | "all" | "tools">("key");
+  const [tlExpanded, setTlExpanded] = useState(false);
+  const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
 
   const sessions = group?.sessions ?? [];
   const current = sessions.find((s) => `${s.nodeId}:${s.sessionId}` === selected) ?? sessions[0];
@@ -79,7 +86,14 @@ export function AgentDetail({ group, navigate }: Props) {
   useEffect(() => {
     setSelected(undefined);
     setDetail(null);
+    setLimit(20);
+    setOpenRows({});
   }, [group?.type]);
+
+  useEffect(() => {
+    setLimit(20);
+    setOpenRows({});
+  }, [key]);
 
   useEffect(() => {
     if (!current) return;
@@ -100,10 +114,20 @@ export function AgentDetail({ group, navigate }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, live]);
 
-  const steps = useMemo(() => {
-    const list = [...(detail?.steps ?? [])].reverse();
-    return showAll ? list : list.slice(0, 40);
-  }, [detail, showAll]);
+  const filteredSteps = useMemo(() => {
+    const raw = [...(detail?.steps ?? [])].reverse();
+    if (tlFilter === "tools") return raw.filter((s) => s.kind === "tool" || s.kind === "error" || s.kind === "approval");
+    if (tlFilter === "key") {
+      return raw.filter((s) => {
+        if (s.kind === "system") return false;
+        if (s.kind === "message" && !s.detail?.trim()) return false;
+        return true;
+      });
+    }
+    return raw;
+  }, [detail, tlFilter]);
+
+  const steps = useMemo(() => filteredSteps.slice(0, limit), [filteredSteps, limit]);
 
   if (!group) {
     return (
@@ -179,7 +203,7 @@ export function AgentDetail({ group, navigate }: Props) {
         </div>
       ) : (
         <div className="detail-layout">
-          <div className="card">
+          <div className="card session-card">
             <div className="card-head" style={{ paddingBottom: 6 }}>
               <div className="card-title">
                 <ListChecks />
@@ -315,15 +339,34 @@ export function AgentDetail({ group, navigate }: Props) {
               </div>
             )}
 
-            <div className="card">
-              <div className="card-head">
+            <div className="card timeline-card">
+              <div className="card-head tl-head">
                 <div className="card-title">
                   <Layers />
                   执行时间线
+                  {detail && <span className="tl-count num">{filteredSteps.length}</span>}
                 </div>
-                <span className="card-sub">
-                  {detail ? `最新在上 · 来源 ${detail.source}` : loading ? "读取中…" : ""}
-                </span>
+                <div className="tl-controls">
+                  <div className="tl-tabs" role="tablist" aria-label="筛选时间线">
+                    <button className={`tl-tab${tlFilter === "key" ? " on" : ""}`} onClick={() => setTlFilter("key")}>
+                      关键
+                    </button>
+                    <button className={`tl-tab${tlFilter === "tools" ? " on" : ""}`} onClick={() => setTlFilter("tools")}>
+                      工具
+                    </button>
+                    <button className={`tl-tab${tlFilter === "all" ? " on" : ""}`} onClick={() => setTlFilter("all")}>
+                      全部
+                    </button>
+                  </div>
+                  <button
+                    className="tl-size-btn"
+                    onClick={() => setTlExpanded((v) => !v)}
+                    title={tlExpanded ? "收起为紧凑滚动区" : "展开显示更多高度"}
+                  >
+                    {tlExpanded ? <Minimize2 /> : <Maximize2 />}
+                    {tlExpanded ? "紧凑" : "展开"}
+                  </button>
+                </div>
               </div>
               {!detail && !loading ? (
                 <Empty title="这个会话暂时没有可读的步骤日志">
@@ -331,23 +374,46 @@ export function AgentDetail({ group, navigate }: Props) {
                     ? "WorkBuddy 尚未公开步骤日志。可在其 Hooks 中把事件推送到 Kivo：POST http://127.0.0.1:4720/api/hooks/workbuddy"
                     : "会话启动后会自动出现步骤。"}
                 </Empty>
-              ) : (
-                <div className="timeline">
-                  {steps.map((s) =>
-                    s.kind === "phase" ? (
-                      <div key={s.id} className="tl-phase-line">
-                        {s.title}
-                      </div>
-                    ) : (
-                      <TimelineRow key={s.id} step={s} />
-                    )
-                  )}
-                  {(detail?.steps.length ?? 0) > 40 && !showAll && (
-                    <button className="btn sm ghost" style={{ marginTop: 8 }} onClick={() => setShowAll(true)}>
-                      显示全部 {detail?.steps.length} 步
-                    </button>
-                  )}
+              ) : filteredSteps.length === 0 && !loading ? (
+                <div className="tl-empty">
+                  当前筛选下暂无步骤，
+                  <button className="tl-link" onClick={() => setTlFilter("all")}>
+                    查看全部 {detail?.steps.length ?? 0} 条记录
+                  </button>
                 </div>
+              ) : (
+                <>
+                  <div className={`timeline${tlExpanded ? " expanded" : ""}`}>
+                    {steps.map((s) =>
+                      s.kind === "phase" ? (
+                        <div key={s.id} className="tl-phase-line">
+                          {s.title}
+                        </div>
+                      ) : (
+                        <TimelineRow
+                          key={s.id}
+                          step={s}
+                          expanded={Boolean(openRows[s.id])}
+                          onToggle={() => setOpenRows((prev) => ({ ...prev, [s.id]: !prev[s.id] }))}
+                        />
+                      )
+                    )}
+                    {filteredSteps.length > limit && (
+                      <div className="tl-more">
+                        <button className="btn sm ghost" onClick={() => setLimit((n) => n + 30)}>
+                          <ChevronDown />
+                          加载更多（还有 {filteredSteps.length - limit} 步）
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <div className="tl-foot">
+                    <span>
+                      显示 {steps.length} / {filteredSteps.length} 步 · 最新在上
+                    </span>
+                    <span className="dim">来源 {detail?.source ?? "—"}</span>
+                  </div>
+                </>
               )}
             </div>
           </div>
@@ -357,10 +423,20 @@ export function AgentDetail({ group, navigate }: Props) {
   );
 }
 
-function TimelineRow({ step }: { step: TimelineStep }) {
+function TimelineRow({ step, expanded, onToggle }: { step: TimelineStep; expanded: boolean; onToggle: () => void }) {
   const Icon = toolIcon(step);
+  const formattedDetail = step.detail
+    ? step.kind === "tool" && /[\\/]/.test(step.detail) && !step.detail.includes(" ")
+      ? `${basename(step.detail)}  ·  ${step.detail}`
+      : step.detail
+    : undefined;
+  const expandable = Boolean(formattedDetail && formattedDetail.length > 72);
+
   return (
-    <div className={`tl-item k-${step.kind} st-${step.status}`}>
+    <div
+      className={`tl-item k-${step.kind} st-${step.status}${expandable ? " clickable" : ""}${expanded ? " open" : ""}`}
+      onClick={expandable ? onToggle : undefined}
+    >
       <span className={`tl-icon ${step.kind}`}>
         <Icon />
       </span>
@@ -369,16 +445,21 @@ function TimelineRow({ step }: { step: TimelineStep }) {
           <span className="truncate">{step.title}</span>
           {step.status === "running" && <span className="pill sm run">执行中</span>}
           {step.status === "error" && <span className="pill sm err">失败</span>}
+          {expandable && (
+            <span className="tl-chev" aria-hidden="true">
+              {expanded ? <ChevronUp /> : <ChevronDown />}
+            </span>
+          )}
         </div>
-        {step.detail && <div className="tl-detail clamp2">{step.kind === "tool" && /[\\/]/.test(step.detail) && !step.detail.includes(" ") ? `${basename(step.detail)}  ·  ${step.detail}` : step.detail}</div>}
+        {formattedDetail && <div className={`tl-detail${expanded ? " full" : " one-line"}`}>{formattedDetail}</div>}
       </div>
       <div className="tl-meta">
-        <span>{relTime(step.startedAt)}</span>
-        {step.durationMs !== undefined && <span>{fmtDuration(step.durationMs)}</span>}
+        <span className="tl-meta-main">
+          {relTime(step.startedAt)}
+          {step.durationMs !== undefined ? ` · ${fmtDuration(step.durationMs)}` : ""}
+        </span>
         {step.tokPerSec ? (
-          <span style={{ color: "#a5c8ff" }}>
-            {fmtTps(step.tokPerSec)} tok/s
-          </span>
+          <span className="tl-meta-tps">{fmtTps(step.tokPerSec)} tok/s</span>
         ) : step.outputTokens ? (
           <span>{fmtNum(step.outputTokens)} tok</span>
         ) : null}

@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Ban, CheckCircle2, Eye, FolderLock, Plus, Rocket, Save, ShieldHalf, Trash2, X } from "lucide-react";
+import { Ban, CheckCircle2, Eye, FolderLock, FolderSearch, Plus, Rocket, Save, ShieldHalf, Trash2, X } from "lucide-react";
 import { Switch, useToast } from "../components/ui";
 import { AGENT_ORDER, agentMeta } from "../lib/agents";
+import { desktop } from "../lib/desktop";
 import { useKivo } from "../lib/store";
 import type { ActionClass, PermissionRule, PolicyConfig } from "../lib/types";
 
@@ -100,12 +101,27 @@ export function Policy() {
             ))}
           </div>
           <div className="hstack">
-            <input className="input mono" placeholder="D:\projects" value={newPath} onChange={(e) => setNewPath(e.target.value)} onKeyDown={(e) => {
+            <input className="input mono" placeholder="点右侧选择文件夹，或输入路径" value={newPath} onChange={(e) => setNewPath(e.target.value)} onKeyDown={(e) => {
               if (e.key === "Enter" && newPath.trim()) {
                 set({ workspaceWhitelist: [...draft.workspaceWhitelist, newPath.trim()] });
                 setNewPath("");
               }
             }} />
+            {desktop?.pickDirectory && (
+              <button
+                className="btn"
+                type="button"
+                onClick={async () => {
+                  const picked = await desktop?.pickDirectory?.(newPath || undefined);
+                  if (picked && !draft.workspaceWhitelist.includes(picked)) {
+                    set({ workspaceWhitelist: [...draft.workspaceWhitelist, picked] });
+                  }
+                }}
+              >
+                <FolderSearch />
+                浏览
+              </button>
+            )}
             <button className="btn" onClick={() => {
               if (!newPath.trim()) return;
               set({ workspaceWhitelist: [...draft.workspaceWhitelist, newPath.trim()] });

@@ -2,7 +2,7 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
-const { app, BrowserWindow, ipcMain, Menu, nativeImage, screen, Tray } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, screen, Tray } = require("electron");
 
 const ROOT_DIR = path.resolve(__dirname, "..", "..", "..");
 const UI_FILE = path.join(__dirname, "..", "public", "index.html");
@@ -300,6 +300,18 @@ if (!app.requestSingleInstanceLock()) {
       petWin.setBounds({ ...b, x: Math.round(b.x + dx), y: Math.round(b.y + dy) });
       writeState({ pet: { x: Math.round(b.x + dx), y: Math.round(b.y + dy) } });
       if (popWin?.isVisible()) positionPopover();
+    });
+    ipcMain.handle("kivo:pick-directory", async (e, defaultPath) => {
+      const win = BrowserWindow.fromWebContents(e.sender) || consoleWin || undefined;
+      const opts = {
+        title: "选择工作目录",
+        properties: ["openDirectory", "createDirectory"],
+      };
+      if (defaultPath && typeof defaultPath === "string" && fs.existsSync(defaultPath)) {
+        opts.defaultPath = defaultPath;
+      }
+      const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+      return res.canceled ? null : (res.filePaths[0] ?? null);
     });
     ipcMain.on("kivo:window", (e, action) => {
       const win = BrowserWindow.fromWebContents(e.sender);

@@ -80,6 +80,7 @@ export class AntigravityAdapter implements AgentAdapter {
   private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
   private readonly spawnedCli = new Map<string, ChildProcess>();
   private modelsCache?: { at: number; models: AgentModelOption[] };
+  private modelsRefreshing = false;
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.opts = options;
@@ -125,37 +126,38 @@ export class AntigravityAdapter implements AgentAdapter {
     );
   }
 
-  private async listAvailableModels(cliPath?: string): Promise<AgentModelOption[]> {
-    if (!cliPath) return [];
+  private kickModelsRefresh(cliPath?: string): AgentModelOption[] {
+    if (!cliPath) return this.modelsCache?.models ?? [];
     const now = Date.now();
-    if (this.modelsCache && now - this.modelsCache.at < 5 * 60_000) {
-      return this.modelsCache.models;
-    }
-    try {
-      const { stdout } = await execFileAsync(cliPath, ["models"], {
-        timeout: 4000,
-        windowsHide: true,
-      });
-      const models: AgentModelOption[] = [];
-      for (const rawLine of stdout.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        const parts = line.split(/\t+/);
-        if (parts.length >= 2) {
-          const id = parts[0].trim();
-          const label = parts.slice(1).join(" ").trim();
-          if (id && !models.some((m) => m.id === id)) {
-            models.push({ id, label: label || id });
+    if (!this.modelsRefreshing && (!this.modelsCache || now - this.modelsCache.at >= 5 * 60_000)) {
+      this.modelsRefreshing = true;
+      execFileAsync(cliPath, ["models"], { timeout: 15_000, windowsHide: true })
+        .then(({ stdout }) => {
+          const models: AgentModelOption[] = [];
+          for (const rawLine of stdout.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            const m = line.match(/^([a-z0-9._-]+)\s+(.+)$/i);
+            if (m) {
+              const id = m[1].trim();
+              const label = m[2].trim();
+              if (id && !models.some((x) => x.id === id)) {
+                models.push({ id, label: label || id });
+              }
+            }
           }
-        }
-      }
-      if (models.length > 0) {
-        this.modelsCache = { at: now, models };
-      }
-      return models;
-    } catch {
-      return this.modelsCache?.models ?? [];
+          if (models.length > 0) {
+            this.modelsCache = { at: Date.now(), models };
+          }
+        })
+        .catch(() => {
+          /* retry on next refresh cycle */
+        })
+        .finally(() => {
+          this.modelsRefreshing = false;
+        });
     }
+    return this.modelsCache?.models ?? [];
   }
 
   async discover(): Promise<AgentDiscoveryResult> {
@@ -174,7 +176,7 @@ export class AntigravityAdapter implements AgentAdapter {
     const installed = hasDir || Boolean(cliPath) || lsReachable;
     const running =
       lsReachable || (hasBrain && (await this.hasRecentBrainActivity(brainDir, 120_000)));
-    const availableModels = installed ? await this.listAvailableModels(cliPath) : [];
+    const availableModels = installed ? this.kickModelsRefresh(cliPath) : [];
 
     return {
       type: this.type,

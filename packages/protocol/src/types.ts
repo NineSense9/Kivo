@@ -432,6 +432,82 @@ export interface DirListResult {
   error?: string;
 }
 
+// --- Hive / Swarm Multi-Agent Orchestration Types ---
+
+export type HiveQueenMode = "agent" | "llm";
+
+export interface HiveQueenConfig {
+  mode: HiveQueenMode;
+  nodeId?: string;
+  adapterType?: AgentAdapterType;
+  model?: string;
+  sessionId?: string;
+  workspacePath?: string;
+}
+
+export type HiveWorkerStatus =
+  | "draft"
+  | "queued"
+  | "running"
+  | "waiting_approval"
+  | "done"
+  | "error"
+  | "aborted";
+
+export interface HiveWorkerTask {
+  workerId: string;
+  role: string;
+  title: string;
+  prompt: string;
+  nodeId?: string;
+  adapterType: AgentAdapterType;
+  model?: string;
+  workspacePath?: string;
+  dependsOn?: string[];
+  status: HiveWorkerStatus;
+  sessionId?: string;
+  approvalId?: string;
+  currentStep?: string;
+  tokPerSec?: number;
+  outputTokens?: number;
+  summary?: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
+export interface HiveBlackboardEntry {
+  id: string;
+  author: string;
+  kind: "note" | "decision" | "result" | "warning" | "review";
+  content: string;
+  createdAt: string;
+}
+
+export type HiveStatus =
+  | "planning"
+  | "ready"
+  | "running"
+  | "reviewing"
+  | "completed"
+  | "aborted"
+  | "error";
+
+export interface HiveSession {
+  hiveId: string;
+  title: string;
+  goal: string;
+  status: HiveStatus;
+  queen: HiveQueenConfig;
+  queenSessionId?: string;
+  queenStatusNote?: string;
+  planFilePath?: string;
+  maxConcurrency: number;
+  workers: HiveWorkerTask[];
+  blackboard: HiveBlackboardEntry[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 // --- Cloud <-> Daemon Wire Protocol ---
 
 export type WireMessage =

@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import {
   BellRing,
   Cpu,
+  Hexagon,
   LayoutDashboard,
   MessageSquareText,
   MonitorSmartphone,
@@ -27,11 +28,15 @@ interface SidebarProps {
 }
 
 export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onManageAgents }: SidebarProps) {
-  const { settings, nodes, source, link } = useKivo();
+  const { settings, nodes, hives, source, link } = useKivo();
   const page = route[0] ?? "";
   const activeAgent = page === "agent" ? route[1] : undefined;
   const working = groups.filter((g) => g.active.length > 0).length;
   const online = nodes.filter((n) => n.online).length;
+  const buzzingWorkers = hives.reduce(
+    (sum, h) => sum + h.workers.filter((w) => w.status === "running").length,
+    0
+  );
 
   const item = (path: string, label: string, icon: ReactNode, badge?: ReactNode) => (
     <button className={`nav-item${page === path ? " active" : ""}`} onClick={() => navigate(`/${path}`)}>
@@ -131,6 +136,12 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
         <div className="sb-section">
           <span>工作台</span>
         </div>
+        {item(
+          "hive",
+          "蜂巢模式",
+          <Hexagon />,
+          buzzingWorkers > 0 ? <span className="nav-badge soft">{buzzingWorkers} 干活</span> : undefined
+        )}
         {item("dispatch", "派发任务", <Send />)}
         {item("approvals", "审批中心", <ShieldCheck />, approvals > 0 ? <span className="nav-badge">{approvals}</span> : undefined)}
         {item("chat", "对话与呼叫", <MessageSquareText />)}

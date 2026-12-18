@@ -13,9 +13,11 @@ import {
   type AgentEvent,
   type DispatchTaskRequest,
   type DispatchTaskResult,
+  type HiveSession,
   type MachineNode,
   type OfflineTask,
   type PolicyConfig,
+  type SessionDetail,
   type VoiceConfig,
   type WireMessage,
 } from "@kivo/protocol";
@@ -26,6 +28,7 @@ import {
   synthesizeSpeech,
   transcribeAudio,
 } from "@kivo/voice";
+import { HiveManager, type CreateHiveInput } from "./hive.js";
 
 export interface NotificationRecord {
   id: string;
@@ -252,6 +255,7 @@ export class KivoCloudServer {
   private requirePairing = false;
   private readonly pairedDevices = new Map<string, PairedDeviceRecord>();
   private readonly pairingCodes = new Map<string, ActivePairingCode>();
+  private readonly hiveManager: HiveManager;
   private server?: http.Server;
   private nodeWss?: WebSocketServer;
   private consoleWss?: WebSocketServer;
@@ -307,6 +311,30 @@ export class KivoCloudServer {
         this.pairedDevices.set(dev.nodeId, dev);
       }
     }
+
+    const hivePersistPath = this.configFilePath
+      ? path.join(path.dirname(this.configFilePath), "hives.json")
+      : undefined;
+    this.hiveManager = new HiveManager({
+      persistPath: hivePersistPath,
+      getNodes: () => [...this.nodes.values()],
+      getVoiceConfig: () => this.voiceConfig,
+      dispatchTask: (req) => this.dispatchTask(req),
+      abortSession: async (nodeId, adapterType, sessionId) => {
+        const sock = this.nodeSockets.get(nodeId);
+        if (!sock || sock.readyState !== WebSocket.OPEN) return false;
+        const wire: WireMessage = { type: "abort_session", adapterType, sessionId };
+        sock.send(JSON.stringify(wire));
+        return true;
+      },
+      fetchSessionDetail: async (nodeId, adapterType, sessionId) => {
+        const out = await this.requestNodeRpc(nodeId, "session_detail", { adapterType, sessionId });
+        if (out.error || !out.result) return null;
+        return out.result as SessionDetail;
+      },
+      notifyMajorEvent: (subject, body) => this.notifyMajorEvent(subject, body),
+      onChange: () => this.broadcastCluster(),
+    });
   }
 
   private issueSessionToken(): string {
@@ -428,6 +456,7 @@ export class KivoCloudServer {
         hiddenAgents: this.hiddenAgents,
         sessionMeta: this.sessionMeta,
       },
+      hives: this.hiveManager.listHives(),
       alertsConfigured: {
         ntfy: Boolean(this.alerts.ntfyUrl),
         bark: Boolean(this.alerts.barkUrl),
@@ -1354,6 +1383,115 @@ export class KivoCloudServer {
           return;
         }
 
+        // --- Hive / Swarm Orchestration API ---
+        if (req.method === "GET" && url.pathname === "/api/hives") {
+          sendJson(res, 200, { hives: this.hiveManager.listHives() });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/hives") {
+          const body = (await readJsonBody(req)) as CreateHiveInput;
+          if (!body.goal?.trim()) {
+            sendJson(res, 400, { error: "请输入蜂巢总目标" });
+            return;
+          }
+          const hive = await this.hiveManager.createHive(body);
+          sendJson(res, 200, { ok: true, hive });
+          return;
+        }
+
+        const hiveSingleMatch = url.pathname.match(/^\/api\/hives\/([^/]+)$/);
+        if (hiveSingleMatch) {
+          const hiveId = decodeURIComponent(hiveSingleMatch[1]);
+          if (req.method === "GET") {
+            const hive = this.hiveManager.getHive(hiveId);
+            if (!hive) {
+              sendJson(res, 404, { error: "Hive not found" });
+              return;
+            }
+            sendJson(res, 200, { hive });
+            return;
+          }
+          if (req.method === "PUT") {
+            const body = (await readJsonBody(req)) as Partial<HiveSession>;
+            const updated = await this.hiveManager.updateHive(hiveId, body);
+            if (!updated) {
+              sendJson(res, 404, { error: "Hive not found" });
+              return;
+            }
+            sendJson(res, 200, { ok: true, hive: updated });
+            return;
+          }
+          if (req.method === "DELETE") {
+            const removed = this.hiveManager.deleteHive(hiveId);
+            sendJson(res, removed ? 200 : 404, { ok: removed });
+            return;
+          }
+        }
+
+        const hiveActionMatch = url.pathname.match(
+          /^\/api\/hives\/([^/]+)\/(plan|apply-plan|launch|abort|review|blackboard)$/
+        );
+        if (req.method === "POST" && hiveActionMatch) {
+          const hiveId = decodeURIComponent(hiveActionMatch[1]);
+          const action = hiveActionMatch[2];
+          if (action === "plan") {
+            const hive = await this.hiveManager.requestQueenPlan(hiveId);
+            sendJson(res, hive ? 200 : 404, hive ? { ok: true, hive } : { error: "Hive not found" });
+            return;
+          }
+          if (action === "apply-plan") {
+            const body = (await readJsonBody(req)) as { text?: string };
+            const out = this.hiveManager.applyManualPlan(hiveId, String(body.text ?? ""));
+            sendJson(res, out.ok ? 200 : 400, out);
+            return;
+          }
+          if (action === "launch") {
+            const hive = await this.hiveManager.launchHive(hiveId);
+            sendJson(res, hive ? 200 : 404, hive ? { ok: true, hive } : { error: "Hive not found" });
+            return;
+          }
+          if (action === "abort") {
+            const hive = await this.hiveManager.abortHive(hiveId);
+            sendJson(res, hive ? 200 : 404, hive ? { ok: true, hive } : { error: "Hive not found" });
+            return;
+          }
+          if (action === "review") {
+            const hive = await this.hiveManager.reviewHive(hiveId);
+            sendJson(res, hive ? 200 : 404, hive ? { ok: true, hive } : { error: "Hive not found" });
+            return;
+          }
+          if (action === "blackboard") {
+            const body = (await readJsonBody(req)) as {
+              content?: string;
+              author?: string;
+              kind?: "note" | "decision" | "result" | "warning" | "review";
+            };
+            if (!body.content?.trim()) {
+              sendJson(res, 400, { error: "content is required" });
+              return;
+            }
+            const hive = this.hiveManager.addBlackboardNote(hiveId, body.content, body.author, body.kind);
+            sendJson(res, hive ? 200 : 404, hive ? { ok: true, hive } : { error: "Hive not found" });
+            return;
+          }
+        }
+
+        const hiveWorkerActionMatch = url.pathname.match(
+          /^\/api\/hives\/([^/]+)\/workers\/([^/]+)\/(launch|abort)$/
+        );
+        if (req.method === "POST" && hiveWorkerActionMatch) {
+          const hiveId = decodeURIComponent(hiveWorkerActionMatch[1]);
+          const workerId = decodeURIComponent(hiveWorkerActionMatch[2]);
+          const action = hiveWorkerActionMatch[3];
+          const hive =
+            action === "launch"
+              ? await this.hiveManager.launchSingleWorker(hiveId, workerId)
+              : await this.hiveManager.abortSingleWorker(hiveId, workerId);
+          sendJson(res, hive ? 200 : 404, hive ? { ok: true, hive } : { error: "Hive or worker not found" });
+          return;
+        }
+
         const aprMatch = url.pathname.match(/^\/api\/approvals\/([^/]+)\/([^/]+)\/resolve$/);
         if (req.method === "POST" && aprMatch) {
           const nodeId = decodeURIComponent(aprMatch[1]);
@@ -1791,6 +1929,7 @@ export class KivoCloudServer {
               node.sessions = msg.sessions;
               node.pendingApprovals = msg.pendingApprovals;
               this.broadcastCluster();
+              void this.hiveManager.tick();
             }
           } else if (msg.type === "event") {
             if (
@@ -1841,10 +1980,12 @@ export class KivoCloudServer {
     await new Promise<void>((resolve) => {
       this.server!.listen(this.port, this.host, () => resolve());
     });
+    this.hiveManager.start();
     return this.getAddress();
   }
 
   async stop(): Promise<void> {
+    this.hiveManager.stop();
     this.nodeWss?.close();
     this.consoleWss?.close();
     if (this.server) {

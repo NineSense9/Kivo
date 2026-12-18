@@ -9,6 +9,9 @@ import type {
   DirListResult,
   DispatchTaskRequest,
   DispatchTaskResult,
+  HiveQueenConfig,
+  HiveSession,
+  HiveWorkerTask,
   LlmApiProtocol,
   MachineNode,
   NotificationRecord,
@@ -63,6 +66,7 @@ interface CloudSnapshot {
   authInfo?: CloudAuthInfo;
   pairedDevices?: PairedDeviceInfo[];
   preferences?: { hiddenAgents?: string[]; sessionMeta?: Record<string, SessionCustomMeta> };
+  hives?: HiveSession[];
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
 }
@@ -98,6 +102,7 @@ export interface KivoContextValue {
   serverInfo?: CloudSnapshot["serverInfo"];
   authInfo?: CloudAuthInfo;
   pairedDevices: PairedDeviceInfo[];
+  hives: HiveSession[];
   authLocked: boolean;
   alertsConfigured?: CloudSnapshot["alertsConfigured"];
   link: { local: LinkState; cloud: LinkState };
@@ -133,6 +138,23 @@ export interface KivoContextValue {
   setDeviceAccess: (nodeId: string, action: "allow" | "revoke" | "remove") => Promise<boolean>;
   loginCloud: (password: string) => Promise<{ ok: boolean; error?: string }>;
   setCloudPassword: (newPassword: string, currentPassword?: string) => Promise<{ ok: boolean; passwordEnabled?: boolean; error?: string }>;
+  createHive: (input: {
+    title?: string;
+    goal: string;
+    queen: HiveQueenConfig;
+    maxConcurrency?: number;
+    workers?: Array<Partial<HiveWorkerTask>>;
+    autoPlan?: boolean;
+  }) => Promise<{ ok: boolean; hive?: HiveSession; error?: string }>;
+  updateHive: (hiveId: string, patch: Partial<Pick<HiveSession, "title" | "goal" | "maxConcurrency" | "queen" | "workers">>) => Promise<boolean>;
+  deleteHive: (hiveId: string) => Promise<boolean>;
+  planHive: (hiveId: string) => Promise<{ ok: boolean; hive?: HiveSession; error?: string }>;
+  applyHivePlan: (hiveId: string, text: string) => Promise<{ ok: boolean; hive?: HiveSession; error?: string }>;
+  launchHive: (hiveId: string) => Promise<boolean>;
+  abortHive: (hiveId: string) => Promise<boolean>;
+  reviewHive: (hiveId: string) => Promise<boolean>;
+  addHiveBlackboard: (hiveId: string, content: string, author?: string) => Promise<boolean>;
+  hiveWorkerAction: (hiveId: string, workerId: string, action: "launch" | "abort") => Promise<boolean>;
 }
 
 const Ctx = createContext<KivoContextValue | null>(null);
@@ -945,6 +967,150 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     [cloudLink, settings.cloudUrl, cloudHeaders, updateSettings]
   );
 
+  const createHive = useCallback(
+    async (input: {
+      title?: string;
+      goal: string;
+      queen: HiveQueenConfig;
+      maxConcurrency?: number;
+      workers?: Array<Partial<HiveWorkerTask>>;
+      autoPlan?: boolean;
+    }) => {
+      if (cloudLink !== "online") return { ok: false, error: "云端控制面未在线，请先启动或连接主控端" };
+      try {
+        const data = await jsonFetch<{ ok?: boolean; hive?: HiveSession; error?: string }>(
+          `${settings.cloudUrl}/api/hives`,
+          { method: "POST", headers: cloudHeaders, body: JSON.stringify(input) },
+          60_000
+        );
+        return { ok: Boolean(data.ok), hive: data.hive, error: data.error };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "创建蜂巢失败" };
+      }
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const updateHive = useCallback(
+    async (hiveId: string, patch: Partial<Pick<HiveSession, "title" | "goal" | "maxConcurrency" | "queen" | "workers">>) => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(
+        `${settings.cloudUrl}/api/hives/${encodeURIComponent(hiveId)}`,
+        { method: "PUT", headers: cloudHeaders, body: JSON.stringify(patch) }
+      ).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const deleteHive = useCallback(
+    async (hiveId: string) => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(
+        `${settings.cloudUrl}/api/hives/${encodeURIComponent(hiveId)}`,
+        { method: "DELETE", headers: cloudHeaders }
+      ).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const planHive = useCallback(
+    async (hiveId: string) => {
+      if (cloudLink !== "online") return { ok: false, error: "云端控制面未在线" };
+      try {
+        const data = await jsonFetch<{ ok?: boolean; hive?: HiveSession; error?: string }>(
+          `${settings.cloudUrl}/api/hives/${encodeURIComponent(hiveId)}/plan`,
+          { method: "POST", headers: cloudHeaders },
+          60_000
+        );
+        return { ok: Boolean(data.ok), hive: data.hive, error: data.error };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "蜂后拆单失败" };
+      }
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const applyHivePlan = useCallback(
+    async (hiveId: string, text: string) => {
+      if (cloudLink !== "online") return { ok: false, error: "云端控制面未在线" };
+      try {
+        const data = await jsonFetch<{ ok?: boolean; hive?: HiveSession; error?: string }>(
+          `${settings.cloudUrl}/api/hives/${encodeURIComponent(hiveId)}/apply-plan`,
+          { method: "POST", headers: cloudHeaders, body: JSON.stringify({ text }) }
+        );
+        return { ok: Boolean(data.ok), hive: data.hive, error: data.error };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "导入计划失败" };
+      }
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const launchHive = useCallback(
+    async (hiveId: string) => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(
+        `${settings.cloudUrl}/api/hives/${encodeURIComponent(hiveId)}/launch`,
+        { method: "POST", headers: cloudHeaders },
+        30_000
+      ).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const abortHive = useCallback(
+    async (hiveId: string) => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(
+        `${settings.cloudUrl}/api/hives/${encodeURIComponent(hiveId)}/abort`,
+        { method: "POST", headers: cloudHeaders }
+      ).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const reviewHive = useCallback(
+    async (hiveId: string) => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(
+        `${settings.cloudUrl}/api/hives/${encodeURIComponent(hiveId)}/review`,
+        { method: "POST", headers: cloudHeaders },
+        60_000
+      ).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const addHiveBlackboard = useCallback(
+    async (hiveId: string, content: string, author?: string) => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(
+        `${settings.cloudUrl}/api/hives/${encodeURIComponent(hiveId)}/blackboard`,
+        { method: "POST", headers: cloudHeaders, body: JSON.stringify({ content, author }) }
+      ).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const hiveWorkerAction = useCallback(
+    async (hiveId: string, workerId: string, action: "launch" | "abort") => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(
+        `${settings.cloudUrl}/api/hives/${encodeURIComponent(hiveId)}/workers/${encodeURIComponent(workerId)}/${action}`,
+        { method: "POST", headers: cloudHeaders },
+        20_000
+      ).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
   const value: KivoContextValue = {
     settings,
     updateSettings,
@@ -962,6 +1128,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     serverInfo: cloud?.serverInfo,
     authInfo: cloud?.authInfo,
     pairedDevices: cloud?.pairedDevices ?? [],
+    hives: cloud?.hives ?? [],
     authLocked,
     alertsConfigured: cloud?.alertsConfigured,
     link: { local: localLink, cloud: cloudLink },
@@ -997,6 +1164,16 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     setDeviceAccess,
     loginCloud,
     setCloudPassword,
+    createHive,
+    updateHive,
+    deleteHive,
+    planHive,
+    applyHivePlan,
+    launchHive,
+    abortHive,
+    reviewHive,
+    addHiveBlackboard,
+    hiveWorkerAction,
   };
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

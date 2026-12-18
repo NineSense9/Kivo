@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createDefaultPolicyConfig, type AgentAdapter } from "@kivo/protocol";
 import { KivoLocalDaemon } from "@kivo/daemon";
-import { KivoCloudServer } from "../src/server.js";
+import { extractHivePlanFromText, KivoCloudServer } from "../src/index.js";
 
 function createTestAdapter(label: string): AgentAdapter & { prompts: string[] } {
   const prompts: string[] = [];
@@ -358,6 +358,128 @@ test("6-digit pairing code mints device token, supports revocation, and password
       headers: { Authorization: `Bearer ${loginJson.sessionToken}` },
     });
     assert.equal(authedCluster.status, 200);
+  } finally {
+    await daemon.stop();
+    await cloud.stop();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Hive mode supports client-agent Queen Bee planning, DAG worker launch, blackboard, and emergency abort", async () => {
+  const samplePlan = extractHivePlanFromText(
+    '分析完成：\n```kivo-hive-plan\n{"title":"重构计划","workers":[{"workerId":"w-1","role":"后端","title":"修接口","prompt":"fix api"}]}\n```'
+  );
+  assert.ok(samplePlan);
+  assert.equal(samplePlan.title, "重构计划");
+  assert.equal(samplePlan.workers?.length, 1);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-hive-test-"));
+  const cfgPath = path.join(tmpDir, "cloud-config.json");
+  const cloud = new KivoCloudServer({ port: 0, configFilePath: cfgPath, initialPolicy: createDefaultPolicyConfig("autopilot") });
+  const addr = await cloud.start();
+  const base = `http://${addr.host}:${addr.port}`;
+
+  const dispatchedPrompts: string[] = [];
+  const abortedSessions: string[] = [];
+  const testAdapter: AgentAdapter = {
+    type: "dsh",
+    displayName: "Hive Test DSH",
+    async discover() {
+      return {
+        type: "dsh",
+        displayName: "Hive Test DSH",
+        installed: true,
+        running: true,
+        capabilities: { l1Watch: true, l2Dispatch: true, l2Approve: false, l2Abort: true, l2FocusWindow: false },
+      };
+    },
+    async listSessions() {
+      return [];
+    },
+    async dispatchTask(req) {
+      dispatchedPrompts.push(req.prompt);
+      return { sessionId: `hive-sess-${dispatchedPrompts.length}`, message: "dispatched" };
+    },
+    async abortSession(sessionId) {
+      abortedSessions.push(sessionId);
+    },
+  };
+
+  const daemon = new KivoLocalDaemon({
+    port: 0,
+    pollIntervalMs: 0,
+    nodeId: "hive-node-1",
+    displayName: "Hive PC",
+    cloudUrl: `ws://${addr.host}:${addr.port}/ws/node`,
+    initialPolicy: createDefaultPolicyConfig("autopilot"),
+    adapters: [testAdapter],
+  });
+
+  try {
+    await daemon.start();
+    await waitFor(() => cloud.getClusterSnapshot().visual.onlineNodes === 1);
+
+    // 1. Create Hive with Client Agent Queen Bee + autoPlan
+    const createRes = await fetch(`${base}/api/hives`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        goal: "并行修复接口并补充测试",
+        queen: { mode: "agent", nodeId: "hive-node-1", adapterType: "dsh", model: "gemini-4-neon-xhigh" },
+        maxConcurrency: 2,
+        autoPlan: true,
+      }),
+    });
+    assert.equal(createRes.status, 200);
+    const created = (await createRes.json()) as { ok: boolean; hive: { hiveId: string; status: string; planFilePath?: string } };
+    assert.equal(created.ok, true);
+    assert.equal(created.hive.status, "planning");
+    assert.equal(dispatchedPrompts.length, 1);
+
+    // 2. Simulate Queen Bee applying plan (or writing plan JSON)
+    const applyRes = await fetch(`${base}/api/hives/${created.hive.hiveId}/apply-plan`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: JSON.stringify({
+          title: "并行接口与单测蜂巢",
+          workers: [
+            { workerId: "w-1", role: "后端工蜂", title: "修复鉴权接口", nodeId: "hive-node-1", adapterType: "dsh", prompt: "Fix auth" },
+            { workerId: "w-2", role: "单测工蜂", title: "跑完整单测", nodeId: "hive-node-1", adapterType: "dsh", dependsOn: ["w-1"], prompt: "Run tests" },
+          ],
+        }),
+      }),
+    });
+    assert.equal(applyRes.status, 200);
+    const applied = (await applyRes.json()) as { ok: boolean; hive: { status: string; workers: Array<{ workerId: string }> } };
+    assert.equal(applied.ok, true);
+    assert.equal(applied.hive.status, "ready");
+    assert.equal(applied.hive.workers.length, 2);
+
+    // 3. Post a user rule onto Shared Blackboard
+    const bbRes = await fetch(`${base}/api/hives/${created.hive.hiveId}/blackboard`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: "所有接口统一返回 camelCase" }),
+    });
+    assert.equal(bbRes.status, 200);
+
+    // 4. Launch Hive -> w-1 starts immediately with blackboard context, w-2 stays queued waiting on dependsOn w-1
+    const launchRes = await fetch(`${base}/api/hives/${created.hive.hiveId}/launch`, { method: "POST" });
+    assert.equal(launchRes.status, 200);
+    const launched = (await launchRes.json()) as { ok: boolean; hive: { status: string; workers: Array<{ workerId: string; status: string }> } };
+    assert.equal(launched.hive.status, "running");
+    assert.equal(launched.hive.workers.find((w) => w.workerId === "w-1")?.status, "running");
+    assert.equal(launched.hive.workers.find((w) => w.workerId === "w-2")?.status, "queued");
+    assert.ok(dispatchedPrompts[1].includes("所有接口统一返回 camelCase"));
+
+    // 5. Emergency Abort stops running worker & marks hive aborted
+    const abortRes = await fetch(`${base}/api/hives/${created.hive.hiveId}/abort`, { method: "POST" });
+    assert.equal(abortRes.status, 200);
+    const aborted = (await abortRes.json()) as { ok: boolean; hive: { status: string; workers: Array<{ status: string }> } };
+    assert.equal(aborted.hive.status, "aborted");
+    assert.ok(aborted.hive.workers.every((w) => w.status === "aborted"));
+    await waitFor(() => abortedSessions.length >= 1);
   } finally {
     await daemon.stop();
     await cloud.stop();

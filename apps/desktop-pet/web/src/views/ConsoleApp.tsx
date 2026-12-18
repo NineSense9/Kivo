@@ -12,6 +12,7 @@ import { desktop } from "../lib/desktop";
 import { useKivo } from "../lib/store";
 import { Overview } from "../pages/Overview";
 import { AgentDetail } from "../pages/AgentDetail";
+import { HivePage } from "../pages/Hive";
 import { Dispatch } from "../pages/Dispatch";
 import { Approvals } from "../pages/Approvals";
 import { Chat } from "../pages/Chat";
@@ -23,6 +24,7 @@ import { SettingsPage } from "../pages/Settings";
 
 const TITLES: Record<string, string> = {
   "": "工作室总览",
+  hive: "蜂巢模式",
   dispatch: "派发任务",
   approvals: "审批中心",
   chat: "对话与呼叫",
@@ -79,6 +81,9 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
           navigate={navigate}
         />
       );
+      break;
+    case "hive":
+      content = <HivePage groups={groups} navigate={navigate} />;
       break;
     case "dispatch":
       content = <Dispatch groups={groups} navigate={navigate} />;

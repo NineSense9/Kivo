@@ -1,4 +1,4 @@
-import { Activity, ArrowUpRight, BarChart3, Gauge, MonitorSmartphone, Phone, Send, ShieldAlert, Zap } from "lucide-react";
+import { Activity, ArrowUpRight, BarChart3, Gauge, MonitorSmartphone, Phone, Send, ShieldAlert, SlidersHorizontal, Zap } from "lucide-react";
 import { AgentBot, AgentIcon, OsIcon, Sparkline, StateDot, TpsChip } from "../components/ui";
 import { ACTIVITY_LABEL } from "../components/pixel/sprites";
 import { activityFor } from "../lib/activity";
@@ -10,8 +10,10 @@ import { useEffect, useRef, useState } from "react";
 
 interface Props {
   groups: AgentGroup[];
+  hiddenCount?: number;
   navigate: (path: string) => void;
   onCall: () => void;
+  onManageAgents?: () => void;
 }
 
 function bubbleText(g: AgentGroup): { text: string; tone?: string } {
@@ -25,15 +27,16 @@ function bubbleText(g: AgentGroup): { text: string; tone?: string } {
   return { text: idleMin > 30 ? "Zzz… 有活叫我" : "空闲中，随时待命", tone: "quiet" };
 }
 
-export function Overview({ groups, navigate, onCall }: Props) {
+export function Overview({ groups, hiddenCount = 0, navigate, onCall, onManageAgents }: Props) {
   const { nodes, settings, events, localNodeId } = useKivo();
+  const hiddenSet = new Set(settings.hiddenAgents ?? []);
   const installed = groups.filter((g) => g.installed);
   const working = groups.filter((g) => g.active.length > 0);
   const approvals = groups.reduce((n, g) => n + g.approvals.length, 0);
   const totalTps = groups.reduce((n, g) => n + g.tokPerSec, 0);
   const online = nodes.filter((n) => n.online);
   const runningSessions = groups.reduce((n, g) => n + g.active.length, 0);
-  const recentOutput = nodes.flatMap((n) => n.sessions).reduce((n, s) => n + (s.outputTokens ?? 0), 0);
+  const recentOutput = groups.flatMap((g) => g.sessions).reduce((n, s) => n + (s.outputTokens ?? 0), 0);
 
   const agentStats = installed.map((g) => {
     const outTok = g.sessions.reduce((sum, s) => sum + (s.outputTokens ?? 0), 0);
@@ -60,9 +63,9 @@ export function Overview({ groups, navigate, onCall }: Props) {
 
   const name = settings.userName || nodes.find((n) => n.nodeId === localNodeId)?.displayName || "";
 
-  const feed = events.slice(0, 7);
+  const feed = events.filter((e) => !hiddenSet.has(e.adapterType)).slice(0, 7);
   const sessionFeed = nodes
-    .flatMap((n) => n.sessions.map((s) => ({ s, node: n })))
+    .flatMap((n) => n.sessions.filter((s) => !hiddenSet.has(s.adapterType)).map((s) => ({ s, node: n })))
     .sort((a, b) => Date.parse(b.s.updatedAt) - Date.parse(a.s.updatedAt))
     .slice(0, 7);
 
@@ -111,8 +114,27 @@ export function Overview({ groups, navigate, onCall }: Props) {
             <Activity />
             Agent 工位
           </div>
-          <span className="card-sub">点击任意机器人查看任务细节</span>
+          <div className="hstack" style={{ gap: 10 }}>
+            <span className="card-sub">点击任意机器人查看任务细节</span>
+            {onManageAgents && (
+              <button type="button" className="btn sm ghost" onClick={onManageAgents}>
+                <SlidersHorizontal />
+                管理显示{hiddenCount > 0 ? `（已隐藏 ${hiddenCount}）` : ""}
+              </button>
+            )}
+          </div>
         </div>
+        {groups.length === 0 ? (
+          <div style={{ padding: "36px 20px", textAlign: "center" }}>
+            <div className="muted" style={{ marginBottom: 12 }}>当前隐藏了所有 Agent 工位</div>
+            {onManageAgents && (
+              <button type="button" className="btn primary sm" onClick={onManageAgents}>
+                <SlidersHorizontal />
+                重新开启 Agent
+              </button>
+            )}
+          </div>
+        ) : (
         <div className="stage-grid">
           {groups.slice(0, 8).map((g) => {
             const b = bubbleText(g);
@@ -159,6 +181,7 @@ export function Overview({ groups, navigate, onCall }: Props) {
             );
           })}
         </div>
+        )}
       </section>
 
       <div className="grid g-4" style={{ marginBottom: 16 }}>
@@ -239,6 +262,12 @@ export function Overview({ groups, navigate, onCall }: Props) {
                   title: e.title ?? e.kind,
                   sub: `${agentMeta(e.adapterType).name} · ${e.summary ?? ""}`,
                   time: e.timestamp,
+                  href:
+                    e.kind === "approval_requested"
+                      ? "/approvals"
+                      : e.sessionId
+                        ? `/agent/${e.adapterType}?session=${encodeURIComponent(`${e.nodeId}:${e.sessionId}`)}`
+                        : `/agent/${e.adapterType}`,
                 }))
               : sessionFeed.map(({ s, node }) => ({
                   key: `${s.adapterType}:${s.sessionId}`,
@@ -247,9 +276,10 @@ export function Overview({ groups, navigate, onCall }: Props) {
                   title: s.title,
                   sub: `${agentMeta(s.adapterType).name} · ${node.displayName}${s.currentStep ? ` · ${s.currentStep}` : ""}`,
                   time: s.updatedAt,
+                  href: `/agent/${s.adapterType}?session=${encodeURIComponent(`${s.nodeId}:${s.sessionId}`)}`,
                 }))
             ).map((row) => (
-              <div className="feed-item" key={row.key}>
+              <button type="button" className="feed-item feed-item-btn" key={row.key} onClick={() => navigate(row.href)}>
                 <AgentIcon type={row.type} size={30} />
                 <div style={{ minWidth: 0 }}>
                   <div className="feed-title truncate">{row.title}</div>
@@ -258,7 +288,7 @@ export function Overview({ groups, navigate, onCall }: Props) {
                 <span className="dim" style={{ fontSize: 12 }}>
                   {relTime(row.time)}
                 </span>
-              </div>
+              </button>
             ))}
           </div>
         </div>
@@ -284,12 +314,14 @@ export function Overview({ groups, navigate, onCall }: Props) {
                   <div className="dev-name truncate">{n.displayName}</div>
                   <div className="dev-sub truncate">
                     {n.nodeId === localNodeId ? "此电脑 · " : ""}
-                    {n.online ? `${n.adapters.filter((a) => a.installed).length} 个 Agent · ${n.sessions.filter((s) => s.state === "running" || s.state === "thinking").length} 个运行中` : `离线 · ${relTime(n.lastHeartbeatAt)}`}
+                    {n.online
+                      ? `${n.adapters.filter((a) => a.installed && !hiddenSet.has(a.type)).length} 个 Agent · ${n.sessions.filter((s) => !hiddenSet.has(s.adapterType) && (s.state === "running" || s.state === "thinking")).length} 个运行中`
+                      : `离线 · ${relTime(n.lastHeartbeatAt)}`}
                   </div>
                 </div>
                 <span className="hstack" style={{ gap: 4 }}>
                   {n.adapters
-                    .filter((a) => a.installed)
+                    .filter((a) => a.installed && !hiddenSet.has(a.type))
                     .slice(0, 4)
                     .map((a) => {
                       const st = n.sessions.find((s) => s.adapterType === a.type && (s.state === "running" || s.state === "thinking"))?.state;

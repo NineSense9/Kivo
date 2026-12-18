@@ -218,6 +218,11 @@ test("cloud config persists voiceConfig, policy, alerts across restarts and stre
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ntfyUrl: "https://ntfy.sh/kivo-unit-test" }),
     });
+    await fetch(`${base1}/api/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hiddenAgents: ["cursor", "claude-code"] }),
+    });
   } finally {
     await cloud1.stop();
   }
@@ -233,6 +238,7 @@ test("cloud config persists voiceConfig, policy, alerts across restarts and stre
     assert.equal(snap.llmProfile.keyHint, "sk-tes…cdef");
     assert.equal(snap.policy.tier, "autopilot");
     assert.equal(snap.alertsConfigured.ntfy, true);
+    assert.deepEqual(snap.preferences.hiddenAgents, ["cursor", "claude-code"]);
 
     // Clear key and verify streaming SSE fallback + reset endpoint
     await fetch(`${base2}/api/voice/config`, {

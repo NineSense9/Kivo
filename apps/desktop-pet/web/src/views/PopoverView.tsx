@@ -2,17 +2,17 @@ import { useEffect, useState } from "react";
 import { ChevronDown, ChevronUp, LayoutDashboard, Laptop, MessageSquareText, MoreHorizontal, Phone, Server } from "lucide-react";
 import { CallView } from "../components/CallView";
 import { AgentIcon, KivoAvatar, TpsChip } from "../components/ui";
-import { clusterMood, groupAgents } from "../lib/aggregate";
+import { clusterMood, filterVisibleGroups, groupAgents } from "../lib/aggregate";
 import { STATE_META } from "../lib/agents";
 import { desktop } from "../lib/desktop";
 import { useKivo } from "../lib/store";
 import { hashQuery } from "../lib/router";
 
 export function PopoverView() {
-  const { nodes, localNodeId, source, policy } = useKivo();
+  const { nodes, settings, localNodeId, source, policy } = useKivo();
   const [mode, setMode] = useState<"card" | "call">(hashQuery().get("call") === "1" ? "call" : "card");
   const [expanded, setExpanded] = useState(false);
-  const groups = groupAgents(nodes);
+  const groups = filterVisibleGroups(groupAgents(nodes), settings.hiddenAgents);
   const connected = source !== "offline";
   const mood = clusterMood(groups, connected);
   const working = groups.filter((g) => g.active.length > 0);

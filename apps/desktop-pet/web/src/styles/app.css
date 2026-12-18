@@ -1106,11 +1106,11 @@ select {
 .stage-grid {
   position: relative;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   gap: 14px;
 }
 @media (max-width: 1100px) {
-  .stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stage-grid { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
 }
 
 .desk {
@@ -1990,7 +1990,7 @@ select {
 /* ============ Dispatch Mission Composer ============ */
 .dispatch-roster {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
   gap: 12px;
   margin-bottom: 16px;
 }
@@ -3383,4 +3383,184 @@ svg.spin {
   gap: 6px;
   justify-items: end;
   font-size: 12px;
+}
+
+/* Sidebar manage button & Topbar Ctrl+K search pill */
+.sb-manage-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--text-3);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.sb-manage-btn:hover {
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--text-0);
+}
+.topbar-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px 0 11px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.06);
+  border: 1px solid var(--line-1);
+  color: var(--text-2);
+  font-size: 12px;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.topbar-search:hover {
+  background: rgba(148, 163, 184, 0.11);
+  border-color: var(--line-2);
+  color: var(--text-0);
+}
+.feed-item-btn {
+  width: 100%;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+.feed-item-btn:hover {
+  background: rgba(148, 163, 184, 0.06);
+}
+
+/* Agent visibility manager */
+.agent-mgr {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.agent-mgr-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.agent-mgr-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.agent-mgr-list.compact {
+  grid-template-columns: 1fr;
+}
+@media (max-width: 960px) {
+  .agent-mgr-list { grid-template-columns: 1fr; }
+}
+.agent-mgr-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--line-1);
+  transition: opacity 0.18s ease, border-color 0.18s ease;
+}
+.agent-mgr-row.is-hidden {
+  opacity: 0.56;
+}
+.agent-mgr-row:hover {
+  border-color: var(--line-2);
+}
+
+/* Session search bar in AgentDetail */
+.session-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 4px 12px 6px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: rgba(148, 163, 184, 0.06);
+  border: 1px solid var(--line-1);
+}
+.session-search input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--text-0);
+  font-size: 12px;
+}
+.session-search input::placeholder {
+  color: var(--text-3);
+}
+
+/* Ctrl+K Command Palette */
+.cmdk-box {
+  width: min(580px, calc(100vw - 32px));
+  max-height: min(520px, calc(100vh - 80px));
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  background: #121722;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  box-shadow: 0 28px 64px -16px rgba(0, 0, 0, 0.78);
+  overflow: hidden;
+  animation: bubble-up 0.16s var(--ease) both;
+}
+.cmdk-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--line-1);
+}
+.cmdk-input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--text-0);
+  font-size: 14px;
+}
+.cmdk-input::placeholder {
+  color: var(--text-3);
+}
+.cmdk-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 8px 10px;
+}
+.cmdk-group {
+  padding: 8px 10px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-3);
+  letter-spacing: 0.05em;
+}
+.cmdk-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+.cmdk-item.on {
+  background: rgba(96, 165, 250, 0.14);
+}
+.cmdk-icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  color: var(--text-1);
+}
+.cmdk-label {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-0);
+}
+.cmdk-sub {
+  font-size: 11.5px;
+  color: var(--text-2);
 }

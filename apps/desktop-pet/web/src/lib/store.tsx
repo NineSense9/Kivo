@@ -43,6 +43,7 @@ interface CloudSnapshot {
   llmProfile?: { protocol: LlmApiProtocol; baseUrl: string; model: string; hasKey: boolean; keyHint?: string };
   voiceProfile?: VoiceEngineProfile;
   serverInfo?: { requiresNodeToken: boolean; requiresConsoleToken: boolean; uiHosted: boolean };
+  preferences?: { hiddenAgents?: string[] };
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
 }
@@ -64,6 +65,8 @@ export interface LlmProfileInput {
 export interface KivoContextValue {
   settings: KivoSettings;
   updateSettings: (patch: Partial<KivoSettings>) => void;
+  setHiddenAgents: (hidden: string[]) => Promise<void>;
+  setAgentVisible: (type: string, visible: boolean) => Promise<void>;
   nodes: MachineNode[];
   localNodeId?: string;
   policy?: PolicyConfig;
@@ -194,8 +197,12 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   const seenEventIds = useRef<Set<string>>(new Set());
   const eventSeeded = useRef(false);
 
+  const hiddenAgentsRef = useRef<string[]>(settings.hiddenAgents ?? []);
+  hiddenAgentsRef.current = settings.hiddenAgents ?? [];
+
   const maybeNotifyEvent = useCallback((ev: AgentEvent) => {
     if (!desktop?.notify) return;
+    if (hiddenAgentsRef.current.includes(ev.adapterType)) return;
     // Only the always-resident pet window dispatches OS toasts so Console + Popover never duplicate them.
     if (!window.location.hash.startsWith("#/pet")) return;
     if (seenEventIds.current.has(ev.eventId)) return;
@@ -235,7 +242,16 @@ export function KivoProvider({ children }: { children: ReactNode }) {
 
   const cloudLink = useSocket(wsUrl(settings.cloudUrl, "/ws/console", settings.cloudToken), (data) => {
     const msg = data as { type?: string } & CloudSnapshot;
-    if (msg.type === "cluster_snapshot") setCloud(msg);
+    if (msg.type === "cluster_snapshot") {
+      setCloud(msg);
+      if (Array.isArray(msg.preferences?.hiddenAgents)) {
+        const incoming = msg.preferences!.hiddenAgents!;
+        const current = hiddenAgentsRef.current;
+        if (incoming.length !== current.length || incoming.some((x, idx) => x !== current[idx])) {
+          updateSettings({ hiddenAgents: incoming });
+        }
+      }
+    }
   });
 
   // Seed recent events from the local REST endpoint once it's reachable.
@@ -417,6 +433,31 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       await refresh();
     },
     [isDemo, isLocalNode, settings.localUrl, settings.cloudUrl, refresh]
+  );
+
+  const setHiddenAgents = useCallback(
+    async (hidden: string[]) => {
+      const next = [...new Set(hidden.filter(Boolean))];
+      updateSettings({ hiddenAgents: next });
+      if (cloudLink === "online") {
+        await jsonFetch(`${settings.cloudUrl}/api/preferences`, {
+          method: "PUT",
+          headers: cloudHeaders,
+          body: JSON.stringify({ hiddenAgents: next }),
+        }).catch(() => undefined);
+      }
+    },
+    [updateSettings, cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const setAgentVisible = useCallback(
+    async (type: string, visible: boolean) => {
+      const cur = new Set(hiddenAgentsRef.current);
+      if (visible) cur.delete(type);
+      else cur.add(type);
+      await setHiddenAgents([...cur]);
+    },
+    [setHiddenAgents]
   );
 
   const savePolicy = useCallback(
@@ -627,6 +668,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   const value: KivoContextValue = {
     settings,
     updateSettings,
+    setHiddenAgents,
+    setAgentVisible,
     nodes,
     localNodeId,
     policy: isDemo ? demoPolicy : policy,

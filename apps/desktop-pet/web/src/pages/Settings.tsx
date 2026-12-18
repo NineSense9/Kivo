@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { ExternalLink, Laptop, Link2, Palette, Sparkles, Users } from "lucide-react";
+import { ExternalLink, Laptop, Link2, Palette, SlidersHorizontal, Sparkles, Users } from "lucide-react";
 import { type BotBody, type BotMood } from "../components/KivoBot";
+import { AgentManagerList } from "../components/AgentManager";
 import { KivoBlob } from "../components/KivoBlob";
 import { PixelBot } from "../components/pixel/PixelBot";
 import { ACTIVITY_LABEL, type PixelActivity } from "../components/pixel/sprites";
@@ -182,6 +183,19 @@ export function SettingsPage() {
               <input className="input" style={{ width: 200 }} placeholder="留空则使用设备名" value={settings.userName} onChange={(e) => updateSettings({ userName: e.target.value })} />
             </div>
           </div>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="card-head" style={{ paddingBottom: 10 }}>
+          <div className="card-title">
+            <SlidersHorizontal />
+            Agent 显示管理
+          </div>
+          <span className="card-sub">按需开关你正在使用的 Agent，不用的客户端一键隐藏</span>
+        </div>
+        <div className="card-pad" style={{ paddingTop: 6 }}>
+          <AgentManagerList />
         </div>
       </div>
 

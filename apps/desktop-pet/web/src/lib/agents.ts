@@ -62,6 +62,7 @@ const KNOWN: Record<string, AgentMeta> = {
 };
 
 export const AGENT_ORDER = ["antigravity", "dsh", "codex", "workbuddy"];
+export const ALL_KNOWN_AGENTS = ["antigravity", "dsh", "codex", "workbuddy", "claude-code", "cursor"];
 
 export function agentMeta(type: string): AgentMeta {
   return (

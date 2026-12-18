@@ -65,7 +65,7 @@ export function Devices() {
               </div>
 
               <div className="hstack" style={{ gap: 6, minHeight: 40, flexWrap: "wrap" }}>
-                {n.adapters.filter((a) => a.installed).map((a) => {
+                {n.adapters.filter((a) => a.installed && !(settings.hiddenAgents ?? []).includes(a.type)).map((a) => {
                   const st = n.sessions.find((s) => s.adapterType === a.type && (s.state === "running" || s.state === "thinking"))?.state;
                   return (
                     <span key={a.type} title={a.displayName} className="hstack" style={{ gap: 4, position: "relative" }}>
@@ -76,7 +76,7 @@ export function Devices() {
                     </span>
                   );
                 })}
-                {n.adapters.filter((a) => a.installed).length === 0 && <span className="dim">未发现 Agent</span>}
+                {n.adapters.filter((a) => a.installed && !(settings.hiddenAgents ?? []).includes(a.type)).length === 0 && <span className="dim">未开启任何 Agent</span>}
               </div>
 
               <div className="divider" />

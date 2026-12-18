@@ -10,6 +10,8 @@ import {
   Clock3,
   Cpu,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderGit2,
   FolderOpen,
   Gauge,
@@ -20,6 +22,7 @@ import {
   Minimize2,
   MinusCircle,
   RefreshCw,
+  Search,
   Send,
   ShieldAlert,
   Sparkles,
@@ -37,6 +40,7 @@ import type { AgentGroup } from "../lib/aggregate";
 import { STATE_META } from "../lib/agents";
 import { desktop } from "../lib/desktop";
 import { basename, fmtDuration, fmtNum, fmtTps, relTime } from "../lib/format";
+import { hashQuery } from "../lib/router";
 import { useKivo } from "../lib/store";
 import type { PlanItem, SessionDetail, TimelineStep } from "../lib/types";
 
@@ -74,8 +78,9 @@ function PlanIcon({ status }: { status: PlanItem["status"] }) {
 }
 
 export function AgentDetail({ group, navigate }: Props) {
-  const { fetchDetail, refresh, dispatch, abortSession, focusSession, isDemo, tick } = useKivo();
-  const [selected, setSelected] = useState<string | undefined>();
+  const { fetchDetail, refresh, dispatch, abortSession, focusSession, settings, setAgentVisible, isDemo, tick } = useKivo();
+  const [selected, setSelected] = useState<string | undefined>(() => hashQuery().get("session") ?? undefined);
+  const [sessionQuery, setSessionQuery] = useState("");
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [limit, setLimit] = useState(20);
@@ -88,12 +93,21 @@ export function AgentDetail({ group, navigate }: Props) {
   const [toast, showToast] = useToast();
 
   const sessions = group?.sessions ?? [];
-  const current = sessions.find((s) => `${s.nodeId}:${s.sessionId}` === selected) ?? sessions[0];
+  const filteredSessions = useMemo(() => {
+    const q = sessionQuery.trim().toLowerCase();
+    if (!q) return sessions;
+    return sessions.filter((s) =>
+      `${s.title} ${s.currentStep ?? ""} ${s.workspacePath ?? ""}`.toLowerCase().includes(q)
+    );
+  }, [sessions, sessionQuery]);
+  const current = sessions.find((s) => `${s.nodeId}:${s.sessionId}` === selected) ?? filteredSessions[0] ?? sessions[0];
   const key = current ? `${current.nodeId}:${current.adapterType}:${current.sessionId}` : "";
   const live = current?.state === "running" || current?.state === "thinking";
+  const isHidden = Boolean(group && (settings.hiddenAgents ?? []).includes(group.type));
 
   useEffect(() => {
-    setSelected(undefined);
+    setSelected(hashQuery().get("session") ?? undefined);
+    setSessionQuery("");
     setDetail(null);
     setLimit(20);
     setOpenRows({});
@@ -214,6 +228,22 @@ export function AgentDetail({ group, navigate }: Props) {
           </div>
         </div>
         <div className="page-actions" style={{ position: "relative" }}>
+          <button
+            className="btn ghost"
+            onClick={async () => {
+              if (isHidden) {
+                await setAgentVisible(group.type, true);
+                showToast(`已重新开启 ${meta.name}`);
+              } else {
+                await setAgentVisible(group.type, false);
+                navigate("/");
+              }
+            }}
+            title={isHidden ? "在侧栏和工位中重新显示" : "不用此 Agent？点击立即隐藏（可随时在设置中恢复）"}
+          >
+            {isHidden ? <Eye /> : <EyeOff />}
+            {isHidden ? "恢复显示" : "隐藏"}
+          </button>
           <button className="btn" onClick={() => void refresh()}>
             <RefreshCw />
             刷新
@@ -243,10 +273,22 @@ export function AgentDetail({ group, navigate }: Props) {
                 <ListChecks />
                 会话
               </div>
-              <span className="card-sub">{sessions.length} 个</span>
+              <span className="card-sub">
+                {sessionQuery ? `${filteredSessions.length}/${sessions.length}` : `${sessions.length} 个`}
+              </span>
             </div>
+            {sessions.length > 4 && (
+              <div className="session-search">
+                <Search style={{ width: 13, height: 13, color: "var(--text-3)" }} />
+                <input
+                  placeholder="筛选标题或目录…"
+                  value={sessionQuery}
+                  onChange={(e) => setSessionQuery(e.target.value)}
+                />
+              </div>
+            )}
             <div className="session-list">
-              {sessions.map((s) => {
+              {filteredSessions.map((s) => {
                 const k = `${s.nodeId}:${s.sessionId}`;
                 const on = current && `${current.nodeId}:${current.sessionId}` === k;
                 const node = group.hosts.find((h) => h.node.nodeId === s.nodeId)?.node;

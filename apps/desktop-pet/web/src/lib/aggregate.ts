@@ -1,4 +1,4 @@
-import { AGENT_ORDER, PRIORITY, agentMeta, type AgentMeta } from "./agents";
+import { AGENT_ORDER, ALL_KNOWN_AGENTS, PRIORITY, agentMeta, type AgentMeta } from "./agents";
 import type { AgentDiscoveryResult, AgentSessionSnapshot, AgentState, MachineNode, PendingApproval } from "./types";
 
 export interface AgentGroup {
@@ -26,8 +26,9 @@ export function effectiveState(s: AgentSessionSnapshot): AgentState {
   return s.state;
 }
 
-export function groupAgents(nodes: MachineNode[]): AgentGroup[] {
-  const types = new Set<string>(AGENT_ORDER);
+export function groupAgents(nodes: MachineNode[], options?: { includeAllKnown?: boolean }): AgentGroup[] {
+  const baseOrder = options?.includeAllKnown ? ALL_KNOWN_AGENTS : AGENT_ORDER;
+  const types = new Set<string>(baseOrder);
   for (const n of nodes) {
     for (const a of n.adapters) types.add(a.type);
     for (const s of n.sessions) types.add(s.adapterType);
@@ -60,7 +61,7 @@ export function groupAgents(nodes: MachineNode[]): AgentGroup[] {
     }
 
     const lastActivityMs = sessions.length ? Math.max(...sessions.map((s) => Date.parse(s.updatedAt))) : undefined;
-    if (hosts.length === 0 && sessions.length === 0 && !AGENT_ORDER.includes(type)) continue;
+    if (!options?.includeAllKnown && hosts.length === 0 && sessions.length === 0 && !AGENT_ORDER.includes(type)) continue;
 
     groups.push({
       type,
@@ -80,6 +81,12 @@ export function groupAgents(nodes: MachineNode[]): AgentGroup[] {
     });
   }
   return groups;
+}
+
+export function filterVisibleGroups(groups: AgentGroup[], hiddenAgents: string[] = []): AgentGroup[] {
+  if (!hiddenAgents.length) return groups;
+  const hidden = new Set(hiddenAgents);
+  return groups.filter((g) => !hidden.has(g.type));
 }
 
 export function clusterMood(groups: AgentGroup[], connected: boolean): AgentState | "sleeping" {

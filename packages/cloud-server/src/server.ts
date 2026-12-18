@@ -68,6 +68,9 @@ interface PersistedCloudConfig {
   policy?: PolicyConfig;
   voiceConfig?: Partial<VoiceConfig>;
   alerts?: AlertChannelConfig;
+  preferences?: {
+    hiddenAgents?: string[];
+  };
 }
 
 export interface KivoCloudOptions {
@@ -151,6 +154,7 @@ export class KivoCloudServer {
   private voiceConfig: VoiceConfig;
   private voiceSession: CascadeVoiceSession;
   private alerts: AlertChannelConfig;
+  private hiddenAgents: string[] = [];
   private server?: http.Server;
   private nodeWss?: WebSocketServer;
   private consoleWss?: WebSocketServer;
@@ -190,6 +194,9 @@ export class KivoCloudServer {
       alertEmail: options.alerts?.alertEmail ?? saved.alerts?.alertEmail ?? process.env.KIVO_ALERT_EMAIL,
       webhookUrl: options.alerts?.webhookUrl ?? saved.alerts?.webhookUrl ?? process.env.KIVO_WEBHOOK_URL,
     };
+    this.hiddenAgents = Array.isArray(saved.preferences?.hiddenAgents)
+      ? [...new Set(saved.preferences.hiddenAgents.filter((x): x is string => typeof x === "string" && x.trim().length > 0))]
+      : [];
   }
 
   private async persistConfig(): Promise<void> {
@@ -200,6 +207,9 @@ export class KivoCloudServer {
         policy: this.policy,
         voiceConfig: this.voiceConfig,
         alerts: this.alerts,
+        preferences: {
+          hiddenAgents: this.hiddenAgents,
+        },
       };
       await fsp.writeFile(this.configFilePath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
     } catch {
@@ -252,6 +262,9 @@ export class KivoCloudServer {
         requiresConsoleToken: Boolean(this.consoleToken),
         uiHosted: Boolean(this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)),
       },
+      preferences: {
+        hiddenAgents: this.hiddenAgents,
+      },
       alertsConfigured: {
         ntfy: Boolean(this.alerts.ntfyUrl),
         bark: Boolean(this.alerts.barkUrl),
@@ -264,13 +277,14 @@ export class KivoCloudServer {
   buildSpokenClusterSummary(): string {
     const nodes = [...this.nodes.values()];
     if (nodes.length === 0) return "当前还没有在线的本地客户端节点。";
+    const hidden = new Set(this.hiddenAgents);
     const online = nodes.filter((n) => n.online);
     const active = nodes
       .flatMap((n) => n.sessions)
-      .filter((s) => s.state === "running" || s.state === "thinking");
+      .filter((s) => !hidden.has(s.adapterType) && (s.state === "running" || s.state === "thinking"));
     const approvals = nodes
       .flatMap((n) => n.pendingApprovals)
-      .filter((a) => a.status === "pending");
+      .filter((a) => !hidden.has(a.adapterType) && a.status === "pending");
     const parts = [
       `共登记 ${nodes.length} 台机器，其中 ${online.length} 台在线`,
       `${active.length} 个 Agent 任务正在运行`,
@@ -289,20 +303,23 @@ export class KivoCloudServer {
     const lines: string[] = [this.buildSpokenClusterSummary()];
     const nodes = [...this.nodes.values()];
     if (nodes.length === 0) return lines[0];
+    const hidden = new Set(this.hiddenAgents);
 
     lines.push(`当前权限档位：${this.policy.tier}（审批超时 ${this.policy.approvalTimeoutSec}s）。`);
 
     for (const node of nodes.slice(0, 6)) {
       const installed = node.adapters
-        .filter((a) => a.installed)
+        .filter((a) => a.installed && !hidden.has(a.type))
         .map((a) => `${a.displayName}(${a.type}${a.capabilities.l2Dispatch ? ",可派活" : ",仅监控"})`);
       lines.push(
         `设备 ${node.displayName} [nodeId=${node.nodeId}, ${node.online ? "在线" : "离线"}, ${node.osPlatform}]：` +
-          (installed.length ? installed.join("、") : "暂无已安装 Agent")
+          (installed.length ? installed.join("、") : "暂无已启用 Agent")
       );
     }
 
-    const allSessions = nodes.flatMap((n) => n.sessions.map((s) => ({ node: n, s })));
+    const allSessions = nodes.flatMap((n) =>
+      n.sessions.filter((s) => !hidden.has(s.adapterType)).map((s) => ({ node: n, s }))
+    );
     const active = allSessions.filter(({ s }) => s.state === "running" || s.state === "thinking" || s.state === "waiting_approval" || s.state === "error");
     if (active.length > 0) {
       lines.push("正在运行/需关注会话：");
@@ -922,6 +939,19 @@ export class KivoCloudServer {
           await this.persistConfig();
           this.broadcastCluster();
           sendJson(res, 200, this.policy);
+          return;
+        }
+
+        if (req.method === "PUT" && url.pathname === "/api/preferences") {
+          const body = (await readJsonBody(req)) as { hiddenAgents?: unknown };
+          if (Array.isArray(body.hiddenAgents)) {
+            this.hiddenAgents = [
+              ...new Set(body.hiddenAgents.filter((x): x is string => typeof x === "string" && x.trim().length > 0)),
+            ];
+          }
+          await this.persistConfig();
+          this.broadcastCluster();
+          sendJson(res, 200, { ok: true, hiddenAgents: this.hiddenAgents });
           return;
         }
 

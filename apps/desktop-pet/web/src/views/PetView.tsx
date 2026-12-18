@@ -2,14 +2,14 @@ import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } f
 import { type BotMood } from "../components/KivoBot";
 import { KivoAvatar } from "../components/ui";
 import { activityFor } from "../lib/activity";
-import { clusterMood, groupAgents } from "../lib/aggregate";
+import { clusterMood, filterVisibleGroups, groupAgents } from "../lib/aggregate";
 import { desktop } from "../lib/desktop";
 import { fmtTps } from "../lib/format";
 import { useKivo } from "../lib/store";
 
 export function PetView() {
   const { nodes, settings, source } = useKivo();
-  const groups = groupAgents(nodes);
+  const groups = filterVisibleGroups(groupAgents(nodes), settings.hiddenAgents);
   const connected = source !== "offline";
   const mood = clusterMood(groups, connected) as BotMood;
   const approvals = groups.reduce((n, g) => n + g.approvals.length, 0);

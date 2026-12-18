@@ -9,6 +9,7 @@ import {
   Settings2,
   ShieldCheck,
   ShieldHalf,
+  SlidersHorizontal,
 } from "lucide-react";
 import { AgentBot, AgentIcon, GlowDot, KivoAvatar, StateDot } from "./ui";
 import type { AgentGroup } from "../lib/aggregate";
@@ -20,10 +21,12 @@ interface SidebarProps {
   route: string[];
   navigate: (path: string) => void;
   groups: AgentGroup[];
+  hiddenCount: number;
   approvals: number;
+  onManageAgents: () => void;
 }
 
-export function Sidebar({ route, navigate, groups, approvals }: SidebarProps) {
+export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onManageAgents }: SidebarProps) {
   const { settings, nodes, source, link } = useKivo();
   const page = route[0] ?? "";
   const activeAgent = page === "agent" ? route[1] : undefined;
@@ -67,8 +70,18 @@ export function Sidebar({ route, navigate, groups, approvals }: SidebarProps) {
 
         <div className="sb-section">
           <span>Agents</span>
-          <span className="count">
-            {working}/{groups.filter((g) => g.installed).length}
+          <span className="hstack" style={{ gap: 6 }}>
+            <span className="count">
+              {working}/{groups.filter((g) => g.installed).length}
+            </span>
+            <button
+              type="button"
+              className="sb-manage-btn"
+              onClick={onManageAgents}
+              title={hiddenCount > 0 ? `管理 Agent 显示（已隐藏 ${hiddenCount} 个）` : "选择性开启或隐藏 Agent"}
+            >
+              <SlidersHorizontal style={{ width: 12, height: 12 }} />
+            </button>
           </span>
         </div>
 

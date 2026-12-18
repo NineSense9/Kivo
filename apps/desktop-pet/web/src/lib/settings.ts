@@ -13,6 +13,7 @@ export interface KivoSettings {
   petSize: number;
   eyeTracking: boolean;
   demoMode: "auto" | "on" | "off";
+  hiddenAgents: string[];
 }
 
 const KEY = "kivo.settings.v1";
@@ -43,6 +44,7 @@ export const DEFAULT_SETTINGS: KivoSettings = {
   petSize: 96,
   eyeTracking: true,
   demoMode: "auto",
+  hiddenAgents: [],
 };
 
 export function loadSettings(): KivoSettings {

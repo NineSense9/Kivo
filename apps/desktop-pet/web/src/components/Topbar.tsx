@@ -1,4 +1,4 @@
-import { ChevronRight, Minus, Phone, RefreshCw, Square, X } from "lucide-react";
+import { ChevronRight, Minus, Phone, RefreshCw, Search, Square, X } from "lucide-react";
 import { desktop } from "../lib/desktop";
 import { fmtTps } from "../lib/format";
 
@@ -8,9 +8,10 @@ interface TopbarProps {
   totalTps: number;
   onRefresh: () => void;
   onCall: () => void;
+  onOpenSearch: () => void;
 }
 
-export function Topbar({ crumbs, workingCount, totalTps, onRefresh, onCall }: TopbarProps) {
+export function Topbar({ crumbs, workingCount, totalTps, onRefresh, onCall, onOpenSearch }: TopbarProps) {
   return (
     <header className="topbar">
       <div className="crumbs">
@@ -22,6 +23,11 @@ export function Topbar({ crumbs, workingCount, totalTps, onRefresh, onCall }: To
         ))}
       </div>
       <div className="spacer" />
+      <button type="button" className="topbar-search no-drag" onClick={onOpenSearch} title="快速搜索 Agent、会话与命令 (Ctrl+K)">
+        <Search style={{ width: 13, height: 13 }} />
+        <span>快速跳转…</span>
+        <kbd className="kbd">Ctrl K</kbd>
+      </button>
       <div className="topbar-ticker no-drag">
         <span className={`dot ${workingCount > 0 ? "run" : "muted"}`} />
         {workingCount > 0 ? (

@@ -42,7 +42,7 @@ interface CloudSnapshot {
   policy?: PolicyConfig;
   llmProfile?: { protocol: LlmApiProtocol; baseUrl: string; model: string; hasKey: boolean; keyHint?: string };
   voiceProfile?: VoiceEngineProfile;
-  serverInfo?: { requiresNodeToken: boolean; requiresConsoleToken: boolean; uiHosted: boolean };
+  serverInfo?: { requiresNodeToken: boolean; requiresConsoleToken: boolean; uiHosted: boolean; lanUrls?: string[] };
   preferences?: { hiddenAgents?: string[] };
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
@@ -101,6 +101,8 @@ export interface KivoContextValue {
   getAlerts: () => Promise<Record<string, unknown> | null>;
   saveAlerts: (cfg: Record<string, string>) => Promise<boolean>;
   testAlerts: () => Promise<number>;
+  getLocalUplink: () => Promise<{ nodeId: string; displayName: string; cloudUrl: string; hasToken: boolean; cloudConnected: boolean } | null>;
+  pairLocalNode: (cfg: { cloudUrl: string; cloudToken?: string; displayName?: string }) => Promise<boolean>;
 }
 
 const Ctx = createContext<KivoContextValue | null>(null);
@@ -665,6 +667,37 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     return r.sent?.length ?? 0;
   }, [cloudLink, settings.cloudUrl]);
 
+  const getLocalUplink = useCallback(async () => {
+    if (localLink !== "online") return null;
+    return jsonFetch<{ nodeId: string; displayName: string; cloudUrl: string; hasToken: boolean; cloudConnected: boolean }>(
+      `${settings.localUrl}/api/uplink`
+    ).catch(() => null);
+  }, [localLink, settings.localUrl]);
+
+  const pairLocalNode = useCallback(
+    async (cfg: { cloudUrl: string; cloudToken?: string; displayName?: string }) => {
+      const cleanHttp = cfg.cloudUrl
+        .trim()
+        .replace(/^ws(s?):\/\//i, "http$1://")
+        .replace(/\/ws\/node\/?$/i, "")
+        .replace(/\/+$/, "");
+      if (!cleanHttp) return false;
+      updateSettings({ cloudUrl: cleanHttp });
+      if (localLink !== "online") return true;
+      const wsTarget = `${cleanHttp.replace(/^http/i, "ws")}/ws/node`;
+      const r = await jsonFetch<{ ok?: boolean }>(`${settings.localUrl}/api/uplink`, {
+        method: "PUT",
+        body: JSON.stringify({
+          cloudUrl: wsTarget,
+          cloudToken: cfg.cloudToken?.trim() || undefined,
+          displayName: cfg.displayName?.trim() || undefined,
+        }),
+      }).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [localLink, settings.localUrl, updateSettings]
+  );
+
   const value: KivoContextValue = {
     settings,
     updateSettings,
@@ -704,6 +737,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     getAlerts,
     saveAlerts,
     testAlerts,
+    getLocalUplink,
+    pairLocalNode,
   };
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

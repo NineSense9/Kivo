@@ -38,10 +38,17 @@ export interface KivoDaemonOptions {
   tags?: string[];
   pollIntervalMs?: number;
   policyFilePath?: string;
+  nodeConfigFilePath?: string;
   initialPolicy?: PolicyConfig;
   adapters?: AgentAdapter[];
   cloudUrl?: string;
   cloudToken?: string;
+}
+
+interface PersistedNodeConfig {
+  cloudUrl?: string;
+  cloudToken?: string;
+  displayName?: string;
 }
 
 interface HeldTask {
@@ -76,12 +83,13 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
 
 export class KivoLocalDaemon {
   readonly nodeId: string;
-  readonly displayName: string;
+  displayName: string;
   readonly tags: string[];
   private readonly host: string;
   private readonly port: number;
   private readonly pollIntervalMs: number;
   private readonly policyFilePath?: string;
+  private readonly nodeConfigFilePath?: string;
   private readonly adapters = new Map<AgentAdapterType, AgentAdapter>();
   private readonly hookSessions = new Map<string, AgentSessionSnapshot>();
   private readonly hookTimelines = new Map<string, TimelineStep[]>();
@@ -114,9 +122,27 @@ export class KivoLocalDaemon {
     this.tags = options.tags ?? (process.env.KIVO_NODE_TAGS?.split(",").map((s) => s.trim()).filter(Boolean) ?? [os.platform()]);
     this.pollIntervalMs = options.pollIntervalMs ?? 5000;
     this.policyFilePath = options.policyFilePath;
+    this.nodeConfigFilePath = options.nodeConfigFilePath;
     this.policy = options.initialPolicy ?? createDefaultPolicyConfig("copilot");
-    this.cloudUrl = options.cloudUrl ?? process.env.KIVO_CLOUD_URL;
+    this.cloudUrl = options.cloudUrl ?? process.env.KIVO_CLOUD_URL ?? process.env.KIVO_DEFAULT_CLOUD_URL;
     this.cloudToken = options.cloudToken ?? process.env.KIVO_CLOUD_TOKEN;
+
+    if (this.nodeConfigFilePath && fs.existsSync(this.nodeConfigFilePath)) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(this.nodeConfigFilePath, "utf8")) as PersistedNodeConfig;
+        if (!options.cloudUrl && !process.env.KIVO_CLOUD_URL && saved.cloudUrl) {
+          this.cloudUrl = saved.cloudUrl;
+        }
+        if (!options.cloudToken && !process.env.KIVO_CLOUD_TOKEN && saved.cloudToken) {
+          this.cloudToken = saved.cloudToken;
+        }
+        if (!options.displayName && !process.env.KIVO_NODE_NAME && saved.displayName) {
+          this.displayName = saved.displayName;
+        }
+      } catch {
+        /* ignore malformed node-config.json */
+      }
+    }
 
     for (const adapter of options.adapters ?? []) {
       this.adapters.set(adapter.type, adapter);
@@ -637,6 +663,78 @@ export class KivoLocalDaemon {
     this.cloudWs.send(JSON.stringify(msg));
   }
 
+  getUplinkStatus() {
+    return {
+      nodeId: this.nodeId,
+      displayName: this.displayName,
+      cloudUrl: this.cloudUrl ?? "",
+      hasToken: Boolean(this.cloudToken),
+      cloudConnected: this.cloudConnected,
+    };
+  }
+
+  async updateUplink(patch: { cloudUrl?: string; cloudToken?: string; displayName?: string; clearToken?: boolean }) {
+    if (patch.displayName !== undefined && patch.displayName.trim()) {
+      this.displayName = patch.displayName.trim();
+    }
+    if (patch.cloudUrl !== undefined) {
+      let nextUrl = patch.cloudUrl.trim();
+      if (nextUrl) {
+        if (/^https?:\/\//i.test(nextUrl)) {
+          nextUrl = nextUrl.replace(/^http/i, "ws").replace(/\/+$/, "");
+          if (!nextUrl.endsWith("/ws/node")) nextUrl += "/ws/node";
+        }
+        this.cloudUrl = nextUrl;
+      } else {
+        this.cloudUrl = undefined;
+      }
+    }
+    if (patch.clearToken) {
+      this.cloudToken = undefined;
+    } else if (patch.cloudToken !== undefined && patch.cloudToken.trim()) {
+      this.cloudToken = patch.cloudToken.trim();
+    }
+
+    if (this.nodeConfigFilePath) {
+      try {
+        await fsp.mkdir(path.dirname(this.nodeConfigFilePath), { recursive: true });
+        const payload: PersistedNodeConfig = {
+          cloudUrl: this.cloudUrl,
+          cloudToken: this.cloudToken,
+          displayName: this.displayName,
+        };
+        await fsp.writeFile(this.nodeConfigFilePath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+      } catch {
+        /* ignore write failure */
+      }
+    }
+
+    if (this.cloudReconnectTimer) {
+      clearTimeout(this.cloudReconnectTimer);
+      this.cloudReconnectTimer = undefined;
+    }
+    if (this.cloudHeartbeatTimer) {
+      clearInterval(this.cloudHeartbeatTimer);
+      this.cloudHeartbeatTimer = undefined;
+    }
+    const oldWs = this.cloudWs;
+    this.cloudWs = undefined;
+    this.cloudConnected = false;
+    if (oldWs) {
+      try {
+        oldWs.removeAllListeners();
+        oldWs.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!this.stopped && this.cloudUrl) {
+      this.connectToCloud();
+    }
+    this.broadcastSnapshot();
+    return this.getUplinkStatus();
+  }
+
   private connectToCloud(backoffMs = 1500): void {
     if (this.stopped || !this.cloudUrl) return;
     const ws = new WebSocket(this.cloudUrl);
@@ -778,6 +876,18 @@ export class KivoLocalDaemon {
           const body = (await readJsonBody(req)) as Partial<PolicyConfig>;
           const updated = await this.updatePolicy(body);
           sendJson(res, 200, updated);
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/uplink") {
+          sendJson(res, 200, this.getUplinkStatus());
+          return;
+        }
+
+        if (req.method === "PUT" && url.pathname === "/api/uplink") {
+          const body = (await readJsonBody(req)) as { cloudUrl?: string; cloudToken?: string; displayName?: string; clearToken?: boolean };
+          const updated = await this.updateUplink(body);
+          sendJson(res, 200, { ok: true, ...updated });
           return;
         }
 

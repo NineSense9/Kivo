@@ -1,16 +1,23 @@
 appId: com.ninesense9.kivo
 productName: Kivo
 copyright: Copyright © 2026 NineSense9
+electronVersion: "45.8.1"
+electronDist: ../../node_modules/electron/dist
 directories:
   output: release
   buildResources: assets
 asar: true
+npmRebuild: false
+nodeGypRebuild: false
 files:
   - electron/**/*
   - public/**/*
   - assets/**/*
   - package.json
+  - "!node_modules/**"
 extraResources:
+  - from: public/index.html
+    to: runtime/apps/desktop-pet/public/index.html
   - from: ../../packages/cloud-server/dist
     to: runtime/packages/cloud-server/dist
   - from: ../../packages/cloud-server/package.json
@@ -68,6 +75,9 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Kivo
+  artifactName: Kivo-Setup-${version}-x64.${ext}
+portable:
+  artifactName: Kivo-Portable-${version}-x64.${ext}
 mac:
   icon: assets/kivo.png
   category: public.app-category.developer-tools

@@ -9,9 +9,10 @@ import { WorkBuddyAdapter } from "@kivo/adapter-workbuddy";
 import { KivoLocalDaemon, type KivoDaemonOptions } from "./daemon.js";
 
 export function createDefaultDaemon(options: KivoDaemonOptions = {}): KivoLocalDaemon {
-  const defaultPolicyPath = path.join(os.homedir(), ".kivo", "policy.json");
+  const kivoDir = path.join(os.homedir(), ".kivo");
   return new KivoLocalDaemon({
-    policyFilePath: defaultPolicyPath,
+    policyFilePath: path.join(kivoDir, "policy.json"),
+    nodeConfigFilePath: path.join(kivoDir, "node-config.json"),
     adapters: [
       new AntigravityAdapter(),
       new DshAdapter(),

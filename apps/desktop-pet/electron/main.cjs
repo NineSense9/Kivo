@@ -65,7 +65,7 @@ async function ensureBackendServices() {
   const daemonUp = await isPortOpen(4720);
   if (!daemonUp) {
     spawnHiddenNode("packages/local-daemon/dist/src/cli.js", {
-      KIVO_CLOUD_URL: process.env.KIVO_CLOUD_URL || "ws://127.0.0.1:4730/ws/node",
+      KIVO_DEFAULT_CLOUD_URL: "ws://127.0.0.1:4730/ws/node",
     });
   }
 }

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import {
@@ -133,6 +134,24 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
   res.end(JSON.stringify(payload));
 }
 
+function discoverLanUrls(port: number): string[] {
+  const ifaces = os.networkInterfaces();
+  const preferred: string[] = [];
+  const secondary: string[] = [];
+  for (const [name, entries] of Object.entries(ifaces)) {
+    if (!entries) continue;
+    const isVirtual = /vethernet|wsl|docker|vmware|virtualbox|hyper-v|tun|tap|kumiryo|clash|mihomo|sing-box|tailscale/i.test(name);
+    for (const info of entries) {
+      if (info.family !== "IPv4" || info.internal) continue;
+      if (info.address.startsWith("169.254.") || info.address.startsWith("198.18.")) continue;
+      const url = `http://${info.address}:${port}`;
+      if (isVirtual) secondary.push(url);
+      else preferred.push(url);
+    }
+  }
+  return [...preferred, ...secondary].slice(0, 4);
+}
+
 export class KivoCloudServer {
   private readonly host: string;
   private readonly port: number;
@@ -261,6 +280,7 @@ export class KivoCloudServer {
         requiresNodeToken: Boolean(this.authToken),
         requiresConsoleToken: Boolean(this.consoleToken),
         uiHosted: Boolean(this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)),
+        lanUrls: discoverLanUrls(this.getAddress().port),
       },
       preferences: {
         hiddenAgents: this.hiddenAgents,

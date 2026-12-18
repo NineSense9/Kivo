@@ -3564,3 +3564,41 @@ svg.spin {
   font-size: 11.5px;
   color: var(--text-2);
 }
+
+/* 6-digit pairing code card & self-hosted lock screen */
+.pair-code-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(63, 110, 245, 0.14), rgba(63, 214, 181, 0.08));
+  border: 1px solid rgba(96, 165, 250, 0.3);
+}
+.pair-code-digits {
+  font-size: 30px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: #f8fafc;
+  line-height: 1.15;
+}
+.lock-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(7, 10, 16, 0.82);
+  backdrop-filter: blur(18px);
+}
+.lock-card {
+  width: min(390px, 100%);
+  padding: 28px 24px 22px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  box-shadow: 0 28px 68px -16px rgba(0, 0, 0, 0.85);
+}

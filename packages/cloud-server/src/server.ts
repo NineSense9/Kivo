@@ -65,6 +65,29 @@ export interface ChatStreamEvent {
   error?: string;
 }
 
+export interface PairedDeviceRecord {
+  nodeId: string;
+  displayName: string;
+  tokenHash: string;
+  status: "allowed" | "revoked";
+  pairedAt: string;
+  lastSeenAt?: string;
+  osPlatform?: string;
+}
+
+interface PersistedAuthConfig {
+  adminPasswordHash?: string;
+  sessionSecret?: string;
+  requirePairing?: boolean;
+  devices?: PairedDeviceRecord[];
+}
+
+interface ActivePairingCode {
+  code: string;
+  expiresAtMs: number;
+  used: boolean;
+}
+
 interface PersistedCloudConfig {
   policy?: PolicyConfig;
   voiceConfig?: Partial<VoiceConfig>;
@@ -72,6 +95,7 @@ interface PersistedCloudConfig {
   preferences?: {
     hiddenAgents?: string[];
   };
+  auth?: PersistedAuthConfig;
 }
 
 export interface KivoCloudOptions {
@@ -79,11 +103,53 @@ export interface KivoCloudOptions {
   host?: string;
   authToken?: string;
   consoleToken?: string;
+  adminPassword?: string;
   configFilePath?: string | false;
   uiHtmlPath?: string | false;
   initialPolicy?: PolicyConfig;
   voiceConfig?: Partial<VoiceConfig>;
   alerts?: AlertChannelConfig;
+}
+
+function sha256Hex(input: string): string {
+  return crypto.createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 32).toString("hex");
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, stored: string): boolean {
+  const parts = stored.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, hex] = parts;
+  const expected = Buffer.from(hex, "hex");
+  const actual = crypto.scryptSync(password, salt, 32);
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+function parseCookies(header?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function isLoopbackAddress(addr?: string): boolean {
+  if (!addr) return false;
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
 }
 
 function maskApiKey(key?: string): string | undefined {
@@ -174,6 +240,11 @@ export class KivoCloudServer {
   private voiceSession: CascadeVoiceSession;
   private alerts: AlertChannelConfig;
   private hiddenAgents: string[] = [];
+  private adminPasswordHash?: string;
+  private sessionSecret: string;
+  private requirePairing = false;
+  private readonly pairedDevices = new Map<string, PairedDeviceRecord>();
+  private readonly pairingCodes = new Map<string, ActivePairingCode>();
   private server?: http.Server;
   private nodeWss?: WebSocketServer;
   private consoleWss?: WebSocketServer;
@@ -216,6 +287,46 @@ export class KivoCloudServer {
     this.hiddenAgents = Array.isArray(saved.preferences?.hiddenAgents)
       ? [...new Set(saved.preferences.hiddenAgents.filter((x): x is string => typeof x === "string" && x.trim().length > 0))]
       : [];
+    this.sessionSecret = saved.auth?.sessionSecret || crypto.randomBytes(32).toString("hex");
+    const envAdminPwd = options.adminPassword ?? process.env.KIVO_ADMIN_PASSWORD;
+    this.adminPasswordHash = saved.auth?.adminPasswordHash ?? (envAdminPwd ? hashPassword(envAdminPwd) : undefined);
+    this.requirePairing = Boolean(saved.auth?.requirePairing);
+    for (const dev of saved.auth?.devices ?? []) {
+      if (dev?.nodeId && dev?.tokenHash) {
+        this.pairedDevices.set(dev.nodeId, dev);
+      }
+    }
+  }
+
+  private issueSessionToken(): string {
+    const exp = Date.now() + 30 * 24 * 60 * 60 * 1000;
+    const body = `v1.${exp}`;
+    const sig = crypto.createHmac("sha256", this.sessionSecret).update(body).digest("hex");
+    return `${body}.${sig}`;
+  }
+
+  private verifySessionToken(token?: string): boolean {
+    if (!token) return false;
+    const parts = token.split(".");
+    if (parts.length !== 3 || parts[0] !== "v1") return false;
+    const exp = Number(parts[1]);
+    if (!Number.isFinite(exp) || exp <= Date.now()) return false;
+    const expected = crypto.createHmac("sha256", this.sessionSecret).update(`${parts[0]}.${parts[1]}`).digest("hex");
+    const a = Buffer.from(parts[2], "utf8");
+    const b = Buffer.from(expected, "utf8");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  private getActivePairingCode(): { code: string; expiresAt: string } | undefined {
+    const now = Date.now();
+    for (const [k, rec] of this.pairingCodes) {
+      if (rec.used || rec.expiresAtMs <= now) this.pairingCodes.delete(k);
+    }
+    let latest: ActivePairingCode | undefined;
+    for (const rec of this.pairingCodes.values()) {
+      if (!latest || rec.expiresAtMs > latest.expiresAtMs) latest = rec;
+    }
+    return latest ? { code: latest.code, expiresAt: new Date(latest.expiresAtMs).toISOString() } : undefined;
   }
 
   private async persistConfig(): Promise<void> {
@@ -228,6 +339,12 @@ export class KivoCloudServer {
         alerts: this.alerts,
         preferences: {
           hiddenAgents: this.hiddenAgents,
+        },
+        auth: {
+          adminPasswordHash: this.adminPasswordHash,
+          sessionSecret: this.sessionSecret,
+          requirePairing: this.requirePairing,
+          devices: [...this.pairedDevices.values()],
         },
       };
       await fsp.writeFile(this.configFilePath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
@@ -282,6 +399,19 @@ export class KivoCloudServer {
         uiHosted: Boolean(this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)),
         lanUrls: discoverLanUrls(this.getAddress().port),
       },
+      authInfo: {
+        passwordEnabled: Boolean(this.adminPasswordHash),
+        requirePairing: this.requirePairing,
+        activePairingCode: this.getActivePairingCode(),
+      },
+      pairedDevices: [...this.pairedDevices.values()].map((d) => ({
+        nodeId: d.nodeId,
+        displayName: d.displayName,
+        status: d.status,
+        pairedAt: d.pairedAt,
+        lastSeenAt: d.lastSeenAt,
+        osPlatform: d.osPlatform,
+      })),
       preferences: {
         hiddenAgents: this.hiddenAgents,
       },
@@ -907,11 +1037,19 @@ export class KivoCloudServer {
   }
 
   private isConsoleAuthorized(req: http.IncomingMessage, url: URL): boolean {
-    if (!this.consoleToken) return true;
+    if (!this.consoleToken && !this.adminPasswordHash) return true;
     const authHeader = req.headers.authorization ?? "";
     const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
     const qToken = url.searchParams.get("token") ?? "";
-    return bearer === this.consoleToken || qToken === this.consoleToken;
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieToken = cookies.kivo_session ?? "";
+    if (this.consoleToken && (bearer === this.consoleToken || qToken === this.consoleToken)) {
+      return true;
+    }
+    if (this.verifySessionToken(bearer) || this.verifySessionToken(qToken) || this.verifySessionToken(cookieToken)) {
+      return true;
+    }
+    return false;
   }
 
   async start(): Promise<{ host: string; port: number }> {
@@ -943,8 +1081,101 @@ export class KivoCloudServer {
           return;
         }
 
+        // Public auth & pairing-claim endpoints (before console auth wall)
+        if (req.method === "GET" && url.pathname === "/api/auth/status") {
+          const passwordEnabled = Boolean(this.adminPasswordHash);
+          const tokenProtected = Boolean(this.consoleToken);
+          const authenticated = this.isConsoleAuthorized(req, url);
+          sendJson(res, 200, {
+            passwordEnabled,
+            tokenProtected,
+            authenticated,
+            locked: (passwordEnabled || tokenProtected) && !authenticated,
+            requirePairing: this.requirePairing,
+          });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/auth/login") {
+          const body = (await readJsonBody(req)) as { password?: string };
+          const pwd = String(body.password ?? "");
+          if (!this.adminPasswordHash) {
+            const sessionToken = this.issueSessionToken();
+            sendJson(res, 200, { ok: true, sessionToken });
+            return;
+          }
+          if (!pwd || !verifyPassword(pwd, this.adminPasswordHash)) {
+            sendJson(res, 401, { ok: false, error: "访问密码不正确" });
+            return;
+          }
+          const sessionToken = this.issueSessionToken();
+          res.writeHead(200, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Set-Cookie": `kivo_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+          });
+          res.end(JSON.stringify({ ok: true, sessionToken }));
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/auth/logout") {
+          res.writeHead(200, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Set-Cookie": "kivo_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+            "Access-Control-Allow-Origin": "*",
+          });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/pairing/claim") {
+          const body = (await readJsonBody(req)) as {
+            code?: string;
+            nodeId?: string;
+            displayName?: string;
+            osPlatform?: string;
+          };
+          const normalized = String(body.code ?? "").replace(/[\s-]/g, "");
+          const nodeId = String(body.nodeId ?? "").trim();
+          if (!normalized || !nodeId) {
+            sendJson(res, 400, { ok: false, error: "缺少配对码或设备 ID" });
+            return;
+          }
+          const rec = this.pairingCodes.get(normalized);
+          if (!rec || rec.used || rec.expiresAtMs <= Date.now()) {
+            this.pairingCodes.delete(normalized);
+            sendJson(res, 403, { ok: false, error: "配对码无效或已过期，请在主控端重新生成" });
+            return;
+          }
+          rec.used = true;
+          this.pairingCodes.delete(normalized);
+
+          const nodeToken = `kivo_dev_${crypto.randomBytes(24).toString("hex")}`;
+          const nowIso = new Date().toISOString();
+          this.pairedDevices.set(nodeId, {
+            nodeId,
+            displayName: body.displayName?.trim() || nodeId,
+            tokenHash: sha256Hex(nodeToken),
+            status: "allowed",
+            pairedAt: nowIso,
+            lastSeenAt: nowIso,
+            osPlatform: body.osPlatform,
+          });
+          await this.persistConfig();
+          this.broadcastCluster();
+          sendJson(res, 200, {
+            ok: true,
+            nodeToken,
+            nodeId,
+            displayName: body.displayName?.trim() || nodeId,
+          });
+          return;
+        }
+
         if (url.pathname.startsWith("/api/") && !this.isConsoleAuthorized(req, url)) {
-          sendJson(res, 401, { error: "Unauthorized console token" });
+          sendJson(res, 401, { error: "Unauthorized console session", locked: true });
           return;
         }
 
@@ -972,6 +1203,116 @@ export class KivoCloudServer {
           await this.persistConfig();
           this.broadcastCluster();
           sendJson(res, 200, { ok: true, hiddenAgents: this.hiddenAgents });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/pairing/code") {
+          const code = String(crypto.randomInt(100000, 1000000));
+          const expiresAtMs = Date.now() + 5 * 60 * 1000;
+          this.pairingCodes.clear();
+          this.pairingCodes.set(code, { code, expiresAtMs, used: false });
+          this.broadcastCluster();
+          sendJson(res, 200, {
+            ok: true,
+            code,
+            expiresAt: new Date(expiresAtMs).toISOString(),
+            ttlSec: 300,
+            lanUrls: discoverLanUrls(this.getAddress().port),
+          });
+          return;
+        }
+
+        if (req.method === "PUT" && url.pathname === "/api/auth/settings") {
+          const body = (await readJsonBody(req)) as { requirePairing?: boolean };
+          if (typeof body.requirePairing === "boolean") {
+            this.requirePairing = body.requirePairing;
+          }
+          await this.persistConfig();
+          this.broadcastCluster();
+          sendJson(res, 200, { ok: true, requirePairing: this.requirePairing });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/auth/password") {
+          const body = (await readJsonBody(req)) as { currentPassword?: string; newPassword?: string };
+          if (this.adminPasswordHash) {
+            if (!body.currentPassword || !verifyPassword(body.currentPassword, this.adminPasswordHash)) {
+              sendJson(res, 403, { ok: false, error: "当前密码不正确" });
+              return;
+            }
+          }
+          const next = (body.newPassword ?? "").trim();
+          if (!next) {
+            this.adminPasswordHash = undefined;
+            await this.persistConfig();
+            this.broadcastCluster();
+            sendJson(res, 200, { ok: true, passwordEnabled: false });
+            return;
+          }
+          if (next.length < 4) {
+            sendJson(res, 400, { ok: false, error: "密码长度至少需要 4 位" });
+            return;
+          }
+          this.adminPasswordHash = hashPassword(next);
+          const sessionToken = this.issueSessionToken();
+          await this.persistConfig();
+          this.broadcastCluster();
+          sendJson(res, 200, { ok: true, passwordEnabled: true, sessionToken });
+          return;
+        }
+
+        const devAccessMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/(revoke|allow)$/);
+        if (req.method === "POST" && devAccessMatch) {
+          const nodeId = decodeURIComponent(devAccessMatch[1]);
+          const action = devAccessMatch[2] as "revoke" | "allow";
+          const liveNode = this.nodes.get(nodeId);
+          const existing = this.pairedDevices.get(nodeId);
+          const nowIso = new Date().toISOString();
+          this.pairedDevices.set(nodeId, {
+            nodeId,
+            displayName: existing?.displayName ?? liveNode?.displayName ?? nodeId,
+            tokenHash: existing?.tokenHash ?? "",
+            status: action === "revoke" ? "revoked" : "allowed",
+            pairedAt: existing?.pairedAt ?? nowIso,
+            lastSeenAt: existing?.lastSeenAt ?? liveNode?.lastHeartbeatAt ?? nowIso,
+            osPlatform: existing?.osPlatform ?? liveNode?.osPlatform,
+          });
+          if (action === "revoke") {
+            const sock = this.nodeSockets.get(nodeId);
+            if (sock) {
+              try {
+                sock.send(JSON.stringify({ type: "error", code: "REVOKED", message: "Device access revoked by owner" }));
+                sock.close(4003, "Revoked");
+              } catch {
+                /* ignore */
+              }
+              this.nodeSockets.delete(nodeId);
+            }
+            if (liveNode) liveNode.online = false;
+          }
+          await this.persistConfig();
+          this.broadcastCluster();
+          sendJson(res, 200, { ok: true, nodeId, status: action === "revoke" ? "revoked" : "allowed" });
+          return;
+        }
+
+        const devDeleteMatch = url.pathname.match(/^\/api\/devices\/([^/]+)$/);
+        if (req.method === "DELETE" && devDeleteMatch) {
+          const nodeId = decodeURIComponent(devDeleteMatch[1]);
+          const sock = this.nodeSockets.get(nodeId);
+          if (sock) {
+            try {
+              sock.close(4003, "Removed");
+            } catch {
+              /* ignore */
+            }
+            this.nodeSockets.delete(nodeId);
+          }
+          this.pairedDevices.delete(nodeId);
+          this.nodes.delete(nodeId);
+          await this.persistConfig();
+          this.broadcastCluster();
+          sendJson(res, 200, { ok: true, removed: nodeId });
           return;
         }
 
@@ -1350,14 +1691,23 @@ export class KivoCloudServer {
       ws.send(JSON.stringify({ type: "cluster_snapshot", ...this.getClusterSnapshot() }));
     });
 
-    this.nodeWss.on("connection", (ws) => {
+    this.nodeWss.on("connection", (ws, req) => {
       let boundNodeId: string | undefined;
+      const remoteAddr = req.socket?.remoteAddress;
 
       ws.on("message", async (raw) => {
         try {
           const msg = JSON.parse(raw.toString("utf8")) as WireMessage;
           if (msg.type === "hello") {
-            if (this.authToken && msg.token !== this.authToken) {
+            const devRec = this.pairedDevices.get(msg.node.nodeId);
+            if (devRec?.status === "revoked") {
+              ws.send(JSON.stringify({ type: "error", code: "REVOKED", message: "Device access has been revoked" } satisfies WireMessage));
+              ws.close(4003, "Revoked");
+              return;
+            }
+            const tokenMatchesDevice = Boolean(devRec?.tokenHash && msg.token && sha256Hex(msg.token) === devRec.tokenHash);
+            const tokenMatchesShared = Boolean(this.authToken && msg.token === this.authToken);
+            if (this.authToken && !tokenMatchesShared && !tokenMatchesDevice) {
               const errMsg: WireMessage = {
                 type: "error",
                 code: "UNAUTHORIZED",
@@ -1367,7 +1717,23 @@ export class KivoCloudServer {
               ws.close();
               return;
             }
+            if (this.requirePairing && !isLoopbackAddress(remoteAddr) && !tokenMatchesDevice && !tokenMatchesShared) {
+              ws.send(
+                JSON.stringify({
+                  type: "error",
+                  code: "PAIRING_REQUIRED",
+                  message: "Please pair this computer with a 6-digit pairing code first",
+                } satisfies WireMessage)
+              );
+              ws.close(4001, "Pairing required");
+              return;
+            }
             boundNodeId = msg.node.nodeId;
+            if (devRec) {
+              devRec.lastSeenAt = new Date().toISOString();
+              devRec.displayName = msg.node.displayName || devRec.displayName;
+              devRec.osPlatform = msg.node.osPlatform || devRec.osPlatform;
+            }
             this.nodeSockets.set(boundNodeId, ws);
             this.nodes.set(boundNodeId, { ...msg.node, online: true });
             this.broadcastCluster();

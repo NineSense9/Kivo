@@ -13,7 +13,8 @@ services:
       KIVO_SERVE_UI: "${KIVO_SERVE_UI:-true}"
       # Token required by local @kivo/daemon nodes connecting over /ws/node
       KIVO_CLOUD_TOKEN: "${KIVO_CLOUD_TOKEN:-}"
-      # Optional token protecting Web Console API & /ws/console
+      # Optional password lock protecting the hosted Web Studio & REST API (recommended for VPS)
+      KIVO_ADMIN_PASSWORD: "${KIVO_ADMIN_PASSWORD:-}"
       KIVO_CONSOLE_TOKEN: "${KIVO_CONSOLE_TOKEN:-}"
       # Default BYOK LLM (can also be configured live in the Web UI and persisted to /data)
       KIVO_LLM_PROTOCOL: "${KIVO_LLM_PROTOCOL:-openai-chat}"

@@ -735,6 +735,39 @@ export class KivoLocalDaemon {
     return this.getUplinkStatus();
   }
 
+  async pairWithCode(params: { cloudUrl: string; code: string; displayName?: string }) {
+    let raw = params.cloudUrl.trim();
+    if (!raw) throw new Error("请输入主控端地址");
+    if (!/^(https?|wss?):\/\//i.test(raw)) raw = `http://${raw}`;
+    const httpBase = raw
+      .replace(/^ws(s?):\/\//i, "http$1://")
+      .replace(/\/ws\/node\/?$/i, "")
+      .replace(/\/+$/, "");
+
+    const nextName = params.displayName?.trim() || this.displayName;
+    const res = await fetch(`${httpBase}/api/pairing/claim`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: params.code.trim(),
+        nodeId: this.nodeId,
+        displayName: nextName,
+        osPlatform: os.platform(),
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; nodeToken?: string; error?: string };
+    if (!res.ok || !data.ok || !data.nodeToken) {
+      throw new Error(data.error || `配对失败 (HTTP ${res.status})`);
+    }
+    const wsTarget = `${httpBase.replace(/^http/i, "ws")}/ws/node`;
+    const uplink = await this.updateUplink({
+      cloudUrl: wsTarget,
+      cloudToken: data.nodeToken,
+      displayName: nextName,
+    });
+    return { ok: true, httpBase, ...uplink };
+  }
+
   private connectToCloud(backoffMs = 1500): void {
     if (this.stopped || !this.cloudUrl) return;
     const ws = new WebSocket(this.cloudUrl);
@@ -888,6 +921,25 @@ export class KivoLocalDaemon {
           const body = (await readJsonBody(req)) as { cloudUrl?: string; cloudToken?: string; displayName?: string; clearToken?: boolean };
           const updated = await this.updateUplink(body);
           sendJson(res, 200, { ok: true, ...updated });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/pair") {
+          const body = (await readJsonBody(req)) as { cloudUrl?: string; code?: string; displayName?: string };
+          if (!body.cloudUrl?.trim() || !body.code?.trim()) {
+            sendJson(res, 400, { ok: false, error: "需要主控地址和 6 位配对码" });
+            return;
+          }
+          try {
+            const paired = await this.pairWithCode({
+              cloudUrl: body.cloudUrl,
+              code: body.code,
+              displayName: body.displayName,
+            });
+            sendJson(res, 200, paired);
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : "配对失败" });
+          }
           return;
         }
 

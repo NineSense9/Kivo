@@ -263,3 +263,80 @@ test("cloud config persists voiceConfig, policy, alerts across restarts and stre
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("6-digit pairing code mints device token, supports revocation, and password lock protects console API", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-auth-test-"));
+  const cfgPath = path.join(tmpDir, "cloud-config.json");
+
+  const cloud = new KivoCloudServer({ port: 0, authToken: "master-only-fallback", configFilePath: cfgPath });
+  const addr = await cloud.start();
+  const base = `http://${addr.host}:${addr.port}`;
+
+  const daemon = new KivoLocalDaemon({
+    port: 0,
+    pollIntervalMs: 0,
+    nodeId: "laptop-pair-test",
+    displayName: "My Laptop",
+    nodeConfigFilePath: path.join(tmpDir, "node-config.json"),
+    adapters: [createTestAdapter("Laptop DSH")],
+  });
+
+  try {
+    await daemon.start();
+
+    // 1. Main PC generates 6-digit pairing code
+    const genRes = await fetch(`${base}/api/pairing/code`, { method: "POST" });
+    assert.equal(genRes.status, 200);
+    const genJson = (await genRes.json()) as { ok: boolean; code: string };
+    assert.equal(genJson.ok, true);
+    assert.match(genJson.code, /^\d{6}$/);
+
+    // 2. Laptop daemon pairs via 6-digit code (no shared master token needed!)
+    const paired = await daemon.pairWithCode({ cloudUrl: base, code: genJson.code, displayName: "Office Laptop" });
+    assert.equal(paired.ok, true);
+    await waitFor(() => cloud.getClusterSnapshot().visual.onlineNodes === 1);
+
+    // Code is single-use: second claim must fail
+    const replayRes = await fetch(`${base}/api/pairing/claim`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: genJson.code, nodeId: "intruder-pc" }),
+    });
+    assert.equal(replayRes.status, 403);
+
+    // 3. Revoke laptop access -> immediately kicked offline!
+    const revRes = await fetch(`${base}/api/devices/laptop-pair-test/revoke`, { method: "POST" });
+    assert.equal(revRes.status, 200);
+    await waitFor(() => cloud.getClusterSnapshot().visual.onlineNodes === 0);
+
+    // 4. Enable self-hosted console password lock
+    const pwdRes = await fetch(`${base}/api/auth/password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ newPassword: "kivo-secret-pass" }),
+    });
+    assert.equal(pwdRes.status, 200);
+
+    // Unauthenticated API access now returns 401
+    const unauthCluster = await fetch(`${base}/api/cluster`);
+    assert.equal(unauthCluster.status, 401);
+
+    // Login with password returns sessionToken -> unlocks API
+    const loginRes = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "kivo-secret-pass" }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginJson = (await loginRes.json()) as { ok: boolean; sessionToken: string };
+    assert.equal(loginJson.ok, true);
+    const authedCluster = await fetch(`${base}/api/cluster`, {
+      headers: { Authorization: `Bearer ${loginJson.sessionToken}` },
+    });
+    assert.equal(authedCluster.status, 200);
+  } finally {
+    await daemon.stop();
+    await cloud.stop();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

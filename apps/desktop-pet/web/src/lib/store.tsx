@@ -35,6 +35,21 @@ export interface VoiceEngineProfile {
   ttsKeyHint?: string;
 }
 
+export interface PairedDeviceInfo {
+  nodeId: string;
+  displayName: string;
+  status: "allowed" | "revoked";
+  pairedAt: string;
+  lastSeenAt?: string;
+  osPlatform?: string;
+}
+
+export interface CloudAuthInfo {
+  passwordEnabled: boolean;
+  requirePairing: boolean;
+  activePairingCode?: { code: string; expiresAt: string };
+}
+
 interface CloudSnapshot {
   nodes: MachineNode[];
   notifications?: NotificationRecord[];
@@ -43,6 +58,8 @@ interface CloudSnapshot {
   llmProfile?: { protocol: LlmApiProtocol; baseUrl: string; model: string; hasKey: boolean; keyHint?: string };
   voiceProfile?: VoiceEngineProfile;
   serverInfo?: { requiresNodeToken: boolean; requiresConsoleToken: boolean; uiHosted: boolean; lanUrls?: string[] };
+  authInfo?: CloudAuthInfo;
+  pairedDevices?: PairedDeviceInfo[];
   preferences?: { hiddenAgents?: string[] };
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
@@ -75,6 +92,9 @@ export interface KivoContextValue {
   llmProfile?: CloudSnapshot["llmProfile"];
   voiceProfile?: VoiceEngineProfile;
   serverInfo?: CloudSnapshot["serverInfo"];
+  authInfo?: CloudAuthInfo;
+  pairedDevices: PairedDeviceInfo[];
+  authLocked: boolean;
   alertsConfigured?: CloudSnapshot["alertsConfigured"];
   link: { local: LinkState; cloud: LinkState };
   source: "cloud" | "local" | "demo" | "offline";
@@ -103,6 +123,12 @@ export interface KivoContextValue {
   testAlerts: () => Promise<number>;
   getLocalUplink: () => Promise<{ nodeId: string; displayName: string; cloudUrl: string; hasToken: boolean; cloudConnected: boolean } | null>;
   pairLocalNode: (cfg: { cloudUrl: string; cloudToken?: string; displayName?: string }) => Promise<boolean>;
+  pairWithCodeOnLocalNode: (cfg: { cloudUrl: string; code: string; displayName?: string }) => Promise<{ ok: boolean; error?: string }>;
+  generatePairingCode: () => Promise<{ ok: boolean; code?: string; expiresAt?: string; lanUrls?: string[]; error?: string }>;
+  setRequirePairing: (enabled: boolean) => Promise<boolean>;
+  setDeviceAccess: (nodeId: string, action: "allow" | "revoke" | "remove") => Promise<boolean>;
+  loginCloud: (password: string) => Promise<{ ok: boolean; error?: string }>;
+  setCloudPassword: (newPassword: string, currentPassword?: string) => Promise<{ ok: boolean; passwordEnabled?: boolean; error?: string }>;
 }
 
 const Ctx = createContext<KivoContextValue | null>(null);
@@ -186,6 +212,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   const [localEvents, setLocalEvents] = useState<AgentEvent[]>([]);
   const [tick, setTick] = useState(0);
   const [bootGrace, setBootGrace] = useState(true);
+  const [authLocked, setAuthLocked] = useState(false);
 
   useEffect(() => {
     const t = setTimeout(() => setBootGrace(false), 1800);
@@ -245,6 +272,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   const cloudLink = useSocket(wsUrl(settings.cloudUrl, "/ws/console", settings.cloudToken), (data) => {
     const msg = data as { type?: string } & CloudSnapshot;
     if (msg.type === "cluster_snapshot") {
+      setAuthLocked(false);
       setCloud(msg);
       if (Array.isArray(msg.preferences?.hiddenAgents)) {
         const incoming = msg.preferences!.hiddenAgents!;
@@ -255,6 +283,26 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       }
     }
   });
+
+  // Probe cloud auth lock status when cloudUrl/token changes or console WS is disconnected
+  useEffect(() => {
+    if (cloudLink === "online") {
+      setAuthLocked(false);
+      return;
+    }
+    let alive = true;
+    fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/auth/status`, { headers: cloudHeaders })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { locked?: boolean } | null) => {
+        if (alive && d) setAuthLocked(Boolean(d.locked));
+      })
+      .catch(() => {
+        if (alive) setAuthLocked(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [cloudLink, settings.cloudUrl, cloudHeaders]);
 
   // Seed recent events from the local REST endpoint once it's reachable.
   useEffect(() => {
@@ -698,6 +746,110 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     [localLink, settings.localUrl, updateSettings]
   );
 
+  const pairWithCodeOnLocalNode = useCallback(
+    async (cfg: { cloudUrl: string; code: string; displayName?: string }) => {
+      if (localLink !== "online") return { ok: false, error: "本机 Kivo 节点未启动，无法执行配对" };
+      const res = await fetch(`${settings.localUrl}/api/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cfg),
+      }).catch((e: Error) => new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500 }));
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; httpBase?: string; error?: string };
+      if (data.ok && data.httpBase) {
+        updateSettings({ cloudUrl: data.httpBase });
+        return { ok: true };
+      }
+      return { ok: false, error: data.error ?? "配对失败" };
+    },
+    [localLink, settings.localUrl, updateSettings]
+  );
+
+  const generatePairingCode = useCallback(async () => {
+    if (cloudLink !== "online") return { ok: false, error: "云端控制面未在线" };
+    const r = await jsonFetch<{ ok?: boolean; code?: string; expiresAt?: string; lanUrls?: string[]; error?: string }>(
+      `${settings.cloudUrl}/api/pairing/code`,
+      { method: "POST", headers: cloudHeaders }
+    ).catch((e: Error) => ({ ok: false, error: e.message }));
+    return { ok: Boolean(r.ok), ...r };
+  }, [cloudLink, settings.cloudUrl, cloudHeaders]);
+
+  const setRequirePairing = useCallback(
+    async (enabled: boolean) => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(`${settings.cloudUrl}/api/auth/settings`, {
+        method: "PUT",
+        headers: cloudHeaders,
+        body: JSON.stringify({ requirePairing: enabled }),
+      }).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const setDeviceAccess = useCallback(
+    async (nodeId: string, action: "allow" | "revoke" | "remove") => {
+      if (cloudLink !== "online") return false;
+      const enc = encodeURIComponent(nodeId);
+      const url = action === "remove" ? `${settings.cloudUrl}/api/devices/${enc}` : `${settings.cloudUrl}/api/devices/${enc}/${action}`;
+      const r = await jsonFetch<{ ok?: boolean }>(url, {
+        method: action === "remove" ? "DELETE" : "POST",
+        headers: cloudHeaders,
+      }).catch(() => ({ ok: false }));
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const loginCloud = useCallback(
+    async (password: string) => {
+      try {
+        const res = await fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/auth/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { ok?: boolean; sessionToken?: string; error?: string };
+        if (res.ok && data.ok && data.sessionToken) {
+          updateSettings({ cloudToken: data.sessionToken });
+          setAuthLocked(false);
+          return { ok: true };
+        }
+        return { ok: false, error: data.error ?? "密码不正确" };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "连接失败" };
+      }
+    },
+    [settings.cloudUrl, updateSettings]
+  );
+
+  const setCloudPassword = useCallback(
+    async (newPassword: string, currentPassword?: string) => {
+      if (cloudLink !== "online") return { ok: false, error: "云端控制面未在线" };
+      try {
+        const res = await fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/auth/password`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...cloudHeaders },
+          body: JSON.stringify({ newPassword, currentPassword }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          passwordEnabled?: boolean;
+          sessionToken?: string;
+          error?: string;
+        };
+        if (res.ok && data.ok) {
+          if (data.sessionToken) updateSettings({ cloudToken: data.sessionToken });
+          else if (!data.passwordEnabled) updateSettings({ cloudToken: "" });
+          return { ok: true, passwordEnabled: data.passwordEnabled };
+        }
+        return { ok: false, error: data.error ?? "设置密码失败" };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "请求失败" };
+      }
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders, updateSettings]
+  );
+
   const value: KivoContextValue = {
     settings,
     updateSettings,
@@ -711,6 +863,9 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     llmProfile: cloud?.llmProfile,
     voiceProfile: cloud?.voiceProfile,
     serverInfo: cloud?.serverInfo,
+    authInfo: cloud?.authInfo,
+    pairedDevices: cloud?.pairedDevices ?? [],
+    authLocked,
     alertsConfigured: cloud?.alertsConfigured,
     link: { local: localLink, cloud: cloudLink },
     source,
@@ -739,6 +894,12 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     testAlerts,
     getLocalUplink,
     pairLocalNode,
+    pairWithCodeOnLocalNode,
+    generatePairingCode,
+    setRequirePairing,
+    setDeviceAccess,
+    loginCloud,
+    setCloudPassword,
   };
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

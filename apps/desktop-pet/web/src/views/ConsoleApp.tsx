@@ -5,6 +5,7 @@ import { Topbar } from "../components/Topbar";
 import { CallView } from "../components/CallView";
 import { AgentManagerModal } from "../components/AgentManager";
 import { CommandPalette } from "../components/CommandPalette";
+import { LockScreen } from "../components/LockScreen";
 import { filterVisibleGroups, groupAgents } from "../lib/aggregate";
 import { agentMeta } from "../lib/agents";
 import { desktop } from "../lib/desktop";
@@ -33,7 +34,7 @@ const TITLES: Record<string, string> = {
 };
 
 export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p: string) => void }) {
-  const { nodes, settings, refresh, source, link } = useKivo();
+  const { nodes, settings, refresh, source, link, authLocked } = useKivo();
   const [calling, setCalling] = useState(false);
   const [managingAgents, setManagingAgents] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -174,6 +175,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
           onClose={() => setCmdOpen(false)}
         />
       )}
+      {authLocked && <LockScreen />}
     </div>
   );
 }

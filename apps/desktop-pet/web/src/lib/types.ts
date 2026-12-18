@@ -16,6 +16,11 @@ export interface AdapterCapabilities {
   l2FocusWindow: boolean;
 }
 
+export interface AgentModelOption {
+  id: string;
+  label: string;
+}
+
 export interface AgentDiscoveryResult {
   type: string;
   displayName: string;
@@ -24,6 +29,7 @@ export interface AgentDiscoveryResult {
   version?: string;
   installPath?: string;
   dataDir?: string;
+  availableModels?: AgentModelOption[];
   capabilities: AdapterCapabilities;
   notes?: string;
 }
@@ -229,6 +235,7 @@ export interface DispatchTaskRequest {
   nodeId?: string;
   adapterType: string;
   sessionId?: string;
+  model?: string;
   prompt: string;
   title?: string;
   workspacePath?: string;

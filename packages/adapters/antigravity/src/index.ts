@@ -1,13 +1,15 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import {
   planProgress,
   type AgentAdapter,
   type AgentDiscoveryResult,
+  type AgentModelOption,
   type AgentSessionSnapshot,
   type AgentState,
   type AgentQuota,
@@ -15,6 +17,8 @@ import {
   type SessionDetail,
 } from "@kivo/protocol";
 import { parseAntigravityTranscript, type ParsedTranscript } from "./transcript.js";
+
+const execFileAsync = promisify(execFile);
 
 export { parseAntigravityTranscript, toolLabel } from "./transcript.js";
 
@@ -75,6 +79,7 @@ export class AntigravityAdapter implements AgentAdapter {
   private readonly quickCache = new Map<string, QuickCacheEntry>();
   private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
   private readonly spawnedCli = new Map<string, ChildProcess>();
+  private modelsCache?: { at: number; models: AgentModelOption[] };
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.opts = options;
@@ -120,6 +125,39 @@ export class AntigravityAdapter implements AgentAdapter {
     );
   }
 
+  private async listAvailableModels(cliPath?: string): Promise<AgentModelOption[]> {
+    if (!cliPath) return [];
+    const now = Date.now();
+    if (this.modelsCache && now - this.modelsCache.at < 5 * 60_000) {
+      return this.modelsCache.models;
+    }
+    try {
+      const { stdout } = await execFileAsync(cliPath, ["models"], {
+        timeout: 4000,
+        windowsHide: true,
+      });
+      const models: AgentModelOption[] = [];
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const parts = line.split(/\t+/);
+        if (parts.length >= 2) {
+          const id = parts[0].trim();
+          const label = parts.slice(1).join(" ").trim();
+          if (id && !models.some((m) => m.id === id)) {
+            models.push({ id, label: label || id });
+          }
+        }
+      }
+      if (models.length > 0) {
+        this.modelsCache = { at: now, models };
+      }
+      return models;
+    } catch {
+      return this.modelsCache?.models ?? [];
+    }
+  }
+
   async discover(): Promise<AgentDiscoveryResult> {
     const brainDir = path.join(this.appDataDir, "brain");
     const hasDir = fs.existsSync(this.appDataDir);
@@ -136,6 +174,7 @@ export class AntigravityAdapter implements AgentAdapter {
     const installed = hasDir || Boolean(cliPath) || lsReachable;
     const running =
       lsReachable || (hasBrain && (await this.hasRecentBrainActivity(brainDir, 120_000)));
+    const availableModels = installed ? await this.listAvailableModels(cliPath) : [];
 
     return {
       type: this.type,
@@ -145,6 +184,7 @@ export class AntigravityAdapter implements AgentAdapter {
       version: process.env.ANTIGRAVITY_LS_VERSION,
       installPath: cliPath,
       dataDir: hasDir ? this.appDataDir : undefined,
+      availableModels: availableModels.length > 0 ? availableModels : undefined,
       capabilities: {
         l1Watch: installed,
         l2Dispatch: lsReachable || Boolean(cliPath),
@@ -336,40 +376,89 @@ export class AntigravityAdapter implements AgentAdapter {
     }
   }
 
+  private spawnCliChecked(cliPath: string, args: string[], cwd: string, trackKey: string): Promise<void> {
+    const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cliPath);
+    return new Promise<void>((resolve, reject) => {
+      const child = spawn(cliPath, args, {
+        cwd,
+        shell: isBatch,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      this.spawnedCli.set(trackKey, child);
+      let settled = false;
+      let errBuf = "";
+
+      child.stdout?.on("data", () => {
+        /* drain stdout so child never blocks */
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (errBuf.length < 1024) errBuf += chunk.toString("utf8");
+      });
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      }, 2200);
+
+      child.on("error", (err) => {
+        if (this.spawnedCli.get(trackKey) === child) this.spawnedCli.delete(trackKey);
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+
+      child.on("exit", (code) => {
+        if (this.spawnedCli.get(trackKey) === child) this.spawnedCli.delete(trackKey);
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          if (code === 0) {
+            resolve();
+          } else {
+            const detail = errBuf.trim();
+            if (/conversation\s+["']?[^"'\s]+["']?\s+not\s+found/i.test(detail)) {
+              reject(
+                new Error(
+                  "Antigravity 官方暂未开放向桌面端已有会话直接注入追问（agy CLI 仅能续聊 CLI 自建会话）。请切到「开新会话」继续，或在 Codex / DSH / Claude Code 中直接原会话追问。"
+                )
+              );
+            } else {
+              reject(new Error(detail || `agy CLI 启动失败（退出码 ${code ?? -1}）`));
+            }
+          }
+        }
+      });
+    });
+  }
+
   async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {
     const { address, csrfToken, projectId } = this.getLsConfig();
     const cliPath = this.getCliPath();
     const cwd = req.workspacePath && fs.existsSync(req.workspacePath) ? req.workspacePath : process.cwd();
 
-    // 1. Continue an existing Antigravity conversation directly via official `agy --conversation <id> --print <prompt>`
+    // 1. Continue an existing CLI conversation via official `agy --conversation <id> --print <prompt>`
     if (req.sessionId?.trim()) {
       const targetId = req.sessionId.trim();
       if (!cliPath) {
         throw new Error("未找到本地 agy CLI，暂无法向原 Antigravity 会话追加消息");
       }
-      const args = ["--conversation", targetId, "--print", req.prompt];
-      const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cliPath);
-      const child = spawn(cliPath, args, {
-        cwd,
-        shell: isBatch,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      this.spawnedCli.set(targetId, child);
-      child.on("exit", () => {
-        if (this.spawnedCli.get(targetId) === child) this.spawnedCli.delete(targetId);
-      });
-      child.on("error", () => {
-        if (this.spawnedCli.get(targetId) === child) this.spawnedCli.delete(targetId);
-      });
+      const args = ["--conversation", targetId];
+      if (req.model?.trim()) args.push("--model", req.model.trim());
+      args.push("--print", req.prompt);
+      await this.spawnCliChecked(cliPath, args, cwd, targetId);
       return { sessionId: targetId, message: "已向当前 Antigravity 原会话发送追问" };
     }
 
-    // 2. Start a new conversation via ConversationService if reachable
+    // 2. Start a new conversation via official ConversationService (appears live in Antigravity Desktop GUI!)
     if (address && csrfToken) {
       const payload: Record<string, unknown> = {
         title: req.title ?? req.prompt.slice(0, 48),
-        model: req.model ?? "flash",
+        model: req.model?.trim() || "flash",
         tags: ["kivo"],
         prompt: [{ text: req.prompt }],
       };
@@ -381,30 +470,27 @@ export class AntigravityAdapter implements AgentAdapter {
       );
       const id = res?.conversation?.id ?? res?.conversation?.conversationId;
       if (id) {
-        return { sessionId: id, message: "已在本地 Antigravity 创建新会话" };
+        return {
+          sessionId: id,
+          message: req.model?.trim()
+            ? `已使用 ${req.model.trim()} 在本地 Antigravity 创建新会话`
+            : "已在本地 Antigravity 创建新会话",
+        };
       }
     }
 
     // 3. Fallback / remote-PC standalone mode: spawn `agy --print <prompt>` cleanly without needing env vars
     if (cliPath) {
       const tempId = `agy-cli-${crypto.randomUUID().slice(0, 8)}`;
-      const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cliPath);
       const args = ["--print", req.prompt];
-      if (req.model) args.unshift("--model", req.model);
-      const child = spawn(cliPath, args, {
-        cwd,
-        shell: isBatch,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      this.spawnedCli.set(tempId, child);
-      child.on("exit", () => {
-        if (this.spawnedCli.get(tempId) === child) this.spawnedCli.delete(tempId);
-      });
-      child.on("error", () => {
-        if (this.spawnedCli.get(tempId) === child) this.spawnedCli.delete(tempId);
-      });
-      return { sessionId: tempId, message: `已通过 agy CLI 在 ${cwd} 启动新会话` };
+      if (req.model?.trim()) args.unshift("--model", req.model.trim());
+      await this.spawnCliChecked(cliPath, args, cwd, tempId);
+      return {
+        sessionId: tempId,
+        message: req.model?.trim()
+          ? `已使用 ${req.model.trim()} 通过 agy CLI 在 ${cwd} 启动新会话`
+          : `已通过 agy CLI 在 ${cwd} 启动新会话`,
+      };
     }
 
     throw new Error("未检测到本地 Antigravity ConversationService 或 agy CLI，无法远程派活");

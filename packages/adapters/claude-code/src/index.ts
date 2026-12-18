@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import type {
   AgentAdapter,
   AgentDiscoveryResult,
+  AgentModelOption,
   AgentQuota,
   AgentSessionSnapshot,
   AgentState,
@@ -355,6 +356,19 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const sessions = installed ? await this.listSessions("local-probe") : [];
     const running = sessions.some((s) => s.state === "running" || s.state === "thinking") || this.spawned.size > 0;
 
+    const availableModels: AgentModelOption[] = [];
+    const pushModel = (id?: string, label?: string) => {
+      const v = id?.trim();
+      if (!v || availableModels.some((m) => m.id === v)) return;
+      availableModels.push({ id: v, label: label ?? v });
+    };
+    for (const s of sessions) {
+      if (s.model) pushModel(s.model);
+    }
+    pushModel("opus", "Claude Opus (默认别名)");
+    pushModel("sonnet", "Claude Sonnet (默认别名)");
+    pushModel("haiku", "Claude Haiku (快速别名)");
+
     return {
       type: this.type,
       displayName: this.displayName,
@@ -362,6 +376,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
       running,
       installPath: bin,
       dataDir: hasHome ? this.claudeHome : undefined,
+      availableModels: installed ? availableModels : undefined,
       capabilities: {
         l1Watch: installed,
         l2Dispatch: Boolean(bin),
@@ -495,9 +510,10 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const resumeId = req.sessionId?.trim();
     const sessionId = resumeId || `claude-dispatch-${Date.now()}`;
     const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+    const modelArgs = req.model?.trim() ? ["--model", req.model.trim()] : [];
     const args = resumeId
-      ? ["--resume", resumeId, "-p", req.prompt, "--output-format", "stream-json", "--verbose"]
-      : ["-p", req.prompt, "--output-format", "stream-json", "--verbose"];
+      ? ["--resume", resumeId, ...modelArgs, "-p", req.prompt, "--output-format", "stream-json", "--verbose"]
+      : [...modelArgs, "-p", req.prompt, "--output-format", "stream-json", "--verbose"];
     const child = spawn(bin, args, {
       cwd,
       stdio: "ignore",

@@ -2144,6 +2144,36 @@ select {
   flex: 1;
   min-width: 260px;
 }
+.composer-model {
+  flex-shrink: 0;
+}
+.composer-model-select {
+  height: 34px;
+  max-width: 240px;
+  padding: 0 28px 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line-2);
+  background: rgba(10, 13, 19, 0.78)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238d97aa' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E")
+    no-repeat right 10px center;
+  appearance: none;
+  color: var(--text-0);
+  font-size: 12.2px;
+  font-weight: 600;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.composer-model-select:hover {
+  border-color: var(--line-3);
+}
+.composer-model-select:focus {
+  border-color: rgba(96, 165, 250, 0.65);
+  box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.12);
+}
+.composer-model-select option {
+  background: var(--bg-2);
+  color: var(--text-0);
+}
 .composer-ctx-label {
   display: inline-flex;
   align-items: center;

@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BatteryMedium, ChevronDown, ChevronUp, RefreshCw, Timer, Wallet } from "lucide-react";
 import { useKivo } from "../lib/store";
 import type { AgentGroup } from "../lib/aggregate";
 import type { AgentQuota, QuotaItem } from "../lib/types";
+
+const QUOTA_POLL_MS = 60_000;
+const quotaCache = new Map<string, { at: number; quota: AgentQuota }>();
 
 function untilText(iso?: string): string | undefined {
   if (!iso) return undefined;
@@ -70,25 +73,60 @@ function QuotaRow({ item }: { item: QuotaItem }) {
 export function QuotaCard({ group }: { group: AgentGroup }) {
   const { fetchQuota } = useKivo();
   const host = group.hosts.find((h) => h.node.online) ?? group.hosts[0];
-  const [quota, setQuota] = useState<AgentQuota | null>(null);
+  const hostNodeId = host?.node.nodeId;
+  const cacheKey = hostNodeId ? `${hostNodeId}:${group.type}` : "";
+
+  const [quota, setQuota] = useState<AgentQuota | null>(() => (cacheKey ? (quotaCache.get(cacheKey)?.quota ?? null) : null));
   const [loading, setLoading] = useState(false);
+  const [initialPending, setInitialPending] = useState(() => Boolean(cacheKey && !quotaCache.has(cacheKey)));
   const [expanded, setExpanded] = useState(false);
 
+  const fetchQuotaRef = useRef(fetchQuota);
+  fetchQuotaRef.current = fetchQuota;
+  const reqSeqRef = useRef(0);
+
   const load = useCallback(
-    async (refresh = false) => {
-      if (!host) return;
-      setLoading(true);
-      setQuota(await fetchQuota(host.node.nodeId, group.type, refresh));
-      setLoading(false);
+    async (refresh = false, silent = false) => {
+      if (!hostNodeId) return;
+      const seq = ++reqSeqRef.current;
+      const key = `${hostNodeId}:${group.type}`;
+      if (!silent) setLoading(true);
+      const next = await fetchQuotaRef.current(hostNodeId, group.type, refresh);
+      if (seq !== reqSeqRef.current) return;
+      if (next) {
+        quotaCache.set(key, { at: Date.now(), quota: next });
+        setQuota(next);
+      } else if (!silent && !quotaCache.has(key)) {
+        setQuota(null);
+      }
+      setInitialPending(false);
+      if (!silent) setLoading(false);
     },
-    [fetchQuota, host?.node.nodeId, group.type]
+    [hostNodeId, group.type]
   );
 
   useEffect(() => {
-    setQuota(null);
+    if (!hostNodeId) return;
+    const key = `${hostNodeId}:${group.type}`;
+    const cached = quotaCache.get(key);
     setExpanded(false);
-    void load(false);
-  }, [load]);
+    if (cached) {
+      setQuota(cached.quota);
+      setInitialPending(false);
+      if (Date.now() - cached.at >= QUOTA_POLL_MS) {
+        void load(false, true);
+      }
+    } else {
+      setQuota(null);
+      setInitialPending(true);
+      void load(false, true);
+    }
+
+    const timer = setInterval(() => {
+      void load(false, true);
+    }, QUOTA_POLL_MS);
+    return () => clearInterval(timer);
+  }, [hostNodeId, group.type, load]);
 
   if (!host) return null;
   const items = quota?.items ?? [];
@@ -106,13 +144,13 @@ export function QuotaCard({ group }: { group: AgentGroup }) {
         </div>
         <div className="hstack" style={{ gap: 8 }}>
           {quota && <span className="card-sub">来源 {quota.source}</span>}
-          <button className="btn sm ghost icon" title="刷新额度" disabled={loading} onClick={() => void load(true)}>
+          <button className="btn sm ghost icon" title="手动刷新额度（后台每 1 分钟静默更新）" disabled={loading} onClick={() => void load(true, false)}>
             <RefreshCw className={loading ? "spin" : undefined} />
           </button>
         </div>
       </div>
       <div style={{ padding: "12px 20px 16px" }}>
-        {loading && !quota ? (
+        {initialPending && !quota ? (
           <div className="muted">正在读取额度…</div>
         ) : !quota ? (
           <div className="muted">该 Agent 暂不支持额度查询，或节点未连接。</div>

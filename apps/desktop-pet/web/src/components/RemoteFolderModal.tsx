@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUp,
@@ -36,20 +36,27 @@ export function RemoteFolderModal({
   const [pathInput, setPathInput] = useState(initialPath ?? "");
   const [loading, setLoading] = useState(true);
 
+  const listNodeDirsRef = useRef(listNodeDirs);
+  listNodeDirsRef.current = listNodeDirs;
+  const initialPathRef = useRef(initialPath);
+  const reqSeqRef = useRef(0);
+
   const loadDir = useCallback(
     async (targetPath?: string) => {
+      const seq = ++reqSeqRef.current;
       setLoading(true);
-      const res = await listNodeDirs(node.nodeId, targetPath?.trim() || undefined);
+      const res = await listNodeDirsRef.current(node.nodeId, targetPath?.trim() || undefined);
+      if (seq !== reqSeqRef.current) return;
       setData(res);
       setPathInput(res.currentPath ?? "");
       setLoading(false);
     },
-    [listNodeDirs, node.nodeId]
+    [node.nodeId]
   );
 
   useEffect(() => {
-    void loadDir(initialPath);
-  }, [loadDir, initialPath]);
+    void loadDir(initialPathRef.current);
+  }, [loadDir]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -170,8 +177,8 @@ export function RemoteFolderModal({
         </form>
 
         {/* Directory Listing */}
-        <div className="rfm-list">
-          {loading ? (
+        <div className="rfm-list" style={loading && data ? { opacity: 0.65, transition: "opacity 0.12s ease" } : undefined}>
+          {loading && !data ? (
             <div className="rfm-state">
               <Loader2 className="spin" style={{ width: 20, height: 20, color: "#93c5fd" }} />
               <span>正在读取 {node.displayName} 的目录…</span>

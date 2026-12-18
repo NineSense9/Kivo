@@ -8,6 +8,7 @@ import {
   planProgress,
   type AgentAdapter,
   type AgentDiscoveryResult,
+  type AgentModelOption,
   type AgentSessionSnapshot,
   type AgentState,
   type AgentQuota,
@@ -162,12 +163,39 @@ export class CodexAdapter implements AgentAdapter {
     return storeCli;
   }
 
+  private readAvailableModels(sessions: AgentSessionSnapshot[]): AgentModelOption[] {
+    const out: AgentModelOption[] = [];
+    const push = (id?: string, suffix?: string) => {
+      const v = id?.trim();
+      if (!v || out.some((m) => m.id === v)) return;
+      out.push({ id: v, label: suffix ? `${v} (${suffix})` : v });
+    };
+    try {
+      const cfgPath = path.join(this.codexHome, "config.toml");
+      if (fs.existsSync(cfgPath)) {
+        const raw = fs.readFileSync(cfgPath, "utf8");
+        const m = raw.match(/^\s*model\s*=\s*"([^"]+)"/m);
+        if (m?.[1]) push(m[1], "当前默认");
+      }
+    } catch {
+      /* ignore config.toml parse error */
+    }
+    for (const s of sessions) {
+      if (s.model) push(s.model);
+    }
+    for (const preset of ["gpt-6.3-astra", "gpt-5.4", "o3", "codex-mini-latest"]) {
+      push(preset);
+    }
+    return out;
+  }
+
   async discover(): Promise<AgentDiscoveryResult> {
     const hasHome = fs.existsSync(this.codexHome);
     const cli = await this.findCodexCli();
     const installed = hasHome || Boolean(cli);
     const sessions = installed ? await this.listSessions("local-probe") : [];
     const running = sessions.some((s) => s.state === "running" || s.state === "thinking");
+    const availableModels = installed ? this.readAvailableModels(sessions) : [];
 
     return {
       type: this.type,
@@ -176,6 +204,7 @@ export class CodexAdapter implements AgentAdapter {
       running,
       installPath: cli,
       dataDir: hasHome ? this.codexHome : undefined,
+      availableModels: availableModels.length > 0 ? availableModels : undefined,
       capabilities: {
         l1Watch: installed,
         l2Dispatch: Boolean(cli),
@@ -535,9 +564,10 @@ export class CodexAdapter implements AgentAdapter {
     const nowIso = new Date().toISOString();
     const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cli);
 
+    const modelArgs = req.model?.trim() ? ["-m", req.model.trim()] : [];
     const args = resumeTarget
-      ? ["exec", "resume", "--skip-git-repo-check", "--json", resumeTarget, "-"]
-      : ["exec", "--cd", cwd, "--skip-git-repo-check", "--json", "-"];
+      ? ["exec", "resume", ...modelArgs, "--skip-git-repo-check", "--json", resumeTarget, "-"]
+      : ["exec", ...modelArgs, "--cd", cwd, "--skip-git-repo-check", "--json", "-"];
 
     const child = spawn(cli, args, {
       cwd,

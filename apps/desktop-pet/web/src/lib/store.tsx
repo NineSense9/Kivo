@@ -369,9 +369,10 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       .slice(0, 60);
   }, [localEvents, cloud?.majorEvents]);
 
+  const localNodeIdRaw = local?.node.nodeId;
   const isLocalNode = useCallback(
-    (nodeId: string) => localLink === "online" && local?.node.nodeId === nodeId,
-    [localLink, local]
+    (nodeId: string) => localLink === "online" && localNodeIdRaw === nodeId,
+    [localLink, localNodeIdRaw]
   );
 
   const refresh = useCallback(async () => {
@@ -394,7 +395,10 @@ export function KivoProvider({ children }: { children: ReactNode }) {
           return d.error ? null : d;
         }
         if (cloudLink === "online") {
-          const d = await jsonFetch<SessionDetail & { error?: string }>(`${settings.cloudUrl}/api/nodes/${enc(nodeId)}/sessions/${enc(adapterType)}/${enc(sessionId)}`);
+          const d = await jsonFetch<SessionDetail & { error?: string }>(
+            `${settings.cloudUrl}/api/nodes/${enc(nodeId)}/sessions/${enc(adapterType)}/${enc(sessionId)}`,
+            { headers: cloudHeaders }
+          );
           return d.error ? null : d;
         }
       } catch {
@@ -402,7 +406,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       }
       return null;
     },
-    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl]
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
   );
 
   const fetchQuota = useCallback(
@@ -415,7 +419,11 @@ export function KivoProvider({ children }: { children: ReactNode }) {
           return (q as { items?: unknown }).items ? q : null;
         }
         if (cloudLink === "online") {
-          const q = await jsonFetch<AgentQuota>(`${settings.cloudUrl}/api/nodes/${enc(nodeId)}/quota/${enc(adapterType)}`, undefined, 15000);
+          const q = await jsonFetch<AgentQuota>(
+            `${settings.cloudUrl}/api/nodes/${enc(nodeId)}/quota/${enc(adapterType)}`,
+            { headers: cloudHeaders },
+            15000
+          );
           return (q as { items?: unknown }).items ? q : null;
         }
       } catch {
@@ -423,7 +431,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       }
       return null;
     },
-    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl]
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
   );
 
   const dispatch = useCallback(

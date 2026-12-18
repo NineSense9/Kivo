@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Clock3,
+  Cpu,
   FolderOpen,
   FolderSearch,
   History,
@@ -28,6 +29,30 @@ import { useKivo } from "../lib/store";
 const TIER_LABEL = { observer: "只读观察", copilot: "半托管", autopilot: "全托管" } as const;
 const RECENT_WS_BY_NODE_KEY = "kivo:recent-workspaces-by-node";
 const LEGACY_RECENT_WS_KEY = "kivo:recent-workspaces";
+const DISPATCH_MODEL_KEY = "kivo:dispatch-model-by-agent";
+
+function readSavedModelMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(DISPATCH_MODEL_KEY);
+    const obj = raw ? (JSON.parse(raw) as unknown) : {};
+    return obj && typeof obj === "object" && !Array.isArray(obj) ? (obj as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveModelForAgent(agentType: string, modelId: string): Record<string, string> {
+  const prev = readSavedModelMap();
+  const next = { ...prev };
+  if (modelId.trim()) next[agentType] = modelId.trim();
+  else delete next[agentType];
+  try {
+    localStorage.setItem(DISPATCH_MODEL_KEY, JSON.stringify(next));
+  } catch {
+    /* ignore */
+  }
+  return next;
+}
 
 const STARTERS: Array<{ label: string; prompt: string }> = [
   { label: "跑单测并修复", prompt: "跑一遍当前项目的单元测试，定位并修复所有失败的用例，最后汇总改动点。" },
@@ -88,6 +113,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const hosts = allHosts.filter((h) => h.adapter.capabilities.l2Dispatch);
   const [nodeId, setNodeId] = useState<string | undefined>(hosts[0]?.node.nodeId);
   const [savedWorkspacesMap, setSavedWorkspacesMap] = useState<Record<string, string[]>>(() => readSavedWorkspacesMap());
+  const [savedModelMap, setSavedModelMap] = useState<Record<string, string>>(() => readSavedModelMap());
   const [workspace, setWorkspace] = useState("");
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
@@ -96,9 +122,33 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [toast, showToast] = useToast();
 
-  const chosenNode = hosts.find((h) => h.node.nodeId === nodeId)?.node ?? hosts[0]?.node;
+  const chosenHost = hosts.find((h) => h.node.nodeId === nodeId) ?? hosts[0];
+  const chosenNode = chosenHost?.node;
   const chosenNodeKey = chosenNode?.nodeId ?? "__default__";
   const isTargetLocal = Boolean(chosenNode && localNodeId && chosenNode.nodeId === localNodeId);
+
+  const availableModels = useMemo(() => {
+    const out: Array<{ id: string; label: string }> = [];
+    const push = (id?: string, label?: string) => {
+      const v = id?.trim();
+      if (!v || out.some((m) => m.id === v)) return;
+      out.push({ id: v, label: label?.trim() || v });
+    };
+    for (const m of chosenHost?.adapter.availableModels ?? []) push(m.id, m.label);
+    for (const h of hosts) {
+      for (const m of h.adapter.availableModels ?? []) push(m.id, m.label);
+    }
+    if (group?.type !== "dsh") {
+      for (const s of group?.sessions ?? []) {
+        if (s.model) push(s.model, s.model);
+      }
+    }
+    return out;
+  }, [chosenHost, hosts, group]);
+
+  const selectedModelRaw = group ? (savedModelMap[group.type] ?? "") : "";
+  const selectedModel = availableModels.some((m) => m.id === selectedModelRaw) ? selectedModelRaw : "";
+  const selectedModelLabel = availableModels.find((m) => m.id === selectedModel)?.label;
 
   useEffect(() => {
     if (hosts.length > 0 && !hosts.some((h) => h.node.nodeId === nodeId)) {
@@ -191,6 +241,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
       const r = await dispatch({
         nodeId: chosenNode?.nodeId,
         adapterType: group.type,
+        model: selectedModel || undefined,
         prompt: prompt.trim(),
         workspacePath: workspace.trim() || undefined,
         source: "pet",
@@ -353,6 +404,34 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 </button>
               </div>
             </div>
+
+            {group && (
+              <div className="composer-ctx-group composer-model">
+                <span className="composer-ctx-label">
+                  <Cpu />
+                  模型
+                </span>
+                {availableModels.length > 0 ? (
+                  <select
+                    className="composer-model-select"
+                    value={selectedModel}
+                    onChange={(e) => setSavedModelMap(saveModelForAgent(group.type, e.target.value))}
+                    title="选择派发此任务时使用的模型"
+                  >
+                    <option value="">默认模型（跟随客户端）</option>
+                    {availableModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="c-pill" style={{ opacity: 0.7, cursor: "default" }} title="该 Agent 的 CLI 将自动使用其配置文件中的默认模型">
+                    跟随客户端配置
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           {recentWorkspaces.length > 0 && (
@@ -468,6 +547,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   <div className="flight-title">调度链路预演</div>
                   <div className="dim" style={{ fontSize: 11.5 }}>
                     {group?.meta.name} @ {chosenNode?.displayName ?? "未选设备"}
+                    {selectedModelLabel ? ` · ${selectedModelLabel}` : ""}
                   </div>
                 </div>
               </div>

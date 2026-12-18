@@ -93,7 +93,8 @@ export function AgentDetail({ group, navigate }: Props) {
   const [tlExpanded, setTlExpanded] = useState(false);
   const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
   const [followOpen, setFollowOpen] = useState(false);
-  const [followMode, setFollowMode] = useState<"resume" | "new">("resume");
+  const [followMode, setFollowMode] = useState<"resume" | "new">(() => (group?.type === "antigravity" ? "new" : "resume"));
+  const [followModel, setFollowModel] = useState("");
   const [followPrompt, setFollowPrompt] = useState("");
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
@@ -131,6 +132,8 @@ export function AgentDetail({ group, navigate }: Props) {
     setDetail(null);
     setLimit(20);
     setOpenRows({});
+    setFollowMode(group?.type === "antigravity" ? "new" : "resume");
+    setFollowModel("");
   }, [group?.type]);
 
   useEffect(() => {
@@ -502,84 +505,107 @@ export function AgentDetail({ group, navigate }: Props) {
               </div>
             )}
 
-            {followOpen && current && group.hosts.some((h) => h.node.nodeId === current.nodeId && h.adapter.capabilities.l2Dispatch) && (
-              <div className="card followup-bar">
-                <div className="tl-tabs" style={{ flexShrink: 0 }}>
-                  <button type="button" className={`tl-tab${followMode === "resume" ? " on" : ""}`} onClick={() => setFollowMode("resume")}>
-                    延续原会话
-                  </button>
-                  <button type="button" className={`tl-tab${followMode === "new" ? " on" : ""}`} onClick={() => setFollowMode("new")}>
-                    开新会话
+            {followOpen && current && group.hosts.some((h) => h.node.nodeId === current.nodeId && h.adapter.capabilities.l2Dispatch) && (() => {
+              const hostModels =
+                group.hosts.find((h) => h.node.nodeId === current.nodeId)?.adapter.availableModels ?? [];
+              const sendFollowUp = async () => {
+                if (!followPrompt.trim() || busyAction) return;
+                setBusyAction(true);
+                const rawPrompt = followPrompt.trim();
+                const finalPrompt =
+                  followMode === "new"
+                    ? `[延续自会话「${currentDisplayTitle}」] ${rawPrompt}`
+                    : rawPrompt;
+                const res = await dispatch({
+                  nodeId: current.nodeId,
+                  adapterType: current.adapterType,
+                  sessionId: followMode === "resume" ? current.sessionId : undefined,
+                  model: followModel || undefined,
+                  workspacePath: detail?.workspacePath ?? current.workspacePath,
+                  prompt: finalPrompt,
+                  title: followMode === "new" ? rawPrompt.slice(0, 48) : undefined,
+                  source: "pet",
+                });
+                setBusyAction(false);
+                if (res.dispatched || res.requiresApproval || res.queued) {
+                  setFollowPrompt("");
+                  setFollowOpen(false);
+                }
+                showToast(
+                  res.dispatched
+                    ? followMode === "resume"
+                      ? "已向原会话发送追问 ✓"
+                      : "已携带上下文新开会话并派发 ✓"
+                    : res.requiresApproval
+                      ? "已提交审批中心"
+                      : res.message
+                );
+              };
+              return (
+                <div className="card followup-bar" style={{ flexWrap: "wrap" }}>
+                  <div className="tl-tabs" style={{ flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className={`tl-tab${followMode === "resume" ? " on" : ""}`}
+                      onClick={() => setFollowMode("resume")}
+                      title={
+                        current.adapterType === "antigravity"
+                          ? "仅支持延续由 agy CLI 创建的会话；桌面端会话请使用「开新会话」"
+                          : "直接向当前原会话追加下一轮指令"
+                      }
+                    >
+                      延续原会话
+                    </button>
+                    <button
+                      type="button"
+                      className={`tl-tab${followMode === "new" ? " on" : ""}`}
+                      onClick={() => setFollowMode("new")}
+                      title="自动带上原会话标题与当前目录，开启一条新会话执行"
+                    >
+                      开新会话
+                    </button>
+                  </div>
+                  {hostModels.length > 0 && (
+                    <select
+                      className="composer-model-select"
+                      style={{ height: 32, maxWidth: 190 }}
+                      value={followModel}
+                      onChange={(e) => setFollowModel(e.target.value)}
+                      title="选择本次追问/新会话使用的模型"
+                    >
+                      <option value="">默认模型</option>
+                      {hostModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <input
+                    className="input"
+                    autoFocus
+                    placeholder={
+                      followMode === "resume"
+                        ? `直接向当前会话「${currentDisplayTitle.slice(0, 24)}」继续追问…`
+                        : `带着「${currentDisplayTitle.slice(0, 20)}」的上下文与目录开新会话…`
+                    }
+                    value={followPrompt}
+                    onChange={(e) => setFollowPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void sendFollowUp();
+                    }}
+                  />
+                  <button
+                    className="btn sm primary"
+                    disabled={busyAction || !followPrompt.trim()}
+                    onClick={() => void sendFollowUp()}
+                  >
+                    <Send />
+                    {busyAction ? "发送中…" : followMode === "resume" ? "追问" : "发送"}
                   </button>
                 </div>
-                <input
-                  className="input"
-                  autoFocus
-                  placeholder={
-                    followMode === "resume"
-                      ? `直接向当前会话「${currentDisplayTitle.slice(0, 24)}」继续追问…`
-                      : `在 ${detail?.workspacePath ?? current.workspacePath ?? "默认目录"} 新开一条 ${meta.name} 会话…`
-                  }
-                  value={followPrompt}
-                  onChange={(e) => setFollowPrompt(e.target.value)}
-                  onKeyDown={async (e) => {
-                    if (e.key === "Enter" && followPrompt.trim() && !busyAction) {
-                      setBusyAction(true);
-                      const res = await dispatch({
-                        nodeId: current.nodeId,
-                        adapterType: current.adapterType,
-                        sessionId: followMode === "resume" ? current.sessionId : undefined,
-                        workspacePath: detail?.workspacePath ?? current.workspacePath,
-                        prompt: followPrompt.trim(),
-                        source: "pet",
-                      });
-                      setBusyAction(false);
-                      setFollowPrompt("");
-                      setFollowOpen(false);
-                      showToast(
-                        res.dispatched
-                          ? followMode === "resume"
-                            ? "已向原会话发送追问 ✓"
-                            : "已新开会话并派发 ✓"
-                          : res.requiresApproval
-                            ? "已提交审批中心"
-                            : res.message
-                      );
-                    }
-                  }}
-                />
-                <button
-                  className="btn sm primary"
-                  disabled={busyAction || !followPrompt.trim()}
-                  onClick={async () => {
-                    setBusyAction(true);
-                    const res = await dispatch({
-                      nodeId: current.nodeId,
-                      adapterType: current.adapterType,
-                      sessionId: followMode === "resume" ? current.sessionId : undefined,
-                      workspacePath: detail?.workspacePath ?? current.workspacePath,
-                      prompt: followPrompt.trim(),
-                      source: "pet",
-                    });
-                    setBusyAction(false);
-                    setFollowPrompt("");
-                    setFollowOpen(false);
-                    showToast(
-                      res.dispatched
-                        ? followMode === "resume"
-                          ? "已向原会话发送追问 ✓"
-                          : "已新开会话并派发 ✓"
-                        : res.requiresApproval
-                          ? "已提交审批中心"
-                          : res.message
-                    );
-                  }}
-                >
-                  <Send />
-                  {followMode === "resume" ? "追问" : "新开"}
-                </button>
-              </div>
-            )}
+              );
+            })()}
 
             <div className="grid g-4" style={{ marginBottom: 16 }}>
               <div className="card metric">

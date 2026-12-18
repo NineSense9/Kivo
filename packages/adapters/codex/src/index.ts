@@ -524,12 +524,22 @@ export class CodexAdapter implements AgentAdapter {
       throw new Error("未检测到 Codex CLI（可安装 Codex 桌面端或设置环境变量 KIVO_CODEX_BIN）。");
     }
 
-    const sessionId = `kivo-codex-${crypto.randomUUID().slice(0, 8)}`;
+    const requestedId = req.sessionId?.trim();
+    const resumeTarget = requestedId
+      ? (this.managedRuns.get(requestedId)?.threadId ??
+          (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedId) ? requestedId : undefined))
+      : undefined;
+
+    const sessionId = resumeTarget ?? `kivo-codex-${crypto.randomUUID().slice(0, 8)}`;
     const cwd = req.workspacePath && fs.existsSync(req.workspacePath) ? req.workspacePath : process.cwd();
     const nowIso = new Date().toISOString();
     const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cli);
 
-    const child = spawn(cli, ["exec", "--cd", cwd, "--skip-git-repo-check", "--json", "-"], {
+    const args = resumeTarget
+      ? ["exec", "resume", "--skip-git-repo-check", "--json", resumeTarget, "-"]
+      : ["exec", "--cd", cwd, "--skip-git-repo-check", "--json", "-"];
+
+    const child = spawn(cli, args, {
       cwd,
       shell: isBatch,
       stdio: ["pipe", "pipe", "pipe"],
@@ -539,12 +549,13 @@ export class CodexAdapter implements AgentAdapter {
 
     const record: ManagedCodexRun = {
       sessionId,
-      title: req.title ?? req.prompt.slice(0, 48),
+      threadId: resumeTarget,
+      title: req.title ?? this.lastKnown.get(sessionId)?.title ?? req.prompt.slice(0, 48),
       workspacePath: cwd,
       state: "running",
       startedAt: nowIso,
       updatedAt: nowIso,
-      summary: "由 Kivo 启动的 Codex 任务",
+      summary: resumeTarget ? "正在原 Codex 会话中继续执行追问" : "由 Kivo 启动的 Codex 任务",
       child,
     };
     this.managedRuns.set(sessionId, record);
@@ -599,7 +610,10 @@ export class CodexAdapter implements AgentAdapter {
       record.child = undefined;
     });
 
-    return { sessionId, message: `已在 ${cwd} 启动 Codex 任务` };
+    return {
+      sessionId,
+      message: resumeTarget ? "已向原 Codex 会话发送追问" : `已在 ${cwd} 启动 Codex 任务`,
+    };
   }
 
   async abortSession(sessionId: string): Promise<void> {

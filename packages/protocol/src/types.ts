@@ -181,6 +181,8 @@ export interface DispatchTaskRequest {
   nodeId?: string;
   nodeTag?: string;
   adapterType: AgentAdapterType;
+  /** Optional existing session/conversation ID to continue instead of starting a new session. */
+  sessionId?: string;
   prompt: string;
   title?: string;
   workspacePath?: string;
@@ -410,6 +412,20 @@ export interface VoiceConfig {
   };
 }
 
+export interface DirEntry {
+  name: string;
+  path: string;
+}
+
+export interface DirListResult {
+  currentPath: string;
+  parentPath?: string;
+  roots: Array<{ label: string; path: string }>;
+  entries: DirEntry[];
+  platform: string;
+  error?: string;
+}
+
 // --- Cloud <-> Daemon Wire Protocol ---
 
 export type WireMessage =
@@ -464,8 +480,8 @@ export type WireMessage =
   | {
       type: "rpc_request";
       requestId: string;
-      method: "session_detail" | "quota";
-      params: { adapterType: AgentAdapterType; sessionId?: string };
+      method: "session_detail" | "quota" | "list_dirs";
+      params: { adapterType?: AgentAdapterType; sessionId?: string; dirPath?: string };
     }
   | {
       type: "rpc_response";

@@ -17,14 +17,17 @@ import {
   XCircle,
 } from "lucide-react";
 import { AgentBot, AgentIcon, StateDot, useToast } from "../components/ui";
+import { RemoteFolderModal } from "../components/RemoteFolderModal";
 import type { AgentGroup } from "../lib/aggregate";
 import { desktop } from "../lib/desktop";
 import { basename, relTime } from "../lib/format";
 import { hashQuery } from "../lib/router";
+import { sessionDisplayTitle } from "../lib/settings";
 import { useKivo } from "../lib/store";
 
 const TIER_LABEL = { observer: "只读观察", copilot: "半托管", autopilot: "全托管" } as const;
-const RECENT_WS_KEY = "kivo:recent-workspaces";
+const RECENT_WS_BY_NODE_KEY = "kivo:recent-workspaces-by-node";
+const LEGACY_RECENT_WS_KEY = "kivo:recent-workspaces";
 
 const STARTERS: Array<{ label: string; prompt: string }> = [
   { label: "跑单测并修复", prompt: "跑一遍当前项目的单元测试，定位并修复所有失败的用例，最后汇总改动点。" },
@@ -33,22 +36,43 @@ const STARTERS: Array<{ label: string; prompt: string }> = [
   { label: "梳理代码与待办", prompt: "快速梳理当前工作目录的核心模块结构，列出接下来最值得推进的 3 项待办。" },
 ];
 
-function readSavedWorkspaces(): string[] {
+function readSavedWorkspacesMap(): Record<string, string[]> {
   try {
-    const raw = localStorage.getItem(RECENT_WS_KEY);
-    const arr = raw ? (JSON.parse(raw) as unknown) : [];
-    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
+    const raw = localStorage.getItem(RECENT_WS_BY_NODE_KEY);
+    if (raw) {
+      const obj = JSON.parse(raw) as Record<string, unknown>;
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        const clean: Record<string, string[]> = {};
+        for (const [k, v] of Object.entries(obj)) {
+          if (Array.isArray(v)) {
+            clean[k] = v.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+          }
+        }
+        return clean;
+      }
+    }
+    const legacy = localStorage.getItem(LEGACY_RECENT_WS_KEY);
+    const arr = legacy ? (JSON.parse(legacy) as unknown) : [];
+    if (Array.isArray(arr)) {
+      return { __legacy__: arr.filter((x): x is string => typeof x === "string" && x.trim().length > 0) };
+    }
+    return {};
   } catch {
-    return [];
+    return {};
   }
 }
 
-function rememberWorkspace(dir: string): string[] {
+function rememberWorkspaceForNode(nodeKey: string, dir: string): Record<string, string[]> {
   const clean = dir.trim();
-  if (!clean) return readSavedWorkspaces();
-  const next = [clean, ...readSavedWorkspaces().filter((x) => x.toLowerCase() !== clean.toLowerCase())].slice(0, 8);
+  const prev = readSavedWorkspacesMap();
+  if (!clean) return prev;
+  const list = prev[nodeKey] ?? [];
+  const next = {
+    ...prev,
+    [nodeKey]: [clean, ...list.filter((x) => x.toLowerCase() !== clean.toLowerCase())].slice(0, 8),
+  };
   try {
-    localStorage.setItem(RECENT_WS_KEY, JSON.stringify(next));
+    localStorage.setItem(RECENT_WS_BY_NODE_KEY, JSON.stringify(next));
   } catch {
     /* ignore */
   }
@@ -56,64 +80,94 @@ function rememberWorkspace(dir: string): string[] {
 }
 
 export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate: (p: string) => void }) {
-  const { dispatch, policy } = useKivo();
+  const { dispatch, policy, localNodeId, settings } = useKivo();
   const initial = hashQuery().get("agent") ?? groups.find((g) => g.canDispatch)?.type ?? "antigravity";
   const [agent, setAgent] = useState(initial);
   const group = groups.find((g) => g.type === agent) ?? groups[0];
-  const hosts = group?.hosts.filter((h) => h.adapter.capabilities.l2Dispatch) ?? [];
+  const allHosts = group?.hosts ?? [];
+  const hosts = allHosts.filter((h) => h.adapter.capabilities.l2Dispatch);
   const [nodeId, setNodeId] = useState<string | undefined>(hosts[0]?.node.nodeId);
-  const [savedWorkspaces, setSavedWorkspaces] = useState<string[]>(() => readSavedWorkspaces());
-  const [workspace, setWorkspace] = useState(() => readSavedWorkspaces()[0] ?? "");
+  const [savedWorkspacesMap, setSavedWorkspacesMap] = useState<Record<string, string[]>>(() => readSavedWorkspacesMap());
+  const [workspace, setWorkspace] = useState("");
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [remoteBrowserOpen, setRemoteBrowserOpen] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [toast, showToast] = useToast();
 
   const chosenNode = hosts.find((h) => h.node.nodeId === nodeId)?.node ?? hosts[0]?.node;
-
-  // Merge user-picked recent folders + active sessions' workspaces + policy whitelist into 1-click quick chips.
-  const recentWorkspaces = useMemo(() => {
-    const out: string[] = [];
-    const push = (w?: string) => {
-      const v = w?.trim();
-      if (!v || out.some((x) => x.toLowerCase() === v.toLowerCase())) return;
-      out.push(v);
-    };
-    for (const w of savedWorkspaces) push(w);
-    for (const s of group?.sessions ?? []) push(s.workspacePath);
-    for (const g of groups) {
-      for (const s of g.sessions) push(s.workspacePath);
-    }
-    for (const w of policy?.workspaceWhitelist ?? []) push(w);
-    return out.slice(0, 6);
-  }, [savedWorkspaces, group, groups, policy]);
+  const chosenNodeKey = chosenNode?.nodeId ?? "__default__";
+  const isTargetLocal = Boolean(chosenNode && localNodeId && chosenNode.nodeId === localNodeId);
 
   useEffect(() => {
-    if (!workspace && recentWorkspaces[0]) {
-      setWorkspace(recentWorkspaces[0]);
+    if (hosts.length > 0 && !hosts.some((h) => h.node.nodeId === nodeId)) {
+      setNodeId(hosts[0].node.nodeId);
     }
-  }, [recentWorkspaces, workspace]);
+  }, [hosts, nodeId]);
+
+  // Scope quick workspace chips strictly to the selected target device so paths never mix across machines.
+  const recentWorkspaces = useMemo(() => {
+    const out: string[] = [];
+    const isNoisyTemp = (p: string) => /\\appdata\\local\\temp\\|~[0-9a-f]{4}~|\/tmp\/|__workbuddy_cli_host__/i.test(p);
+    const push = (w?: string) => {
+      const v = w?.trim();
+      if (!v || isNoisyTemp(v) || out.some((x) => x.toLowerCase() === v.toLowerCase())) return;
+      out.push(v);
+    };
+    for (const w of savedWorkspacesMap[chosenNodeKey] ?? []) push(w);
+    if (isTargetLocal) {
+      for (const w of savedWorkspacesMap.__legacy__ ?? []) push(w);
+    }
+    if (chosenNode) {
+      for (const s of chosenNode.sessions.filter((x) => x.adapterType === group?.type)) push(s.workspacePath);
+      for (const s of chosenNode.sessions) push(s.workspacePath);
+    } else {
+      for (const s of group?.sessions ?? []) push(s.workspacePath);
+    }
+    if (isTargetLocal) {
+      for (const w of policy?.workspaceWhitelist ?? []) push(w);
+    }
+    return out.slice(0, 6);
+  }, [savedWorkspacesMap, chosenNodeKey, chosenNode, isTargetLocal, group, policy]);
+
+  // Reset workspace suggestion whenever switching target device so Machine A's path isn't sent to Machine B.
+  useEffect(() => {
+    setWorkspace(recentWorkspaces[0] ?? "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chosenNodeKey]);
 
   const browseFolder = async () => {
-    if (!desktop?.pickDirectory) {
-      showToast("浏览器模式不支持系统文件夹弹窗，可在下方点选常用目录或手动输入");
+    if (!chosenNode) {
+      showToast("请先选择一台可派发任务的目标设备");
       return;
     }
-    const picked = await desktop.pickDirectory(workspace || undefined);
-    if (picked) {
-      setWorkspace(picked);
-      setSavedWorkspaces(rememberWorkspace(picked));
+    if (isTargetLocal && desktop?.pickDirectory) {
+      const picked = await desktop.pickDirectory(workspace || undefined);
+      if (picked) {
+        setWorkspace(picked);
+        setSavedWorkspacesMap(rememberWorkspaceForNode(chosenNodeKey, picked));
+      }
+      return;
     }
+    if (!chosenNode.online) {
+      showToast(`设备「${chosenNode.displayName}」当前离线，无法远程浏览目录，可手动输入路径排队`);
+      return;
+    }
+    setRemoteBrowserOpen(true);
   };
 
   const onDropFolder = (e: DragEvent) => {
     e.preventDefault();
     setDragOver(false);
+    if (!isTargetLocal) {
+      showToast(`当前目标设备为远程机器「${chosenNode?.displayName ?? ""}」，请点击「浏览远程目录」选择`);
+      return;
+    }
     const file = e.dataTransfer.files?.[0] as (File & { path?: string }) | undefined;
     if (file?.path) {
       setWorkspace(file.path);
-      setSavedWorkspaces(rememberWorkspace(file.path));
+      setSavedWorkspacesMap(rememberWorkspaceForNode(chosenNodeKey, file.path));
       showToast(`已填入目录：${basename(file.path) || file.path}`);
     }
   };
@@ -132,7 +186,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
     if (!prompt.trim() || !group || hosts.length === 0) return;
     setBusy(true);
     setResult(null);
-    if (workspace.trim()) setSavedWorkspaces(rememberWorkspace(workspace));
+    if (workspace.trim()) setSavedWorkspacesMap(rememberWorkspaceForNode(chosenNodeKey, workspace));
     try {
       const r = await dispatch({
         nodeId: chosenNode?.nodeId,
@@ -239,23 +293,30 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 设备
               </span>
               <div className="composer-pills">
-                {hosts.length === 0 ? (
+                {allHosts.length === 0 ? (
                   <span className="muted" style={{ fontSize: 12 }}>
-                    暂无可派活设备
+                    暂无已安装设备
                   </span>
                 ) : (
-                  hosts.map((h) => (
-                    <button
-                      key={h.node.nodeId}
-                      type="button"
-                      className={`c-pill${chosenNode?.nodeId === h.node.nodeId ? " on" : ""}`}
-                      onClick={() => setNodeId(h.node.nodeId)}
-                    >
-                      <span className={`dot ${h.node.online ? "ok" : "muted"}`} />
-                      <span>{h.node.displayName}</span>
-                      <span className="dim">{h.node.online ? "在线" : "离线排队"}</span>
-                    </button>
-                  ))
+                  allHosts.map((h) => {
+                    const canSend = h.adapter.capabilities.l2Dispatch;
+                    const active = canSend && chosenNode?.nodeId === h.node.nodeId;
+                    return (
+                      <button
+                        key={h.node.nodeId}
+                        type="button"
+                        disabled={!canSend}
+                        className={`c-pill${active ? " on" : ""}`}
+                        style={!canSend ? { opacity: 0.48, cursor: "not-allowed" } : undefined}
+                        title={canSend ? `派发到 ${h.node.displayName}` : `${h.node.displayName} 上的 ${group?.meta.name} 当前仅监控（${h.adapter.notes ?? "未检测到 CLI 派活入口"}）`}
+                        onClick={() => canSend && setNodeId(h.node.nodeId)}
+                      >
+                        <span className={`dot ${!canSend ? "muted" : h.node.online ? "ok" : "warn"}`} />
+                        <span>{h.node.displayName}</span>
+                        <span className="dim">{!canSend ? "仅监控" : h.node.online ? "在线" : "离线排队"}</span>
+                      </button>
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -281,10 +342,14 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   type="button"
                   className="composer-browse"
                   onClick={() => void browseFolder()}
-                  title="打开系统文件夹选择器"
+                  title={
+                    isTargetLocal && desktop?.pickDirectory
+                      ? "打开本机文件夹选择器"
+                      : `浏览 ${chosenNode?.displayName ?? "目标设备"} 上的真实目录`
+                  }
                 >
                   <FolderSearch />
-                  选择文件夹
+                  {isTargetLocal && desktop?.pickDirectory ? "选择文件夹" : "浏览远程目录"}
                 </button>
               </div>
             </div>
@@ -292,7 +357,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
 
           {recentWorkspaces.length > 0 && (
             <div className="composer-ws-quick">
-              <span className="dim">常用目录</span>
+              <span className="dim">{chosenNode ? `${chosenNode.displayName} 常用目录` : "常用目录"}</span>
               {recentWorkspaces.map((w) => (
                 <button
                   key={w}
@@ -300,7 +365,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   className={`ws-chip mono${workspace.toLowerCase() === w.toLowerCase() ? " on" : ""}`}
                   onClick={() => {
                     setWorkspace(w);
-                    setSavedWorkspaces(rememberWorkspace(w));
+                    setSavedWorkspacesMap(rememberWorkspaceForNode(chosenNodeKey, w));
                   }}
                   title={w}
                 >
@@ -467,16 +532,18 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 </button>
               </div>
               <div className="recent-list">
-                {recentSessions.map((s) => (
+                {recentSessions.map((s) => {
+                  const displayTitle = sessionDisplayTitle(s, settings.sessionMeta);
+                  return (
                   <div key={`${s.nodeId}:${s.sessionId}`} className="recent-row">
                     <button
                       type="button"
                       className="recent-main"
-                      onClick={() => navigate(`/agent/${s.adapterType}`)}
-                      title={s.title}
+                      onClick={() => navigate(`/agent/${s.adapterType}?session=${encodeURIComponent(`${s.nodeId}:${s.sessionId}`)}`)}
+                      title={displayTitle}
                     >
                       <StateDot state={s.state} />
-                      <span className="truncate">{s.title}</span>
+                      <span className="truncate">{displayTitle}</span>
                     </button>
                     <div className="recent-sub">
                       <span>{relTime(s.updatedAt)}</span>
@@ -485,8 +552,9 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                           type="button"
                           className="recent-ws mono"
                           onClick={() => {
+                            if (hosts.some((h) => h.node.nodeId === s.nodeId)) setNodeId(s.nodeId);
                             setWorkspace(s.workspacePath ?? "");
-                            if (s.workspacePath) setSavedWorkspaces(rememberWorkspace(s.workspacePath));
+                            if (s.workspacePath) setSavedWorkspacesMap(rememberWorkspaceForNode(s.nodeId, s.workspacePath));
                           }}
                           title={`填入目录：${s.workspacePath}`}
                         >
@@ -495,12 +563,27 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                       )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
         </aside>
       </div>
+      {remoteBrowserOpen && chosenNode && (
+        <RemoteFolderModal
+          node={chosenNode}
+          initialPath={workspace}
+          bookmarks={recentWorkspaces}
+          onSelect={(dirPath) => {
+            setWorkspace(dirPath);
+            setSavedWorkspacesMap(rememberWorkspaceForNode(chosenNode.nodeId, dirPath));
+            setRemoteBrowserOpen(false);
+            showToast(`已选定 ${chosenNode.displayName} 目录：${basename(dirPath) || dirPath}`);
+          }}
+          onClose={() => setRemoteBrowserOpen(false)}
+        />
+      )}
       {toast}
     </div>
   );

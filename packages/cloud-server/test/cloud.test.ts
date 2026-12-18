@@ -221,7 +221,12 @@ test("cloud config persists voiceConfig, policy, alerts across restarts and stre
     await fetch(`${base1}/api/preferences`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ hiddenAgents: ["cursor", "claude-code"] }),
+      body: JSON.stringify({
+        hiddenAgents: ["cursor", "claude-code"],
+        sessionMeta: {
+          "antigravity:conv-123": { alias: "核心重构任务", pinned: true },
+        },
+      }),
     });
   } finally {
     await cloud1.stop();
@@ -239,6 +244,9 @@ test("cloud config persists voiceConfig, policy, alerts across restarts and stre
     assert.equal(snap.policy.tier, "autopilot");
     assert.equal(snap.alertsConfigured.ntfy, true);
     assert.deepEqual(snap.preferences.hiddenAgents, ["cursor", "claude-code"]);
+    assert.deepEqual(snap.preferences.sessionMeta, {
+      "antigravity:conv-123": { alias: "核心重构任务", pinned: true },
+    });
 
     // Clear key and verify streaming SSE fallback + reset endpoint
     await fetch(`${base2}/api/voice/config`, {
@@ -295,6 +303,22 @@ test("6-digit pairing code mints device token, supports revocation, and password
     const paired = await daemon.pairWithCode({ cloudUrl: base, code: genJson.code, displayName: "Office Laptop" });
     assert.equal(paired.ok, true);
     await waitFor(() => cloud.getClusterSnapshot().visual.onlineNodes === 1);
+
+    // 2b. Remote directory browsing RPC lists real directories on the target machine
+    const subA = path.join(tmpDir, "alpha-proj");
+    const subB = path.join(tmpDir, "beta-proj");
+    await fs.mkdir(subA, { recursive: true });
+    await fs.mkdir(subB, { recursive: true });
+    const dirRes = await fetch(`${base}/api/nodes/laptop-pair-test/fs/dirs?path=${encodeURIComponent(tmpDir)}`);
+    assert.equal(dirRes.status, 200);
+    const dirJson = (await dirRes.json()) as {
+      currentPath: string;
+      entries: Array<{ name: string; path: string }>;
+    };
+    assert.equal(path.resolve(dirJson.currentPath), path.resolve(tmpDir));
+    const names = dirJson.entries.map((e) => e.name);
+    assert.ok(names.includes("alpha-proj"));
+    assert.ok(names.includes("beta-proj"));
 
     // Code is single-use: second claim must fail
     const replayRes = await fetch(`${base}/api/pairing/claim`, {

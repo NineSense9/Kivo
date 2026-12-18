@@ -18,6 +18,8 @@ import {
 import { AgentIcon, StateDot } from "./ui";
 import type { AgentGroup } from "../lib/aggregate";
 import { basename, relTime } from "../lib/format";
+import { isSessionPinned, sessionDisplayTitle } from "../lib/settings";
+import { useKivo } from "../lib/store";
 
 interface PaletteItem {
   id: string;
@@ -46,6 +48,7 @@ export function CommandPalette({
   onOpenAgentManager,
   onClose,
 }: CommandPaletteProps) {
+  const { settings } = useKivo();
   const [query, setQuery] = useState("");
   const [idx, setIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -126,13 +129,16 @@ export function CommandPalette({
       .sort((a, b) => Date.parse(b.s.updatedAt) - Date.parse(a.s.updatedAt))
       .slice(0, 12);
 
+    const sessionMeta = settings.sessionMeta ?? {};
     for (const { g, s } of recentSessions) {
+      const displayTitle = sessionDisplayTitle(s, sessionMeta);
+      const pinned = isSessionPinned(s, sessionMeta);
       out.push({
         id: `sess-${s.nodeId}-${s.adapterType}-${s.sessionId}`,
         group: "最近会话（直达）",
-        label: s.title,
+        label: pinned ? `★ ${displayTitle}` : displayTitle,
         sub: `${g.meta.name}${s.workspacePath ? ` · ${basename(s.workspacePath)}` : ""} · ${relTime(s.updatedAt)}`,
-        keywords: `${s.title} ${s.currentStep ?? ""} ${s.workspacePath ?? ""} ${g.meta.name} ${s.adapterType}`,
+        keywords: `${displayTitle} ${s.title} ${s.currentStep ?? ""} ${s.workspacePath ?? ""} ${g.meta.name} ${s.adapterType}`,
         icon: (
           <span className="hstack" style={{ gap: 6 }}>
             <StateDot state={s.state} />
@@ -171,7 +177,7 @@ export function CommandPalette({
     }
 
     return out;
-  }, [groups, navigate, onCall, onRefresh, onOpenAgentManager, onClose]);
+  }, [groups, navigate, onCall, onRefresh, onOpenAgentManager, onClose, settings.sessionMeta]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

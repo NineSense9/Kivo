@@ -8,6 +8,7 @@ import { activityFor } from "../lib/activity";
 import { agentMeta, moodFor, STATE_META } from "../lib/agents";
 import { fmtTps } from "../lib/format";
 import type { AgentState } from "../lib/types";
+import workbuddyIcon from "../assets/workbuddy.png";
 import { useKivo } from "../lib/store";
 
 export function StatePill({ state, small }: { state: AgentState; small?: boolean }) {
@@ -202,6 +203,18 @@ export function AgentIcon({ type, size = 32 }: { type: string; size?: number }) 
           draggable={false}
           style={{ width: imgPx, height: imgPx, objectFit: "contain" }}
         />
+      </span>
+    );
+  }
+
+  if (type === "workbuddy") {
+    return (
+      <span
+        className="agent-icon agent-icon-workbuddy fullbleed"
+        style={{ width: size, height: size, borderRadius: radius, ["--accent" as string]: meta.accent }}
+        title={meta.name}
+      >
+        <img src={workbuddyIcon} alt={meta.name} draggable={false} />
       </span>
     );
   }

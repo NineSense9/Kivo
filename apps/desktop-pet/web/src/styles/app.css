@@ -1382,6 +1382,14 @@ select {
   background: rgba(79, 110, 247, 0.1);
   border-color: rgba(79, 140, 247, 0.32);
 }
+.session-item.pinned {
+  border-color: rgba(251, 191, 36, 0.22);
+  background: rgba(251, 191, 36, 0.04);
+}
+.session-item.active.pinned {
+  background: rgba(79, 110, 247, 0.12);
+  border-color: rgba(96, 165, 250, 0.4);
+}
 .session-item-top {
   display: flex;
   align-items: center;
@@ -1392,6 +1400,13 @@ select {
   font-weight: 700;
   font-size: 13px;
   min-width: 0;
+  flex: 1;
+}
+.session-pin-ico {
+  width: 12px;
+  height: 12px;
+  color: #fbbf24;
+  flex-shrink: 0;
 }
 .session-item-step {
   font-size: 12px;
@@ -1401,10 +1416,23 @@ select {
 .session-item-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding-left: 15px;
   font-size: 11.5px;
   color: var(--text-3);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.session-item-meta > span {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.session-item-meta > span.meta-host {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .now-step {
@@ -1928,6 +1956,9 @@ select {
 .tl-detail.full {
   white-space: pre-wrap;
   word-break: break-word;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  overflow-x: auto;
   padding: 6px 8px;
   margin-top: 5px;
   border-radius: 7px;
@@ -3601,4 +3632,176 @@ svg.spin {
   align-items: center;
   gap: 16px;
   box-shadow: 0 28px 68px -16px rgba(0, 0, 0, 0.85);
+}
+
+/* Session pin button & Remote Folder Browser Modal */
+.btn.pinned-btn {
+  background: rgba(251, 191, 36, 0.14);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: #fde68a;
+}
+.btn.pinned-btn:hover {
+  background: rgba(251, 191, 36, 0.22);
+}
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+.rfm-box {
+  width: min(640px, calc(100vw - 32px));
+  max-height: min(600px, calc(100vh - 64px));
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  background: #121722;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  box-shadow: 0 28px 70px -16px rgba(0, 0, 0, 0.84);
+  overflow: hidden;
+  animation: bubble-up 0.16s var(--ease) both;
+}
+.rfm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 15px 18px 13px;
+  border-bottom: 1px solid var(--line-1);
+}
+.rfm-head-ico {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: rgba(79, 140, 247, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.28);
+  color: #93c5fd;
+  flex-shrink: 0;
+}
+.rfm-roots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line-1);
+  background: rgba(10, 13, 20, 0.35);
+}
+.rfm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line-1);
+  background: rgba(148, 163, 184, 0.06);
+  color: var(--text-1);
+  font-size: 11.5px;
+  font-weight: 600;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+.rfm-chip svg.lucide {
+  width: 12px;
+  height: 12px;
+  color: var(--text-3);
+}
+.rfm-chip:hover {
+  border-color: var(--line-3);
+  color: var(--text-0);
+}
+.rfm-chip.on {
+  border-color: rgba(96, 165, 250, 0.55);
+  background: rgba(96, 165, 250, 0.16);
+  color: #dcebff;
+}
+.rfm-chip.on svg.lucide {
+  color: #93c5fd;
+}
+.rfm-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line-1);
+}
+.rfm-path-input {
+  height: 30px;
+  font-size: 12px;
+  flex: 1;
+}
+.rfm-list {
+  flex: 1;
+  min-height: 240px;
+  max-height: 330px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rfm-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 36px 20px;
+  color: var(--text-2);
+  font-size: 13px;
+  text-align: left;
+}
+.rfm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.rfm-row:hover {
+  background: rgba(96, 165, 250, 0.1);
+}
+.rfm-row-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+.rfm-row-chev {
+  width: 14px;
+  height: 14px;
+  color: var(--text-3);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  flex-shrink: 0;
+}
+.rfm-row:hover .rfm-row-chev {
+  opacity: 0.9;
+}
+.rfm-pick-btn {
+  height: 25px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+.rfm-row:hover .rfm-pick-btn {
+  opacity: 1;
+  border-color: rgba(96, 165, 250, 0.5);
+  background: rgba(79, 140, 247, 0.18);
+  color: #dcebff;
+}
+.rfm-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line-1);
+  background: rgba(10, 13, 20, 0.55);
 }

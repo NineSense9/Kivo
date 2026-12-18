@@ -492,9 +492,13 @@ export class ClaudeCodeAdapter implements AgentAdapter {
       throw new Error("Claude Code CLI 未安装或不在 PATH 中（可通过 npm i -g @anthropic-ai/claude-code 安装）");
     }
     const cwd = req.workspacePath && fs.existsSync(req.workspacePath) ? req.workspacePath : process.cwd();
-    const sessionId = `claude-dispatch-${Date.now()}`;
+    const resumeId = req.sessionId?.trim();
+    const sessionId = resumeId || `claude-dispatch-${Date.now()}`;
     const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-    const child = spawn(bin, ["-p", req.prompt, "--output-format", "stream-json", "--verbose"], {
+    const args = resumeId
+      ? ["--resume", resumeId, "-p", req.prompt, "--output-format", "stream-json", "--verbose"]
+      : ["-p", req.prompt, "--output-format", "stream-json", "--verbose"];
+    const child = spawn(bin, args, {
       cwd,
       stdio: "ignore",
       shell: useShell,
@@ -503,7 +507,10 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     this.spawned.set(sessionId, child);
     child.on("exit", () => this.spawned.delete(sessionId));
     child.on("error", () => this.spawned.delete(sessionId));
-    return { sessionId, message: `Dispatched headless task to Claude Code in ${cwd}` };
+    return {
+      sessionId,
+      message: resumeId ? "已向原 Claude Code 会话发送追问" : `已在 ${cwd} 启动 Claude Code 任务`,
+    };
   }
 
   async abortSession(sessionId: string): Promise<void> {

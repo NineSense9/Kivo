@@ -228,6 +228,7 @@ export type LlmApiProtocol = "openai-chat" | "openai-responses" | "anthropic-mes
 export interface DispatchTaskRequest {
   nodeId?: string;
   adapterType: string;
+  sessionId?: string;
   prompt: string;
   title?: string;
   workspacePath?: string;
@@ -270,5 +271,24 @@ export interface ChatStreamEvent {
   actions?: ChatActionOutcome[];
   protocol?: string;
   model?: string;
+  error?: string;
+}
+
+export interface SessionCustomMeta {
+  alias?: string;
+  pinned?: boolean;
+}
+
+export interface DirEntry {
+  name: string;
+  path: string;
+}
+
+export interface DirListResult {
+  currentPath: string;
+  parentPath?: string;
+  roots: Array<{ label: string; path: string }>;
+  entries: DirEntry[];
+  platform: string;
   error?: string;
 }

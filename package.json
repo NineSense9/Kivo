@@ -11,7 +11,7 @@
   ],
   "scripts": {
     "build": "npm run build --workspace=@kivo/protocol && npm run build --workspace=@kivo/adapter-antigravity && npm run build --workspace=@kivo/adapter-dsh && npm run build --workspace=@kivo/adapter-codex && npm run build --workspace=@kivo/adapter-workbuddy && npm run build --workspace=@kivo/adapter-claude-code && npm run build --workspace=@kivo/adapter-cursor && npm run build --workspace=@kivo/voice && npm run build --workspace=@kivo/daemon && npm run build --workspace=@kivo/cloud && npm run build --workspace=@kivo/antigravity-plugin && npm run build --workspace=@kivo/desktop-pet",
-    "test": "npm test --workspace=@kivo/protocol && npm test --workspace=@kivo/adapter-antigravity && npm test --workspace=@kivo/adapter-claude-code && npm test --workspace=@kivo/adapter-cursor && npm test --workspace=@kivo/daemon && npm test --workspace=@kivo/cloud && npm test --workspace=@kivo/voice",
+    "test": "npm test --workspace=@kivo/protocol && npm test --workspace=@kivo/adapter-antigravity && npm test --workspace=@kivo/adapter-workbuddy && npm test --workspace=@kivo/adapter-claude-code && npm test --workspace=@kivo/adapter-cursor && npm test --workspace=@kivo/daemon && npm test --workspace=@kivo/cloud && npm test --workspace=@kivo/voice",
     "package:win": "npm run build && npm run package:win --workspace=@kivo/desktop-pet",
     "package:dir": "npm run build && npm run package:dir --workspace=@kivo/desktop-pet",
     "dev:daemon": "npm run dev --workspace=@kivo/daemon",

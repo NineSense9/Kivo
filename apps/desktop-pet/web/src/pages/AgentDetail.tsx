@@ -21,7 +21,11 @@ import {
   MessageSquare,
   Minimize2,
   MinusCircle,
+  Pencil,
+  Pin,
+  PinOff,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShieldAlert,
@@ -41,6 +45,7 @@ import { STATE_META } from "../lib/agents";
 import { desktop } from "../lib/desktop";
 import { basename, fmtDuration, fmtNum, fmtTps, relTime } from "../lib/format";
 import { hashQuery } from "../lib/router";
+import { isSessionPinned, sessionDisplayTitle, sessionMetaKey } from "../lib/settings";
 import { useKivo } from "../lib/store";
 import type { PlanItem, SessionDetail, TimelineStep } from "../lib/types";
 
@@ -78,7 +83,7 @@ function PlanIcon({ status }: { status: PlanItem["status"] }) {
 }
 
 export function AgentDetail({ group, navigate }: Props) {
-  const { fetchDetail, refresh, dispatch, abortSession, focusSession, settings, setAgentVisible, isDemo, tick } = useKivo();
+  const { fetchDetail, refresh, dispatch, abortSession, focusSession, settings, setAgentVisible, updateSessionMeta, isDemo, tick } = useKivo();
   const [selected, setSelected] = useState<string | undefined>(() => hashQuery().get("session") ?? undefined);
   const [sessionQuery, setSessionQuery] = useState("");
   const [detail, setDetail] = useState<SessionDetail | null>(null);
@@ -88,19 +93,34 @@ export function AgentDetail({ group, navigate }: Props) {
   const [tlExpanded, setTlExpanded] = useState(false);
   const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
   const [followOpen, setFollowOpen] = useState(false);
+  const [followMode, setFollowMode] = useState<"resume" | "new">("resume");
   const [followPrompt, setFollowPrompt] = useState("");
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
   const [busyAction, setBusyAction] = useState(false);
   const [toast, showToast] = useToast();
 
-  const sessions = group?.sessions ?? [];
+  const sessionMeta = settings.sessionMeta ?? {};
+  const sessions = useMemo(() => {
+    const raw = group?.sessions ?? [];
+    return [...raw].sort((a, b) => {
+      const pa = isSessionPinned(a, sessionMeta) ? 1 : 0;
+      const pb = isSessionPinned(b, sessionMeta) ? 1 : 0;
+      return pb - pa;
+    });
+  }, [group?.sessions, sessionMeta]);
   const filteredSessions = useMemo(() => {
     const q = sessionQuery.trim().toLowerCase();
     if (!q) return sessions;
     return sessions.filter((s) =>
-      `${s.title} ${s.currentStep ?? ""} ${s.workspacePath ?? ""}`.toLowerCase().includes(q)
+      `${sessionDisplayTitle(s, sessionMeta)} ${s.title} ${s.currentStep ?? ""} ${s.workspacePath ?? ""}`.toLowerCase().includes(q)
     );
-  }, [sessions, sessionQuery]);
+  }, [sessions, sessionQuery, sessionMeta]);
   const current = sessions.find((s) => `${s.nodeId}:${s.sessionId}` === selected) ?? filteredSessions[0] ?? sessions[0];
+  const currentMeta = current ? sessionMeta[sessionMetaKey(current.adapterType, current.sessionId)] : undefined;
+  const currentPinned = Boolean(currentMeta?.pinned);
+  const currentHasAlias = Boolean(currentMeta?.alias?.trim());
+  const currentDisplayTitle = current ? sessionDisplayTitle(current, sessionMeta) : "";
   const key = current ? `${current.nodeId}:${current.adapterType}:${current.sessionId}` : "";
   const live = current?.state === "running" || current?.state === "thinking";
   const isHidden = Boolean(group && (settings.hiddenAgents ?? []).includes(group.type));
@@ -116,6 +136,7 @@ export function AgentDetail({ group, navigate }: Props) {
   useEffect(() => {
     setLimit(20);
     setOpenRows({});
+    setRenameOpen(false);
   }, [key]);
 
   useEffect(() => {
@@ -209,9 +230,10 @@ export function AgentDetail({ group, navigate }: Props) {
           </div>
           <div className="agent-hero-tags">
             {group.hosts.map((h) => (
-              <span key={h.node.nodeId} className="tag">
+              <span key={h.node.nodeId} className={`tag${h.adapter.running ? " on" : ""}`}>
                 <span className={`dot ${h.node.online ? "ok" : "muted"}`} />
                 {h.node.displayName}
+                {h.adapter.running ? <span className="dim">· 运行中</span> : null}
               </span>
             ))}
             {group.hosts[0] && (
@@ -292,22 +314,38 @@ export function AgentDetail({ group, navigate }: Props) {
                 const k = `${s.nodeId}:${s.sessionId}`;
                 const on = current && `${current.nodeId}:${current.sessionId}` === k;
                 const node = group.hosts.find((h) => h.node.nodeId === s.nodeId)?.node;
+                const pinned = isSessionPinned(s, sessionMeta);
+                const displayTitle = sessionDisplayTitle(s, sessionMeta);
                 return (
-                  <button key={k} className={`session-item${on ? " active" : ""}`} onClick={() => setSelected(k)}>
+                  <button
+                    key={k}
+                    className={`session-item${on ? " active" : ""}${pinned ? " pinned" : ""}`}
+                    onClick={() => setSelected(k)}
+                    title={displayTitle !== s.title ? `${displayTitle}（原名：${s.title}）` : s.title}
+                  >
                     <span className="session-item-top">
                       <StateDot state={s.state} />
-                      <span className="session-item-title truncate">{s.title}</span>
+                      <span className="session-item-title truncate">{displayTitle}</span>
+                      {pinned && <Pin className="session-pin-ico" aria-label="已置顶" />}
                     </span>
                     {s.currentStep && <span className="session-item-step truncate">{s.currentStep}</span>}
                     <span className="session-item-meta">
                       <span>{relTime(s.updatedAt)}</span>
-                      {node && group.hosts.length > 1 && <span>· {node.displayName}</span>}
+                      {node && group.hosts.length > 1 && (
+                        <span className="meta-host" title={node.displayName}>
+                          · {node.displayName}
+                        </span>
+                      )}
                       {s.progress && (
                         <span className="num">
                           · {s.progress.done}/{s.progress.total}
                         </span>
                       )}
-                      {s.tokPerSec && (s.state === "running" || s.state === "thinking") ? <span className="num" style={{ color: "#a5c8ff" }}>· {fmtTps(s.tokPerSec)} tok/s</span> : null}
+                      {s.tokPerSec && (s.state === "running" || s.state === "thinking") ? (
+                        <span className="num" style={{ color: "#a5c8ff" }}>
+                          · {fmtTps(s.tokPerSec)} tok/s
+                        </span>
+                      ) : null}
                     </span>
                   </button>
                 );
@@ -320,9 +358,16 @@ export function AgentDetail({ group, navigate }: Props) {
               {live ? <AgentBot type={group.type} state={current?.state ?? "running"} size={32} shadow={false} tool={current?.currentTool} step={detail?.currentStep ?? current?.currentStep} seed="now" /> : <AgentBot type={group.type} state={current?.state ?? "idle"} size={32} shadow={false} />}
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div className="now-step-label">{live ? "正在进行" : current?.state === "waiting_approval" ? "等待你的确认" : "最后一步"}</div>
-                <div className="now-step-title truncate">{detail?.currentStep ?? current?.currentStep ?? current?.title ?? "—"}</div>
+                <div className="now-step-title truncate">{detail?.currentStep ?? current?.currentStep ?? currentDisplayTitle ?? "—"}</div>
                 <div className="muted hstack" style={{ gap: 12, marginTop: 4, fontSize: 12 }}>
-                  <span className="truncate" style={{ maxWidth: 360 }}>{current?.title}</span>
+                  <span
+                    className="truncate"
+                    style={{ maxWidth: 360 }}
+                    title={currentHasAlias && current ? `${currentDisplayTitle}（原名：${current.title}）` : currentDisplayTitle}
+                  >
+                    {currentPinned ? "★ " : ""}
+                    {currentDisplayTitle}
+                  </span>
                   {(detail?.workspacePath ?? current?.workspacePath) && (
                     <span className="mono truncate dim" style={{ maxWidth: 260 }}>
                       {detail?.workspacePath ?? current?.workspacePath}
@@ -335,6 +380,28 @@ export function AgentDetail({ group, navigate }: Props) {
 
             {current && (
               <div className="session-toolbar">
+                <button
+                  className={`btn sm ${currentPinned ? "pinned-btn" : "ghost"}`}
+                  onClick={async () => {
+                    await updateSessionMeta(current.adapterType, current.sessionId, { pinned: !currentPinned });
+                    showToast(!currentPinned ? "已置顶该会话（仅 Kivo 内生效）" : "已取消置顶");
+                  }}
+                  title="在 Kivo 会话列表中置顶（跨设备同步，不影响原 Agent）"
+                >
+                  {currentPinned ? <PinOff /> : <Pin />}
+                  {currentPinned ? "已置顶" : "置顶"}
+                </button>
+                <button
+                  className="btn sm ghost"
+                  onClick={() => {
+                    setRenameDraft(currentDisplayTitle);
+                    setRenameOpen((v) => !v);
+                  }}
+                  title="仅在 Kivo 内重命名该会话，不改动原 Agent 项目名"
+                >
+                  <Pencil />
+                  重命名
+                </button>
                 {(detail?.workspacePath ?? current.workspacePath) && desktop?.openPath && (
                   <button
                     className="btn sm ghost"
@@ -359,7 +426,7 @@ export function AgentDetail({ group, navigate }: Props) {
                     切换窗口
                   </button>
                 )}
-                {group.canDispatch && (
+                {group.hosts.some((h) => h.node.nodeId === current.nodeId && h.adapter.capabilities.l2Dispatch) && (
                   <button className="btn sm" onClick={() => setFollowOpen((v) => !v)}>
                     <Send />
                     快速追问
@@ -383,12 +450,76 @@ export function AgentDetail({ group, navigate }: Props) {
               </div>
             )}
 
-            {followOpen && current && group.canDispatch && (
-              <div className="card followup-bar">
+            {renameOpen && current && (
+              <div className="card followup-bar rename-bar">
                 <input
                   className="input"
                   autoFocus
-                  placeholder={`向 ${meta.name} 追加一条任务（目录：${detail?.workspacePath ?? current.workspacePath ?? "默认"}）…`}
+                  maxLength={80}
+                  placeholder={`为「${current.title}」设置 Kivo 别名（仅 Kivo 内显示，不动原 Agent）…`}
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onKeyDown={async (e) => {
+                    if (e.key === "Escape") {
+                      setRenameOpen(false);
+                    } else if (e.key === "Enter") {
+                      const trimmed = renameDraft.trim();
+                      const nextAlias = trimmed && trimmed !== current.title ? trimmed : "";
+                      await updateSessionMeta(current.adapterType, current.sessionId, { alias: nextAlias });
+                      setRenameOpen(false);
+                      showToast(nextAlias ? "已重命名（仅 Kivo 内生效）✓" : "已恢复原会话名");
+                    }
+                  }}
+                />
+                {currentHasAlias && (
+                  <button
+                    type="button"
+                    className="btn sm ghost"
+                    onClick={async () => {
+                      await updateSessionMeta(current.adapterType, current.sessionId, { alias: "" });
+                      setRenameOpen(false);
+                      showToast("已恢复原会话名");
+                    }}
+                    title={`恢复为原名：${current.title}`}
+                  >
+                    <RotateCcw />
+                    恢复原名
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  onClick={async () => {
+                    const trimmed = renameDraft.trim();
+                    const nextAlias = trimmed && trimmed !== current.title ? trimmed : "";
+                    await updateSessionMeta(current.adapterType, current.sessionId, { alias: nextAlias });
+                    setRenameOpen(false);
+                    showToast(nextAlias ? "已重命名（仅 Kivo 内生效）✓" : "已恢复原会话名");
+                  }}
+                >
+                  保存
+                </button>
+              </div>
+            )}
+
+            {followOpen && current && group.hosts.some((h) => h.node.nodeId === current.nodeId && h.adapter.capabilities.l2Dispatch) && (
+              <div className="card followup-bar">
+                <div className="tl-tabs" style={{ flexShrink: 0 }}>
+                  <button type="button" className={`tl-tab${followMode === "resume" ? " on" : ""}`} onClick={() => setFollowMode("resume")}>
+                    延续原会话
+                  </button>
+                  <button type="button" className={`tl-tab${followMode === "new" ? " on" : ""}`} onClick={() => setFollowMode("new")}>
+                    开新会话
+                  </button>
+                </div>
+                <input
+                  className="input"
+                  autoFocus
+                  placeholder={
+                    followMode === "resume"
+                      ? `直接向当前会话「${currentDisplayTitle.slice(0, 24)}」继续追问…`
+                      : `在 ${detail?.workspacePath ?? current.workspacePath ?? "默认目录"} 新开一条 ${meta.name} 会话…`
+                  }
                   value={followPrompt}
                   onChange={(e) => setFollowPrompt(e.target.value)}
                   onKeyDown={async (e) => {
@@ -397,14 +528,23 @@ export function AgentDetail({ group, navigate }: Props) {
                       const res = await dispatch({
                         nodeId: current.nodeId,
                         adapterType: current.adapterType,
+                        sessionId: followMode === "resume" ? current.sessionId : undefined,
                         workspacePath: detail?.workspacePath ?? current.workspacePath,
                         prompt: followPrompt.trim(),
-                        source: "agent-detail-followup",
+                        source: "pet",
                       });
                       setBusyAction(false);
                       setFollowPrompt("");
                       setFollowOpen(false);
-                      showToast(res.dispatched ? "已下发追问任务 ✓" : res.requiresApproval ? "已提交审批中心" : res.message);
+                      showToast(
+                        res.dispatched
+                          ? followMode === "resume"
+                            ? "已向原会话发送追问 ✓"
+                            : "已新开会话并派发 ✓"
+                          : res.requiresApproval
+                            ? "已提交审批中心"
+                            : res.message
+                      );
                     }
                   }}
                 />
@@ -416,18 +556,27 @@ export function AgentDetail({ group, navigate }: Props) {
                     const res = await dispatch({
                       nodeId: current.nodeId,
                       adapterType: current.adapterType,
+                      sessionId: followMode === "resume" ? current.sessionId : undefined,
                       workspacePath: detail?.workspacePath ?? current.workspacePath,
                       prompt: followPrompt.trim(),
-                      source: "agent-detail-followup",
+                      source: "pet",
                     });
                     setBusyAction(false);
                     setFollowPrompt("");
                     setFollowOpen(false);
-                    showToast(res.dispatched ? "已下发追问任务 ✓" : res.requiresApproval ? "已提交审批中心" : res.message);
+                    showToast(
+                      res.dispatched
+                        ? followMode === "resume"
+                          ? "已向原会话发送追问 ✓"
+                          : "已新开会话并派发 ✓"
+                        : res.requiresApproval
+                          ? "已提交审批中心"
+                          : res.message
+                    );
                   }}
                 >
                   <Send />
-                  发送
+                  {followMode === "resume" ? "追问" : "新开"}
                 </button>
               </div>
             )}
@@ -554,7 +703,7 @@ export function AgentDetail({ group, navigate }: Props) {
               {!detail && !loading ? (
                 <Empty title="这个会话暂时没有可读的步骤日志">
                   {group.type === "workbuddy"
-                    ? "WorkBuddy 尚未公开步骤日志。可在其 Hooks 中把事件推送到 Kivo：POST http://127.0.0.1:4720/api/hooks/workbuddy"
+                    ? "该条记录为旧版 CLI 占位会话，无 JSONL 轨迹。新版 WorkBuddy 桌面会话会自动展示完整步骤时间线。"
                     : "会话启动后会自动出现步骤。"}
                 </Empty>
               ) : filteredSteps.length === 0 && !loading ? (

@@ -5,6 +5,7 @@ import { activityFor } from "../lib/activity";
 import type { AgentGroup } from "../lib/aggregate";
 import { agentMeta, STATE_META } from "../lib/agents";
 import { fmtNum, fmtTps, greeting, relTime } from "../lib/format";
+import { sessionDisplayTitle } from "../lib/settings";
 import { useKivo } from "../lib/store";
 import { useEffect, useRef, useState } from "react";
 
@@ -273,7 +274,7 @@ export function Overview({ groups, hiddenCount = 0, navigate, onCall, onManageAg
                   key: `${s.adapterType}:${s.sessionId}`,
                   type: s.adapterType,
                   state: s.state,
-                  title: s.title,
+                  title: sessionDisplayTitle(s, settings.sessionMeta),
                   sub: `${agentMeta(s.adapterType).name} · ${node.displayName}${s.currentStep ? ` · ${s.currentStep}` : ""}`,
                   time: s.updatedAt,
                   href: `/agent/${s.adapterType}?session=${encodeURIComponent(`${s.nodeId}:${s.sessionId}`)}`,

@@ -57,15 +57,22 @@ export class DshAdapter implements AgentAdapter {
   }
 
   private resolveBinary(): string | undefined {
-    const candidates = [
+    const candidates: Array<string | undefined> = [
       this.opts.dshBin,
       process.env.KIVO_DSH_BIN,
       "D:\\dsh\\dsh.cmd",
+      "C:\\dsh\\dsh.cmd",
+      "E:\\dsh\\dsh.cmd",
+      process.env.APPDATA ? path.join(process.env.APPDATA, "npm", "dsh.cmd") : undefined,
       path.join(os.homedir(), ".dsh", "dsh.cmd"),
       path.join(os.homedir(), ".dsh", "bin", "dsh"),
-    ].filter((v): v is string => Boolean(v));
-
-    return candidates.find((p) => fs.existsSync(p));
+    ];
+    for (const dir of (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+      for (const name of process.platform === "win32" ? ["dsh.cmd", "dsh.exe"] : ["dsh"]) {
+        candidates.push(path.join(dir, name));
+      }
+    }
+    return candidates.find((p): p is string => typeof p === "string" && p.length > 0 && fs.existsSync(p));
   }
 
   private resolveSessionDirs(): string[] {
@@ -267,25 +274,31 @@ export class DshAdapter implements AgentAdapter {
       throw new Error("DSH binary not found. Set KIVO_DSH_BIN to enable DSH task dispatch.");
     }
 
-    const sessionId = `kivo-dsh-${crypto.randomUUID().slice(0, 8)}`;
+    const resumeId = req.sessionId?.trim();
+    const sessionId = resumeId || `kivo-dsh-${crypto.randomUUID().slice(0, 8)}`;
     const cwd = req.workspacePath && fs.existsSync(req.workspacePath) ? req.workspacePath : process.cwd();
     const nowIso = new Date().toISOString();
 
-    const child = spawn(bin, ["run", req.prompt], {
+    const args = resumeId
+      ? ["--profile", "headless", "--json", "--session-id", resumeId, "-"]
+      : ["--profile", "headless", "--json", "-"];
+
+    const child = spawn(bin, args, {
       cwd,
-      shell: process.platform === "win32",
-      stdio: ["ignore", "pipe", "pipe"],
+      shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(bin),
+      stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
+    child.stdin?.end(req.prompt, "utf8");
 
     const record: ManagedDshRun = {
       sessionId,
-      title: req.title ?? req.prompt.slice(0, 48),
+      title: req.title ?? this.lastKnown.get(sessionId)?.title ?? req.prompt.slice(0, 48),
       workspacePath: cwd,
       state: "running",
       startedAt: nowIso,
       updatedAt: nowIso,
-      summary: "Spawned via Kivo DSH adapter",
+      summary: resumeId ? "正在原 DSH 会话中继续执行追问" : "Spawned via Kivo DSH adapter",
       child,
     };
     this.managedRuns.set(sessionId, record);
@@ -315,7 +328,10 @@ export class DshAdapter implements AgentAdapter {
       record.child = undefined;
     });
 
-    return { sessionId, message: `Spawned DSH task in ${cwd}` };
+    return {
+      sessionId,
+      message: resumeId ? "已向原 DSH 会话发送追问" : `已在 ${cwd} 启动 DSH 任务`,
+    };
   }
 
   async getQuota(): Promise<AgentQuota | null> {

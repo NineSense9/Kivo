@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { BotBody } from "../components/KivoBot";
+import type { SessionCustomMeta } from "./types";
 
 export interface KivoSettings {
   localUrl: string;
@@ -14,6 +15,7 @@ export interface KivoSettings {
   eyeTracking: boolean;
   demoMode: "auto" | "on" | "off";
   hiddenAgents: string[];
+  sessionMeta: Record<string, SessionCustomMeta>;
 }
 
 const KEY = "kivo.settings.v1";
@@ -45,7 +47,27 @@ export const DEFAULT_SETTINGS: KivoSettings = {
   eyeTracking: true,
   demoMode: "auto",
   hiddenAgents: [],
+  sessionMeta: {},
 };
+
+export function sessionMetaKey(adapterType: string, sessionId: string): string {
+  return `${adapterType}:${sessionId}`;
+}
+
+export function sessionDisplayTitle(
+  session: { adapterType: string; sessionId: string; title: string },
+  sessionMeta?: Record<string, SessionCustomMeta>
+): string {
+  const alias = sessionMeta?.[sessionMetaKey(session.adapterType, session.sessionId)]?.alias?.trim();
+  return alias || session.title;
+}
+
+export function isSessionPinned(
+  session: { adapterType: string; sessionId: string },
+  sessionMeta?: Record<string, SessionCustomMeta>
+): boolean {
+  return Boolean(sessionMeta?.[sessionMetaKey(session.adapterType, session.sessionId)]?.pinned);
+}
 
 export function loadSettings(): KivoSettings {
   try {

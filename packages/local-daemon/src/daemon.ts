@@ -18,6 +18,8 @@ import {
   type AgentQuota,
   type AgentSessionSnapshot,
   type AgentState,
+  type DirEntry,
+  type DirListResult,
   type DispatchTaskRequest,
   type DispatchTaskResult,
   type MachineNode,
@@ -649,6 +651,101 @@ export class KivoLocalDaemon {
     return emitted;
   }
 
+  async listDirectories(dirPath?: string): Promise<DirListResult> {
+    const home = os.homedir();
+    const roots: Array<{ label: string; path: string }> = [];
+    if (home && fs.existsSync(home)) {
+      roots.push({ label: "主目录", path: home });
+      const desktop = path.join(home, "Desktop");
+      if (fs.existsSync(desktop)) {
+        roots.push({ label: "桌面", path: desktop });
+      }
+    }
+    const driveRoots: DirEntry[] = [];
+    if (process.platform === "win32") {
+      for (let code = 67; code <= 90; code += 1) {
+        const letter = String.fromCharCode(code);
+        const drivePath = `${letter}:\\`;
+        try {
+          if (fs.existsSync(drivePath)) {
+            roots.push({ label: `${letter}:`, path: drivePath });
+            driveRoots.push({ name: `本地磁盘 (${letter}:)`, path: drivePath });
+          }
+        } catch {
+          /* ignore inaccessible drive */
+        }
+      }
+    } else {
+      roots.push({ label: "/", path: "/" });
+    }
+
+    let raw = (dirPath ?? "").trim();
+    if (!raw) {
+      if (process.platform === "win32") {
+        const entries: DirEntry[] = [...driveRoots];
+        if (home && fs.existsSync(home)) {
+          entries.push({ name: `主目录 (${path.basename(home) || home})`, path: home });
+        }
+        return {
+          currentPath: "",
+          parentPath: undefined,
+          roots,
+          entries,
+          platform: process.platform,
+        };
+      }
+      raw = home || "/";
+    }
+
+    if (process.platform === "win32" && /^[A-Za-z]:$/.test(raw)) {
+      raw = `${raw}\\`;
+    }
+    const resolved = path.resolve(raw);
+    const parent = path.dirname(resolved);
+    const parentPath = parent !== resolved ? parent : process.platform === "win32" ? "" : undefined;
+
+    const SKIP_DIRS = new Set([
+      "$recycle.bin",
+      "system volume information",
+      "recovery",
+      "config.msi",
+      "msocache",
+      "perflogs",
+      "documents and settings",
+    ]);
+
+    try {
+      const dirents = await fsp.readdir(resolved, { withFileTypes: true });
+      const entries: DirEntry[] = dirents
+        .filter((d) => d.isDirectory() && !SKIP_DIRS.has(d.name.toLowerCase()))
+        .sort((a, b) => {
+          const aDot = a.name.startsWith(".") ? 1 : 0;
+          const bDot = b.name.startsWith(".") ? 1 : 0;
+          if (aDot !== bDot) return aDot - bDot;
+          return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+        })
+        .slice(0, 250)
+        .map((d) => ({ name: d.name, path: path.join(resolved, d.name) }));
+
+      return {
+        currentPath: resolved,
+        parentPath,
+        roots,
+        entries,
+        platform: process.platform,
+      };
+    } catch (err) {
+      return {
+        currentPath: resolved,
+        parentPath,
+        roots,
+        entries: [],
+        platform: process.platform,
+        error: err instanceof Error ? err.message : "无法读取该目录",
+      };
+    }
+  }
+
   private syncToCloud(): void {
     if (!this.cloudWs || this.cloudWs.readyState !== WebSocket.OPEN) return;
     const node = this.getNodeSnapshot();
@@ -819,9 +916,11 @@ export class KivoLocalDaemon {
           let reply: WireMessage;
           try {
             const result =
-              msg.method === "quota"
-                ? await this.getQuota(msg.params.adapterType)
-                : await this.getSessionDetail(msg.params.adapterType, msg.params.sessionId ?? "");
+              msg.method === "list_dirs"
+                ? await this.listDirectories(msg.params.dirPath)
+                : msg.method === "quota"
+                  ? await this.getQuota(msg.params.adapterType ?? "")
+                  : await this.getSessionDetail(msg.params.adapterType ?? "", msg.params.sessionId ?? "");
             reply = { type: "rpc_response", requestId: msg.requestId, result };
           } catch (err) {
             reply = {
@@ -985,6 +1084,12 @@ export class KivoLocalDaemon {
             "Access-Control-Allow-Origin": "*",
           });
           fs.createReadStream(file).pipe(res);
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/fs/dirs") {
+          const result = await this.listDirectories(url.searchParams.get("path") ?? undefined);
+          sendJson(res, 200, result);
           return;
         }
 

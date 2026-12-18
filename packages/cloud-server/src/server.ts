@@ -88,12 +88,18 @@ interface ActivePairingCode {
   used: boolean;
 }
 
+export interface SessionCustomMeta {
+  alias?: string;
+  pinned?: boolean;
+}
+
 interface PersistedCloudConfig {
   policy?: PolicyConfig;
   voiceConfig?: Partial<VoiceConfig>;
   alerts?: AlertChannelConfig;
   preferences?: {
     hiddenAgents?: string[];
+    sessionMeta?: Record<string, SessionCustomMeta>;
   };
   auth?: PersistedAuthConfig;
 }
@@ -240,6 +246,7 @@ export class KivoCloudServer {
   private voiceSession: CascadeVoiceSession;
   private alerts: AlertChannelConfig;
   private hiddenAgents: string[] = [];
+  private sessionMeta: Record<string, SessionCustomMeta> = {};
   private adminPasswordHash?: string;
   private sessionSecret: string;
   private requirePairing = false;
@@ -287,6 +294,10 @@ export class KivoCloudServer {
     this.hiddenAgents = Array.isArray(saved.preferences?.hiddenAgents)
       ? [...new Set(saved.preferences.hiddenAgents.filter((x): x is string => typeof x === "string" && x.trim().length > 0))]
       : [];
+    this.sessionMeta =
+      saved.preferences?.sessionMeta && typeof saved.preferences.sessionMeta === "object"
+        ? { ...saved.preferences.sessionMeta }
+        : {};
     this.sessionSecret = saved.auth?.sessionSecret || crypto.randomBytes(32).toString("hex");
     const envAdminPwd = options.adminPassword ?? process.env.KIVO_ADMIN_PASSWORD;
     this.adminPasswordHash = saved.auth?.adminPasswordHash ?? (envAdminPwd ? hashPassword(envAdminPwd) : undefined);
@@ -339,6 +350,7 @@ export class KivoCloudServer {
         alerts: this.alerts,
         preferences: {
           hiddenAgents: this.hiddenAgents,
+          sessionMeta: this.sessionMeta,
         },
         auth: {
           adminPasswordHash: this.adminPasswordHash,
@@ -414,6 +426,7 @@ export class KivoCloudServer {
       })),
       preferences: {
         hiddenAgents: this.hiddenAgents,
+        sessionMeta: this.sessionMeta,
       },
       alertsConfigured: {
         ntfy: Boolean(this.alerts.ntfyUrl),
@@ -1008,9 +1021,8 @@ export class KivoCloudServer {
 
   private requestNodeRpc(
     nodeId: string,
-    adapterType: string,
-    sessionId: string,
-    method: "session_detail" | "quota" = "session_detail"
+    method: "session_detail" | "quota" | "list_dirs",
+    params: { adapterType?: string; sessionId?: string; dirPath?: string }
   ): Promise<{ result?: unknown; error?: string }> {
     const sock = this.nodeSockets.get(nodeId);
     if (!sock || sock.readyState !== WebSocket.OPEN) {
@@ -1030,7 +1042,7 @@ export class KivoCloudServer {
         type: "rpc_request",
         requestId,
         method,
-        params: { adapterType, sessionId },
+        params,
       };
       sock.send(JSON.stringify(wire));
     });
@@ -1194,15 +1206,30 @@ export class KivoCloudServer {
         }
 
         if (req.method === "PUT" && url.pathname === "/api/preferences") {
-          const body = (await readJsonBody(req)) as { hiddenAgents?: unknown };
+          const body = (await readJsonBody(req)) as {
+            hiddenAgents?: unknown;
+            sessionMeta?: Record<string, SessionCustomMeta>;
+          };
           if (Array.isArray(body.hiddenAgents)) {
             this.hiddenAgents = [
               ...new Set(body.hiddenAgents.filter((x): x is string => typeof x === "string" && x.trim().length > 0)),
             ];
           }
+          if (body.sessionMeta && typeof body.sessionMeta === "object" && !Array.isArray(body.sessionMeta)) {
+            const clean: Record<string, SessionCustomMeta> = {};
+            for (const [k, v] of Object.entries(body.sessionMeta)) {
+              if (!v || typeof v !== "object") continue;
+              const alias = typeof v.alias === "string" ? v.alias.trim().slice(0, 80) : "";
+              const pinned = Boolean(v.pinned);
+              if (alias || pinned) {
+                clean[k] = { ...(alias ? { alias } : {}), ...(pinned ? { pinned: true } : {}) };
+              }
+            }
+            this.sessionMeta = clean;
+          }
           await this.persistConfig();
           this.broadcastCluster();
-          sendJson(res, 200, { ok: true, hiddenAgents: this.hiddenAgents });
+          sendJson(res, 200, { ok: true, hiddenAgents: this.hiddenAgents, sessionMeta: this.sessionMeta });
           return;
         }
 
@@ -1355,9 +1382,21 @@ export class KivoCloudServer {
 
         const nodeQuotaMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/quota\/([^/]+)$/);
         if (req.method === "GET" && nodeQuotaMatch) {
-          const out = await this.requestNodeRpc(decodeURIComponent(nodeQuotaMatch[1]), decodeURIComponent(nodeQuotaMatch[2]), "", "quota");
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeQuotaMatch[1]), "quota", {
+            adapterType: decodeURIComponent(nodeQuotaMatch[2]),
+          });
           if (out.error) sendJson(res, 502, { error: out.error });
           else if (!out.result) sendJson(res, 404, { error: "Quota not supported" });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const nodeDirsMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/fs\/dirs$/);
+        if (req.method === "GET" && nodeDirsMatch) {
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeDirsMatch[1]), "list_dirs", {
+            dirPath: url.searchParams.get("path") ?? undefined,
+          });
+          if (out.error) sendJson(res, 502, { error: out.error });
           else sendJson(res, 200, out.result);
           return;
         }
@@ -1380,11 +1419,10 @@ export class KivoCloudServer {
 
         const nodeDetailMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/sessions\/([^/]+)\/([^/]+)$/);
         if (req.method === "GET" && nodeDetailMatch) {
-          const out = await this.requestNodeRpc(
-            decodeURIComponent(nodeDetailMatch[1]),
-            decodeURIComponent(nodeDetailMatch[2]),
-            decodeURIComponent(nodeDetailMatch[3])
-          );
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeDetailMatch[1]), "session_detail", {
+            adapterType: decodeURIComponent(nodeDetailMatch[2]),
+            sessionId: decodeURIComponent(nodeDetailMatch[3]),
+          });
           if (out.error) {
             sendJson(res, 502, { error: out.error });
           } else if (!out.result) {

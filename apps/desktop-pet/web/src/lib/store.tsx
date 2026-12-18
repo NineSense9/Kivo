@@ -1,17 +1,19 @@
 ﻿import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { demoDetail, demoNodes, demoQuota } from "./demo";
-import { useSettings, wsUrl, type KivoSettings } from "./settings";
+import { sessionMetaKey, useSettings, wsUrl, type KivoSettings } from "./settings";
 import { hashQuery } from "./router";
 import type {
   AgentEvent,
   AgentQuota,
   ChatStreamEvent,
+  DirListResult,
   DispatchTaskRequest,
   DispatchTaskResult,
   LlmApiProtocol,
   MachineNode,
   NotificationRecord,
   PolicyConfig,
+  SessionCustomMeta,
   SessionDetail,
   VoiceStreamEvent,
 } from "./types";
@@ -60,7 +62,7 @@ interface CloudSnapshot {
   serverInfo?: { requiresNodeToken: boolean; requiresConsoleToken: boolean; uiHosted: boolean; lanUrls?: string[] };
   authInfo?: CloudAuthInfo;
   pairedDevices?: PairedDeviceInfo[];
-  preferences?: { hiddenAgents?: string[] };
+  preferences?: { hiddenAgents?: string[]; sessionMeta?: Record<string, SessionCustomMeta> };
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
 }
@@ -84,6 +86,8 @@ export interface KivoContextValue {
   updateSettings: (patch: Partial<KivoSettings>) => void;
   setHiddenAgents: (hidden: string[]) => Promise<void>;
   setAgentVisible: (type: string, visible: boolean) => Promise<void>;
+  updateSessionMeta: (adapterType: string, sessionId: string, patch: SessionCustomMeta) => Promise<void>;
+  listNodeDirs: (nodeId: string, dirPath?: string) => Promise<DirListResult>;
   nodes: MachineNode[];
   localNodeId?: string;
   policy?: PolicyConfig;
@@ -228,6 +232,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
 
   const hiddenAgentsRef = useRef<string[]>(settings.hiddenAgents ?? []);
   hiddenAgentsRef.current = settings.hiddenAgents ?? [];
+  const sessionMetaRef = useRef<Record<string, SessionCustomMeta>>(settings.sessionMeta ?? {});
+  sessionMetaRef.current = settings.sessionMeta ?? {};
 
   const maybeNotifyEvent = useCallback((ev: AgentEvent) => {
     if (!desktop?.notify) return;
@@ -279,6 +285,12 @@ export function KivoProvider({ children }: { children: ReactNode }) {
         const current = hiddenAgentsRef.current;
         if (incoming.length !== current.length || incoming.some((x, idx) => x !== current[idx])) {
           updateSettings({ hiddenAgents: incoming });
+        }
+      }
+      if (msg.preferences?.sessionMeta && typeof msg.preferences.sessionMeta === "object") {
+        const incomingMeta = msg.preferences.sessionMeta;
+        if (JSON.stringify(incomingMeta) !== JSON.stringify(sessionMetaRef.current)) {
+          updateSettings({ sessionMeta: incomingMeta });
         }
       }
     }
@@ -508,6 +520,81 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       await setHiddenAgents([...cur]);
     },
     [setHiddenAgents]
+  );
+
+  const updateSessionMeta = useCallback(
+    async (adapterType: string, sessionId: string, patch: SessionCustomMeta) => {
+      const k = sessionMetaKey(adapterType, sessionId);
+      const prev = sessionMetaRef.current;
+      const merged: SessionCustomMeta = { ...(prev[k] ?? {}), ...patch };
+      const alias = merged.alias?.trim().slice(0, 80) ?? "";
+      const pinned = Boolean(merged.pinned);
+      const next = { ...prev };
+      if (alias || pinned) {
+        next[k] = { ...(alias ? { alias } : {}), ...(pinned ? { pinned: true } : {}) };
+      } else {
+        delete next[k];
+      }
+      sessionMetaRef.current = next;
+      updateSettings({ sessionMeta: next });
+      if (cloudLink === "online") {
+        await jsonFetch(`${settings.cloudUrl}/api/preferences`, {
+          method: "PUT",
+          headers: cloudHeaders,
+          body: JSON.stringify({ sessionMeta: next }),
+        }).catch(() => undefined);
+      }
+    },
+    [updateSettings, cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const listNodeDirs = useCallback(
+    async (nodeId: string, dirPath?: string): Promise<DirListResult> => {
+      if (isDemo) {
+        const cur = dirPath || "D:\\";
+        return {
+          currentPath: cur,
+          parentPath: cur === "D:\\" ? "" : "D:\\",
+          roots: [
+            { label: "D:", path: "D:\\" },
+            { label: "C:", path: "C:\\" },
+          ],
+          entries: [
+            { name: "Kivo", path: "D:\\Kivo" },
+            { name: "projects", path: "D:\\projects" },
+          ],
+          platform: "win32",
+        };
+      }
+      const enc = encodeURIComponent;
+      const q = dirPath ? `?path=${enc(dirPath)}` : "";
+      try {
+        if (isLocalNode(nodeId)) {
+          return await jsonFetch<DirListResult>(`${settings.localUrl}/api/fs/dirs${q}`, undefined, 10000);
+        }
+        if (cloudLink === "online") {
+          const data = await jsonFetch<DirListResult & { error?: string }>(
+            `${settings.cloudUrl}/api/nodes/${enc(nodeId)}/fs/dirs${q}`,
+            { headers: cloudHeaders },
+            10000
+          );
+          if (data.error && !Array.isArray(data.entries)) {
+            return { currentPath: dirPath ?? "", roots: [], entries: [], platform: "unknown", error: data.error };
+          }
+          return data;
+        }
+        return { currentPath: dirPath ?? "", roots: [], entries: [], platform: "unknown", error: "云端控制面未在线，无法浏览远程设备目录" };
+      } catch (e) {
+        return {
+          currentPath: dirPath ?? "",
+          roots: [],
+          entries: [],
+          platform: "unknown",
+          error: e instanceof Error ? e.message : "读取目录失败",
+        };
+      }
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
   );
 
   const savePolicy = useCallback(
@@ -855,6 +942,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     updateSettings,
     setHiddenAgents,
     setAgentVisible,
+    updateSessionMeta,
+    listNodeDirs,
     nodes,
     localNodeId,
     policy: isDemo ? demoPolicy : policy,

@@ -15,6 +15,7 @@ import {
   type AgentQuota,
   type DispatchTaskRequest,
   type SessionDetail,
+  type TimelineStep,
 } from "@kivo/protocol";
 import { parseAntigravityTranscript, type ParsedTranscript } from "./transcript.js";
 
@@ -51,6 +52,63 @@ interface QuickCacheEntry {
   parsed: ParsedTranscript;
 }
 
+interface ManagedAgyCliSession {
+  sessionId: string;
+  title: string;
+  workspacePath: string;
+  model?: string;
+  state: AgentState;
+  currentStep?: string;
+  currentTool?: string;
+  startedAt: string;
+  updatedAt: string;
+  numTurns: number;
+  outputTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  lastTokPerSec?: number;
+  tokPerSecHistory: number[];
+  steps: TimelineStep[];
+  toolCalls: number;
+}
+
+interface AgyStreamUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  thinking_tokens?: number;
+  cache_read_tokens?: number;
+  total_tokens?: number;
+}
+
+interface AgyStreamEvent {
+  event?: string;
+  conversation_id?: string;
+  init?: { model?: string; cwd?: string };
+  step_update?: {
+    conversation_id?: string;
+    step_index?: number;
+    state?: string;
+    step_type?: string;
+    text_delta?: string;
+    text?: string;
+    tool_name?: string;
+    tool?: string;
+    title?: string;
+    summary?: string;
+    duration_seconds?: number;
+    usage?: AgyStreamUsage;
+  };
+  result?: {
+    conversation_id?: string;
+    status?: string;
+    response?: string;
+    error?: string;
+    duration_seconds?: number;
+    num_turns?: number;
+    usage?: AgyStreamUsage;
+  };
+}
+
 async function readTail(file: string, maxBytes: number): Promise<string> {
   const fh = await fsp.open(file, "r");
   try {
@@ -79,6 +137,8 @@ export class AntigravityAdapter implements AgentAdapter {
   private readonly quickCache = new Map<string, QuickCacheEntry>();
   private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
   private readonly spawnedCli = new Map<string, ChildProcess>();
+  private readonly cliSessions = new Map<string, ManagedAgyCliSession>();
+  private readonly cliStorePath: string;
   private modelsCache?: { at: number; models: AgentModelOption[] };
   private modelsRefreshing = false;
 
@@ -89,6 +149,36 @@ export class AntigravityAdapter implements AgentAdapter {
       process.env.ANTIGRAVITY_APP_DATA_DIR ??
       path.join(os.homedir(), ".gemini", "antigravity");
     this.maxSessions = options.maxSessions ?? 15;
+    this.cliStorePath = path.join(os.homedir(), ".kivo", "agy-cli-sessions.json");
+    this.loadCliSessions();
+  }
+
+  private loadCliSessions(): void {
+    try {
+      if (!fs.existsSync(this.cliStorePath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.cliStorePath, "utf8")) as {
+        sessions?: ManagedAgyCliSession[];
+      };
+      for (const s of raw.sessions ?? []) {
+        if (!s?.sessionId) continue;
+        if (s.state === "running" || s.state === "thinking") s.state = "idle";
+        this.cliSessions.set(s.sessionId, s);
+      }
+    } catch {
+      /* ignore malformed cache */
+    }
+  }
+
+  private persistCliSessions(): void {
+    try {
+      const list = [...this.cliSessions.values()]
+        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+        .slice(0, 30);
+      fs.mkdirSync(path.dirname(this.cliStorePath), { recursive: true });
+      fs.writeFileSync(this.cliStorePath, JSON.stringify({ sessions: list }, null, 2), "utf8");
+    } catch {
+      /* non-fatal */
+    }
   }
 
   private getLsConfig(): { address?: string; csrfToken?: string; projectId?: string } {
@@ -174,8 +264,11 @@ export class AntigravityAdapter implements AgentAdapter {
     }
 
     const installed = hasDir || Boolean(cliPath) || lsReachable;
+    const cliRunning =
+      this.spawnedCli.size > 0 ||
+      [...this.cliSessions.values()].some((s) => s.state === "running" || s.state === "thinking");
     const running =
-      lsReachable || (hasBrain && (await this.hasRecentBrainActivity(brainDir, 120_000)));
+      cliRunning || lsReachable || (hasBrain && (await this.hasRecentBrainActivity(brainDir, 120_000)));
     const availableModels = installed ? this.kickModelsRefresh(cliPath) : [];
 
     return {
@@ -194,11 +287,11 @@ export class AntigravityAdapter implements AgentAdapter {
         l2Abort: Boolean(cliPath),
         l2FocusWindow: false,
       },
-      notes: lsReachable
-        ? "已连接本地 Antigravity ConversationService 与 agy CLI，支持实时监控、新开会话与原会话追问"
-        : cliPath
-          ? `已检测到 agy CLI（${cliPath}），支持无头派活与原会话延续追问`
-          : "通过本地 brain 目录观察会话（安装 agy CLI 或配置 ANTIGRAVITY_LS_ADDRESS 后可远程派活）",
+      notes: cliPath
+        ? "已检测到 agy CLI，支持 19 模型选择、实时流式时间线与原会话多轮追问（兼容桌面端监控）"
+        : lsReachable
+          ? "已连接桌面端 ConversationService（实时监控与新开会话可用；安装 agy CLI 可解锁原会话多轮追问）"
+          : "正在读取桌面端本地会话（实时监控正常；安装官方 agy CLI 可解锁远程派活与多轮追问）",
     };
   }
 
@@ -217,8 +310,38 @@ export class AntigravityAdapter implements AgentAdapter {
     if (!sessions) sessions = await this.scanBrainDir(nodeId);
 
     await this.enrichSessions(sessions);
-    for (const s of sessions) this.lastKnown.set(s.sessionId, s);
-    return sessions;
+
+    // Merge Kivo-managed agy CLI sessions (full multi-turn resumable via --conversation <id>)
+    const merged = new Map<string, AgentSessionSnapshot>();
+    for (const s of sessions) merged.set(s.sessionId, s);
+    for (const cli of this.cliSessions.values()) {
+      merged.set(cli.sessionId, {
+        sessionId: cli.sessionId,
+        nodeId,
+        adapterType: this.type,
+        title: cli.title,
+        workspacePath: cli.workspacePath,
+        state: cli.state,
+        currentStep: cli.currentStep,
+        currentTool: cli.currentTool,
+        model: cli.model,
+        outputTokens: cli.outputTokens || undefined,
+        tokPerSec: cli.state === "running" || cli.state === "thinking" ? cli.lastTokPerSec : undefined,
+        startedAt: cli.startedAt,
+        updatedAt: cli.updatedAt,
+        metadata: {
+          source: "agy-cli",
+          resumable: true,
+          numTurns: cli.numTurns,
+        },
+      });
+    }
+
+    const final = [...merged.values()]
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .slice(0, this.maxSessions + 10);
+    for (const s of final) this.lastKnown.set(s.sessionId, s);
+    return final;
   }
 
   private async loadParsed(sessionId: string, running: boolean, maxBytes: number): Promise<ParsedTranscript | null> {
@@ -269,6 +392,45 @@ export class AntigravityAdapter implements AgentAdapter {
   }
 
   async getSessionDetail(nodeId: string, sessionId: string): Promise<SessionDetail | null> {
+    const cli = this.cliSessions.get(sessionId);
+    if (cli) {
+      const avg = cli.tokPerSecHistory.length
+        ? Math.round((cli.tokPerSecHistory.reduce((a, b) => a + b, 0) / cli.tokPerSecHistory.length) * 10) / 10
+        : undefined;
+      const peak = cli.tokPerSecHistory.length ? Math.max(...cli.tokPerSecHistory) : undefined;
+      const durationSec = Math.max(
+        1,
+        Math.round((Date.parse(cli.updatedAt) - Date.parse(cli.startedAt)) / 1000)
+      );
+      return {
+        sessionId: cli.sessionId,
+        nodeId,
+        adapterType: this.type,
+        title: cli.title,
+        state: cli.state,
+        workspacePath: cli.workspacePath,
+        currentStep: cli.currentStep,
+        currentTool: cli.currentTool,
+        plan: [],
+        steps: cli.steps.slice(-200),
+        metrics: {
+          outputTokens: cli.outputTokens,
+          inputTokens: cli.inputTokens,
+          cacheReadTokens: cli.cacheReadTokens || undefined,
+          lastTokPerSec: cli.lastTokPerSec,
+          avgTokPerSec: avg,
+          peakTokPerSec: peak,
+          tokPerSecHistory: cli.tokPerSecHistory.slice(-24),
+          stepCount: cli.steps.length,
+          toolCalls: cli.toolCalls,
+          durationSec,
+          model: cli.model,
+        },
+        updatedAt: cli.updatedAt,
+        source: "agy-cli",
+      };
+    }
+
     const known = this.lastKnown.get(sessionId);
     const running = known?.state === "running";
     const parsed = await this.loadParsed(sessionId, running, 3 * 1024 * 1024);
@@ -378,62 +540,284 @@ export class AntigravityAdapter implements AgentAdapter {
     }
   }
 
-  private spawnCliChecked(cliPath: string, args: string[], cwd: string, trackKey: string): Promise<void> {
+  private runAgyStreamTurn(
+    cliPath: string,
+    req: DispatchTaskRequest,
+    cwd: string,
+    resumeId?: string
+  ): Promise<{ sessionId: string; message: string }> {
     const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cliPath);
-    return new Promise<void>((resolve, reject) => {
+    const args: string[] = [];
+    if (resumeId) args.push("--conversation", resumeId);
+    if (req.model?.trim()) args.push("--model", req.model.trim());
+    args.push("--output-format", "stream-json", "--print", req.prompt);
+
+    const nowIso = new Date().toISOString();
+    let activeKey = resumeId || `agy-pending-${crypto.randomUUID().slice(0, 8)}`;
+    const existing = resumeId ? this.cliSessions.get(resumeId) : undefined;
+    const turnNo = (existing?.numTurns ?? 0) + 1;
+
+    const session: ManagedAgyCliSession = existing
+      ? {
+          ...existing,
+          model: req.model?.trim() || existing.model,
+          state: "running",
+          currentStep: "等待模型响应…",
+          updatedAt: nowIso,
+          numTurns: turnNo,
+        }
+      : {
+          sessionId: activeKey,
+          title: req.title?.trim() || req.prompt.slice(0, 48),
+          workspacePath: cwd,
+          model: req.model?.trim() || undefined,
+          state: "running",
+          currentStep: "正在启动 Antigravity 会话…",
+          startedAt: nowIso,
+          updatedAt: nowIso,
+          numTurns: turnNo,
+          outputTokens: 0,
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          tokPerSecHistory: [],
+          steps: [],
+          toolCalls: 0,
+        };
+
+    session.steps.push({
+      id: `t${turnNo}-u-${Date.now()}`,
+      kind: "user",
+      title: "用户指令",
+      detail: req.prompt.slice(0, 1200),
+      status: "done",
+      startedAt: nowIso,
+    });
+    this.cliSessions.set(activeKey, session);
+
+    const stepIndexMap = new Map<number, number>();
+    let turnPrevOut = session.outputTokens;
+    let turnPrevIn = session.inputTokens;
+    let turnPrevCache = session.cacheReadTokens;
+
+    return new Promise((resolve, reject) => {
       const child = spawn(cliPath, args, {
         cwd,
         shell: isBatch,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
-      this.spawnedCli.set(trackKey, child);
+      this.spawnedCli.set(activeKey, child);
+
       let settled = false;
-      let errBuf = "";
+      let stdoutBuf = "";
+      let stderrBuf = "";
 
-      child.stdout?.on("data", () => {
-        /* drain stdout so child never blocks */
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        if (errBuf.length < 1024) errBuf += chunk.toString("utf8");
-      });
+      const finishResolve = (sid: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(initTimer);
+        resolve({
+          sessionId: sid,
+          message: resumeId
+            ? `已向当前 Antigravity 原会话发送第 ${turnNo} 轮追问`
+            : req.model?.trim()
+              ? `已使用 ${req.model.trim()} 启动 Antigravity 会话（支持原会话多轮追问）`
+              : `已启动 Antigravity 会话（支持原会话多轮追问）`,
+        });
+      };
 
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          resolve();
+      const initTimer = setTimeout(() => {
+        finishResolve(session.sessionId);
+      }, 6500);
+
+      const rebindId = (realId?: string) => {
+        if (!realId || realId === activeKey) return;
+        this.cliSessions.delete(activeKey);
+        if (this.spawnedCli.get(activeKey) === child) {
+          this.spawnedCli.delete(activeKey);
+          this.spawnedCli.set(realId, child);
         }
-      }, 2200);
+        activeKey = realId;
+        session.sessionId = realId;
+        this.cliSessions.set(realId, session);
+      };
+
+      const handleJsonLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line || !line.startsWith("{")) return;
+        let ev: AgyStreamEvent;
+        try {
+          ev = JSON.parse(line) as AgyStreamEvent;
+        } catch {
+          return;
+        }
+
+        const tsIso = new Date().toISOString();
+        session.updatedAt = tsIso;
+
+        if (ev.event === "init") {
+          rebindId(ev.conversation_id);
+          if (ev.init?.model) session.model = ev.init.model;
+          if (ev.init?.cwd) session.workspacePath = ev.init.cwd;
+          session.currentStep = "已连接模型，思考中…";
+          this.persistCliSessions();
+          finishResolve(session.sessionId);
+          return;
+        }
+
+        if (ev.event === "step_update" && ev.step_update) {
+          const su = ev.step_update;
+          rebindId(su.conversation_id);
+          const idx = su.step_index ?? 0;
+          const stType = (su.step_type ?? "").toLowerCase();
+          const stState = (su.state ?? "").toUpperCase();
+          if (stType === "user_input") return;
+
+          let pos = stepIndexMap.get(idx);
+          if (pos === undefined) {
+            const isMsg = stType === "agent_response" || stType === "assistant_message";
+            const isThink = stType.includes("think") || stType.includes("reason") || stType.includes("thought");
+            const kind: TimelineStep["kind"] = isMsg ? "message" : isThink ? "thinking" : "tool";
+            const toolName = su.tool_name || su.tool || (!isMsg && !isThink ? su.step_type : undefined);
+            if (kind === "tool") session.toolCalls += 1;
+            pos = session.steps.length;
+            stepIndexMap.set(idx, pos);
+            session.steps.push({
+              id: `t${turnNo}-s${idx}`,
+              kind,
+              title: su.title || (isMsg ? "回复用户" : isThink ? "深度推理" : toolName || "工具调用"),
+              tool: toolName,
+              detail: "",
+              status: stState === "DONE" ? "done" : stState === "ERROR" ? "error" : "running",
+              startedAt: tsIso,
+            });
+          }
+
+          const step = session.steps[pos];
+          if (step) {
+            if (su.text_delta) step.detail = `${step.detail ?? ""}${su.text_delta}`.slice(0, 4000);
+            else if (su.text) step.detail = su.text.slice(0, 4000);
+            else if (su.summary && !step.detail) step.detail = su.summary.slice(0, 1200);
+
+            step.status = stState === "DONE" ? "done" : stState === "ERROR" ? "error" : "running";
+            if (typeof su.duration_seconds === "number" && su.duration_seconds > 0) {
+              step.durationMs = Math.round(su.duration_seconds * 1000);
+            }
+            if (su.usage) {
+              const outTok = (su.usage.output_tokens ?? 0) + (su.usage.thinking_tokens ?? 0);
+              step.outputTokens = outTok || undefined;
+              session.outputTokens = turnPrevOut + outTok;
+              session.inputTokens = turnPrevIn + (su.usage.input_tokens ?? 0);
+              session.cacheReadTokens = turnPrevCache + (su.usage.cache_read_tokens ?? 0);
+              if (su.duration_seconds && su.duration_seconds > 0.15 && outTok > 0) {
+                const tps = Math.round((outTok / su.duration_seconds) * 10) / 10;
+                step.tokPerSec = tps;
+                session.lastTokPerSec = tps;
+                session.tokPerSecHistory.push(tps);
+                if (session.tokPerSecHistory.length > 30) session.tokPerSecHistory.shift();
+              }
+            }
+            if (step.tool) session.currentTool = step.tool;
+            const snippet = (step.detail ?? "").replace(/\s+/g, " ").trim();
+            session.currentStep = snippet ? snippet.slice(0, 72) : step.title;
+          }
+          return;
+        }
+
+        if (ev.event === "result" && ev.result) {
+          const r = ev.result;
+          rebindId(r.conversation_id);
+          const ok = (r.status ?? "").toUpperCase() === "SUCCESS";
+          session.state = ok ? "done" : "error";
+          if (typeof r.num_turns === "number" && r.num_turns > 0) session.numTurns = r.num_turns;
+          if (r.usage) {
+            const outTok = (r.usage.output_tokens ?? 0) + (r.usage.thinking_tokens ?? 0);
+            session.outputTokens = turnPrevOut + outTok;
+            session.inputTokens = turnPrevIn + (r.usage.input_tokens ?? 0);
+            session.cacheReadTokens = turnPrevCache + (r.usage.cache_read_tokens ?? 0);
+            turnPrevOut = session.outputTokens;
+            turnPrevIn = session.inputTokens;
+            turnPrevCache = session.cacheReadTokens;
+          }
+          const respText = (r.response ?? "").trim();
+          if (respText) {
+            session.currentStep = respText.replace(/\s+/g, " ").slice(0, 72);
+            const hasMsgForTurn = session.steps.some(
+              (s) => s.id.startsWith(`t${turnNo}-`) && s.kind === "message" && (s.detail ?? "").trim().length > 0
+            );
+            if (!hasMsgForTurn) {
+              session.steps.push({
+                id: `t${turnNo}-res`,
+                kind: ok ? "message" : "error",
+                title: ok ? "回复用户" : "执行错误",
+                detail: respText.slice(0, 4000),
+                status: ok ? "done" : "error",
+                startedAt: tsIso,
+                durationMs: r.duration_seconds ? Math.round(r.duration_seconds * 1000) : undefined,
+              });
+            }
+          } else if (!ok && r.error) {
+            session.currentStep = r.error.slice(0, 80);
+          }
+          this.persistCliSessions();
+          finishResolve(session.sessionId);
+        }
+      };
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        const lines = stdoutBuf.split(/\r?\n/);
+        stdoutBuf = lines.pop() ?? "";
+        for (const l of lines) handleJsonLine(l);
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (stderrBuf.length < 1500) stderrBuf += chunk.toString("utf8");
+      });
 
       child.on("error", (err) => {
-        if (this.spawnedCli.get(trackKey) === child) this.spawnedCli.delete(trackKey);
+        if (this.spawnedCli.get(activeKey) === child) this.spawnedCli.delete(activeKey);
+        session.state = "error";
+        session.currentStep = err.message;
         if (!settled) {
           settled = true;
-          clearTimeout(timer);
+          clearTimeout(initTimer);
+          this.cliSessions.delete(activeKey);
           reject(err);
+        } else {
+          this.persistCliSessions();
         }
       });
 
       child.on("exit", (code) => {
-        if (this.spawnedCli.get(trackKey) === child) this.spawnedCli.delete(trackKey);
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          if (code === 0) {
-            resolve();
-          } else {
-            const detail = errBuf.trim();
-            if (/conversation\s+["']?[^"'\s]+["']?\s+not\s+found/i.test(detail)) {
-              reject(
-                new Error(
-                  "Antigravity 官方暂未开放向桌面端已有会话直接注入追问（agy CLI 仅能续聊 CLI 自建会话）。请切到「开新会话」继续，或在 Codex / DSH / Claude Code 中直接原会话追问。"
-                )
-              );
-            } else {
-              reject(new Error(detail || `agy CLI 启动失败（退出码 ${code ?? -1}）`));
+        if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
+        if (this.spawnedCli.get(activeKey) === child) this.spawnedCli.delete(activeKey);
+
+        if (code !== 0) {
+          const detail = stderrBuf.trim();
+          const friendly = /conversation\s+["']?[^"'\s]+["']?\s+not\s+found/i.test(detail)
+            ? "该会话由 Antigravity 桌面端创建，官方 agy CLI 无法直接向桌面端会话注入追问。请点「开新会话」创建一条 Kivo 会话，之后即可在该会话内无限多轮原会话追问。"
+            : detail || `agy CLI 执行失败（退出码 ${code ?? -1}）`;
+
+          if (!settled) {
+            settled = true;
+            clearTimeout(initTimer);
+            if (!existing) this.cliSessions.delete(activeKey);
+            else {
+              session.state = "idle";
+              session.steps.pop();
             }
+            reject(new Error(friendly));
+            return;
           }
+          session.state = "error";
+          session.currentStep = friendly.slice(0, 80);
+        } else if (session.state === "running") {
+          session.state = "done";
         }
+        session.updatedAt = new Date().toISOString();
+        this.persistCliSessions();
+        finishResolve(session.sessionId);
       });
     });
   }
@@ -443,20 +827,22 @@ export class AntigravityAdapter implements AgentAdapter {
     const cliPath = this.getCliPath();
     const cwd = req.workspacePath && fs.existsSync(req.workspacePath) ? req.workspacePath : process.cwd();
 
-    // 1. Continue an existing CLI conversation via official `agy --conversation <id> --print <prompt>`
+    // 1. Continue an existing resumable Antigravity CLI conversation natively
     if (req.sessionId?.trim()) {
       const targetId = req.sessionId.trim();
       if (!cliPath) {
-        throw new Error("未找到本地 agy CLI，暂无法向原 Antigravity 会话追加消息");
+        throw new Error("本机未安装 agy CLI，暂无法在原 Antigravity 会话中追问（可切为「开新会话」派发，或安装 agy CLI 解锁多轮续聊）");
       }
-      const args = ["--conversation", targetId];
-      if (req.model?.trim()) args.push("--model", req.model.trim());
-      args.push("--print", req.prompt);
-      await this.spawnCliChecked(cliPath, args, cwd, targetId);
-      return { sessionId: targetId, message: "已向当前 Antigravity 原会话发送追问" };
+      return this.runAgyStreamTurn(cliPath, req, cwd, targetId);
     }
 
-    // 2. Start a new conversation via official ConversationService (appears live in Antigravity Desktop GUI!)
+    // 2. Prefer official `agy --output-format stream-json --print` when agy CLI is installed:
+    //    supports exact model selection, real-time NDJSON streaming, AND true multi-turn `--conversation <id>` follow-ups!
+    if (cliPath) {
+      return this.runAgyStreamTurn(cliPath, req, cwd);
+    }
+
+    // 3. Fallback when only Antigravity Desktop App is installed (no agy CLI): use official ConversationService
     if (address && csrfToken) {
       const payload: Record<string, unknown> = {
         title: req.title ?? req.prompt.slice(0, 48),
@@ -475,27 +861,13 @@ export class AntigravityAdapter implements AgentAdapter {
         return {
           sessionId: id,
           message: req.model?.trim()
-            ? `已使用 ${req.model.trim()} 在本地 Antigravity 创建新会话`
-            : "已在本地 Antigravity 创建新会话",
+            ? `已使用 ${req.model.trim()} 在本地 Antigravity 桌面端创建新会话`
+            : "已在本地 Antigravity 桌面端创建新会话",
         };
       }
     }
 
-    // 3. Fallback / remote-PC standalone mode: spawn `agy --print <prompt>` cleanly without needing env vars
-    if (cliPath) {
-      const tempId = `agy-cli-${crypto.randomUUID().slice(0, 8)}`;
-      const args = ["--print", req.prompt];
-      if (req.model?.trim()) args.unshift("--model", req.model.trim());
-      await this.spawnCliChecked(cliPath, args, cwd, tempId);
-      return {
-        sessionId: tempId,
-        message: req.model?.trim()
-          ? `已使用 ${req.model.trim()} 通过 agy CLI 在 ${cwd} 启动新会话`
-          : `已通过 agy CLI 在 ${cwd} 启动新会话`,
-      };
-    }
-
-    throw new Error("未检测到本地 Antigravity ConversationService 或 agy CLI，无法远程派活");
+    throw new Error("未检测到 agy CLI 或本地 Antigravity ConversationService，无法远程派活");
   }
 
   async abortSession(sessionId: string): Promise<void> {

@@ -737,8 +737,8 @@ export class HiveManager {
     const slot = this.pickDefaultSlot(hive.queen.adapterType, hive.queen.nodeId);
     const canResumeQueen =
       Boolean(hive.queenSessionId) &&
-      slot.adapterType !== "antigravity" &&
-      !String(hive.queenSessionId).startsWith("agy-cli-");
+      !String(hive.queenSessionId).startsWith("agy-cli-") &&
+      !String(hive.queenSessionId).startsWith("agy-pending-");
 
     const res = await this.deps.dispatchTask({
       nodeId: slot.nodeId,

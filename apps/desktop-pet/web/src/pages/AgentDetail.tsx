@@ -122,6 +122,9 @@ export function AgentDetail({ group, navigate }: Props) {
   const currentPinned = Boolean(currentMeta?.pinned);
   const currentHasAlias = Boolean(currentMeta?.alias?.trim());
   const currentDisplayTitle = current ? sessionDisplayTitle(current, sessionMeta) : "";
+  const currentCanResume = Boolean(
+    current && (current.adapterType !== "antigravity" || current.metadata?.resumable === true)
+  );
   const key = current ? `${current.nodeId}:${current.adapterType}:${current.sessionId}` : "";
   const live = current?.state === "running" || current?.state === "thinking";
   const isHidden = Boolean(group && (settings.hiddenAgents ?? []).includes(group.type));
@@ -132,7 +135,6 @@ export function AgentDetail({ group, navigate }: Props) {
     setDetail(null);
     setLimit(20);
     setOpenRows({});
-    setFollowMode(group?.type === "antigravity" ? "new" : "resume");
     setFollowModel("");
   }, [group?.type]);
 
@@ -140,7 +142,8 @@ export function AgentDetail({ group, navigate }: Props) {
     setLimit(20);
     setOpenRows({});
     setRenameOpen(false);
-  }, [key]);
+    setFollowMode(currentCanResume ? "resume" : "new");
+  }, [key, currentCanResume]);
 
   useEffect(() => {
     if (!current) return;
@@ -530,12 +533,15 @@ export function AgentDetail({ group, navigate }: Props) {
                 if (res.dispatched || res.requiresApproval || res.queued) {
                   setFollowPrompt("");
                   setFollowOpen(false);
+                  if (res.dispatched && res.sessionId && followMode === "new") {
+                    setSelected(`${current.nodeId}:${res.sessionId}`);
+                  }
                 }
                 showToast(
                   res.dispatched
                     ? followMode === "resume"
-                      ? "已向原会话发送追问 ✓"
-                      : "已携带上下文新开会话并派发 ✓"
+                      ? res.message || "已向原会话发送追问 ✓"
+                      : "已携带上下文新开可追问会话 ✓"
                     : res.requiresApproval
                       ? "已提交审批中心"
                       : res.message

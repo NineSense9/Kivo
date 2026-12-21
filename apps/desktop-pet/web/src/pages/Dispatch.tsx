@@ -108,7 +108,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const { dispatch, policy, localNodeId, settings } = useKivo();
   const initial = hashQuery().get("agent") ?? groups.find((g) => g.canDispatch)?.type ?? "antigravity";
   const [agent, setAgent] = useState(initial);
-  const group = groups.find((g) => g.type === agent) ?? groups[0];
+  const group = groups.find((g) => g.type === agent);
   const allHosts = group?.hosts ?? [];
   const hosts = allHosts.filter((h) => h.adapter.capabilities.l2Dispatch);
   const [nodeId, setNodeId] = useState<string | undefined>(() => hashQuery().get("node") ?? hosts[0]?.node.nodeId);
@@ -172,8 +172,6 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
     if (chosenNode) {
       for (const s of chosenNode.sessions.filter((x) => x.adapterType === group?.type)) push(s.workspacePath);
       for (const s of chosenNode.sessions) push(s.workspacePath);
-    } else {
-      for (const s of group?.sessions ?? []) push(s.workspacePath);
     }
     if (isTargetLocal) {
       for (const w of policy?.workspaceWhitelist ?? []) push(w);
@@ -261,7 +259,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   };
 
   const accent = group?.meta.accent ?? "#60a5fa";
-  const recentSessions = (group?.sessions ?? []).slice(0, 4);
+  const recentSessions = (group?.sessions ?? []).filter(s => s.nodeId === chosenNode?.nodeId).slice(0, 4);
 
   return (
     <div className="page-inner dispatch-page" style={{ ["--accent" as string]: accent }}>
@@ -278,6 +276,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         </div>
       </div>
 
+      {!group && <div className="banner"><AlertTriangle />目标 Agent 不可用，请重新选择。</div>}
       {/* Top visual Agent roster deck */}
       <section className="dispatch-roster" aria-label="选择目标 Agent">
         {groups.map((g) => {
@@ -293,7 +292,8 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               title={g.canDispatch ? `派发给 ${g.meta.name}` : `${g.meta.name} 当前为仅监控模式（未检测到 CLI 派活入口）`}
               onClick={() => {
                 setAgent(g.type);
-                setNodeId(g.hosts.find((h) => h.adapter.capabilities.l2Dispatch)?.node.nodeId);
+                // Keep explicit device selection across agent changes. Do not silently redirect.
+                if (!nodeId) setNodeId(g.hosts.find((h) => h.adapter.capabilities.l2Dispatch)?.node.nodeId);
               }}
             >
               <div className="d-agent-top">

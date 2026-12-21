@@ -117,7 +117,7 @@ export function AgentDetail({ group, navigate }: Props) {
       `${sessionDisplayTitle(s, sessionMeta)} ${s.title} ${s.currentStep ?? ""} ${s.workspacePath ?? ""}`.toLowerCase().includes(q)
     );
   }, [sessions, sessionQuery, sessionMeta]);
-  const current = sessions.find((s) => `${s.nodeId}:${s.sessionId}` === selected) ?? filteredSessions[0] ?? sessions[0];
+  const current = selected ? sessions.find((s) => `${s.nodeId}:${s.sessionId}` === selected) : filteredSessions[0] ?? sessions[0];
   const currentMeta = current ? sessionMeta[sessionMetaKey(current.adapterType, current.sessionId)] : undefined;
   const currentPinned = Boolean(currentMeta?.pinned);
   const currentHasAlias = Boolean(currentMeta?.alias?.trim());
@@ -142,6 +142,10 @@ export function AgentDetail({ group, navigate }: Props) {
     setLimit(20);
     setOpenRows({});
     setRenameOpen(false);
+    setFollowOpen(false);
+    setFollowPrompt("");
+    setFollowModel("");
+    setDetail(null);
     setFollowMode(currentCanResume ? "resume" : "new");
   }, [key, currentCanResume]);
 
@@ -179,15 +183,6 @@ export function AgentDetail({ group, navigate }: Props) {
 
   const steps = useMemo(() => filteredSteps.slice(0, limit), [filteredSteps, limit]);
 
-  if (!group) {
-    return (
-      <div className="page-inner">
-        <Empty title="没有找到这个 Agent" />
-      </div>
-    );
-  }
-
-  const meta = group.meta;
   const m = detail?.metrics;
   const liveTps = live ? (current?.tokPerSec ?? m?.lastTokPerSec) : undefined;
   const plan = detail?.plan ?? [];
@@ -218,6 +213,24 @@ export function AgentDetail({ group, navigate }: Props) {
     return { list: [], subtitle: undefined };
   }, [detail?.subagents, sessions]);
 
+  if (!group) {
+    return (
+      <div className="page-inner">
+        <Empty title="没有找到这个 Agent" />
+      </div>
+    );
+  }
+
+  const meta = group.meta;
+  if (selected && !current) {
+    return <div className="page-inner"><div className="banner">
+      <ShieldAlert /><span className="grow">目标会话暂不可用</span>
+      <button className="btn sm" onClick={() => void refresh()}>刷新</button>
+      <button className="btn sm" onClick={() => navigate("/agent/" + encodeURIComponent(group.type))}>查看全部会话</button>
+    </div></div>;
+  }
+  const deviceId = hashQuery().get("node") ?? current?.nodeId;
+  const dispatchable = deviceId ? group.hosts.some(h => h.node.nodeId === deviceId && h.adapter.capabilities.l2Dispatch) : group.canDispatch;
   void tick;
 
   return (
@@ -276,14 +289,16 @@ export function AgentDetail({ group, navigate }: Props) {
             <RefreshCw />
             刷新
           </button>
-          <button className="btn primary" disabled={!group.canDispatch} onClick={() => navigate(`/dispatch?agent=${group.type}`)} title={group.canDispatch ? "" : "该 Agent 暂不支持远程派活"}>
+          <button className="btn primary" disabled={!dispatchable}
+            onClick={() => navigate("/dispatch?" + new URLSearchParams({agent: group.type, ...(deviceId ? {node:deviceId} : {})}))}
+            title={dispatchable ? "" : "当前设备暂不支持远程派发"}>
             <Send />
             派发任务
           </button>
         </div>
       </section>
 
-      {group.installed && <QuotaCard group={group} />}
+      {group.installed && <QuotaCard key={deviceId} group={group} nodeId={deviceId} />}
 
       {sessions.length === 0 ? (
         <div className="card">

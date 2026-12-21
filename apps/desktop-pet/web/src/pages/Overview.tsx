@@ -210,7 +210,7 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
               const sub = s.currentStep || s.model || s.workspacePath || s.summary;
               return (
                 <button key={JSON.stringify([s.nodeId, g.type, s.sessionId])} className="session-columns session-row"
-                  onClick={() => navigate("/agent/" + encodeURIComponent(g.type) + "?session=" + encodeURIComponent(s.nodeId + ":" + s.sessionId))}>
+                  onClick={() => navigate("/agent/" + encodeURIComponent(g.type) + "?session=" + encodeURIComponent(s.nodeId + ":" + s.sessionId) + "&node=" + encodeURIComponent(s.nodeId))}>
                   <span className="session-name" title={[title, sub, s.model, s.workspacePath].filter(Boolean).join("\n")}>
                     <b className="truncate">{title}</b>{sub && <small className="truncate">{sub}</small>}
                   </span>

@@ -8,6 +8,7 @@ import { CommandPalette } from "../components/CommandPalette";
 import { LockScreen } from "../components/LockScreen";
 import { filterVisibleGroups, groupAgents } from "../lib/aggregate";
 import { agentMeta } from "../lib/agents";
+import { hashQuery } from "../lib/router";
 import { desktop } from "../lib/desktop";
 import { useKivo } from "../lib/store";
 import { Overview } from "../pages/Overview";
@@ -70,23 +71,30 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
   }, []);
 
   const page = route[0] ?? "";
+  const targetNode = page === "agent" ? hashQuery().get("node") : null;
+  const device = targetNode ? nodes.find(n => n.nodeId === targetNode) : undefined;
+  const detailGroups = useMemo(() => device ? groupAgents([device]) : allGroups, [device, allGroups]);
   const crumbs = page === "agent" ? ["Agents", agentMeta(route[1] ?? "").name] : ["Kivo", TITLES[page] ?? "工作室总览"];
 
   let content;
   switch (page) {
-    case "agent":
-      content = (
-        <AgentDetail
-          group={groups.find((g) => g.type === route[1]) ?? allGroups.find((g) => g.type === route[1])}
-          navigate={navigate}
-        />
+    case "agent": {
+      const group = detailGroups.find(g => g.type === route[1]);
+      content = targetNode && (!device || !group?.installed && !group?.sessions.length) ? (
+        <div className="page-inner"><div className="banner">
+          <AlertTriangle /><span className="grow">目标设备不可用</span>
+          <button className="btn sm" onClick={() => navigate("/devices")}>查看设备</button>
+        </div></div>
+      ) : (
+        <AgentDetail key={window.location.hash} group={group} navigate={navigate} />
       );
       break;
+    }
     case "hive":
       content = <HivePage groups={groups} navigate={navigate} />;
       break;
     case "dispatch":
-      content = <Dispatch groups={groups} navigate={navigate} />;
+      content = <Dispatch key={window.location.hash} groups={groups} navigate={navigate} />;
       break;
     case "approvals":
       content = <Approvals />;
@@ -145,7 +153,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
               <div className="banner info">
                 <Info />
                 <span className="grow">
-                  正在展示演示数据。启动本机节点 <code className="mono">npm run dev:daemon</code> 后会自动切换为你电脑上的真实 Agent。
+                  当前为演示模式，设备、会话和额度均为模拟数据。
                 </span>
               </div>
             </div>

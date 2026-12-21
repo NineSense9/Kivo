@@ -37,6 +37,8 @@
 .nav-badge.soft { border-radius: 5px; background: #ffffff0c; color: #c5ccdd; font-size: 10px; }
 .agent-row { grid-template-columns: 23px minmax(0, 1fr) 24px; gap: 10px; min-height: 45px; }
 .agent-row .agent-indicator { width: 24px; height: 26px; }
+.agent-indicator:has(.nav-badge) > :not(.nav-badge) { display: none; }
+.agent-row .agent-indicator .nav-badge { position: static; }
 .agent-row-name { font: 600 13px/18px "Segoe UI",sans-serif; }
 .agent-row-sub { color: var(--text-3); font-size: 11px; }
 .sb-footer { padding: 11px 10px; }
@@ -52,6 +54,14 @@
 .app :is(button,select,input):focus-visible { outline: 2px solid #8eb3ff; outline-offset: -2px; }
 .page { padding: 10px 26px 32px; }
 .page-inner { animation-duration: .2s; }
+.app .card { background: var(--bg-2); border-color: var(--line-2); box-shadow: none; border-radius: 11px; }
+.app .agent-hero { gap: 16px; padding: 15px 18px; }
+.app .agent-hero::before { display: none; }
+.app .agent-hero-name { font: 680 22px/1.15 "Segoe UI", sans-serif; }
+.app .agent-hero .tag { font-weight: 500; }
+.app .now-step { border-radius: 11px; }
+.app .agent-hero .page-actions { gap: 7px; flex-wrap: wrap; }
+.app .banner.info { background: #5483ed0c; border-color: #5483ed35; color: var(--text-2); padding: 9px 14px; }
 .studio { max-width: 1440px; font-size: 13px; }
 .studio-heading, .session-tools, .view-switch, .session-tabs, .studio-input,
 .pulse-strip span, .session-columns > span, .session-tabs button,

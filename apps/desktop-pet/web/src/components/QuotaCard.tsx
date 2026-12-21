@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BatteryMedium, ChevronDown, ChevronUp, RefreshCw, Timer, Wallet } from "lucide-react";
-import { hashQuery } from "../lib/router";
 import { useKivo } from "../lib/store";
 import type { AgentGroup } from "../lib/aggregate";
 import type { AgentQuota, QuotaItem } from "../lib/types";
@@ -71,10 +70,10 @@ function QuotaRow({ item }: { item: QuotaItem }) {
   );
 }
 
-export function QuotaCard({ group }: { group: AgentGroup }) {
+export function QuotaCard({ group, nodeId }: { group: AgentGroup; nodeId?: string }) {
   const { fetchQuota } = useKivo();
-  const node = hashQuery().get("node");
-  const host = group.hosts.find(h => h.node.nodeId === node) ?? group.hosts.find((h) => h.node.online) ?? group.hosts[0];
+  const host = nodeId ? group.hosts.find(h => h.node.nodeId === nodeId)
+    : group.hosts.find(h => h.node.online) ?? group.hosts[0];
   const hostNodeId = host?.node.nodeId;
   const cacheKey = hostNodeId ? `${hostNodeId}:${group.type}` : "";
 

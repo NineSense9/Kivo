@@ -150,6 +150,7 @@ export interface SessionDetail {
 }
 
 export interface PendingApproval {
+  dispatchResult?: DispatchTaskResult;
   approvalId: string;
   nodeId: string;
   adapterType: AgentAdapterType;
@@ -197,6 +198,8 @@ export interface DispatchTaskRequest {
 }
 
 export interface DispatchTaskResult {
+  /** The node may have started work despite a missing acknowledgement. */
+  uncertain?: boolean;
   dispatched: boolean;
   queued?: boolean;
   requiresApproval?: boolean;
@@ -446,6 +449,7 @@ export interface HiveQueenConfig {
 }
 
 export type HiveWorkerStatus =
+  | "stop_unconfirmed"
   | "draft"
   | "queued"
   | "running"
@@ -465,6 +469,8 @@ export interface HiveWorkerTask {
   workspacePath?: string;
   dependsOn?: string[];
   status: HiveWorkerStatus;
+  /** One transport identity per attempt. The logical key is hiveId + workerId. */
+  attemptId?: string;
   sessionId?: string;
   approvalId?: string;
   currentStep?: string;
@@ -499,6 +505,8 @@ export interface HiveSession {
   status: HiveStatus;
   queen: HiveQueenConfig;
   queenSessionId?: string;
+  queenApprovalId?: string;
+  queenAttemptId?: string;
   queenStatusNote?: string;
   planFilePath?: string;
   maxConcurrency: number;
@@ -562,8 +570,8 @@ export type WireMessage =
   | {
       type: "rpc_request";
       requestId: string;
-      method: "session_detail" | "quota" | "list_dirs";
-      params: { adapterType?: AgentAdapterType; sessionId?: string; dirPath?: string };
+      method: "session_detail" | "quota" | "list_dirs" | "stop_worker";
+      params: { adapterType?: AgentAdapterType; sessionId?: string; dirPath?: string; approvalId?: string };
     }
   | {
       type: "rpc_response";

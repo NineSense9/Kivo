@@ -53,6 +53,7 @@ interface QuickCacheEntry {
 }
 
 interface ManagedAgyCliSession {
+  requestId?: string;
   sessionId: string;
   title: string;
   workspacePath: string;
@@ -331,6 +332,7 @@ export class AntigravityAdapter implements AgentAdapter {
         updatedAt: cli.updatedAt,
         metadata: {
           source: "agy-cli",
+          requestId: cli.requestId,
           resumable: true,
           numTurns: cli.numTurns,
         },
@@ -584,6 +586,7 @@ export class AntigravityAdapter implements AgentAdapter {
           toolCalls: 0,
         };
 
+    session.requestId = req.requestId;
     session.steps.push({
       id: `t${turnNo}-u-${Date.now()}`,
       kind: "user",
@@ -872,14 +875,8 @@ export class AntigravityAdapter implements AgentAdapter {
 
   async abortSession(sessionId: string): Promise<void> {
     const child = this.spawnedCli.get(sessionId);
-    if (child) {
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
-      this.spawnedCli.delete(sessionId);
-    }
+    if (!child || !child.kill()) throw new Error("No managed process accepted the stop request");
+    this.spawnedCli.delete(sessionId);
   }
 
   private async callConversationService<T = Record<string, unknown>>(

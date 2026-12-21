@@ -23,6 +23,7 @@ export interface HiveManagerDeps {
   getNodes: () => MachineNode[];
   getVoiceConfig: () => VoiceConfig;
   dispatchTask: (req: DispatchTaskRequest) => Promise<DispatchTaskResult>;
+  withdrawApproval?: (nodeId: string, approvalId: string) => Promise<boolean>;
   abortSession: (nodeId: string, adapterType: AgentAdapterType, sessionId: string) => Promise<boolean>;
   fetchSessionDetail: (
     nodeId: string,
@@ -106,6 +107,46 @@ export function extractHivePlanFromText(text: string): RawHivePlan | null {
   return null;
 }
 
+export class HivePlanError extends Error {}
+
+function validateGraph(workers: HiveWorkerTask[]): void {
+  if (workers.length > 16) throw new HivePlanError("每份计划最多支持 16 个子任务");
+  const byId = new Map(workers.map(w => [w.workerId, w]));
+  if (byId.size !== workers.length) throw new HivePlanError("子任务编号重复");
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  function visit(id: string): void {
+    if (visited.has(id)) return;
+    if (visiting.has(id)) throw new HivePlanError("检测到循环依赖：" + id);
+    const worker = byId.get(id);
+    if (!worker) throw new HivePlanError("依赖的子任务不存在：" + id);
+    visiting.add(id);
+    for (const dep of worker.dependsOn ?? []) visit(dep);
+    visiting.delete(id);
+    visited.add(id);
+  }
+  for (const w of workers) visit(w.workerId);
+}
+
+function concurrency(value: unknown): number {
+  const n = Number(value ?? 4);
+  return Number.isFinite(n) ? Math.min(12, Math.max(1, Math.trunc(n))) : 4;
+}
+
+function assertEditable(hive: HiveSession): void {
+  if (hive.queenApprovalId || hive.status === "running" || hive.status === "reviewing" ||
+      hive.workers.some(w => w.status === "stop_unconfirmed")) {
+    throw new HivePlanError("请先停止执行并核实中止结果，再修改计划");
+  }
+}
+
+function prepare(w: HiveWorkerTask): void {
+  w.status = "queued";
+  w.attemptId = crypto.randomUUID();
+  w.currentStep = w.summary = w.sessionId = w.approvalId = w.startedAt = w.finishedAt = undefined;
+  w.tokPerSec = w.outputTokens = undefined;
+}
+
 export class HiveManager {
   private readonly hives = new Map<string, HiveSession>();
   private readonly deps: HiveManagerDeps;
@@ -113,6 +154,7 @@ export class HiveManager {
   private readonly planningStartedAt = new Map<string, number>();
   private tickTimer?: NodeJS.Timeout;
   private ticking = false;
+  private writes: Promise<void> = Promise.resolve();
 
   constructor(deps: HiveManagerDeps) {
     this.deps = deps;
@@ -125,26 +167,45 @@ export class HiveManager {
     try {
       const raw = JSON.parse(fs.readFileSync(this.persistPath, "utf8")) as { hives?: HiveSession[] };
       for (const h of raw.hives ?? []) {
-        if (h?.hiveId) this.hives.set(h.hiveId, h);
+        if (!h?.hiveId || !Array.isArray(h.workers)) continue;
+        if (h.status === "running" && h.workers.some(w => w.status === "queued" && !w.attemptId)) {
+          h.status = "error";
+          h.queenStatusNote = "旧版排队记录缺少派发编号，已暂停自动派发，请核实原设备";
+          for (const w of h.workers) {
+            if (w.status === "queued" && !w.attemptId) {
+              w.status = "aborted";
+              w.summary = "旧版排队任务未自动恢复";
+            }
+          }
+        }
+        this.hives.set(h.hiveId, h);
       }
     } catch {
       /* ignore malformed hives.json */
     }
   }
 
-  private async persist(): Promise<void> {
-    if (!this.persistPath) return;
-    try {
-      await fsp.mkdir(path.dirname(this.persistPath), { recursive: true });
-      const list = this.listHives().slice(0, 30);
-      await fsp.writeFile(this.persistPath, JSON.stringify({ hives: list }, null, 2), "utf8");
-    } catch {
-      /* non-fatal */
-    }
-  }
-
   private emitChanged(): void {
-    void this.persist();
+    const file = this.persistPath;
+    if (file) {
+      // Snapshot now, serialize writers, then publish one complete file on the same volume.
+      const sorted = this.listHives();
+      const keep = sorted.filter((h, i) => i < 30 || ["running", "planning", "reviewing"].includes(h.status)
+        || h.workers.some(w => w.status === "stop_unconfirmed"));
+      const content = JSON.stringify({ hives: keep }, null, 2);
+      this.writes = this.writes.then(async () => {
+        await fsp.mkdir(path.dirname(file), { recursive: true });
+        const tmp = file + "." + crypto.randomUUID() + ".tmp";
+        try {
+          await fsp.writeFile(tmp, content, { encoding: "utf8", mode: 0o600 });
+          await fsp.rename(tmp, file);
+        } finally {
+          await fsp.rm(tmp, { force: true });
+        }
+      }).catch(err => {
+        console.error("Hive snapshot could not be saved", err instanceof Error ? err.message : err);
+      });
+    }
     this.deps.onChange();
   }
 
@@ -155,11 +216,12 @@ export class HiveManager {
     }, 3000);
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = undefined;
     }
+    await this.writes;
   }
 
   listHives(): HiveSession[] {
@@ -251,7 +313,12 @@ export class HiveManager {
       }
     }
 
-    return rawWorkers.slice(0, 16).map((w, idx) => {
+    if (rawWorkers.length > 16) throw new HivePlanError("每份计划最多支持 16 个子任务");
+    const workers = rawWorkers.map((w, idx): HiveWorkerTask => {
+      if (!w || typeof w !== "object" || (w.dependsOn !== undefined &&
+          (!Array.isArray(w.dependsOn) || w.dependsOn.some(d => typeof d !== "string" || !d.trim())))) {
+        throw new HivePlanError("子任务或依赖列表格式错误");
+      }
       const requestedAdapter = (w.adapterType ?? w.agent ?? "").trim();
       const requestedNode = w.nodeId?.trim();
       const fallbackSlot =
@@ -264,6 +331,9 @@ export class HiveManager {
         requestedNode || fallbackSlot.nodeId
       );
 
+      // Never retarget explicitly assigned work simply because its owner is offline.
+      if (requestedNode) resolved.nodeId = requestedNode;
+      if (requestedAdapter) resolved.adapterType = requestedAdapter as AgentAdapterType;
       const workerId = (w.workerId ?? w.id ?? `w-${idx + 1}`).trim() || `w-${idx + 1}`;
       const title = (w.title ?? w.role ?? `子任务 ${idx + 1}`).trim().slice(0, 80);
       const role = (w.role ?? title).trim().slice(0, 32);
@@ -282,11 +352,13 @@ export class HiveManager {
         model: w.model?.trim() || undefined,
         workspacePath,
         dependsOn: Array.isArray(w.dependsOn)
-          ? w.dependsOn.map((d) => String(d).trim()).filter((d) => d && d !== workerId)
+          ? [...new Set(w.dependsOn.map(d => d.trim()))]
           : undefined,
         status: "draft",
       };
     });
+    validateGraph(workers);
+    return workers;
   }
 
   async createHive(input: CreateHiveInput): Promise<HiveSession> {
@@ -310,7 +382,7 @@ export class HiveManager {
       status: input.autoPlan ? "planning" : "ready",
       queen,
       planFilePath,
-      maxConcurrency: Math.min(12, Math.max(1, Number(input.maxConcurrency ?? 4))),
+      maxConcurrency: concurrency(input.maxConcurrency),
       workers: [],
       blackboard: [],
       createdAt: nowIso,
@@ -345,27 +417,20 @@ export class HiveManager {
   ): Promise<HiveSession | null> {
     const hive = this.hives.get(hiveId);
     if (!hive) return null;
+    if (patch.workers || patch.queen) assertEditable(hive);
+    const replacement = Array.isArray(patch.workers) ? this.normalizeWorkers(hive, patch.workers) : undefined;
     if (patch.title !== undefined && patch.title.trim()) hive.title = patch.title.trim().slice(0, 80);
     if (patch.goal !== undefined && patch.goal.trim()) hive.goal = patch.goal.trim();
     if (patch.maxConcurrency !== undefined) {
-      hive.maxConcurrency = Math.min(12, Math.max(1, Number(patch.maxConcurrency) || 4));
+      hive.maxConcurrency = concurrency(patch.maxConcurrency);
     }
     if (patch.queen) {
       hive.queen = { ...hive.queen, ...patch.queen };
     }
-    if (Array.isArray(patch.workers)) {
-      hive.workers = patch.workers.map((w, idx) => ({
-        ...w,
-        workerId: w.workerId?.trim() || `w-${idx + 1}`,
-        role: w.role?.trim() || `工蜂 ${idx + 1}`,
-        title: w.title?.trim() || `子任务 ${idx + 1}`,
-        prompt: w.prompt?.trim() || "",
-        adapterType: w.adapterType || "antigravity",
-        status: w.status ?? "draft",
-      }));
-      if (hive.status === "planning" && hive.workers.length > 0) {
-        hive.status = "ready";
-      }
+    if (replacement) {
+      // Editing a plan creates new drafts. Never accept caller-supplied execution receipts.
+      hive.workers = replacement;
+      hive.status = "ready";
     }
     hive.updatedAt = new Date().toISOString();
     this.emitChanged();
@@ -373,6 +438,11 @@ export class HiveManager {
   }
 
   deleteHive(hiveId: string): boolean {
+    const hive = this.hives.get(hiveId);
+    if (hive) {
+      assertEditable(hive);
+      if (hive.status === "planning") throw new HivePlanError("请先中止规划");
+    }
     const ok = this.hives.delete(hiveId);
     if (ok) {
       this.planningStartedAt.delete(hiveId);
@@ -442,6 +512,15 @@ export class HiveManager {
     const hive = this.hives.get(hiveId);
     if (!hive) return null;
 
+    assertEditable(hive);
+    if (hive.status === "planning" && this.planningStartedAt.has(hiveId)) return hive;
+    const replan = Boolean(hive.queenAttemptId || hive.queenSessionId);
+    const attempt = hive.queenAttemptId = crypto.randomUUID();
+    hive.queenApprovalId = undefined;
+    hive.queenSessionId = undefined;
+    if (hive.planFilePath && replan) {
+      hive.planFilePath = path.join(path.dirname(hive.planFilePath), attempt + ".json");
+    }
     hive.status = "planning";
     hive.queenStatusNote = "正在向蜂后下发拆单请求…";
     hive.updatedAt = new Date().toISOString();
@@ -479,6 +558,7 @@ export class HiveManager {
         })) {
           full += tok;
         }
+        if (hive.status !== "planning" || hive.queenAttemptId !== attempt) return hive;
         const ok = this.applyParsedPlan(hive, full, `蜂后 · ${vc.llm.model}`);
         if (!ok) {
           hive.status = "error";
@@ -496,6 +576,15 @@ export class HiveManager {
 
     // Mode A: Client Top-Tier Agent as Queen Bee (e.g. Antigravity Gemini 4 Neon / Codex / Claude Code)
     const slot = this.pickDefaultSlot(hive.queen.adapterType, hive.queen.nodeId);
+    if (hive.queen.nodeId) slot.nodeId = hive.queen.nodeId;
+    if (hive.queen.adapterType) slot.adapterType = hive.queen.adapterType;
+    if (!this.deps.getNodes().some(n => n.nodeId === slot.nodeId && n.online &&
+        n.adapters.some(a => a.installed && a.type === slot.adapterType && a.capabilities.l2Dispatch))) {
+      hive.status = "error";
+      hive.queenStatusNote = "蜂后目标设备离线或当前 Agent 无法派发，请连接后重试";
+      this.emitChanged();
+      return hive;
+    }
     hive.queen.nodeId = slot.nodeId;
     hive.queen.adapterType = slot.adapterType;
 
@@ -504,7 +593,9 @@ export class HiveManager {
       await fsp.mkdir(path.dirname(hive.planFilePath), { recursive: true }).catch(() => undefined);
     }
 
+    if (hive.status !== "planning" || hive.queenAttemptId !== attempt) return hive;
     const res = await this.deps.dispatchTask({
+      requestId: attempt,
       nodeId: hive.queen.nodeId,
       adapterType: hive.queen.adapterType,
       sessionId: hive.queen.sessionId || undefined,
@@ -515,11 +606,17 @@ export class HiveManager {
       source: "cloud",
     });
 
+    if (hive.status !== "planning" || hive.queenAttemptId !== attempt) {
+      if (res.approvalId) await this.deps.withdrawApproval?.(res.nodeId, res.approvalId).catch(() => false);
+      else if (res.sessionId) await this.deps.abortSession(res.nodeId, res.adapterType, res.sessionId).catch(() => false);
+      return hive;
+    }
     if (res.dispatched) {
-      hive.queenSessionId = res.sessionId ?? hive.queenSessionId;
+      hive.queenSessionId = res.sessionId;
       hive.queenStatusNote = `蜂后（${hive.queen.adapterType}${hive.queen.model ? ` · ${hive.queen.model}` : ""}）正在阅读项目并拆解工蜂清单，完成后将自动同步到看板…`;
       this.appendBlackboard(hive, `蜂后 · ${hive.queen.adapterType}`, "decision", hive.queenStatusNote);
     } else if (res.requiresApproval) {
+      hive.queenApprovalId = res.approvalId;
       hive.queenStatusNote = `蜂后派发等待审批（${res.approvalId ?? ""}），请先在审批中心放行。`;
       this.appendBlackboard(hive, "蜂巢系统", "warning", hive.queenStatusNote);
     } else {
@@ -537,8 +634,10 @@ export class HiveManager {
     const plan = extractHivePlanFromText(rawText);
     if (!plan?.workers?.length) return false;
 
+    assertEditable(hive);
+    const workers = this.normalizeWorkers(hive, plan.workers);
     if (plan.title?.trim()) hive.title = plan.title.trim().slice(0, 80);
-    hive.workers = this.normalizeWorkers(hive, plan.workers);
+    hive.workers = workers;
     hive.status = "ready";
     hive.queenStatusNote = `蜂后已完成拆单：共 ${hive.workers.length} 只工蜂就绪，检查后点击「放蜂并行」即可开跑。`;
     this.planningStartedAt.delete(hive.hiveId);
@@ -561,7 +660,12 @@ export class HiveManager {
   applyManualPlan(hiveId: string, rawText: string): { ok: boolean; hive?: HiveSession; error?: string } {
     const hive = this.hives.get(hiveId);
     if (!hive) return { ok: false, error: "蜂巢不存在" };
-    const ok = this.applyParsedPlan(hive, rawText, "手动导入计划");
+    let ok: boolean;
+    try {
+      ok = this.applyParsedPlan(hive, rawText, "手动导入计划");
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : "无效计划" };
+    }
     if (!ok) {
       return { ok: false, error: "未识别到合法的 workers JSON，请检查格式" };
     }
@@ -574,11 +678,12 @@ export class HiveManager {
     if (!hive) return null;
     if (hive.workers.length === 0) return hive;
 
+    if (hive.queenApprovalId || hive.status === "planning" || hive.status === "reviewing") throw new HivePlanError("当前阶段无法启动");
+    validateGraph(hive.workers);
+    if (hive.workers.some(w => w.status === "stop_unconfirmed")) throw new HivePlanError("尚有中止结果待确认");
     for (const w of hive.workers) {
-      if (w.status === "draft" || w.status === "aborted" || w.status === "error") {
-        w.status = "queued";
-        w.summary = undefined;
-        w.finishedAt = undefined;
+      if (w.status === "draft" || (hive.status !== "running" && (w.status === "aborted" || w.status === "error"))) {
+        prepare(w);
       }
     }
     hive.status = "running";
@@ -600,30 +705,64 @@ export class HiveManager {
     const worker = hive.workers.find((w) => w.workerId === workerId);
     if (!worker) return null;
 
-    worker.status = "queued";
-    worker.summary = undefined;
-    worker.finishedAt = undefined;
-    if (hive.status !== "running") hive.status = "running";
+    validateGraph(hive.workers);
+    if (hive.queenApprovalId || hive.status === "planning" || hive.status === "reviewing" ||
+        hive.workers.some(w => w.status === "stop_unconfirmed")) throw new HivePlanError("当前阶段无法启动");
+    if (worker.status === "running" || worker.status === "waiting_approval" || worker.status === "queued") return hive;
+    if (hive.status === "running" && worker.status !== "draft") {
+      throw new HivePlanError("还有任务正在执行，请结束本轮后再重跑");
+    }
+    if (worker.dependsOn?.some(id => !hive.workers.some(w => w.workerId === id && w.status === "done"))) {
+      throw new HivePlanError("请先完成上游依赖");
+    }
+    // Results of transitive descendants no longer describe the rerun.
+    const stale = new Set([workerId]);
+    for (let pass = 0; pass < hive.workers.length; pass++) {
+      for (const w of hive.workers) {
+        if (stale.has(w.workerId) || !w.dependsOn?.some(id => stale.has(id))) continue;
+        stale.add(w.workerId);
+        if (w.status !== "draft") {
+          prepare(w);
+          w.status = "draft";
+          w.attemptId = undefined;
+        }
+      }
+    }
+    prepare(worker);
+    hive.status = "running";
     hive.updatedAt = new Date().toISOString();
     this.emitChanged();
-    await this.dispatchWorker(hive, worker);
+    await this.scheduleHiveWorkers(hive);
     return hive;
+  }
+
+  private async stopWorker(w: HiveWorkerTask): Promise<void> {
+    const prior = w.status;
+    const attempt = w.attemptId;
+    if (prior === "done" || prior === "aborted" || prior === "error" || prior === "draft") return;
+    w.status = "stop_unconfirmed";
+    w.summary = "正在请求中止";
+    w.tokPerSec = undefined;
+    let confirmed = prior === "queued";
+    if (!confirmed && w.nodeId) {
+      if (w.sessionId) {
+        confirmed = await this.deps.abortSession(w.nodeId, w.adapterType, w.sessionId).catch(() => false);
+      } else if (w.approvalId && this.deps.withdrawApproval) {
+        confirmed = await this.deps.withdrawApproval(w.nodeId, w.approvalId).catch(() => false);
+      }
+    }
+    if (w.attemptId !== attempt) return;
+    w.status = confirmed ? "aborted" : "stop_unconfirmed";
+    w.summary = confirmed ? (prior === "queued" ? "已撤销排队" : "节点已处理停止请求") : "未收到中止确认，请检查目标设备并重试";
+    w.finishedAt = confirmed ? new Date().toISOString() : undefined;
   }
 
   async abortSingleWorker(hiveId: string, workerId: string): Promise<HiveSession | null> {
     const hive = this.hives.get(hiveId);
-    if (!hive) return null;
-    const worker = hive.workers.find((w) => w.workerId === workerId);
-    if (!worker) return null;
-
-    if (worker.sessionId && worker.nodeId) {
-      await this.deps.abortSession(worker.nodeId, worker.adapterType, worker.sessionId).catch(() => false);
-    }
-    worker.status = "aborted";
-    worker.summary = "已手动中止";
-    worker.finishedAt = new Date().toISOString();
-    hive.updatedAt = new Date().toISOString();
-    this.appendBlackboard(hive, `工蜂 ${worker.workerId}`, "warning", `已中止任务：${worker.title}`);
+    const worker = hive?.workers.find(w => w.workerId === workerId);
+    if (!hive || !worker) return null;
+    await this.stopWorker(worker);
+    this.appendBlackboard(hive, "工蜂 " + workerId, "warning", worker.summary ?? "中止请求");
     this.emitChanged();
     return hive;
   }
@@ -631,32 +770,24 @@ export class HiveManager {
   async abortHive(hiveId: string): Promise<HiveSession | null> {
     const hive = this.hives.get(hiveId);
     if (!hive) return null;
-
-    const aborts: Promise<unknown>[] = [];
-    if (hive.status === "planning" && hive.queenSessionId && hive.queen.nodeId && hive.queen.adapterType) {
-      aborts.push(
-        this.deps.abortSession(hive.queen.nodeId, hive.queen.adapterType, hive.queenSessionId).catch(() => false)
-      );
-    }
-
-    let stoppedCount = 0;
-    for (const w of hive.workers) {
-      if (w.status === "running" || w.status === "queued" || w.status === "waiting_approval") {
-        if (w.sessionId && w.nodeId) {
-          aborts.push(this.deps.abortSession(w.nodeId, w.adapterType, w.sessionId).catch(() => false));
-        }
-        w.status = "aborted";
-        w.summary = "已随蜂巢一键急停中止";
-        w.finishedAt = new Date().toISOString();
-        stoppedCount += 1;
-      }
-    }
-    await Promise.all(aborts);
-
-    hive.status = "aborted";
-    hive.queenStatusNote = "已触发一键全员急停";
+    const planning = hive.status === "planning";
+    hive.status = "aborted"; // close the scheduling gate before any network await
     this.planningStartedAt.delete(hiveId);
-    this.appendBlackboard(hive, "老板（急停）", "warning", `触发一键全员急停，已终止 ${stoppedCount} 只工蜂。`);
+    const stops = hive.workers.map(w => this.stopWorker(w));
+    let queenStopped = true;
+    if (hive.queenApprovalId && hive.queen.nodeId) {
+      queenStopped = await this.deps.withdrawApproval?.(hive.queen.nodeId, hive.queenApprovalId).catch(() => false) ?? false;
+      if (queenStopped) hive.queenApprovalId = undefined;
+    } else if (planning && hive.queenSessionId && hive.queen.nodeId && hive.queen.adapterType) {
+      queenStopped = await this.deps.abortSession(hive.queen.nodeId, hive.queen.adapterType, hive.queenSessionId).catch(() => false);
+    }
+    await Promise.all(stops);
+    const pending = hive.workers.filter(w => w.status === "stop_unconfirmed").length;
+    if (pending || !queenStopped) hive.status = "error";
+    hive.queenStatusNote = pending || !queenStopped
+      ? "已停止调度，仍有中止请求未确认，请检查目标设备"
+      : "调度已停止，排队任务已撤销";
+    this.appendBlackboard(hive, "老板（急停）", "warning", hive.queenStatusNote);
     this.emitChanged();
     return hive;
   }
@@ -665,6 +796,9 @@ export class HiveManager {
     const hive = this.hives.get(hiveId);
     if (!hive) return null;
 
+    if (hive.status !== "completed" || !hive.workers.length || !hive.workers.every(w => w.status === "done")) {
+      throw new HivePlanError("所有工蜂成功结束后才可请求汇总");
+    }
     const workerReport = hive.workers
       .map(
         (w) =>
@@ -735,6 +869,8 @@ export class HiveManager {
     }
 
     const slot = this.pickDefaultSlot(hive.queen.adapterType, hive.queen.nodeId);
+    if (hive.queen.nodeId) slot.nodeId = hive.queen.nodeId;
+    if (hive.queen.adapterType) slot.adapterType = hive.queen.adapterType;
     const canResumeQueen =
       Boolean(hive.queenSessionId) &&
       !String(hive.queenSessionId).startsWith("agy-cli-") &&
@@ -797,12 +933,14 @@ export class HiveManager {
     const slot = this.pickDefaultSlot(worker.adapterType, worker.nodeId);
     worker.nodeId = worker.nodeId ?? slot.nodeId;
     worker.adapterType = worker.adapterType || slot.adapterType;
+    const attempt = worker.attemptId ??= crypto.randomUUID();
     worker.startedAt = new Date().toISOString();
     worker.status = "running";
     worker.currentStep = "正在启动工蜂…";
     this.emitChanged();
 
     const res = await this.deps.dispatchTask({
+      requestId: attempt,
       nodeId: worker.nodeId,
       adapterType: worker.adapterType,
       model: worker.model || undefined,
@@ -810,8 +948,24 @@ export class HiveManager {
       title: `[${worker.workerId}] ${worker.title}`,
       prompt: this.buildWorkerPrompt(hive, worker),
       source: "cloud",
-    });
+    }).catch((err): DispatchTaskResult => ({
+      dispatched: false, uncertain: true, nodeId: worker.nodeId ?? "", adapterType: worker.adapterType,
+      message: err instanceof Error ? err.message : "未收到派发回执",
+    }));
 
+    if (worker.attemptId !== attempt) return;
+    if (worker.status !== "running" || hive.status !== "running") {
+      worker.sessionId = res.sessionId;
+      worker.approvalId = res.approvalId;
+      if (res.dispatched || res.requiresApproval) await this.stopWorker(worker);
+      else if (!res.uncertain) {
+        worker.status = "aborted";
+        worker.summary = "已撤销派发";
+      }
+      this.emitChanged();
+      return;
+    }
+    worker.currentStep = undefined;
     if (res.dispatched) {
       worker.status = "running";
       worker.sessionId = res.sessionId;
@@ -827,6 +981,9 @@ export class HiveManager {
       worker.approvalId = res.approvalId;
       worker.summary = res.message;
       this.appendBlackboard(hive, `工蜂 ${worker.workerId}`, "warning", `等待审批：${res.message}`);
+    } else if (res.uncertain) {
+      worker.status = "stop_unconfirmed";
+      worker.summary = "派发状态未知，请先核实目标设备：" + res.message;
     } else if (res.queued) {
       worker.status = "queued";
       worker.summary = res.message;
@@ -842,81 +999,85 @@ export class HiveManager {
 
   private async scheduleHiveWorkers(hive: HiveSession): Promise<void> {
     if (hive.status !== "running") return;
-    const runningCount = hive.workers.filter((w) => w.status === "running").length;
-    let slots = Math.max(0, hive.maxConcurrency - runningCount);
-    if (slots <= 0) return;
+    try {
+      validateGraph(hive.workers); // persisted v0.4 plans may predate validation
+    } catch (err) {
+      hive.status = "error";
+      hive.queenStatusNote = err instanceof Error ? err.message : "无效任务图";
+      this.emitChanged();
+      return;
+    }
+    // Iterate to a fixed point, including reverse-ordered dependency chains.
+    let skipped = false;
+    let changed: boolean;
+    do {
+      changed = false;
+      for (const w of hive.workers) {
+        if (w.status !== "queued") continue;
+        if (!w.dependsOn?.some(id => hive.workers.some(d => d.workerId === id &&
+            ["error", "aborted", "stop_unconfirmed"].includes(d.status)))) continue;
+        w.status = "aborted";
+        w.summary = "上游失败、中止或结果未知，已跳过";
+        w.finishedAt = new Date().toISOString();
+        changed = skipped = true;
+      }
+    } while (changed);
+    if (skipped) this.emitChanged();
 
     for (const w of hive.workers) {
-      if (slots <= 0) break;
+      if (hive.status !== "running" || hive.workers.some(d => d.status === "stop_unconfirmed")) return;
+      // Re-evaluate after every await, including simultaneous manual starts and ticks.
+      if (hive.workers.filter(d => d.status === "running" || d.status === "waiting_approval").length >= hive.maxConcurrency) return;
       if (w.status !== "queued") continue;
-      const deps = w.dependsOn ?? [];
-      const blockedByError = deps.some((id) => {
-        const d = hive.workers.find((x) => x.workerId === id);
-        return d && (d.status === "error" || d.status === "aborted");
-      });
-      if (blockedByError) {
-        w.status = "aborted";
-        w.summary = "上游依赖任务失败或已中止，已跳过";
-        w.finishedAt = new Date().toISOString();
+      if (w.dependsOn?.some(id => !hive.workers.some(d => d.workerId === id && d.status === "done"))) continue;
+      if (w.nodeId && !this.deps.getNodes().some(n => n.nodeId === w.nodeId && n.online)) {
+        if (w.summary !== "等待目标设备上线") {
+          w.summary = "等待目标设备上线";
+          this.emitChanged();
+        }
         continue;
       }
-      const depsDone = deps.every((id) => {
-        const d = hive.workers.find((x) => x.workerId === id);
-        return !d || d.status === "done";
-      });
-      if (!depsDone) continue;
-
-      slots -= 1;
+      w.summary = undefined;
       await this.dispatchWorker(hive, w);
     }
   }
 
   private findMatchingLiveSession(
-    nodeId: string | undefined,
-    adapterType: string,
-    sessionId: string | undefined,
-    startedAtIso: string | undefined,
-    titleHint?: string
+    nodeId: string | undefined, adapterType: string, sessionId?: string, attemptId?: string
   ): AgentSessionSnapshot | undefined {
-    const nodes = this.deps.getNodes();
-    const targetNodes = nodeId ? nodes.filter((n) => n.nodeId === nodeId) : nodes;
-    for (const n of targetNodes) {
-      if (sessionId) {
-        const exact = n.sessions.find((s) => s.adapterType === adapterType && s.sessionId === sessionId);
-        if (exact) return exact;
-      }
-    }
-    // Fallback for CLI-spawned temporary session IDs (e.g. agy-cli-xxxx)
-    if (startedAtIso) {
-      const startMs = Date.parse(startedAtIso) - 5000;
-      const candidates: AgentSessionSnapshot[] = [];
-      for (const n of targetNodes) {
-        for (const s of n.sessions) {
-          if (s.adapterType !== adapterType) continue;
-          const t = Date.parse(s.startedAt ?? s.updatedAt);
-          if (Number.isFinite(t) && t >= startMs) {
-            candidates.push(s);
-          }
-        }
-      }
-      if (titleHint) {
-        const cleanHint = titleHint.slice(0, 12).toLowerCase();
-        const byTitle = candidates.find((s) => s.title.toLowerCase().includes(cleanHint));
-        if (byTitle) return byTitle;
-      }
-      candidates.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-      return candidates[0];
-    }
-    return undefined;
+    const node = this.deps.getNodes().find(n => n.nodeId === nodeId && n.online);
+    const matches = node?.sessions.filter(s => {
+      if (s.adapterType !== adapterType || (s.nodeId && s.nodeId !== nodeId)) return false;
+      if (attemptId && s.metadata?.requestId) return s.metadata.requestId === attemptId;
+      return Boolean(sessionId) && s.sessionId === sessionId;
+    });
+    return matches?.length === 1 ? matches[0] : undefined;
   }
 
   private async pollPlanningHive(hive: HiveSession): Promise<void> {
     if (hive.status !== "planning" || hive.queen.mode !== "agent") return;
+    const attempt = hive.queenAttemptId;
 
+    if (hive.queenApprovalId) {
+      const node = this.deps.getNodes().find(n => n.nodeId === hive.queen.nodeId);
+      const apr = node?.pendingApprovals.find(a => a.approvalId === hive.queenApprovalId);
+      if (!apr || apr.status === "pending" || (apr.status === "approved" && !apr.dispatchResult)) return;
+      hive.queenApprovalId = undefined;
+      if (!apr.dispatchResult?.dispatched) {
+        hive.status = "error";
+        hive.queenStatusNote = "蜂后审批未通过或派发失败";
+        this.emitChanged();
+        return;
+      }
+      hive.queenSessionId = apr.dispatchResult.sessionId;
+      hive.queenStatusNote = "审批已通过，等待蜂后生成计划";
+      this.emitChanged();
+    }
     // Channel 1: local plan.json written by the Queen Bee
     if (hive.planFilePath && fs.existsSync(hive.planFilePath)) {
       try {
         const raw = await fsp.readFile(hive.planFilePath, "utf8");
+        if (hive.status !== "planning" || hive.queenAttemptId !== attempt) return;
         if (this.applyParsedPlan(hive, raw, `蜂后 · ${hive.queen.adapterType ?? "Agent"}`)) {
           this.emitChanged();
           return;
@@ -932,8 +1093,7 @@ export class HiveManager {
         hive.queen.nodeId,
         hive.queen.adapterType,
         hive.queenSessionId,
-        hive.createdAt,
-        hive.title
+        hive.queenAttemptId
       );
       const targetSid = matched?.sessionId ?? hive.queenSessionId;
       if (matched && matched.sessionId !== hive.queenSessionId) {
@@ -943,6 +1103,7 @@ export class HiveManager {
         const detail = await this.deps
           .fetchSessionDetail(hive.queen.nodeId, hive.queen.adapterType, targetSid)
           .catch(() => null);
+        if (hive.status !== "planning" || hive.queenAttemptId !== attempt) return;
         if (detail?.steps?.length) {
           for (let i = detail.steps.length - 1; i >= 0; i -= 1) {
             const st = detail.steps[i];
@@ -967,7 +1128,16 @@ export class HiveManager {
     try {
       for (const hive of this.hives.values()) {
         if (hive.status === "planning") {
-          await this.pollPlanningHive(hive);
+          try {
+            await this.pollPlanningHive(hive);
+          } catch (err) {
+            if (hive.status === "planning") {
+              hive.status = "error";
+              hive.queenStatusNote = err instanceof Error ? err.message : "无法读取计划";
+              this.planningStartedAt.delete(hive.hiveId);
+              this.emitChanged();
+            }
+          }
           continue;
         }
         if (hive.status !== "running") continue;
@@ -983,15 +1153,20 @@ export class HiveManager {
               w.finishedAt = new Date().toISOString();
               changed = true;
             } else if (apr?.status === "approved") {
-              w.status = "running";
-              w.currentStep = "审批已通过，正在执行";
+              const result = apr.dispatchResult;
+              if (!result) continue;
+              w.status = result.dispatched ? "running" : "error";
+              w.sessionId = result.sessionId;
+              w.summary = result.dispatched ? undefined : result.message;
+              w.currentStep = result.message;
+              if (!result.dispatched) w.finishedAt = new Date().toISOString();
               changed = true;
             }
             continue;
           }
 
           if (w.status !== "running") continue;
-          const live = this.findMatchingLiveSession(w.nodeId, w.adapterType, w.sessionId, w.startedAt, w.title);
+          const live = this.findMatchingLiveSession(w.nodeId, w.adapterType, w.sessionId, w.attemptId);
           if (!live) continue;
 
           if (live.sessionId !== w.sessionId) {
@@ -1011,8 +1186,7 @@ export class HiveManager {
             changed = true;
           }
 
-          const elapsedMs = w.startedAt ? Date.now() - Date.parse(w.startedAt) : 0;
-          if (live.state === "done" || (live.state === "idle" && elapsedMs > 18_000)) {
+          if (live.state === "done") {
             w.status = "done";
             w.finishedAt = new Date().toISOString();
             w.summary = live.currentStep || live.summary || "已完成子任务";
@@ -1034,14 +1208,17 @@ export class HiveManager {
         const stillActive = hive.workers.some(
           (w) => w.status === "queued" || w.status === "running" || w.status === "waiting_approval"
         );
-        if (!stillActive && hive.workers.length > 0 && hive.status === "running") {
+        const uncertain = hive.workers.some(w => w.status === "stop_unconfirmed");
+        const tracking = hive.workers.some(w => w.status === "running" || w.status === "waiting_approval");
+        if ((!stillActive || (uncertain && !tracking)) && hive.workers.length > 0 && hive.status === "running") {
           const doneCount = hive.workers.filter((w) => w.status === "done").length;
           const errCount = hive.workers.filter((w) => w.status === "error").length;
-          hive.status = "completed";
+          hive.status = uncertain || errCount ? "error" : hive.workers.some(w => w.status === "aborted") ? "aborted"
+            : doneCount === hive.workers.length ? "completed" : "ready";
           hive.updatedAt = new Date().toISOString();
-          const msg = `蜂巢「${hive.title}」执行完毕：${doneCount}/${hive.workers.length} 只工蜂完成${errCount > 0 ? `，${errCount} 只异常` : ""}。`;
+          const msg = uncertain ? "已暂停调度，请核实未确认的任务状态" : `蜂巢「${hive.title}」执行完毕：${doneCount}/${hive.workers.length} 只工蜂完成${errCount > 0 ? `，${errCount} 只异常` : ""}。`;
           this.appendBlackboard(hive, "蜂巢系统", "decision", msg);
-          void this.deps.notifyMajorEvent(`Kivo 蜂巢任务完成：${hive.title}`, msg);
+          if (hive.status === "completed") void this.deps.notifyMajorEvent(`Kivo 蜂巢任务完成：${hive.title}`, msg);
           changed = true;
         }
 

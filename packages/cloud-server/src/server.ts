@@ -28,7 +28,7 @@ import {
   synthesizeSpeech,
   transcribeAudio,
 } from "@kivo/voice";
-import { HiveManager, type CreateHiveInput } from "./hive.js";
+import { HiveManager, HivePlanError, type CreateHiveInput } from "./hive.js";
 
 export interface NotificationRecord {
   id: string;
@@ -240,8 +240,8 @@ export class KivoCloudServer {
   private readonly offlineQueue: OfflineTask[] = [];
   private readonly majorEvents: AgentEvent[] = [];
   private readonly notifications: NotificationRecord[] = [];
-  private readonly pendingDispatchResolvers = new Map<string, (res: DispatchTaskResult) => void>();
-  private readonly pendingRpc = new Map<string, (msg: { result?: unknown; error?: string }) => void>();
+  private readonly pendingDispatchResolvers = new Map<string, { socket: WebSocket; resolve: (res: DispatchTaskResult) => void }>();
+  private readonly pendingRpc = new Map<string, { socket: WebSocket; resolve: (msg: { result?: unknown; error?: string }) => void }>();
   private readonly chatHistory: Array<{ role: "user" | "assistant"; content: string }> = [];
 
   private policy: PolicyConfig;
@@ -319,13 +319,15 @@ export class KivoCloudServer {
       persistPath: hivePersistPath,
       getNodes: () => [...this.nodes.values()],
       getVoiceConfig: () => this.voiceConfig,
-      dispatchTask: (req) => this.dispatchTask(req),
+      // Hive is its own queue. Never also enqueue a second offline copy here.
+      dispatchTask: (req) => this.dispatchTask(req, false),
       abortSession: async (nodeId, adapterType, sessionId) => {
-        const sock = this.nodeSockets.get(nodeId);
-        if (!sock || sock.readyState !== WebSocket.OPEN) return false;
-        const wire: WireMessage = { type: "abort_session", adapterType, sessionId };
-        sock.send(JSON.stringify(wire));
-        return true;
+        const out = await this.requestNodeRpc(nodeId, "stop_worker", { adapterType, sessionId });
+        return out.result === true;
+      },
+      withdrawApproval: async (nodeId, approvalId) => {
+        const out = await this.requestNodeRpc(nodeId, "stop_worker", { approvalId });
+        return out.result === true;
       },
       fetchSessionDetail: async (nodeId, adapterType, sessionId) => {
         const out = await this.requestNodeRpc(nodeId, "session_detail", { adapterType, sessionId });
@@ -930,7 +932,7 @@ export class KivoCloudServer {
     return anyOnline ?? byTag[0];
   }
 
-  async dispatchTask(request: DispatchTaskRequest): Promise<DispatchTaskResult> {
+  async dispatchTask(request: DispatchTaskRequest, allowOfflineQueue = true): Promise<DispatchTaskResult> {
     const target = this.resolveTargetNode(request);
     if (!target) {
       return {
@@ -962,6 +964,12 @@ export class KivoCloudServer {
     const sock = this.nodeSockets.get(target.nodeId);
 
     if (!target.online || !sock || sock.readyState !== WebSocket.OPEN) {
+      if (!allowOfflineQueue) {
+        return {
+          dispatched: false, queued: true, nodeId: target.nodeId, adapterType: request.adapterType,
+          message: "等待目标设备上线",
+        };
+      }
       this.offlineQueue.push({
         taskId,
         targetNodeId: target.nodeId,
@@ -1003,14 +1011,15 @@ export class KivoCloudServer {
           dispatched: false,
           nodeId,
           adapterType: request.adapterType,
+          uncertain: true,
           message: `Timed out waiting for node ${nodeId} dispatch acknowledgement`,
         });
       }, 10_000);
 
-      this.pendingDispatchResolvers.set(taskId, (result) => {
+      this.pendingDispatchResolvers.set(taskId, { socket: sock, resolve: (result) => {
         clearTimeout(timer);
         resolve(result);
-      });
+      }});
 
       sock.send(JSON.stringify(wire));
     });
@@ -1025,11 +1034,12 @@ export class KivoCloudServer {
     );
 
     for (const item of queued) {
+      if (item.status !== "queued") continue;
       item.status = "dispatched";
       const cloudEval = evaluatePolicy(this.policy, {
         nodeId,
         adapterType: item.request.adapterType,
-        actionClass: "dispatch_task",
+        actionClass: "cross_machine",
         workspacePath: item.request.workspacePath,
         command: item.request.prompt,
       });
@@ -1050,8 +1060,8 @@ export class KivoCloudServer {
 
   private requestNodeRpc(
     nodeId: string,
-    method: "session_detail" | "quota" | "list_dirs",
-    params: { adapterType?: string; sessionId?: string; dirPath?: string }
+    method: "session_detail" | "quota" | "list_dirs" | "stop_worker",
+    params: { adapterType?: string; sessionId?: string; dirPath?: string; approvalId?: string }
   ): Promise<{ result?: unknown; error?: string }> {
     const sock = this.nodeSockets.get(nodeId);
     if (!sock || sock.readyState !== WebSocket.OPEN) {
@@ -1063,10 +1073,10 @@ export class KivoCloudServer {
         this.pendingRpc.delete(requestId);
         resolve({ error: "Timed out waiting for node response" });
       }, 8000);
-      this.pendingRpc.set(requestId, (msg) => {
+      this.pendingRpc.set(requestId, { socket: sock, resolve: (msg) => {
         clearTimeout(timer);
         resolve(msg);
-      });
+      }});
       const wire: WireMessage = {
         type: "rpc_request",
         requestId,
@@ -1836,7 +1846,7 @@ export class KivoCloudServer {
 
         sendJson(res, 404, { error: "Not found" });
       } catch (err) {
-        sendJson(res, 500, { error: err instanceof Error ? err.message : "Internal error" });
+        sendJson(res, err instanceof HivePlanError ? 400 : 500, { error: err instanceof Error ? err.message : "Internal error" });
       }
     });
 
@@ -1947,15 +1957,15 @@ export class KivoCloudServer {
             this.broadcastCluster();
           } else if (msg.type === "rpc_response") {
             const resolver = this.pendingRpc.get(msg.requestId);
-            if (resolver) {
+            if (resolver?.socket === ws && boundNodeId && this.nodeSockets.get(boundNodeId) === ws) {
               this.pendingRpc.delete(msg.requestId);
-              resolver({ result: msg.result, error: msg.error });
+              resolver.resolve({ result: msg.result, error: msg.error });
             }
           } else if (msg.type === "dispatch_result") {
             const resolver = this.pendingDispatchResolvers.get(msg.taskId);
-            if (resolver) {
+            if (resolver?.socket === ws && boundNodeId && this.nodeSockets.get(boundNodeId) === ws) {
               this.pendingDispatchResolvers.delete(msg.taskId);
-              resolver(msg.result);
+              resolver.resolve(msg.result);
             }
           }
         } catch {
@@ -1965,9 +1975,8 @@ export class KivoCloudServer {
 
       ws.on("close", () => {
         if (boundNodeId) {
-          if (this.nodeSockets.get(boundNodeId) === ws) {
-            this.nodeSockets.delete(boundNodeId);
-          }
+          if (this.nodeSockets.get(boundNodeId) !== ws) return;
+          this.nodeSockets.delete(boundNodeId);
           const node = this.nodes.get(boundNodeId);
           if (node) {
             node.online = false;
@@ -1985,7 +1994,7 @@ export class KivoCloudServer {
   }
 
   async stop(): Promise<void> {
-    this.hiveManager.stop();
+    await this.hiveManager.stop();
     this.nodeWss?.close();
     this.consoleWss?.close();
     if (this.server) {

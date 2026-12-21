@@ -387,11 +387,9 @@ export class DshAdapter implements AgentAdapter {
 
   async abortSession(sessionId: string): Promise<void> {
     const run = this.managedRuns.get(sessionId);
-    if (run?.child) {
-      run.child.kill();
-      run.state = "paused";
-      run.summary = "Aborted by user via Kivo";
-      run.updatedAt = new Date().toISOString();
-    }
+    if (!run?.child || !run.child.kill()) throw new Error("No managed process accepted the stop request");
+    run.state = "paused";
+    run.summary = "Aborted by user via Kivo";
+    run.updatedAt = new Date().toISOString();
   }
 }

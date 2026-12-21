@@ -96,6 +96,10 @@ export class KivoLocalDaemon {
   private readonly hookSessions = new Map<string, AgentSessionSnapshot>();
   private readonly hookTimelines = new Map<string, TimelineStep[]>();
   private readonly quotaCache = new Map<string, { at: number; quota: AgentQuota | null }>();
+  // In-process replay window. In-flight requests cannot be evicted.
+  private readonly dispatchReceipts = new Map<string, {
+    fingerprint: string; result: Promise<DispatchTaskResult>; settled: boolean;
+  }>();
   private readonly heldTasks = new Map<string, HeldTask>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly eventLog: AgentEvent[] = [];
@@ -253,6 +257,7 @@ export class KivoLocalDaemon {
     for (const approval of this.pendingApprovals.values()) {
       if (approval.status === "pending" && Date.parse(approval.expiresAt) <= nowMs) {
         approval.status = "expired";
+        this.heldTasks.delete(approval.approvalId);
         this.emitEvent({
           adapterType: approval.adapterType,
           kind: "major_event",
@@ -322,6 +327,31 @@ export class KivoLocalDaemon {
     request: DispatchTaskRequest,
     cloudDecision: PolicyDecision = "allow"
   ): Promise<DispatchTaskResult> {
+    const id = request.requestId;
+    if (!id) return this.dispatchOnce(request, cloudDecision);
+    const fingerprint = crypto.createHash("sha256").update(JSON.stringify([
+      request.nodeId, request.adapterType, request.sessionId, request.prompt, request.title,
+      request.workspacePath, request.model, request.source, cloudDecision,
+    ])).digest("hex");
+    const prior = this.dispatchReceipts.get(id);
+    if (prior) {
+      if (prior.fingerprint === fingerprint) return prior.result;
+      return { dispatched: false, nodeId: this.nodeId, adapterType: request.adapterType,
+        message: "Request ID already used for different work" };
+    }
+    if (this.dispatchReceipts.size >= 1024) {
+      const oldest = [...this.dispatchReceipts].find(([, value]) => value.settled);
+      if (oldest) this.dispatchReceipts.delete(oldest[0]);
+      else return { dispatched: false, nodeId: this.nodeId, adapterType: request.adapterType, message: "Node busy" };
+    }
+    const result = Promise.resolve().then(() => this.dispatchOnce(request, cloudDecision));
+    const entry = { fingerprint, result, settled: false };
+    this.dispatchReceipts.set(id, entry);
+    try { return await result; }
+    finally { entry.settled = true; }
+  }
+
+  private async dispatchOnce(request: DispatchTaskRequest, cloudDecision: PolicyDecision): Promise<DispatchTaskResult> {
     const actionClass: ActionClass =
       request.nodeId && request.nodeId !== this.nodeId ? "cross_machine" : "dispatch_task";
 
@@ -434,6 +464,22 @@ export class KivoLocalDaemon {
     }
   }
 
+  private async stopWorker(params: { adapterType?: string; sessionId?: string; approvalId?: string }): Promise<boolean> {
+    if (params.approvalId) {
+      const { approval } = await this.resolveApproval(params.approvalId, false, "hive-stop");
+      if (!approval) return false;
+      if (approval.status === "denied" || approval.status === "expired") return true;
+      if (approval.status !== "approved" || !approval.dispatchResult?.sessionId) return false;
+      return this.stopWorker({ adapterType: approval.adapterType, sessionId: approval.dispatchResult.sessionId });
+    }
+    if (!params.adapterType || !params.sessionId) return false;
+    const adapter = this.adapters.get(params.adapterType);
+    if (!adapter?.abortSession) return false;
+    await adapter.abortSession(params.sessionId);
+    await this.refresh();
+    return true;
+  }
+
   async resolveApproval(
     approvalId: string,
     allow: boolean,
@@ -445,6 +491,13 @@ export class KivoLocalDaemon {
       return { approval };
     }
 
+    if (Date.parse(approval.expiresAt) <= Date.now()) {
+      approval.status = "expired";
+      this.heldTasks.delete(approvalId);
+      this.broadcastSnapshot();
+      this.syncToCloud();
+      return { approval };
+    }
     approval.status = allow ? "approved" : "denied";
     approval.resolvedBy = resolvedBy;
     approval.resolvedAt = new Date().toISOString();
@@ -465,6 +518,8 @@ export class KivoLocalDaemon {
       this.heldTasks.delete(approvalId);
       if (allow) {
         dispatchResult = await this.executeDispatch(held.request);
+        approval.dispatchResult = dispatchResult;
+        if (dispatchResult.dispatched) approval.sessionId = dispatchResult.sessionId;
       }
     }
 
@@ -916,7 +971,9 @@ export class KivoLocalDaemon {
           let reply: WireMessage;
           try {
             const result =
-              msg.method === "list_dirs"
+              msg.method === "stop_worker"
+                ? await this.stopWorker(msg.params)
+                : msg.method === "list_dirs"
                 ? await this.listDirectories(msg.params.dirPath)
                 : msg.method === "quota"
                   ? await this.getQuota(msg.params.adapterType ?? "")

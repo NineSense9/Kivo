@@ -210,10 +210,8 @@ export class CursorAdapter implements AgentAdapter {
 
   async abortSession(sessionId: string): Promise<void> {
     const child = this.spawned.get(sessionId);
-    if (child) {
-      child.kill("SIGTERM");
-      this.spawned.delete(sessionId);
-    }
+    if (!child || !child.kill("SIGTERM")) throw new Error("No managed process accepted the stop request");
+    this.spawned.delete(sessionId);
   }
 
   async focusSession(sessionId: string): Promise<void> {

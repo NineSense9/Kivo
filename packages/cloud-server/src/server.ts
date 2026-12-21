@@ -112,6 +112,7 @@ export interface KivoCloudOptions {
   host?: string;
   authToken?: string;
   consoleToken?: string;
+  managed?: boolean;
   adminPassword?: string;
   configFilePath?: string | false;
   uiHtmlPath?: string | false;
@@ -229,6 +230,7 @@ function discoverLanUrls(port: number): string[] {
 
 export class KivoCloudServer {
   private readonly host: string;
+  private readonly managed: boolean;
   private readonly port: number;
   private readonly authToken: string;
   private readonly consoleToken: string;
@@ -264,7 +266,7 @@ export class KivoCloudServer {
   private consoleWss?: WebSocketServer;
 
   constructor(options: KivoCloudOptions = {}) {
-    this.host = options.host ?? "0.0.0.0";
+    this.managed = !!options.managed;
     this.port = options.port ?? Number(process.env.KIVO_CLOUD_PORT ?? 4730);
     this.authToken = options.authToken ?? process.env.KIVO_CLOUD_TOKEN ?? "";
     this.consoleToken = options.consoleToken ?? process.env.KIVO_CONSOLE_TOKEN ?? "";
@@ -311,6 +313,7 @@ export class KivoCloudServer {
     const envAdminPwd = options.adminPassword ?? process.env.KIVO_ADMIN_PASSWORD;
     this.adminPasswordHash = saved.auth?.adminPasswordHash ?? (envAdminPwd ? hashPassword(envAdminPwd) : undefined);
     this.requirePairing = Boolean(saved.auth?.requirePairing);
+    this.host = this.managed && !this.lanProtected() ? "127.0.0.1" : options.host ?? "0.0.0.0";
     for (const dev of saved.auth?.devices ?? []) {
       if (dev?.nodeId && (dev?.tokenHash || dev?.status==="revoked")) {
         this.pairedDevices.set(dev.nodeId, dev);
@@ -386,6 +389,11 @@ export class KivoCloudServer {
   }
 
   private async persistConfig(): Promise<void> {
+    if (this.managed && !this.lanProtected() && this.host !== "127.0.0.1") {
+      for (const server of [this.consoleWss, this.nodeWss]) {
+        for (const socket of server?.clients ?? []) socket.terminate();
+      }
+    }
     if (!this.configFilePath) return;
     try {
       await fsp.mkdir(path.dirname(this.configFilePath), { recursive: true });
@@ -428,7 +436,12 @@ export class KivoCloudServer {
 
   // Interface discovery is synchronous and can dominate bursts of status updates.
   // Never cache task, connection, approval or pairing state with the addresses.
+  private lanProtected() {
+    return !!(this.adminPasswordHash || this.consoleToken) && !!(this.authToken || this.requirePairing);
+  }
+
   private getLanUrls(refresh = false): string[] {
+    if (this.managed && (this.host === "127.0.0.1" || !this.lanProtected())) return [];
     const { port } = this.getAddress();
     const now = Date.now();
     const cached = this.lanHints;
@@ -484,6 +497,7 @@ export class KivoCloudServer {
         requiresConsoleToken: Boolean(this.consoleToken),
         uiHosted: Boolean(this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)),
         lanUrls: this.getLanUrls(),
+        localOnly: this.managed && (this.host === '127.0.0.1' || !this.lanProtected()),
       },
       authInfo: {
         passwordEnabled: Boolean(this.adminPasswordHash),
@@ -1200,6 +1214,10 @@ export class KivoCloudServer {
 
   async start(): Promise<{ host: string; port: number }> {
     this.server = http.createServer(async (req, res) => {
+      if (this.managed && !this.lanProtected() && !isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+        sendJson(res, 403, { error: "LAN access disabled" });
+        return;
+      }
       if (req.method === "OPTIONS") {
         sendJson(res, 204, {});
         return;
@@ -1221,6 +1239,8 @@ export class KivoCloudServer {
         if (req.method === "GET" && url.pathname === "/api/health") {
           sendJson(res, 200, {
             ok: true,
+            service: "kivo-cloud", protocol: 1, pid: process.pid,
+            localOnly: this.host === "127.0.0.1",
             nodes: this.nodes.size,
             uiHosted: Boolean(this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)),
           });
@@ -1965,6 +1985,10 @@ export class KivoCloudServer {
     this.consoleWss = new WebSocketServer({ noServer: true });
 
     this.server.on("upgrade", (req, socket, head) => {
+      if (this.managed && !this.lanProtected() && !isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+        socket.destroy();
+        return;
+      }
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
       if (url.pathname === "/ws/node") {
         this.nodeWss!.handleUpgrade(req, socket, head, (ws) => {

@@ -1094,6 +1094,7 @@ export class KivoLocalDaemon {
         if (req.method === "GET" && url.pathname === "/api/health") {
           sendJson(res, 200, {
             ok: true,
+            service: "kivo-node", protocol: 1, pid: process.pid,
             nodeId: this.nodeId,
             displayName: this.displayName,
             cloudConnected: this.cloudConnected,

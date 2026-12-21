@@ -1,6 +1,6 @@
-const { spawn } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
 const fs = require("node:fs");
-const net = require("node:net");
+const { createServices } = require("./resident.cjs");
 const path = require("node:path");
 const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, screen, shell, Tray } = require("electron");
 
@@ -22,62 +22,61 @@ let tray = null;
 let popHiddenAt = 0;
 let cursorTimer = null;
 let isQuitting = false;
-const managedChildren = [];
-
-function isPortOpen(port, host = "127.0.0.1") {
-  return new Promise((resolve) => {
-    const sock = net.createConnection({ port, host });
-    const done = (open) => {
-      sock.destroy();
-      resolve(open);
-    };
-    sock.setTimeout(400);
-    sock.once("connect", () => done(true));
-    sock.once("timeout", () => done(false));
-    sock.once("error", () => done(false));
-  });
-}
-
-function spawnHiddenNode(scriptRel, extraEnv = {}) {
-  const script = path.join(ROOT_DIR, scriptRel);
-  if (!fs.existsSync(script)) return null;
-  const child = spawn(process.execPath, [script], {
-    cwd: ROOT_DIR,
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", ...extraEnv },
-    stdio: "ignore",
-    windowsHide: true,
-  });
-  managedChildren.push(child);
-  child.on("exit", () => {
-    const i = managedChildren.indexOf(child);
-    if (i >= 0) managedChildren.splice(i, 1);
-  });
-  return child;
+let services, forceStop = false, pendingQuit = false, commandPending = false;
+const keeping = () => !!services && readState().keepServices === true;
+function exitItems() {
+  return [
+    ...(services ? [{ label: "派发记录与后台", click: () => openConsole("/deliveries") }] : []),
+    { label: keeping() ? "退出 Kivo（后台继续运行）" : "退出 Kivo", click: () => app.quit() },
+    ...(keeping() ? [{ label: "退出并停止后台", click: () => { forceStop = true; app.quit(); } }] : []),
+  ];
 }
 
 async function ensureBackendServices() {
   if (!(app.isPackaged || process.argv.includes("--standalone") || process.env.KIVO_STANDALONE === "1")) return;
-  const cloudUp = await isPortOpen(4730);
-  if (!cloudUp) {
-    spawnHiddenNode("packages/cloud-server/dist/src/cli.js");
-    await new Promise((r) => setTimeout(r, 450));
-  }
-  const daemonUp = await isPortOpen(4720);
-  if (!daemonUp) {
-    spawnHiddenNode("packages/local-daemon/dist/src/cli.js", {
-      KIVO_DEFAULT_CLOUD_URL: "ws://127.0.0.1:4730/ws/node",
-    });
-  }
+  services = createServices({
+    root: ROOT_DIR, profile: app.getPath("userData"), version: app.getVersion(),
+    script: app.isPackaged ? path.join(ROOT_DIR, "resident.cjs") : path.join(__dirname, "resident.cjs"),
+  });
+  // The console can display and retry a failed startup.
+  await services.start().catch(() => {});
 }
 
-function stopManagedServices() {
-  for (const child of managedChildren.splice(0)) {
+async function serviceControl(e, action, keep) {
+  if (!consoleWin || consoleWin.isDestroyed() || e.sender !== consoleWin.webContents ||
+      e.senderFrame !== e.sender.mainFrame || e.sender.getURL().split("#")[0] !== pathToFileURL(UI_FILE).href)
+    throw Error("仅本机控制台可管理后台");
+  if (!services) return { supported: false };
+  if (!["start","status","stop","keep","restart"].includes(action)) throw Error("无效操作");
+  if (action !== "status") {
+    if (commandPending || pendingQuit) throw Error("已有操作正在进行");
+    commandPending = true;
     try {
-      child.kill();
-    } catch {
-      /* ignore */
-    }
+      let allow = true;
+      if (action === "stop" || action === "restart" || (action === "keep" && keep === true)) {
+        const enable = action === "keep";
+        const verb = enable ? "允许常驻" : action === "restart" ? "重启后台" : "停止后台";
+        const {response} = await dialog.showMessageBox(consoleWin,{
+          type:"question", buttons:["取消",verb], defaultId:0,cancelId:0,
+          message: enable ? "允许退出 Kivo 后继续接收任务？" : verb + "将断开本机的托管服务。",
+          detail: enable ? "仅在本次登录期间运行。后续退出也沿用此选项，审批和设备权限继续生效。" :
+            "已启动的 Agent 可能继续工作，未确认的派发请先核实。其他程序启动的服务不受影响。",
+        });
+        allow = response === 1;
+      }
+      if (allow) {
+        if (action === "keep") {
+          if (typeof keep !== "boolean") throw Error("无效设置");
+          writeState({keepServices:keep});
+          if (keeping() !== keep) throw Error("无法保存设置");
+        }
+        if (action === "stop" || action === "restart") await services.stop();
+        if (action === "start" || action === "restart") await services.start();
+      }
+    } finally { commandPending = false; }
   }
+  const state = await services.status();
+  return { ...state, supported:true, keep:keeping(), versionMismatch:state.active && state.version!==app.getVersion() };
 }
 
 function appIconPath() {
@@ -104,7 +103,7 @@ function createTray() {
       { type: "separator" },
       { label: "偏好设置", click: () => openConsole("/settings") },
       { type: "separator" },
-      { label: "退出 Kivo", click: () => app.quit() },
+      ...exitItems(),
     ]);
   tray.on("click", () => openConsole("/"));
   tray.on("right-click", () => tray.popUpContextMenu(buildMenu()));
@@ -270,7 +269,7 @@ function showPetMenu() {
     { label: "偏好设置", click: () => openConsole("/settings") },
     { label: "隐藏桌宠", click: () => petWin?.hide() },
     { type: "separator" },
-    { label: "退出 Kivo", click: () => app.quit() },
+    ...exitItems(),
   ]);
   menu.popup({ window: petWin });
 }
@@ -297,6 +296,7 @@ if (!app.requestSingleInstanceLock()) {
 
     require("./history.cjs").registerHistory({app,dialog,ipcMain,window:()=>consoleWin,ui:path.resolve(UI_FILE)});
     require("./updates.cjs").register({app,dialog,ipcMain,shell,readState,writeState,window:()=>consoleWin,ui:path.resolve(UI_FILE)});
+    ipcMain.handle("kivo:services", serviceControl);
     ipcMain.on("kivo:pet-click", () => togglePopover(false));
     ipcMain.on("kivo:pet-menu", () => showPetMenu());
     ipcMain.on("kivo:open-call", () => togglePopover(true));
@@ -394,7 +394,21 @@ if (!app.requestSingleInstanceLock()) {
     e.preventDefault?.();
   });
 
-  app.on("before-quit", () => {
+  app.on("before-quit", (e) => {
+    if (!isQuitting && services && (forceStop || !keeping())) {
+      e.preventDefault();
+      if (pendingQuit) return;
+      pendingQuit = true;
+      void services.stop().then(() => {
+        isQuitting = true;
+        app.quit();
+      }).catch(() => {
+        pendingQuit = false;
+        forceStop = false;
+        dialog.showErrorBox("未能确认后台停止", "请在派发记录页核实后台状态。");
+      });
+      return;
+    }
     isQuitting = true;
     try {
       globalShortcut.unregisterAll();
@@ -402,7 +416,6 @@ if (!app.requestSingleInstanceLock()) {
       /* ignore */
     }
     if (cursorTimer) clearInterval(cursorTimer);
-    stopManagedServices();
     if (tray) {
       tray.destroy();
       tray = null;

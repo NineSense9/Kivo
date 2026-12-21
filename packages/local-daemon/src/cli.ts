@@ -15,10 +15,19 @@ async function main(): Promise<void> {
   }
   console.log(`[Kivo Daemon] Discovered ${snap.sessions.length} recent session(s).`);
 
+  let stopping = false;
   const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    setTimeout(() => process.exit(1), 2000).unref();
     await daemon.stop();
     process.exit(0);
   };
+  if (process.send && process.env.KIVO_MANAGED === "1") {
+    process.on("message", msg => { if (msg === "kivo:stop") void shutdown(); });
+    process.once("disconnect", shutdown);
+    if (!process.connected) await shutdown();
+  }
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }

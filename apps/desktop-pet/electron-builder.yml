@@ -16,6 +16,8 @@ files:
   - package.json
   - "!node_modules/**"
 extraResources:
+  - from: electron/resident.cjs
+    to: runtime/resident.cjs
   - from: public/index.html
     to: runtime/apps/desktop-pet/public/index.html
   - from: ../../packages/cloud-server/dist

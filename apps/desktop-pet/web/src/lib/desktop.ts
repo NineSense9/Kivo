@@ -1,5 +1,6 @@
 export interface KivoDesktopBridge {
   isDesktop: true;
+  services?(action:"status"|"start"|"stop"|"restart"|"keep",value?:boolean):Promise<ServiceStatus>;
   history?<T>(
     action: "info" | "scan" | "status" | "cancel" | "search" | "pin" | "read" | "clear",
     args?: Record<string, unknown>,
@@ -29,3 +30,12 @@ export interface KivoDesktopBridge {
 export const desktop: KivoDesktopBridge | undefined = (
   window as unknown as { kivoDesktop?: KivoDesktopBridge }
 ).kivoDesktop;
+
+export type WorkerStatus = {
+  state: "running"|"unhealthy"|"blocked"|"failed"|"conflict"|"external"|"starting"|"retrying"|"stopped";
+  pid?:number; port?:number; restarts?:number; connected?:boolean; localOnly?:boolean;
+};
+export type ServiceStatus = {
+  supported:boolean; active:boolean; keep:boolean; versionMismatch?:boolean;
+  started?:number; cloud:WorkerStatus; node:WorkerStatus;
+};

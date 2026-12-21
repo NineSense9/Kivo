@@ -24,7 +24,7 @@ async function main(): Promise<void> {
       ? false
       : process.env.KIVO_CLOUD_CONFIG || path.join(os.homedir(), ".kivo", "cloud-config.json");
   const uiHtmlPath = resolveUiHtmlPath();
-  const cloud = new KivoCloudServer({ configFilePath, uiHtmlPath });
+  const cloud = new KivoCloudServer({ configFilePath, uiHtmlPath, managed: process.env.KIVO_MANAGED === "1" });
   const addr = await cloud.start();
   console.log(`[Kivo Cloud] Control plane listening on http://${addr.host}:${addr.port}`);
   console.log(`[Kivo Cloud] Node gateway:    ws://${addr.host}:${addr.port}/ws/node`);
@@ -36,10 +36,19 @@ async function main(): Promise<void> {
     console.log(`[Kivo Cloud] Config storage:  ${configFilePath}`);
   }
 
+  let stopping = false;
   const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    setTimeout(() => process.exit(1), 2000).unref();
     await cloud.stop();
     process.exit(0);
   };
+  if (process.send && process.env.KIVO_MANAGED === "1") {
+    process.on("message", msg => { if (msg === "kivo:stop") void shutdown(); });
+    process.once("disconnect", shutdown);
+    if (!process.connected) await shutdown();
+  }
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }

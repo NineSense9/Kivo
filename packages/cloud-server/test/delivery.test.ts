@@ -171,3 +171,15 @@ test("a crash between send and ack recovers only from a matching journal receipt
   }
   assert.equal(load().getClusterSnapshot().deliveries[0].sessionId, "s");
 });
+
+test("managed service stays on loopback until both access controls are present", () => {
+  for (const consoleToken of ["", "console-test"]) {
+    for (const authToken of ["", "node-test"]) {
+      const h = new KivoCloudServer({ managed: true, consoleToken, authToken, configFilePath:false });
+      const local = !(consoleToken && authToken);
+      assert.equal(h.getClusterSnapshot().serverInfo.localOnly,local);
+      assert.equal(h["host"],local ? "127.0.0.1":"0.0.0.0");
+      if (local) assert.deepEqual(h.getClusterSnapshot().serverInfo.lanUrls,[]);
+    }
+  }
+});

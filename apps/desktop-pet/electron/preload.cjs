@@ -8,6 +8,7 @@ function subscribe(channel, cb) {
 
 contextBridge.exposeInMainWorld("kivoDesktop", {
   isDesktop: true,
+  services: (action,value) => ipcRenderer.invoke("kivo:services",action,value),
   history: (action,args) => ipcRenderer.invoke("kivo:history",action,args),
   updates: action => ipcRenderer.invoke("kivo:updates",action),
   platform: process.platform,

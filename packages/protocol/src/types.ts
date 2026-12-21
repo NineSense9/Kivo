@@ -199,6 +199,8 @@ export interface DispatchTaskRequest {
 }
 
 export interface DispatchTaskResult {
+  requestId?: string;
+  taskId?: string;
   /** The node may have started work despite a missing acknowledgement. */
   uncertain?: boolean;
   dispatched: boolean;

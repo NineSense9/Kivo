@@ -1,3 +1,4 @@
+import { Deliveries, deviceKey, reply, signature, supports, type Delivery } from "./deliveries.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -15,7 +16,6 @@ import {
   type DispatchTaskResult,
   type HiveSession,
   type MachineNode,
-  type OfflineTask,
   type PolicyConfig,
   type SessionDetail,
   type VoiceConfig,
@@ -237,7 +237,10 @@ export class KivoCloudServer {
 
   private readonly nodes = new Map<string, MachineNode>();
   private readonly nodeSockets = new Map<string, WebSocket>();
-  private readonly offlineQueue: OfflineTask[] = [];
+  private readonly deliveries: Deliveries;
+  private get offlineQueue() { return this.deliveries.queue; }
+  private stopping = false;
+  private readonly reconciling = new Set<string>();
   private readonly majorEvents: AgentEvent[] = [];
   private readonly notifications: NotificationRecord[] = [];
   private readonly pendingDispatchResolvers = new Map<string, { socket: WebSocket; resolve: (res: DispatchTaskResult) => void }>();
@@ -266,14 +269,16 @@ export class KivoCloudServer {
     this.authToken = options.authToken ?? process.env.KIVO_CLOUD_TOKEN ?? "";
     this.consoleToken = options.consoleToken ?? process.env.KIVO_CONSOLE_TOKEN ?? "";
     this.configFilePath = typeof options.configFilePath === "string" ? options.configFilePath : undefined;
+    this.deliveries = new Deliveries(this.configFilePath);
     this.uiHtmlPath = typeof options.uiHtmlPath === "string" ? options.uiHtmlPath : undefined;
 
     let saved: PersistedCloudConfig = {};
     if (this.configFilePath && fs.existsSync(this.configFilePath)) {
       try {
         saved = JSON.parse(fs.readFileSync(this.configFilePath, "utf8")) as PersistedCloudConfig;
+        if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw Error("Invalid profile");
       } catch {
-        saved = {};
+        throw new Error("Cannot load Kivo cloud configuration. Restore it before starting.");
       }
     }
 
@@ -307,7 +312,7 @@ export class KivoCloudServer {
     this.adminPasswordHash = saved.auth?.adminPasswordHash ?? (envAdminPwd ? hashPassword(envAdminPwd) : undefined);
     this.requirePairing = Boolean(saved.auth?.requirePairing);
     for (const dev of saved.auth?.devices ?? []) {
-      if (dev?.nodeId && dev?.tokenHash) {
+      if (dev?.nodeId && (dev?.tokenHash || dev?.status==="revoked")) {
         this.pairedDevices.set(dev.nodeId, dev);
       }
     }
@@ -399,9 +404,15 @@ export class KivoCloudServer {
           devices: [...this.pairedDevices.values()],
         },
       };
-      await fsp.writeFile(this.configFilePath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+      const temp = this.configFilePath + "." + crypto.randomUUID() + ".tmp";
+      try {
+        fs.writeFileSync(temp, JSON.stringify(payload, null, 2), { flag:"wx", mode:0o600, flush:true });
+        fs.renameSync(temp, this.configFilePath);
+      } finally {
+        fs.rmSync(temp,{force:true});
+      }
     } catch {
-      // Non-fatal: keep running in memory even if disk is read-only
+      throw Error("Failed to persist Kivo cloud configuration");
     }
   }
 
@@ -439,7 +450,9 @@ export class KivoCloudServer {
     return {
       nodes,
       visual: buildAvatarVisualState(nodes),
-      offlineQueue: this.offlineQueue.filter((t) => t.status === "queued"),
+      offlineQueue: this.deliveries.list().filter(t=>t.status==="queued"),
+      deliveryMode: this.deliveries.mode,
+      deliveries: this.deliveries.list(),
       majorEvents: this.majorEvents.slice(-30),
       notifications: this.notifications.slice(-20),
       policy: this.policy,
@@ -583,7 +596,7 @@ export class KivoCloudServer {
 
     const queued = this.offlineQueue.filter((t) => t.status === "queued");
     if (queued.length > 0) {
-      lines.push(`离线排队任务：${queued.length} 条（${queued.slice(0, 3).map((q) => `${q.request.adapterType}@${q.targetNodeId}`).join("、")}）。`);
+      lines.push(`离线排队任务：${queued.length} 条（${queued.slice(0, 3).map((q) => `${q.adapterType}@${q.targetNodeId}`).join("、")}）。`);
     }
 
     return lines.join("\n");
@@ -975,6 +988,23 @@ export class KivoCloudServer {
   }
 
   async dispatchTask(request: DispatchTaskRequest, allowOfflineQueue = true): Promise<DispatchTaskResult> {
+    const refuse = (message:string):DispatchTaskResult=>({
+      nodeId: request?.nodeId || "unknown",adapterType: request?.adapterType || "",dispatched:false,message,
+    });
+    if(this.stopping || !request || typeof request.adapterType!=="string" || !request.adapterType ||
+        typeof request.prompt!=="string" || !request.prompt.trim() ||
+        ["nodeId","requestId","workspacePath","title","sessionId","model","source","nodeTag"].some(key=>{
+          const v=request[key as keyof DispatchTaskRequest];
+          return v!==undefined && (typeof v!=="string" || (["nodeId","requestId","workspacePath"].includes(key)&&!v.trim()));
+        }) || (request.requestId?.length??0)>256) return refuse("请求无效或主控正在停止");
+    if(allowOfflineQueue && request.requestId){
+      const prior=this.deliveries.find(request.requestId);
+      if(prior){
+        if(prior.signature!==signature({...request,nodeId:request.nodeId??prior.targetNodeId}))
+          return refuse("请求编号已绑定其他任务");
+        return reply(prior);
+      }
+    }
     const target = this.resolveTargetNode(request);
     if (!target) {
       return {
@@ -1002,34 +1032,39 @@ export class KivoCloudServer {
       };
     }
 
-    const taskId = `task-${crypto.randomUUID().slice(0, 8)}`;
-    const sock = this.nodeSockets.get(target.nodeId);
-
-    if (!target.online || !sock || sock.readyState !== WebSocket.OPEN) {
-      if (!allowOfflineQueue) {
-        return {
-          dispatched: false, queued: true, nodeId: target.nodeId, adapterType: request.adapterType,
-          message: "等待目标设备上线",
-        };
-      }
-      this.offlineQueue.push({
-        taskId,
-        targetNodeId: target.nodeId,
-        request: { ...request, nodeId: target.nodeId },
-        createdAt: new Date().toISOString(),
-        status: "queued",
-      });
-      this.broadcastCluster();
-      return {
-        dispatched: false,
-        queued: true,
-        nodeId: target.nodeId,
-        adapterType: request.adapterType,
-        message: `Node "${target.displayName}" is offline; task ${taskId} queued until reconnect`,
-      };
+    const nodeId=target.nodeId;
+    const sock=this.nodeSockets.get(nodeId);
+    const online=!!(target.online && sock && sock.readyState===WebSocket.OPEN);
+    if(!allowOfflineQueue){
+      if(!online)return {...refuse("等待目标设备上线"),nodeId,queued:true};
+      return this.sendDispatchOverSocket(sock!,"task-"+crypto.randomUUID(),nodeId,request,cloudEval.decision);
     }
+    const paired=this.pairedDevices.get(nodeId);
+    if(paired?.status==="revoked"|| !supports(target,request))return refuse("目标设备或 Agent 不支持此次派发");
+    const bound={...request,nodeId,requestId:request.requestId??crypto.randomUUID()};
+    let entry:Delivery;
+    try{
+      entry=this.deliveries.add(bound,deviceKey(target,paired?.tokenHash),online);
+    }catch{
+      this.broadcastCluster();
+      return refuse("未能保存派发记录，任务未发送。请检查主控存储或队列容量。");
+    }
+    this.broadcastCluster();
+    if(!online)return reply(entry);
+    return this.deliver(sock!,entry,bound,cloudEval.decision);
+  }
 
-    return this.sendDispatchOverSocket(sock, taskId, target.nodeId, request, cloudEval.decision);
+  private async deliver(sock:WebSocket,item:Delivery,request:DispatchTaskRequest,decision:"allow"|"require_approval"){
+    let saved:Delivery|undefined;
+    try{
+      const result=await this.sendDispatchOverSocket(sock,item.taskId,item.targetNodeId,request,decision);
+      saved=this.deliveries.resolve(item,result);
+      if(saved?.status==="approval")this.observeApprovals(item.targetNodeId);
+    }catch{
+      try{saved=this.deliveries.change(item,"unknown")}catch{}
+    }
+    this.broadcastCluster();
+    return reply(this.deliveries.find(item.requestId)??saved??item);
   }
 
   private sendDispatchOverSocket(
@@ -1067,37 +1102,55 @@ export class KivoCloudServer {
     });
   }
 
-  private async flushOfflineQueueForNode(nodeId: string): Promise<void> {
-    const sock = this.nodeSockets.get(nodeId);
-    if (!sock || sock.readyState !== WebSocket.OPEN) return;
-
-    const queued = this.offlineQueue.filter(
-      (item) => item.targetNodeId === nodeId && item.status === "queued"
-    );
-
-    for (const item of queued) {
-      if (item.status !== "queued") continue;
-      item.status = "dispatched";
-      const cloudEval = evaluatePolicy(this.policy, {
-        nodeId,
-        adapterType: item.request.adapterType,
-        actionClass: "cross_machine",
-        workspacePath: item.request.workspacePath,
-        command: item.request.prompt,
-      });
-      const res = await this.sendDispatchOverSocket(
-        sock,
-        item.taskId,
-        nodeId,
-        item.request,
-        cloudEval.decision
-      );
-      if (!res.dispatched && !res.requiresApproval) {
-        item.status = "failed";
-        item.lastError = res.message;
-      }
+  private async flushOfflineQueueForNode(nodeId:string){
+    const sock=this.nodeSockets.get(nodeId);
+    if(!sock)return;
+    for(const item of this.deliveries.queue.filter(t=>t.targetNodeId===nodeId)){
+      if(this.stopping||this.nodeSockets.get(nodeId)!==sock||sock.readyState!==WebSocket.OPEN)break;
+      if(this.deliveries.find(item.requestId)!==item)continue;
+      const node=this.nodes.get(nodeId), paired=this.pairedDevices.get(nodeId);
+      const req=item.request!;
+      const {decision}=evaluatePolicy(this.policy,{nodeId,actionClass:"cross_machine",adapterType:req.adapterType,
+        workspacePath:req.workspacePath,command:req.prompt});
+      try{
+        if(!node?.online||decision==="deny"||paired?.status==="revoked"||
+          deviceKey(node,paired?.tokenHash)!==item.device||!supports(node,req)){
+          this.deliveries.change(item,"closed");continue;
+        }
+        const sending=this.deliveries.change(item,"sending");
+        if(sending)await this.deliver(sock,sending,req,decision);
+      }catch{break}
     }
     this.broadcastCluster();
+  }
+
+  private observeApprovals(nodeId:string){
+    const n=this.nodes.get(nodeId);
+    if(!n || this.deliveries.fault)return;
+    for(const t of this.deliveries.forNode(nodeId)){
+      if(t.status!=="approval")continue;
+      const a=n.pendingApprovals.find(a=>a.approvalId===t.approvalId&&a.adapterType===t.adapterType&&a.nodeId===nodeId);
+      try{
+        if(a?.status==="denied"||a?.status==="expired")this.deliveries.change(t,"closed");
+        else if(a?.status==="approved"&&a.dispatchResult)this.deliveries.resolve(t,a.dispatchResult);
+      }catch{return}
+    }
+  }
+
+  private async reconcile(item:Delivery){
+    const id=item.targetNodeId, sock=this.nodeSockets.get(id), node=this.nodes.get(id);
+    if(!sock||!node||this.deliveries.fault||this.reconciling.has(item.taskId)||
+      !["approval","unknown"].includes(item.status)||deviceKey(node,this.pairedDevices.get(id)?.tokenHash)!==item.device)return;
+    this.reconciling.add(item.taskId);
+    try{
+      const out=await this.requestNodeRpc(id,"dispatch_receipt",{adapterType:item.adapterType,attemptId:item.requestId});
+      const proof=out.result as {attemptId?:string;receipt?:DispatchTaskResult}|undefined;
+      if(out.error||this.nodeSockets.get(id)!==sock)return;
+      if(proof?.attemptId===item.requestId&&proof.receipt)this.deliveries.resolve(item,proof.receipt);
+      else if(item.status==="approval"&&!this.nodes.get(id)?.pendingApprovals.some(a=>a.approvalId===item.approvalId))
+        this.deliveries.change(item,"unknown");
+      this.observeApprovals(id);
+    }catch{}finally{this.reconciling.delete(item.taskId);this.broadcastCluster()}
   }
 
   private requestNodeRpc(
@@ -1387,6 +1440,7 @@ export class KivoCloudServer {
             osPlatform: existing?.osPlatform ?? liveNode?.osPlatform,
           });
           if (action === "revoke") {
+            this.deliveries.cancelNode(nodeId);
             const sock = this.nodeSockets.get(nodeId);
             if (sock) {
               try {
@@ -1417,6 +1471,7 @@ export class KivoCloudServer {
             }
             this.nodeSockets.delete(nodeId);
           }
+          this.deliveries.cancelNode(nodeId);
           this.pairedDevices.delete(nodeId);
           this.nodes.delete(nodeId);
           await this.persistConfig();
@@ -1425,6 +1480,19 @@ export class KivoCloudServer {
           return;
         }
 
+        const action=url.pathname.match(/^\/api\/deliveries\/(task-[a-f0-9-]+)\/(cancel|check)$/);
+        if(req.method==="POST"&&action){
+          const item=this.deliveries.list().find(t=>t.taskId===action[1]);
+          if(!item){sendJson(res,404,{error:"找不到任务"});return}
+          if(action[2]==="cancel"){
+            const cancelled=this.deliveries.cancel(item.taskId);
+            this.broadcastCluster();
+            sendJson(res,cancelled?200:409,{ok:cancelled});return;
+          }
+          const entry=this.deliveries.find(item.requestId)!;
+          await this.reconcile(entry);
+          sendJson(res,200,{ok:true,status:this.deliveries.find(item.requestId)?.status});return;
+        }
         if (req.method === "POST" && url.pathname === "/api/dispatch") {
           const body = (await readJsonBody(req)) as DispatchTaskRequest;
           const result = await this.dispatchTask(body);
@@ -1928,6 +1996,7 @@ export class KivoCloudServer {
         try {
           const msg = JSON.parse(raw.toString("utf8")) as WireMessage;
           if (msg.type === "hello") {
+            if(boundNodeId || this.stopping){ws.close();return}
             const devRec = this.pairedDevices.get(msg.node.nodeId);
             if (devRec?.status === "revoked") {
               ws.send(JSON.stringify({ type: "error", code: "REVOKED", message: "Device access has been revoked" } satisfies WireMessage));
@@ -1936,7 +2005,7 @@ export class KivoCloudServer {
             }
             const tokenMatchesDevice = Boolean(devRec?.tokenHash && msg.token && sha256Hex(msg.token) === devRec.tokenHash);
             const tokenMatchesShared = Boolean(this.authToken && msg.token === this.authToken);
-            if (this.authToken && !tokenMatchesShared && !tokenMatchesDevice) {
+            if ((devRec?.tokenHash && !tokenMatchesDevice) || (this.authToken && !tokenMatchesShared && !tokenMatchesDevice)) {
               const errMsg: WireMessage = {
                 type: "error",
                 code: "UNAUTHORIZED",
@@ -1963,10 +2032,15 @@ export class KivoCloudServer {
               devRec.displayName = msg.node.displayName || devRec.displayName;
               devRec.osPlatform = msg.node.osPlatform || devRec.osPlatform;
             }
+            const old=this.nodeSockets.get(boundNodeId);
             this.nodeSockets.set(boundNodeId, ws);
+            old?.close(4002,"Connection replaced");
             this.nodes.set(boundNodeId, { ...msg.node, online: true });
             this.broadcastCluster();
+            this.observeApprovals(boundNodeId);
+            const recover=this.deliveries.forNode(boundNodeId).filter(t=>["approval","unknown"].includes(t.status));
             await this.flushOfflineQueueForNode(boundNodeId);
+            for(const item of recover)await this.reconcile(item);
           } else if (!boundNodeId || this.nodeSockets.get(boundNodeId) !== ws) {
             return; // Discard delayed updates from a replaced connection.
           } else if (msg.type === "heartbeat" && boundNodeId) {
@@ -1983,6 +2057,7 @@ export class KivoCloudServer {
               node.adapters = msg.adapters;
               node.sessions = msg.sessions;
               node.pendingApprovals = msg.pendingApprovals;
+              this.observeApprovals(boundNodeId);
               this.broadcastCluster();
               void this.hiveManager.tick();
             }
@@ -2020,6 +2095,13 @@ export class KivoCloudServer {
 
       ws.on("close", () => {
         if (boundNodeId) {
+          for(const [task,p] of this.pendingDispatchResolvers)if(p.socket===ws){
+            this.pendingDispatchResolvers.delete(task);
+            p.resolve({dispatched:false,nodeId:boundNodeId,adapterType:"",uncertain:true,message:"连接已断开，请核实回执"});
+          }
+          for(const [key,p] of this.pendingRpc)if(p.socket===ws){
+            this.pendingRpc.delete(key);p.resolve({error:"设备已断开"});
+          }
           if (this.nodeSockets.get(boundNodeId) !== ws) return;
           this.nodeSockets.delete(boundNodeId);
           const node = this.nodes.get(boundNodeId);
@@ -2039,7 +2121,10 @@ export class KivoCloudServer {
   }
 
   async stop(): Promise<void> {
+    this.stopping=true;
     await this.hiveManager.stop();
+    for(const ws of this.consoleWss?.clients??[])ws.terminate();
+    for(const ws of this.nodeWss?.clients??[])ws.terminate();
     this.nodeWss?.close();
     this.consoleWss?.close();
     if (this.server) {

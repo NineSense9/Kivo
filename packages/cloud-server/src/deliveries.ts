@@ -1,0 +1,208 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { DispatchTaskRequest, DispatchTaskResult, MachineNode } from "@kivo/protocol";
+
+type State = "queued" | "sending" | "approval" | "unknown" | "accepted" | "cancelled" | "closed";
+export interface Delivery {
+  taskId: string;
+  requestId: string;
+  targetNodeId: string;
+  device: string;
+  adapterType: string;
+  workspacePath?: string;
+  signature: string;
+  createdAt: string;
+  updatedAt: string;
+  status: State;
+  request?: DispatchTaskRequest;
+  approvalId?: string;
+  sessionId?: string;
+}
+const done = (t: Delivery) => ["accepted", "closed", "cancelled"].includes(t.status);
+const hash = (v: unknown) => crypto.createHash("sha256").update(JSON.stringify(v)).digest("hex");
+export const signature = (r: DispatchTaskRequest) =>
+  hash([
+    r.nodeId,
+    r.nodeTag,
+    r.adapterType,
+    r.prompt,
+    r.title,
+    r.workspacePath,
+    r.sessionId,
+    r.source,
+    r.model,
+  ]);
+export const deviceKey = (n: MachineNode, pairing?: string) =>
+  hash([n.nodeId, n.hostname, n.osPlatform, pairing || ""]);
+export const supports = (n: MachineNode, r: DispatchTaskRequest) =>
+  n.adapters.some(
+    (a) =>
+      a.type === r.adapterType &&
+      a.installed &&
+      a.capabilities.l2Dispatch &&
+      (r.workspacePath === undefined || a.capabilities.workspaceDispatch !== false),
+  );
+
+export function reply(t: Delivery): DispatchTaskResult {
+  const message = {
+    queued: "已排队，等待原设备上线",
+    sending: "正在发送，请勿重复提交",
+    approval: "等待设备审批",
+    unknown: "回执待核实，未自动重发",
+    accepted: "设备已签收",
+    cancelled: "已撤销排队",
+    closed: "任务已关闭，未再次派发",
+  }[t.status];
+  return {
+    taskId: t.taskId,
+    requestId: t.requestId,
+    nodeId: t.targetNodeId,
+    adapterType: t.adapterType,
+    dispatched: t.status === "accepted",
+    queued: t.status === "queued",
+    requiresApproval: t.status === "approval",
+    uncertain: t.status === "unknown" || t.status === "sending",
+    approvalId: t.approvalId,
+    sessionId: t.sessionId,
+    message,
+  };
+}
+
+// Single-writer per control profile. Only queued tasks need their original prompt.
+// Commit the sending marker *before* writing the socket. Ambiguity never implies permission to retry.
+export class Deliveries {
+  private file?: string;
+  private items: Delivery[] = [];
+  fault = false;
+  constructor(config?: string) {
+    if (!config) return;
+    this.file = config + ".deliveries-v1.json";
+    try {
+      const { data, checksum } = JSON.parse(fs.readFileSync(this.file, "utf8"));
+      if (!Array.isArray(data) || hash(data) !== checksum) throw Error("bad queue");
+      const keys = new Set<string>();
+      for (const item of data) {
+        if (
+          !item.requestId ||
+          keys.has(item.requestId) ||
+          !["queued", "sending", "approval", "unknown", "accepted", "closed", "cancelled"].includes(
+            item.status,
+          ) ||
+          (item.status === "queued" &&
+            (!item.request ||
+              item.requestId !== item.request.requestId ||
+              item.targetNodeId !== item.request.nodeId ||
+              item.signature !== signature(item.request)))
+        )
+          throw Error("bad entry");
+        keys.add(item.requestId);
+        if (item.status === "sending") item.status = "unknown";
+      }
+      this.items = data;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") this.fault = true;
+    }
+  }
+  get mode() {
+    return this.fault ? "error" : this.file ? "disk" : "memory";
+  }
+  get queue() {
+    return this.items.filter((t) => t.status === "queued");
+  }
+  forNode(id: string) {
+    return this.items.filter((t) => t.targetNodeId === id && !done(t));
+  }
+  find(id: string) {
+    return this.items.find((t) => t.requestId === id);
+  }
+  list() {
+    return this.items.map(({ signature, device, request, ...item }) => item).reverse();
+  }
+  private commit(next: Delivery[]) {
+    if (this.fault) throw Error("派发记录不可用");
+    const data = next.filter((x) => !done(x)),
+      history = next.filter(done).slice(-256);
+    if (data.length > 512) throw Error("待处理任务已满");
+    const rows = [...history, ...data];
+    if (this.file) {
+      const tmp = this.file + "." + crypto.randomUUID() + ".tmp";
+      const body = JSON.stringify({ data: rows, checksum: hash(rows) });
+      if (Buffer.byteLength(body) > 16 * 1024 * 1024) throw Error("派发记录过大");
+      try {
+        fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
+        const fd = fs.openSync(tmp, "wx", 0o600);
+        try {
+          fs.writeFileSync(fd, body);
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        fs.renameSync(tmp, this.file);
+      } catch {
+        this.fault = true;
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {}
+        throw Error("派发记录无法保存");
+      }
+    }
+    this.items = rows;
+  }
+  add(r: DispatchTaskRequest, device: string, online: boolean) {
+    const now = new Date().toISOString();
+    const item: Delivery = {
+      taskId: "task-" + crypto.randomUUID(),
+      requestId: r.requestId!,
+      targetNodeId: r.nodeId!,
+      adapterType: r.adapterType,
+      workspacePath: r.workspacePath,
+      device,
+      signature: signature(r),
+      createdAt: now,
+      updatedAt: now,
+      status: online ? "sending" : "queued",
+      request: online ? undefined : { ...r },
+    };
+    this.commit([...this.items, item]);
+    return item;
+  }
+  change(t: Delivery, status: State, proof?: DispatchTaskResult) {
+    if (!this.items.includes(t) || done(t)) return;
+    const next: Delivery = {
+      ...t,
+      status,
+      request: undefined,
+      updatedAt: new Date().toISOString(),
+      approvalId: proof?.approvalId ?? t.approvalId,
+      sessionId: proof?.sessionId,
+    };
+    this.commit([...this.items.filter((row) => row !== t), next]);
+    return next;
+  }
+  cancel(id: string) {
+    const item = this.queue.find((t) => t.taskId === id);
+    return !!item && !!this.change(item, "cancelled");
+  }
+  cancelNode(id: string) {
+    const tasks = this.queue.filter((t) => t.targetNodeId === id);
+    if (tasks.length)
+      this.commit(
+        this.items.map((t) =>
+          tasks.includes(t)
+            ? { ...t, status: "cancelled", updatedAt: new Date().toISOString(), request: undefined }
+            : t,
+        ),
+      );
+  }
+  resolve(t: Delivery, r: DispatchTaskResult) {
+    if (r.nodeId !== t.targetNodeId || r.adapterType !== t.adapterType || r.uncertain)
+      return this.change(t, "unknown");
+    if (r.dispatched && r.sessionId) return this.change(t, "accepted", r);
+    if (r.requiresApproval && r.approvalId) return this.change(t, "approval", r);
+    return this.change(
+      t,
+      r.dispatched || r.requiresApproval || r.dispatched !== false ? "unknown" : "closed",
+    );
+  }
+}

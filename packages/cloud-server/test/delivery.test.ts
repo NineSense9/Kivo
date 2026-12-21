@@ -1,0 +1,173 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createDefaultPolicyConfig, type MachineNode, type DispatchTaskRequest } from "@kivo/protocol";
+import { KivoCloudServer } from "../src/index.js";
+import type { WebSocket } from "ws";
+
+const req: DispatchTaskRequest = {
+  nodeId: "B",
+  adapterType: "codex",
+  prompt: "PRIVATE-TEXT",
+  workspacePath: "E:\\Sample",
+  requestId: "test-1",
+};
+function fixture(t: test.TestContext) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kivo-delivery-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const load = () =>
+    new KivoCloudServer({
+      host: "127.0.0.1",
+      port: 0,
+      configFilePath: path.join(dir, "cloud.json"),
+      initialPolicy: createDefaultPolicyConfig("autopilot"),
+    });
+  const hub = load();
+  const node = {
+    nodeId: "B",
+    displayName: "B",
+    hostname: "B",
+    osPlatform: "win32",
+    tags: [],
+    online: false,
+    adapters: [
+      { type: "codex", installed: true, capabilities: { l2Dispatch: true, workspaceDispatch: true } },
+    ],
+    sessions: [],
+    pendingApprovals: [],
+  } as unknown as MachineNode;
+  hub["nodes"].set("B", node);
+  const live = (h: KivoCloudServer) => {
+    h["nodes"].set("B", { ...node, online: true });
+    h["nodeSockets"].set("B", { readyState: 1 } as WebSocket);
+  };
+  return { hub, dir, load, live, node };
+}
+test("ordinary requests survive restart, dedupe and never expose queued text to console snapshots", async (t) => {
+  const { hub, load } = fixture(t);
+  assert.ok((await hub.dispatchTask(req)).queued);
+  assert.ok((await hub.dispatchTask(req)).queued);
+  assert.equal(hub.getClusterSnapshot().offlineQueue.length, 1);
+  assert.ok(!JSON.stringify(hub.getClusterSnapshot().offlineQueue).includes(req.prompt));
+  assert.equal(load().getClusterSnapshot().offlineQueue.length, 1);
+  assert.equal((await hub.dispatchTask({ ...req, prompt: "changed" })).queued, undefined);
+});
+test("cancel is authenticated, durable and never cancels an accepted attempt", async (t) => {
+  const { hub, load } = fixture(t);
+  const { port } = await hub.start();
+  t.after(() => hub.stop());
+  await hub.dispatchTask(req);
+  const item = hub.getClusterSnapshot().offlineQueue[0];
+  const url = "http://127.0.0.1:" + port + "/api/deliveries/" + item.taskId + "/cancel";
+  Object.assign(hub, { consoleToken: "test-only" });
+  assert.equal((await fetch(url, { method: "POST" })).status, 401);
+  const post = () => fetch(url, { method: "POST", headers: { Authorization: "Bearer test-only" } });
+  assert.equal((await post()).status, 200);
+  assert.equal((await post()).status, 409);
+  assert.equal(load().getClusterSnapshot().offlineQueue.length, 0);
+  assert.ok(!(await hub.dispatchTask(req)).queued);
+});
+test("a changed device capability or permission prevents release on reconnect", async (t) => {
+  const { hub, node, live } = fixture(t);
+  await hub.dispatchTask(req);
+  let calls = 0;
+  node.adapters[0].capabilities.workspaceDispatch = false;
+  live(hub);
+  hub["sendDispatchOverSocket"] = async () => {
+    calls++;
+    return { nodeId: "B", adapterType: "codex", message: "fixture", dispatched: true };
+  };
+  await hub["flushOfflineQueueForNode"]("B");
+  assert.equal(calls, 0);
+  assert.equal(hub.getClusterSnapshot().offlineQueue.length, 0);
+});
+test("a lost receipt never launches another copy after recovery", async (t) => {
+  const { hub, load, live } = fixture(t);
+  let calls = 0;
+  const send = async () => {
+    calls++;
+    return { nodeId: "B", adapterType: "codex", message: "lost", dispatched: false, uncertain: true };
+  };
+  live(hub);
+  hub["sendDispatchOverSocket"] = send;
+  await hub.dispatchTask(req);
+  const next = load();
+  live(next);
+  next["sendDispatchOverSocket"] = send;
+  assert.ok((await next.dispatchTask(req)).uncertain);
+  assert.equal(calls, 1);
+});
+test("invalid request ids and persistence errors refuse admission", async (t) => {
+  const { hub, dir } = fixture(t);
+  assert.ok(!(await hub.dispatchTask({ ...req, requestId: " " })).queued);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.writeFileSync(dir, "unavailable");
+  assert.ok(!(await hub.dispatchTask(req)).queued);
+  assert.equal(hub.getClusterSnapshot().offlineQueue.length, 0);
+});
+test("new ids are propagated, resolved once, and a repeated submission does not change the target", async (t) => {
+  const { hub, live } = fixture(t);
+  live(hub);
+  const ids: string[] = [];
+  hub["sendDispatchOverSocket"] = async (_, __, nodeId, r) => {
+    ids.push(r.requestId ?? "");
+    return { nodeId, adapterType: "codex", message: "ok", dispatched: true, sessionId: "S" };
+  };
+  await hub.dispatchTask({ ...req, requestId: undefined });
+  assert.ok(ids[0]);
+  await Promise.all([hub.dispatchTask(req), hub.dispatchTask(req)]);
+  assert.equal(ids.length, 2);
+  assert.equal((await hub.dispatchTask(req)).sessionId, "S");
+});
+
+test("unreadable control configuration never opens a fresh unprotected service", (t) => {
+  const { dir, load } = fixture(t);
+  fs.writeFileSync(path.join(dir, "cloud.json"), "{");
+  assert.throws(load);
+});
+test("damaged journal rejects new work and preserves the original bytes", async (t) => {
+  const { dir, load, hub } = fixture(t);
+  await hub.dispatchTask(req);
+  const file = path.join(dir, "cloud.json.deliveries-v1.json");
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(req.prompt, "changed"));
+  const after = load();
+  assert.equal(after.getClusterSnapshot().deliveryMode, "error");
+  assert.ok(!(await after.dispatchTask(req)).queued);
+  assert.match(fs.readFileSync(file, "utf8"), /changed/);
+});
+test("stricter policy or replaced identity closes a previously valid queue entry", async (t) => {
+  for (const changed of ["policy", "identity"]) {
+    const { hub, live, node } = fixture(t);
+    await hub.dispatchTask(req);
+    if (changed === "policy") hub["policy"].tier = "observer";
+    else node.hostname = "not-B";
+    live(hub);
+    let calls = 0;
+    hub["sendDispatchOverSocket"] = async () => {
+      calls++;
+      throw Error("forbidden");
+    };
+    await hub["flushOfflineQueueForNode"]("B");
+    assert.equal(calls, 0);
+    assert.equal(hub.getClusterSnapshot().deliveries[0].status, "closed");
+  }
+});
+test("a crash between send and ack recovers only from a matching journal receipt", async (t) => {
+  const { hub, live, load } = fixture(t);
+  live(hub);
+  hub["sendDispatchOverSocket"] = () => new Promise(() => {});
+  void hub.dispatchTask(req);
+  const h = load();
+  live(h);
+  const item = h["deliveries"].find(req.requestId!)!;
+  assert.equal(item.status, "unknown");
+  const receipt = { nodeId: "B", adapterType: "codex", message: "ok", dispatched: true, sessionId: "s" };
+  for (const attemptId of ["wrong", req.requestId]) {
+    h["requestNodeRpc"] = async () => ({ result: { attemptId, receipt } });
+    await h["reconcile"](item);
+    assert.equal(h.getClusterSnapshot().deliveries[0].status, attemptId === "wrong" ? "unknown" : "accepted");
+  }
+  assert.equal(load().getClusterSnapshot().deliveries[0].sessionId, "s");
+});

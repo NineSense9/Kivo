@@ -1056,11 +1056,12 @@ export class KivoLocalDaemon {
       }
     });
 
-    ws.on("close", () => {
+    ws.on("close", (code) => {
+      if (this.cloudWs !== ws) return;
       this.cloudConnected = false;
       if (this.cloudHeartbeatTimer) clearInterval(this.cloudHeartbeatTimer);
       this.broadcastSnapshot();
-      if (!this.stopped) {
+      if (!this.stopped && code !== 4002) {
         const nextBackoff = Math.min(backoffMs * 1.6, 30_000);
         this.cloudReconnectTimer = setTimeout(() => this.connectToCloud(nextBackoff), backoffMs);
       }

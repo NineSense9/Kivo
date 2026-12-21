@@ -334,6 +334,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
   private readonly explicitBin?: string;
   private readonly maxSessions: number;
   private readonly managedRuns = new ManagedRuns(this.type);
+  hasActiveWork() { return this.managedRuns.active; }
   private readonly sessionFiles = new Map<string, string>();
   private cachedBin?: string | null;
 

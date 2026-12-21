@@ -233,6 +233,12 @@ export class HiveManager {
     await this.writes;
   }
 
+  get updateBusy() {
+    return this.ticking || this.snapshotFailed || this.listHives().some(h =>
+      ["planning","running","reviewing"].includes(h.status) || !!h.queenApprovalId ||
+      h.workers.some(w => ["queued","running","waiting_approval","reconciling","stop_unconfirmed"].includes(w.status)));
+  }
+
   listHives(): HiveSession[] {
     return [...this.hives.values()].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   }

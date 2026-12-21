@@ -7,6 +7,7 @@ directories:
   output: release
   buildResources: assets
 asar: true
+beforePack: ./scripts/build-update-host.cjs
 npmRebuild: false
 nodeGypRebuild: false
 files:
@@ -63,6 +64,9 @@ extraResources:
   - from: ../../node_modules/ws
     to: runtime/node_modules/ws
 win:
+  extraResources:
+    - from: build/UpdateHost.exe
+      to: UpdateHost.exe
   # Unsigned builds may disable signExecutable only. Always embed the Windows icon and metadata.
   signAndEditExecutable: true
   icon: assets/kivo.ico

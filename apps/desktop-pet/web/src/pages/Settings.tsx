@@ -155,13 +155,17 @@ function Connection() {
   );
 }
 function Update() {
+  const [updating, mark] = useState(false);
   const [prefs, set] = useState<{ enabled: boolean; last?: number; message: string }>(),
     [busy, wait] = useState(false),
     [error, tell] = useState("");
   async function run(v?: boolean | "check") {
     wait(true);
     try {
-      set(await desktop?.updates?.(v));
+      tell("");
+      const result=await desktop?.updates?.(v);
+      mark(!!result?.state && !["idle","failed"].includes(result.state.phase));
+      set(result?.state && result.state.phase!=="idle" ? {...result,message:""} : result);
     } catch {
       tell("当前环境无法检查更新");
     } finally {
@@ -170,6 +174,10 @@ function Update() {
   }
   useEffect(() => {
     if (desktop?.updates) void run();
+    return desktop?.onUpdate?.(s=>{
+      mark(!["idle","failed"].includes(s.phase));
+      set(p=>p?{...p,message:s.phase==="idle"?s.message:""}:p);
+    });
   }, []);
   return (
     <>
@@ -182,14 +190,14 @@ function Update() {
           </div>
           <div className="spacer" />
           {desktop?.updates && (
-            <button className="btn sm" disabled={busy} onClick={() => void run("check")}>
+            <button className="btn sm" disabled={busy||updating} onClick={() => void run("check")}>
               <RefreshCw />
-              {busy ? "检查中…" : "检查更新"}
+              {updating ? "更新中…" : busy ? "检查中…" : "检查更新"}
             </button>
           )}
         </div>
         {prefs && (
-          <Row name="启动后检查更新" hint="仅检查 GitHub 正式版。下载前询问，安装由你决定。">
+          <Row name="启动后检查更新" hint="发现正式版时询问。确认后后台下载，任务结束后自动安装并重启 Kivo。">
             <Toggle label="自动检查更新" on={prefs.enabled} change={(v) => void run(v)} />
           </Row>
         )}

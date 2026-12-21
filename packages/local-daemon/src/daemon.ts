@@ -1,3 +1,4 @@
+import { sessionBlocker } from "@kivo/protocol";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -334,6 +335,14 @@ export class KivoLocalDaemon {
     request: DispatchTaskRequest,
     cloudDecision: PolicyDecision = "allow"
   ): Promise<DispatchTaskResult> {
+    if (this.updateHeld) return {dispatched:false,nodeId:this.nodeId,adapterType:request.adapterType,message:"Kivo 正在更新，请稍后派发"};
+    this.launching++;
+    try { return await this.dispatchChecked(request,cloudDecision); }
+    finally { this.launching--; }
+  }
+
+  private launching = 0;
+  private async dispatchChecked(request: DispatchTaskRequest, cloudDecision: PolicyDecision): Promise<DispatchTaskResult> {
     if (request.nodeId !== undefined && request.nodeId !== this.nodeId)
       return {dispatched:false,nodeId:this.nodeId,adapterType:request.adapterType,message:"Target node mismatch"};
     const id = request.requestId;
@@ -533,6 +542,12 @@ export class KivoLocalDaemon {
     resolvedBy = "local-user",
     reason?: string
   ): Promise<{ approval?: PendingApproval; dispatchResult?: DispatchTaskResult }> {
+    if (this.updateHeld) return {};
+    this.launching++;
+    try { return await this.resolveChecked(approvalId, allow, resolvedBy, reason); }
+    finally { this.launching--; }
+  }
+  private async resolveChecked(approvalId:string, allow:boolean, resolvedBy:string, reason?:string) {
     const approval = this.pendingApprovals.get(approvalId);
     if (!approval || approval.status !== "pending") {
       return { approval };
@@ -1080,6 +1095,22 @@ export class KivoLocalDaemon {
     });
   }
 
+  private updateHeld = false;
+  private mutations = 0;
+  releaseUpdate() { this.updateHeld = false; }
+  updateBlocker(hold = false): string | null {
+    if (this.mutations) return "等待正在处理的请求结束";
+    if (this.cloudUrl && (!this.cloudConnected || this.cloudWs?.readyState !== WebSocket.OPEN))
+      return "主控连接中断，等待恢复";
+    if (this.launching || [...this.dispatchReceipts.values()].some(r => !r.settled)) return "正在启动任务";
+    if (this.heldTasks.size) return "等待本机审批";
+    for (const adapter of this.adapters.values()) if (adapter.hasActiveWork?.()) return "本机 Agent 正在执行任务";
+    const reason = sessionBlocker(this.getNodeSnapshot());
+    if (reason) return reason;
+    if (hold) this.updateHeld = true;
+    return null;
+  }
+
   async start(): Promise<{ host: string; port: number }> {
     this.stopped = false;
     if (this.policyFilePath && fs.existsSync(this.policyFilePath)) {
@@ -1092,12 +1123,18 @@ export class KivoLocalDaemon {
     }
 
     this.server = http.createServer(async (req, res) => {
+      const mutation = req.method !== "GET" && req.method !== "OPTIONS" && req.method !== "HEAD";
+      if (mutation && this.updateHeld) {
+        sendJson(res, 503, {error:"Kivo 正在更新，请稍后重试"});
+        return;
+      }
       if (req.method === "OPTIONS") {
         sendJson(res, 204, {});
         return;
       }
 
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+      if (mutation) this.mutations++;
       try {
         if (req.method === "GET" && url.pathname === "/api/health") {
           sendJson(res, 200, {
@@ -1279,7 +1316,7 @@ export class KivoLocalDaemon {
         sendJson(res, 404, { error: "Not found" });
       } catch (err) {
         sendJson(res, 500, { error: err instanceof Error ? err.message : "Internal error" });
-      }
+      } finally { if (mutation) this.mutations--; }
     });
 
     this.wss = new WebSocketServer({ server: this.server, path: "/ws" });

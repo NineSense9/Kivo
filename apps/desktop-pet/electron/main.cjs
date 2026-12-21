@@ -24,6 +24,36 @@ let cursorTimer = null;
 let isQuitting = false;
 let services, forceStop = false, pendingQuit = false, commandPending = false;
 const keeping = () => !!services && readState().keepServices === true;
+async function probeUpdate() {
+  if (!services || pendingQuit || isQuitting || commandPending) return "等待后台服务就绪";
+  try { return await services.updateGuard(); }
+  catch { return "暂时无法确认后台任务状态，等待重连"; }
+}
+async function installUpdate(file,update) {
+  if (!services || pendingQuit || isQuitting || commandPending) return "等待后台服务就绪";
+  commandPending=true;
+  let helper,stopping=false;
+  try {
+    helper=await require("./update-runner.cjs").prepare(file,update);
+    stopping=true;
+    const reason=await services.updateGuard(true);
+    if(reason) {
+      stopping=false;
+      await helper.cancel();
+      return reason;
+    }
+    await helper.commit();
+    isQuitting=true;
+    app.quit();
+    return null;
+  } catch (e) {
+    if (helper) await helper.cancel().catch(()=>{});
+    if (stopping) await services.start().catch(()=>{});
+    throw e;
+  } finally {
+    commandPending=false;
+  }
+}
 function exitItems() {
   return [
     ...(services ? [{ label: "派发记录与后台", click: () => openConsole("/deliveries") }] : []),
@@ -295,7 +325,7 @@ if (!app.requestSingleInstanceLock()) {
     if (app.isPackaged || process.argv.includes("--console") || process.env.KIVO_OPEN_CONSOLE === "1") openConsole("/");
 
     require("./history.cjs").registerHistory({app,dialog,ipcMain,window:()=>consoleWin,ui:path.resolve(UI_FILE)});
-    require("./updates.cjs").register({app,dialog,ipcMain,shell,readState,writeState,window:()=>consoleWin,ui:path.resolve(UI_FILE)});
+    require("./updates.cjs").register({app,dialog,ipcMain,shell,probe:probeUpdate,install:installUpdate,readState,writeState,window:()=>consoleWin,ui:path.resolve(UI_FILE)});
     ipcMain.handle("kivo:services", serviceControl);
     ipcMain.on("kivo:pet-click", () => togglePopover(false));
     ipcMain.on("kivo:pet-menu", () => showPetMenu());
@@ -395,6 +425,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on("before-quit", (e) => {
+    if (commandPending && !isQuitting) { e.preventDefault(); return; }
     if (!isQuitting && services && (forceStop || !keeping())) {
       e.preventDefault();
       if (pendingQuit) return;

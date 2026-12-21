@@ -1,3 +1,4 @@
+import { sessionBlocker } from "@kivo/protocol";
 import { Deliveries, deviceKey, reply, signature, supports, type Delivery } from "./deliveries.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -1023,6 +1024,7 @@ export class KivoCloudServer {
     const refuse = (message:string):DispatchTaskResult=>({
       nodeId: request?.nodeId || "unknown",adapterType: request?.adapterType || "",dispatched:false,message,
     });
+    if(this.updateHeld) return refuse("Kivo 正在更新，请稍后派发");
     if(this.stopping || !request || typeof request.adapterType!=="string" || !request.adapterType ||
         typeof request.prompt!=="string" || !request.prompt.trim() ||
         ["nodeId","requestId","workspacePath","title","sessionId","model","source","nodeTag"].some(key=>{
@@ -1138,7 +1140,7 @@ export class KivoCloudServer {
     const sock=this.nodeSockets.get(nodeId);
     if(!sock)return;
     for(const item of this.deliveries.queue.filter(t=>t.targetNodeId===nodeId)){
-      if(this.stopping||this.nodeSockets.get(nodeId)!==sock||sock.readyState!==WebSocket.OPEN)break;
+      if(this.updateHeld||this.stopping||this.nodeSockets.get(nodeId)!==sock||sock.readyState!==WebSocket.OPEN)break;
       if(this.deliveries.find(item.requestId)!==item)continue;
       const node=this.nodes.get(nodeId), paired=this.pairedDevices.get(nodeId);
       const req=item.request!;
@@ -1231,9 +1233,48 @@ export class KivoCloudServer {
     return false;
   }
 
+  private readonly runtimeStart = Date.now();
+  private confirmedFinished = new Set<string>();
+  private updateHeld = false;
+  private mutations = 0;
+  releaseUpdate() { this.updateHeld = false; }
+  updateBlocker(hold = false): string | null {
+    if (this.mutations) return "等待正在处理的请求结束";
+    if (this.deliveries.fault) return "主控派发记录不可用";
+    if (this.pendingDispatchResolvers.size || this.reconciling.size) return "等待派发回执";
+    if (this.hiveManager.updateBusy) return "等待蜂巢任务结束或核实状态";
+    const records = this.deliveries.list();
+    for (const d of records) {
+      if (d.status === "approval") return "等待任务审批";
+      if (d.status === "unknown") return "派发回执待核实";
+      if (d.status === "sending") return "正在派发任务";
+      if (d.status === "queued") return "有离线排队任务，请等待上线或撤销排队";
+      if (d.status !== "accepted") continue;
+      // A delivery receipt acknowledges a handoff, not process completion.
+      const n = this.nodes.get(d.targetNodeId);
+      const session = n?.sessions.find(s => s.adapterType === d.adapterType && s.metadata?.requestId === d.requestId);
+      if (session && ["done","error"].includes(session.state) || (session?.state==="paused" && session.metadata?.endedAt)) {
+        this.confirmedFinished.add(d.requestId);
+      } else if (Date.parse(d.updatedAt) >= this.runtimeStart && !this.confirmedFinished.has(d.requestId)) {
+        return n?.online ? "等待设备确认任务结束" : "等待执行设备重新连接";
+      }
+    }
+    for (const n of this.nodes.values()) {
+      const reason = sessionBlocker(n);
+      if (reason) return n.online ? reason : "执行设备已离线，等待核实任务状态";
+    }
+    if (hold) this.updateHeld = true;
+    return null;
+  }
+
   async start(): Promise<{ host: string; port: number }> {
     this.stopping = false;
     this.server = http.createServer(async (req, res) => {
+      const mutation = req.method !== "GET" && req.method !== "OPTIONS" && req.method !== "HEAD";
+      if (mutation && this.updateHeld) {
+        sendJson(res, 503, {error:"Kivo 正在更新，请稍后重试"});
+        return;
+      }
       if (this.managed && !this.lanProtected() && !isLoopbackAddress(req.socket.remoteAddress ?? "")) {
         sendJson(res, 403, { error: "LAN access disabled" });
         return;
@@ -1244,6 +1285,7 @@ export class KivoCloudServer {
       }
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
 
+      if (mutation) this.mutations++;
       try {
         if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
           if (this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)) {
@@ -2006,7 +2048,7 @@ export class KivoCloudServer {
         sendJson(res, 404, { error: "Not found" });
       } catch (err) {
         sendJson(res, err instanceof HivePlanError ? 400 : 500, { error: err instanceof Error ? err.message : "Internal error" });
-      }
+      } finally { if (mutation) this.mutations--; }
     });
 
     this.nodeWss = new WebSocketServer({ noServer: true });
@@ -2050,7 +2092,7 @@ export class KivoCloudServer {
         try {
           const msg = JSON.parse(raw.toString("utf8")) as WireMessage;
           if (msg.type === "hello") {
-            if(boundNodeId || this.stopping){ws.close();return}
+            if(boundNodeId || this.stopping || this.updateHeld){ws.close();return}
             const devRec = this.pairedDevices.get(msg.node.nodeId);
             if (devRec?.status === "revoked") {
               ws.send(JSON.stringify({ type: "error", code: "REVOKED", message: "Device access has been revoked" } satisfies WireMessage));

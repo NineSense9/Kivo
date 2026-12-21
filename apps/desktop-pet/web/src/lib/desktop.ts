@@ -1,3 +1,12 @@
+export interface UpdateState {
+  phase: "idle"|"checking"|"downloading"|"waiting"|"countdown"|"installing"|"failed";
+  message:string;
+  version?:string;
+  total?:number;
+  bytes?:number;
+  speed?:number;
+  seconds?:number;
+}
 export interface KivoDesktopBridge {
   isDesktop: true;
   services?(action:"status"|"start"|"stop"|"restart"|"keep",value?:boolean):Promise<ServiceStatus>;
@@ -5,7 +14,8 @@ export interface KivoDesktopBridge {
     action: "info" | "scan" | "status" | "cancel" | "search" | "pin" | "read" | "clear",
     args?: Record<string, unknown>,
   ): Promise<T>;
-  updates?(action?: boolean | "check"): Promise<{ enabled: boolean; last?: number; message: string }>;
+  updates?(action?: boolean | "check"|"cancel"|"dismiss"): Promise<{ enabled: boolean; last?: number; message: string; state?:UpdateState }>;
+  onUpdate?(cb:(state:UpdateState)=>void):()=>void;
   platform: string;
   petClick(): void;
   petDrag(dx: number, dy: number): void;

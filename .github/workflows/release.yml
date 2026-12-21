@@ -23,6 +23,9 @@ jobs:
       - run: npm run package:win
       - uses: softprops/action-gh-release@v2
         with:
+          # Attach matching signatures from the offline signing workstation before publishing.
+          draft: true
+          fail_on_unmatched_files: true
           files: |
             apps/desktop-pet/release/*.exe
           generate_release_notes: true

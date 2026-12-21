@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { bindUpdateGuard } from "@kivo/protocol";
 import { createDefaultDaemon } from "./index.js";
 
 async function main(): Promise<void> {
@@ -24,6 +25,7 @@ async function main(): Promise<void> {
     process.exit(0);
   };
   if (process.send && process.env.KIVO_MANAGED === "1") {
+    bindUpdateGuard(daemon);
     process.on("message", msg => { if (msg === "kivo:stop") void shutdown(); });
     process.once("disconnect", shutdown);
     if (!process.connected) await shutdown();

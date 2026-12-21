@@ -61,6 +61,7 @@ export class CodexAdapter implements AgentAdapter {
   private readonly codexHome: string;
   private readonly maxSessions: number;
   private readonly managedRuns = new ManagedRuns(this.type);
+  hasActiveWork() { return this.managedRuns.active; }
   private readonly opts: CodexAdapterOptions;
   private rolloutIndex = new Map<string, string>();
   private rolloutIndexBuiltAt = 0;

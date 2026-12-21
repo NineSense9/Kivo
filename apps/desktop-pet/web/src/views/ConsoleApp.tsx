@@ -1,3 +1,4 @@
+import { UpdateStrip } from "../components/UpdateStrip";
 import { Tasks } from "../pages/Tasks";
 import { Deliveries } from "../pages/Deliveries";
 import { useEffect, useMemo, useState } from "react";
@@ -215,6 +216,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
           onCall={() => setCalling(true)}
           onOpenSearch={() => setCmdOpen(true)}
         />
+        <UpdateStrip />
         <div className="page">
           {source === "demo" &&
             ![

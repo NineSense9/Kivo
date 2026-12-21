@@ -75,6 +75,7 @@ export class CursorAdapter implements AgentAdapter {
   private readonly maxSessions: number;
   private readonly workspaceMap = new Map<string, string>();
   private readonly managedRuns = new ManagedRuns(this.type);
+  hasActiveWork() { return this.managedRuns.active; }
   private cachedBin?: string | null;
   private cachedAgentBin?: string | null;
 

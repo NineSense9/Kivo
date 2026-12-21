@@ -4,3 +4,4 @@ export * from "./policy.js";
 export * from "./timeline.js";
 export * from "./workspace.js";
 export * from "./managed.js";
+export * from "./updates.js";

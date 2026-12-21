@@ -1,0 +1,58 @@
+.app .update-strip {
+  flex: none;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px clamp(14px, 2vw, 26px);
+  background: color-mix(in srgb, var(--fill) 9%, var(--bg-0));
+  border-bottom: 1px solid var(--line-2);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.update-strip > svg {
+  flex: none;
+  color: var(--sel);
+}
+.update-strip.failed > svg {
+  color: var(--warn, #e99a38);
+}
+.update-strip .update-info {
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 1px 12px;
+  min-width: 0;
+}
+.update-info strong {
+  color: var(--text-0);
+  font-weight: 650;
+}
+.update-info span {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.update-strip .btn {
+  flex: none;
+  text-decoration: none;
+}
+.update-meter {
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 2px;
+  background: var(--line-2);
+}
+.update-meter i {
+  display: block;
+  height: 100%;
+  background: var(--fill);
+  transform-origin: left;
+  transition: transform 0.3s ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .update-meter i {
+    transition: none;
+  }
+}

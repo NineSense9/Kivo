@@ -38,6 +38,7 @@ export class DshAdapter implements AgentAdapter {
   readonly displayName = "DeepSeek Harness (DSH)";
   private readonly maxSessions: number;
   private readonly managedRuns = new ManagedRuns(this.type);
+  hasActiveWork() { return this.managedRuns.active; }
   private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
   private readonly opts: DshAdapterOptions;
 

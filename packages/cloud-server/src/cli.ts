@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { bindUpdateGuard } from "@kivo/protocol";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -45,6 +46,7 @@ async function main(): Promise<void> {
     process.exit(0);
   };
   if (process.send && process.env.KIVO_MANAGED === "1") {
+    bindUpdateGuard(cloud);
     process.on("message", msg => { if (msg === "kivo:stop") void shutdown(); });
     process.once("disconnect", shutdown);
     if (!process.connected) await shutdown();

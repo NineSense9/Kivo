@@ -139,6 +139,7 @@ export class AntigravityAdapter implements AgentAdapter {
   private readonly quickCache = new Map<string, QuickCacheEntry>();
   private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
   private readonly spawnedCli = new Map<string, ChildProcess>();
+  hasActiveWork() { return this.spawnedCli.size > 0; }
   private readonly cliSessions = new Map<string, ManagedAgyCliSession>();
   private readonly cliStorePath: string;
   private modelsCache?: { at: number; models: AgentModelOption[] };
@@ -880,7 +881,7 @@ export class AntigravityAdapter implements AgentAdapter {
   async abortSession(sessionId: string): Promise<void> {
     const child = this.spawnedCli.get(sessionId);
     if (!child || !child.kill()) throw new Error("No managed process accepted the stop request");
-    this.spawnedCli.delete(sessionId);
+    // Keep tracking until the child actually exits.
   }
 
   private async callConversationService<T = Record<string, unknown>>(

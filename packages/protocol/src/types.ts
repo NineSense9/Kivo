@@ -271,6 +271,7 @@ export interface AgentQuota {
 export interface AgentAdapter {
   readonly type: AgentAdapterType;
   readonly displayName: string;
+  hasActiveWork?(): boolean;
   discover(): Promise<AgentDiscoveryResult>;
   listSessions(nodeId: string): Promise<AgentSessionSnapshot[]>;
   subscribe?(nodeId: string, onEvent: (event: Omit<AgentEvent, "seq">) => void): () => void;

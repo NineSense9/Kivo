@@ -57,7 +57,7 @@ function send({ endpoint, sign }, action) {
     };
     sock.on("error", (e) => finish(e));
     sock.on("close", () => reject(Error("后台通信中断")));
-    sock.setTimeout(action === "stop" ? 8500 : 1800, () => finish(Error("后台无响应")));
+    sock.setTimeout(action === "status" ? 1800 : 11000, () => finish(Error("后台无响应")));
     line(sock, (nonce) => {
       if (!/^[a-f0-9]{32}$/.test(nonce)) return sock.destroy();
       line(sock, (answer) => finish(null, answer));
@@ -116,6 +116,23 @@ function createServices(options) {
       return (launch ??= ensure().finally(() => {
         launch = null;
       }));
+    },
+    async updateGuard(commit = false) {
+      if (launch) return "后台正在启动";
+      const state = await status();
+      if (!state.active) return null;
+      if (state.version !== version) throw Error("后台版本不同，请先重启后台");
+      const reply = await send(channel(profile), commit ? "update-stop" : "update-probe");
+      if (reply?.reason) return reply.reason;
+      if (reply?.clear !== true) throw Error("未确认后台状态");
+      if (commit) {
+        for(let i=0;i<40;i++) {
+          await wait(75);
+          if (!(await status()).active) return null;
+        }
+        throw Error("后台未退出");
+      }
+      return null;
     },
     async stop() {
       if (launch) await launch.catch(() => {});
@@ -267,6 +284,44 @@ async function supervise({ profile, root, version, execPath, cloud, node }) {
       if (w === control && local.state === "blocked" && ready(control)) void launch(local);
     }
   }
+  function ask(child, mode) {
+    return new Promise((resolve) => {
+      const id = randomBytes(16).toString("hex");
+      const unknown = "后台未响应，等待恢复";
+      const timer = setTimeout(()=>finish(unknown),1500);
+      function finish(reason) {
+        clearTimeout(timer);
+        child.off("message", receive);
+        resolve(reason);
+      }
+      function receive(m) {
+        if (m?.kind === "kivo:update" && m.id === id)
+          finish(m.reason === null ? null : m.reason || unknown);
+      }
+      child.on("message", receive);
+      child.send({kind:"kivo:update",id,mode},err=>{ if(err)finish(unknown); });
+    });
+  }
+  let inspecting = false;
+  async function inspect(commit, socket) {
+    if(inspecting || stopping) return {reason:"后台正在切换状态"};
+    inspecting=true;
+    const children = workers.map(w=>w.child);
+    const stable = () => workers.every((w,i)=>w.state==="running" && w.child===children[i] && w.child?.connected);
+    try {
+      if(!stable()) return {reason:"本机服务未就绪或由外部管理"};
+      const reasons=await Promise.all(children.map(c=>ask(c,commit?"hold":"probe")));
+      if(reasons.some(Boolean))return {reason:reasons.find(Boolean)};
+      if(!stable() || stopping || socket.destroyed) return {reason:"后台连接发生变化"};
+      if(commit) await shutdown();
+      return {clear:true};
+    } finally {
+      if(commit && !stopping) for(const child of children) {
+        if(child?.connected)child.send({kind:"kivo:update",id:"release",mode:"release"},()=>{});
+      }
+      inspecting=false;
+    }
+  }
   async function shutdown() {
     if (stopping) return;
     stopping = true;
@@ -286,10 +341,21 @@ async function supervise({ profile, root, version, execPath, cloud, node }) {
     sock.setTimeout(2000, () => sock.destroy());
     const nonce = randomBytes(16).toString("hex");
     line(sock, ({ action, mac }) => {
-      if (!["status", "stop"].includes(action) || mac !== sign(nonce + action)) return sock.destroy();
+      if (!["status", "stop","update-probe","update-stop"].includes(action) || mac !== sign(nonce + action)) return sock.destroy();
       if (action === "status") return sock.end(JSON.stringify(snapshot()) + "\n");
       if (stopping) return sock.destroy();
       sock.setTimeout(0);
+      if(action.startsWith("update-")){
+        inspect(action==="update-stop",sock).then(result=>{
+          sock.end(JSON.stringify(result)+"\n");
+          if(result.clear && action==="update-stop"){
+            server.close(()=>process.exit(0));
+            setTimeout(()=>process.exit(0),1500).unref();
+          }
+        }).catch(()=>sock.destroy());
+        return;
+      }
+      if(inspecting)return sock.destroy();
       shutdown().then(() => {
         server.close(() => process.exit(0));
         sock.end(JSON.stringify(idle()) + "\n");

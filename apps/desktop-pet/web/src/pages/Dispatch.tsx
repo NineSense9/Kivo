@@ -1,4 +1,5 @@
 import "../styles/execution.css";
+import { dispatchSummary, targetStatus } from "../lib/dispatchHosts";
 import { fields } from "../lib/intents";
 import { Variables,type TextItem } from "../components/Template";
 import { clearDraft, getDraft, stored, directoryValid, type Addon, type Note } from "../lib/studio";
@@ -434,15 +435,8 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               </div>
               <div className="d-agent-name">{g.meta.name}</div>
               <div className="d-agent-sub">
-                {g.canDispatch ? (
-                  <>
-                    <StateDot state={g.state} />
-                    <span>{busyNow ? `${g.active.length} 任务运行中` : "空闲可接单"}</span>
-                    <span className="dim">· {g.hosts.length} 台</span>
-                  </>
-                ) : (
-                  <span className="dim">仅实时监控 · 不可派活</span>
-                )}
+                {g.canDispatch && <StateDot state={g.state} />}
+                <span>{dispatchSummary(g.hosts, g.active.length)}</span>
               </div>
             </button>
           );
@@ -486,7 +480,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                         type="button"
                         disabled={locked || !canSend}
                         className={`c-pill${active ? " on" : ""}`}
-                        style={!canSend ? { opacity: 0.48, cursor: "not-allowed" } : undefined}
+                        style={!canSend ? { opacity: 0.68, cursor: "not-allowed" } : undefined}
                         title={
                           canSend
                             ? `派发到 ${h.node.displayName}`
@@ -496,7 +490,9 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                       >
                         <span className={`dot ${!canSend ? "muted" : h.node.online ? "ok" : "warn"}`} />
                         <span>{h.node.displayName}</span>
-                        <span className="dim">{!canSend ? "仅监控" : h.node.online ? "在线" : "离线排队"}</span>
+                        <span className="dim">{canSend ? (h.node.online ? "在线" : "离线排队")
+                          : h.adapter.codexCliStatus === "pending" ? "检测中"
+                          : h.adapter.codexCliStatus === "failed" ? "待重试" : "仅监控"}</span>
                       </button>
                     );
                   })
@@ -750,9 +746,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 <div>
                   <div className="flight-step-name">2. 本机节点复核</div>
                   <div className="flight-step-sub">
-                    {chosenNode?.online
-                      ? `${chosenNode.displayName} 在线 · 本地拒绝优先`
-                      : deliveryMode==="disk"?"设备离线 · 排队正文将明文保存在主控": "设备离线 · 暂存于主控端内存"}
+                    {targetStatus(chosenNode, deliveryMode === "disk")}
                   </div>
                 </div>
               </div>

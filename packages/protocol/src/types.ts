@@ -43,6 +43,7 @@ export interface AgentDiscoveryResult {
   dataDir?: string;
   availableModels?: AgentModelOption[];
   capabilities: AdapterCapabilities;
+  codexCliStatus?: "pending" | "failed" | "missing" | "ready";
   notes?: string;
 }
 

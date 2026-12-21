@@ -1,3 +1,4 @@
+import { storeLookup } from "./storeLookup.js";
 import { codexEvent } from "./events.js";
 import { validateSandbox } from "@kivo/protocol";
 import { dispatchCwd, ManagedRuns } from "@kivo/protocol";
@@ -69,8 +70,8 @@ export class CodexAdapter implements AgentAdapter {
   private rolloutIndexBuiltAt = 0;
   private readonly rolloutCache = new Map<string, RolloutCacheEntry>();
   private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
-  private cachedCli: string | null | undefined;
-  private cliCheckedAt = 0;
+  private cachedCli: string | undefined;
+  private readonly store = storeLookup((timeout) => this.findWindowsStoreCodexCli(timeout));
 
   constructor(options: CodexAdapterOptions = {}) {
     this.opts = options;
@@ -78,9 +79,9 @@ export class CodexAdapter implements AgentAdapter {
     this.maxSessions = options.maxSessions ?? 15;
   }
 
-  private async findWindowsStoreCodexCli(): Promise<string | undefined> {
+  private async findWindowsStoreCodexCli(timeout: number): Promise<string | undefined> {
     if (process.platform !== "win32") return undefined;
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       execFile(
         "powershell.exe",
         [
@@ -89,8 +90,9 @@ export class CodexAdapter implements AgentAdapter {
           "-Command",
           "$p = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($p) { Write-Output $p.InstallLocation }",
         ],
-        { windowsHide: true, timeout: 6000 },
-        (_err, stdout) => {
+        { windowsHide: true, timeout },
+        (err, stdout) => {
+          if (err) return reject(err);
           const loc = (stdout ?? "").trim().split(/\r?\n/)[0]?.trim();
           if (!loc) return resolve(undefined);
           for (const rel of [
@@ -107,13 +109,12 @@ export class CodexAdapter implements AgentAdapter {
     });
   }
 
-  private async findCodexCli(): Promise<string | undefined> {
+  private async findCodexCli(forDispatch = false): Promise<string | undefined> {
     if (this.opts.codexBin && fs.existsSync(this.opts.codexBin)) return this.opts.codexBin;
     if (process.env.KIVO_CODEX_BIN && fs.existsSync(process.env.KIVO_CODEX_BIN)) {
       return process.env.KIVO_CODEX_BIN;
     }
     if (this.cachedCli && fs.existsSync(this.cachedCli)) return this.cachedCli;
-    if (this.cachedCli === null && Date.now() - this.cliCheckedAt < 60_000) return undefined;
 
     const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
     const names = process.platform === "win32" ? ["codex.exe", "codex.cmd"] : ["codex"];
@@ -122,7 +123,6 @@ export class CodexAdapter implements AgentAdapter {
         const candidate = path.join(dir, name);
         if (fs.existsSync(candidate)) {
           this.cachedCli = candidate;
-          this.cliCheckedAt = Date.now();
           return candidate;
         }
       }
@@ -144,15 +144,12 @@ export class CodexAdapter implements AgentAdapter {
     for (const c of extraCandidates) {
       if (c && fs.existsSync(c)) {
         this.cachedCli = c;
-        this.cliCheckedAt = Date.now();
         return c;
       }
     }
 
-    const storeCli = await this.findWindowsStoreCodexCli();
-    this.cachedCli = storeCli ?? null;
-    this.cliCheckedAt = Date.now();
-    return storeCli;
+    if (process.platform !== "win32") return undefined;
+    return forDispatch ? this.store.resolve(fs.existsSync) : this.store.read(fs.existsSync);
   }
 
   private readAvailableModels(sessions: AgentSessionSnapshot[]): AgentModelOption[] {
@@ -185,6 +182,8 @@ export class CodexAdapter implements AgentAdapter {
     const hasHome = fs.existsSync(this.codexHome);
     const cli = await this.findCodexCli();
     const installed = hasHome || Boolean(cli);
+    const storeState = this.store.state();
+    const codexCliStatus = cli ? "ready" : storeState === "idle" || storeState === "ready" ? "missing" : storeState;
     const sessions = installed ? await this.listSessions("local-probe") : [];
     const running = sessions.some((s) => s.state === "running" || s.state === "thinking");
     const availableModels = installed ? this.readAvailableModels(sessions) : [];
@@ -195,6 +194,7 @@ export class CodexAdapter implements AgentAdapter {
       installed,
       running,
       installPath: cli,
+      codexCliStatus,
       dataDir: hasHome ? this.codexHome : undefined,
       availableModels: availableModels.length > 0 ? availableModels : undefined,
       capabilities: {
@@ -208,7 +208,11 @@ export class CodexAdapter implements AgentAdapter {
       },
       notes: cli
         ? `已检测到 Codex CLI：${cli}`
-        : "已检测到 Codex 本地数据，可读取会话步骤（安装 codex CLI 后可远程派活）",
+        : codexCliStatus === "pending"
+          ? "正在查找 Windows 商店中的 Codex CLI，检测后自动刷新"
+          : codexCliStatus === "failed"
+            ? "Codex CLI 查询失败，稍后自动重试"
+            : "未找到 Codex CLI，请检查目标设备上的 Codex 安装或 KIVO_CODEX_BIN 配置",
     };
   }
 
@@ -508,7 +512,7 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {
-    const cli = await this.findCodexCli();
+    const cli = await this.findCodexCli(true);
     if (!cli) {
       throw new Error("未检测到 Codex CLI（可安装 Codex 桌面端或设置环境变量 KIVO_CODEX_BIN）。");
     }

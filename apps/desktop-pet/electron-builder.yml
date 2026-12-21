@@ -63,6 +63,8 @@ extraResources:
   - from: ../../node_modules/ws
     to: runtime/node_modules/ws
 win:
+  # Unsigned builds may disable signExecutable only. Always embed the Windows icon and metadata.
+  signAndEditExecutable: true
   icon: assets/kivo.ico
   target:
     - target: nsis
@@ -72,6 +74,8 @@ win:
       arch:
         - x64
 nsis:
+  installerIcon: assets/kivo.ico
+  uninstallerIcon: assets/kivo.ico
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true

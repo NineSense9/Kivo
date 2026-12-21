@@ -8,6 +8,7 @@ function subscribe(channel, cb) {
 
 contextBridge.exposeInMainWorld("kivoDesktop", {
   isDesktop: true,
+  updates: action => ipcRenderer.invoke("kivo:updates",action),
   platform: process.platform,
   petClick: () => ipcRenderer.send("kivo:pet-click"),
   petDrag: (dx, dy) => ipcRenderer.send("kivo:pet-drag", { dx, dy }),

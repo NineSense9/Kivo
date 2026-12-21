@@ -23,7 +23,8 @@ export function Approvals() {
   const scope=hashQuery().get("node");
   const target=nodes.find(n=>n.nodeId===scope);
   const all = nodes.filter(n=>!scope||n.nodeId===scope).flatMap((n) => n.pendingApprovals.map((a) => ({ a, node: n })));
-  const pending = all.filter((x) => x.a.status === "pending");
+  const focus=hashQuery().get("approval");
+  const pending = all.filter((x) => x.a.status === "pending" && (!focus || focus===x.a.approvalId));
   const history = all.filter((x) => x.a.status !== "pending").slice(0, 20);
 
   const act = async (nodeId: string, id: string, allow: boolean) => {
@@ -37,7 +38,7 @@ export function Approvals() {
       <div className="page-head">
         <div>
           <div className="page-title">审批中心</div>
-          <div className="page-desc">{scope ? <>当前设备 · {target?.displayName??"设备不可用"}　<a href="#/approvals">查看全部设备</a></> :
+          <div className="page-desc">{scope ? <>{focus?"指定审批":"当前设备"} · {target?.displayName??"设备不可用"}　<a href="#/approvals">查看全部设备</a></> :
             "核对设备和工作目录后再批准。超过有效期的请求将自动关闭。"}</div>
         </div>
       </div>

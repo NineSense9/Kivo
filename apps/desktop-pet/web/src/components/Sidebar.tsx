@@ -8,6 +8,7 @@ import {
   ChevronsRight,
   Folders,
   ListChecks,
+  PanelsTopLeft,
   History,
   KeyRound,
   Puzzle,
@@ -135,6 +136,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
           </button>
 
           {item("pilot", "Kivo 调度", <Sparkles />)}
+          {item("tasks","任务中心",<PanelsTopLeft />)}
           {item(
             "devices",
             "设备中心",

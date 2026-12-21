@@ -119,7 +119,7 @@ export interface KivoContextValue {
   deliveryMode:CloudSnapshot["deliveryMode"];
   deliveryAction:(id:string,action:"cancel"|"check")=>Promise<string>;
   dispatch: (req: DispatchTaskRequest) => Promise<DispatchTaskResult>;
-  abortSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
+  abortSession: (nodeId: string, adapterType: string, sessionId: string, runId?:string) => Promise<boolean>;
   focusSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
   resolveApproval: (nodeId: string, approvalId: string, allow: boolean) => Promise<"sent" | "resolved" | "demo" | "failed">;
   savePolicy: (policy: PolicyConfig) => Promise<boolean>;
@@ -484,29 +484,19 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   );
 
   const abortSession = useCallback(
-    async (nodeId: string, adapterType: string, sessionId: string) => {
+    async (nodeId: string, adapterType: string, sessionId: string, runId?:string) => {
       if (isDemo) return false;
-      const enc = encodeURIComponent;
+      const enc=encodeURIComponent;
+      const local=isLocalNode(nodeId);
+      if (!local && cloudLink!=="online") return false;
+      const base=local?settings.localUrl+"/api":settings.cloudUrl+"/api/nodes/"+enc(nodeId);
+      const url=base+"/sessions/"+enc(adapterType)+"/"+enc(sessionId)+"/abort"+(runId?"?run="+enc(runId):"");
       try {
-        if (isLocalNode(nodeId)) {
-          await jsonFetch(`${settings.localUrl}/api/sessions/${enc(adapterType)}/${enc(sessionId)}/abort`, { method: "POST" });
-          await refresh();
-          return true;
-        }
-        if (cloudLink === "online") {
-          await jsonFetch(`${settings.cloudUrl}/api/nodes/${enc(nodeId)}/sessions/${enc(adapterType)}/${enc(sessionId)}/abort`, {
-            method: "POST",
-            headers: cloudHeaders,
-          });
-          await refresh();
-          return true;
-        }
-      } catch {
-        return false;
-      }
-      return false;
-    },
-    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders, refresh]
+        const ack=await jsonFetch<{ok?:boolean;forwarded?:boolean}>(url, {method:"POST",headers:local?undefined:cloudHeaders},10000);
+        await refresh();
+        return ack.ok===true&&!ack.forwarded;
+      } catch {return false}
+    }, [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders, refresh]
   );
 
   const focusSession = useCallback(

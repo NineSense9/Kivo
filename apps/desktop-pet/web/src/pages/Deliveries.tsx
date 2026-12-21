@@ -49,19 +49,20 @@ const states = {
   retrying: "等待重启",
   stopped: "已停止",
 };
-function samples(): Delivery[] {
+export function samples(): Delivery[] {
   const data: [Delivery["status"], string, string, string, string][] = [
     ["queued", "lab-gpu", "dsh", "/home/lab/kivo/bench", "518ba320"],
     ["approval", "studio-win32", "workbuddy", "C:\\Users\\kivo\\Desktop", "9c8adb30"],
     ["unknown", "macbook-air", "codex", "/Users/studio/Kivo/web", "65c8e7f4"],
     ["accepted", "studio-win32", "antigravity", "D:\\Kivo", "ced81b96"],
-    ["accepted", "macbook-air", "codex", "/Users/studio/Kivo/api", "ab54dd0e"],
+    ["accepted", "macbook-air", "codex", "/Users/studio/Projects/Kivo", "ab54dd0e"],
     ["cancelled", "lab-gpu", "dsh", "/home/lab/archive", "f30b35d8"],
   ];
   return data.map(([status, targetNodeId, adapterType, workspacePath, id], i) => {
     const time = new Date(Date.now() - (i * i + 1) * 91000).toISOString();
     return {
       taskId: id,
+      ...(status==="approval"?{approvalId:"demo-apr-1"}:{}),
       requestId: "demo-" + id,
       status,
       targetNodeId,

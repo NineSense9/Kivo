@@ -1,0 +1,197 @@
+import type {
+  AgentSessionSnapshot as Session,
+  MachineNode,
+  PendingApproval,
+  Delivery,
+  HiveSession,
+  HiveWorkerTask,
+} from "./types";
+
+export const labels = {
+  queued: "排队中",
+  sending: "发送中",
+  approval: "待审批",
+  unknown: "待核实",
+  accepted: "已签收",
+  cancelled: "已撤销",
+  closed: "已关闭",
+  running: "执行中",
+  observed: "会话活跃",
+  done: "已结束",
+  error: "执行异常",
+  stopped: "已停止",
+  paused: "已暂停",
+  idle: "空闲",
+  draft: "草稿",
+  stopping: "停止中",
+};
+type Phase = keyof typeof labels;
+export type TaskRow = {
+  key: string;
+  nodeId: string;
+  agent: string;
+  phase: Phase;
+  title: string;
+  path?: string;
+  updated: string;
+  session?: Session;
+  delivery?: Delivery;
+  approval?: PendingApproval;
+  worker?: HiveWorkerTask;
+  hive?: HiveSession;
+  stopId?: string;
+};
+const key = (...args: unknown[]) => JSON.stringify(args);
+const workerPhase: Record<HiveWorkerTask["status"], Phase> = {
+  running: "running",
+  reconciling: "unknown",
+  stop_unconfirmed: "unknown",
+  waiting_approval: "approval",
+  aborted: "stopped",
+  done: "done",
+  error: "error",
+  draft: "draft",
+  queued: "queued",
+};
+export const bucket = (p: Phase) =>
+  ["approval", "unknown", "error"].includes(p)
+    ? "attention"
+    : ["running", "observed", "stopping"].includes(p)
+      ? "live"
+      : ["queued", "sending", "accepted", "paused", "draft", "idle"].includes(p)
+        ? "waiting"
+        : "ended";
+
+export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: HiveSession[]) {
+  const result: TaskRow[] = [];
+  const byNode = new Map(nodes.map((n) => [n.nodeId, n]));
+  const pending = nodes.flatMap((n) =>
+    n.pendingApprovals.filter((a) => a.nodeId === n.nodeId && a.status === "pending"),
+  );
+  const sessions = nodes.flatMap((n) => n.sessions.filter((s) => s.nodeId === n.nodeId));
+  const used = new Set<Session>(),
+    handled = new Set<PendingApproval>(),
+    linked = new Set<Delivery>();
+  function add(
+    k: string,
+    nodeId: string,
+    agent: string,
+    d?: Delivery,
+    w?: HiveWorkerTask,
+    h?: HiveSession,
+    approval?: PendingApproval,
+    extra?: Session,
+  ) {
+    const node = byNode.get(nodeId);
+    const req = w?.attemptId || d?.requestId;
+    const aid = w?.approvalId || d?.approvalId;
+    const a =
+      approval ??
+      (aid
+        ? pending.find((a) => a.nodeId === nodeId && a.adapterType === agent && a.approvalId === aid)
+        : undefined);
+    if (a) handled.add(a);
+    // A transcript/session ID can span many turns. Only unambiguous request evidence can upgrade a receipt.
+    const matches =
+      req && (!d || d.status === "accepted")
+        ? node?.sessions.filter(
+            (s) => s.nodeId === nodeId && s.adapterType === agent && s.metadata?.requestId === req,
+          )
+        : undefined;
+    const s = extra ?? (matches?.length === 1 ? matches[0] : undefined);
+    if (s) used.add(s);
+    if (a?.sessionId)
+      for (const x of node?.sessions || [])
+        if (x.adapterType === agent && x.sessionId === a.sessionId && x.state === "waiting_approval")
+          used.add(x);
+    const m = s?.metadata,
+      managed = m?.managedByKivo === true || m?.source === "agy-cli";
+    let phase: Phase = w ? workerPhase[w.status] : (d?.status ?? "unknown");
+    if (a) phase = "approval";
+    else if (s && (!w || w.status === "running")) {
+      if (s.state === "running" || s.state === "thinking")
+        phase = managed ? (m?.stopRequested ? "stopping" : "running") : "observed";
+      else if (s.state === "paused" && m?.stopRequested && m.endedAt) phase = "stopped";
+      else if (s.state === "waiting_approval") phase = "approval";
+      else if (s.state === "offline") phase = "unknown";
+      else phase = s.state;
+    }
+    if (
+      (!node?.online && ["running", "observed", "approval", "stopping"].includes(phase)) ||
+      (w?.status === "running" && !s)
+    )
+      phase = "unknown";
+    const stopId =
+      phase === "running" &&
+      !h &&
+      node?.online &&
+      m?.managedByKivo === true &&
+      m.canStop === true &&
+      typeof m.runId === "string"
+        ? m.runId
+        : undefined;
+    result.push({
+      key: k,
+      nodeId,
+      agent,
+      session: s,
+      delivery: d,
+      approval: a,
+      worker: w,
+      hive: h,
+      phase,
+      stopId,
+      title:
+        w?.title ||
+        a?.title ||
+        s?.title ||
+        d?.workspacePath?.split(/[\\/]/).filter(Boolean).at(-1) ||
+        "派发请求",
+      path: w?.workspacePath || d?.workspacePath || s?.workspacePath || a?.targetPath,
+      updated:
+        s?.updatedAt || a?.createdAt || w?.finishedAt || w?.startedAt || d?.updatedAt || h?.updatedAt || "",
+    });
+  }
+  for (const h of hives)
+    for (const w of h.workers) {
+      const d = w.attemptId
+        ? deliveries.find(
+            (d) =>
+              d.targetNodeId === w.nodeId && d.adapterType === w.adapterType && d.requestId === w.attemptId,
+          )
+        : undefined;
+      if (d) linked.add(d);
+      add(key("worker", h.hiveId, w.workerId), w.nodeId || "", w.adapterType, d, w, h);
+    }
+  for (const d of deliveries)
+    if (!linked.has(d)) add(key("delivery", d.taskId), d.targetNodeId, d.adapterType, d);
+  for (const a of pending)
+    if (!handled.has(a))
+      add(
+        key("approval", a.nodeId, a.approvalId),
+        a.nodeId,
+        a.adapterType,
+        undefined,
+        undefined,
+        undefined,
+        a,
+      );
+  for (const s of sessions)
+    if (
+      !used.has(s) &&
+      (s.metadata?.managedByKivo ||
+        s.metadata?.source === "agy-cli" ||
+        ["running", "thinking", "waiting_approval"].includes(s.state))
+    )
+      add(
+        key("session", s.nodeId, s.adapterType, s.sessionId, s.metadata?.runId),
+        s.nodeId,
+        s.adapterType,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        s,
+      );
+  return result.sort((a, b) => b.updated.localeCompare(a.updated));
+}

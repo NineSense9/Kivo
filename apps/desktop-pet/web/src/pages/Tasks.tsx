@@ -1,0 +1,608 @@
+import { useState } from "react";
+import {
+  ArrowUpRight,
+  Check,
+  ChevronRight,
+  Copy,
+  Folder,
+  Inbox,
+  Monitor,
+  Plus,
+  RefreshCw,
+  Square,
+  WifiOff,
+  ShieldCheck,
+  Clock3,
+  Activity,
+  CircleCheck,
+} from "lucide-react";
+import { Head, Find, Filter, Dialog } from "../components/Desk";
+import { AgentIcon, useToast } from "../components/ui";
+import { useKivo } from "../lib/store";
+import { agentMeta } from "../lib/agents";
+import { relTime, basename } from "../lib/format";
+import { hashQuery } from "../lib/router";
+import { sessionRoute, transfer, directoryValid, type StudioProps } from "../lib/studio";
+import { taskRows, labels, bucket, type TaskRow } from "../lib/taskRows";
+import { samples } from "./Deliveries";
+import "../styles/tasks.css";
+
+const tabs = [
+  ["all", "全部"],
+  ["live", "进行中"],
+  ["attention", "需处理"],
+  ["waiting", "等待中"],
+  ["ended", "已结束"],
+] as const;
+const short = (s: string) => (s.length > 15 ? s.slice(0, 6) + "…" + s.slice(-6) : s);
+const stamp = (s: string) =>
+  s
+    ? new Date(s).toLocaleString("zh-CN", {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      })
+    : "—";
+function summary(t: TaskRow) {
+  if (t.phase === "unknown")
+    return t.worker?.status === "stop_unconfirmed"
+      ? "尚未确认停止，请在蜂巢中复核。"
+      : "尚未收到可靠的执行状态。请先核实回执，避免重复派发。";
+  if (t.phase === "accepted") return "设备已签收，尚无匹配本次请求的执行结果。";
+  if (t.phase === "queued")
+    return t.worker ? "等待依赖或空闲工位。" : "目标设备上线后，主控会重新检查权限和可用性。";
+  if (t.phase === "approval") return t.approval?.detail || "等待审批结果。";
+  return (
+    t.session?.currentStep ||
+    t.session?.summary ||
+    t.worker?.summary ||
+    t.worker?.currentStep ||
+    (
+      {
+        cancelled: "请求已撤销。",
+        closed: "未确认启动，请核对权限和设备。",
+        sending: "等待设备响应，请勿重复发送。",
+      } as Record<string, string>
+    )[t.phase] ||
+    labels[t.phase]
+  );
+}
+function State({ t }: { t: TaskRow }) {
+  return (
+    <span className={"tk-status " + bucket(t.phase) + (t.phase === "error" ? " failed" : "")}>
+      <i />
+      {labels[t.phase]}
+    </span>
+  );
+}
+export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
+  const {
+    nodes,
+    settings,
+    link,
+    pairedDevices,
+    deliveries,
+    deliveryMode,
+    deliveryAction,
+    hives,
+    isDemo,
+    refresh,
+    abortSession,
+    authLocked,
+  } = useKivo();
+  const [toast, say] = useToast(),
+    [demo] = useState(samples);
+  const [scope, setScope] = useState("all"),
+    [agent, pickAgent] = useState(""),
+    [node, pickNode] = useState(""),
+    [query, search] = useState("");
+  const [caps, showCaps] = useState(false),
+    [busy, lock] = useState(false);
+  const [selected, choose] = useState<string | undefined>(() => {
+    const id = hashQuery().get("id");
+    return id ? JSON.stringify(["delivery", id]) : undefined;
+  });
+  const [confirm, ask] = useState<{ key: string; action: "stop" | "cancel"; identity: string }>();
+  const visible = (type: string) => !settings.hiddenAgents.includes(type);
+  const devices = nodes.map((n) => ({
+    ...n,
+    online: n.online && !pairedDevices.some((x) => x.nodeId === n.nodeId && x.status === "revoked"),
+    sessions: n.sessions.map((s) => {
+      if (isDemo && s.sessionId === "demo-agy-1")
+        return { ...s, metadata: { source: "agy-cli", requestId: "demo-ced81b96" } };
+      if (isDemo && s.sessionId === "demo-cdx-2")
+        return { ...s, metadata: { managedByKivo: true, requestId: "demo-ab54dd0e" } };
+      return s;
+    }),
+  }));
+  const name = (id: string) => devices.find((n) => n.nodeId === id)?.displayName || id || "未分配设备";
+  const rows = taskRows(devices, isDemo ? demo : deliveries, !isDemo && link.cloud === "online" ? hives : []);
+  const matches = (...values: (string | undefined)[]) =>
+    values.join(" ").toLowerCase().includes(query.trim().toLowerCase());
+  const filtered = rows.filter(
+    (t) =>
+      (!agent || t.agent === agent) &&
+      (!node || t.nodeId === node) &&
+      matches(
+        t.title,
+        t.agent,
+        agentMeta(t.agent).name,
+        name(t.nodeId),
+        t.nodeId,
+        t.path,
+        t.delivery?.taskId,
+        t.delivery?.requestId,
+        t.hive?.title,
+        t.session?.sessionId,
+      ),
+  );
+  const list = filtered.filter((t) => scope === "all" || bucket(t.phase) === scope);
+  const t = list.find((x) => x.key === selected) ?? (!selected ? list[0] : undefined);
+  const n = devices.find((x) => x.nodeId === t?.nodeId),
+    s = t?.session,
+    d = t?.delivery,
+    m = s?.metadata;
+  const options = devices.flatMap((n) =>
+    n.adapters.filter((a) => a.installed && visible(a.type)).map((a) => ({ n, a })),
+  );
+  const tools = options.filter(
+    ({ n, a }) =>
+      (!agent || a.type === agent) &&
+      (!node || n.nodeId === node) &&
+      matches(n.nodeId, n.displayName, a.type, agentMeta(a.type).name),
+  );
+  const canRoute = (type: string) =>
+    n?.online &&
+    visible(type) &&
+    n.adapters.some(
+      (a) =>
+        a.installed &&
+        a.type === type &&
+        a.capabilities.l2Dispatch &&
+        a.capabilities.workspaceDispatch !== false,
+    );
+  const again = t && t.path && n && canRoute(t.agent) && directoryValid(t.path, n.osPlatform);
+  const back = () => {
+    choose(undefined);
+    ask(undefined);
+  };
+  const reset = () => {
+    search("");
+    pickNode("");
+    pickAgent("");
+    setScope("all");
+    back();
+  };
+  const canChange =
+    !isDemo && link.cloud === "online" && !authLocked && !!deliveryMode && deliveryMode !== "error";
+  const identity = JSON.stringify([t?.stopId, d?.requestId, settings.localUrl, settings.cloudUrl, isDemo]);
+  const act = async (action: "stop" | "cancel" | "check") => {
+    if (busy || !t || isDemo) return;
+    lock(true);
+    ask(undefined);
+    try {
+      if (action === "stop" && t.stopId && s) {
+        const ok = await abortSession(t.nodeId, t.agent, s.sessionId, t.stopId);
+        say(ok ? "已确认 CLI 退出" : "尚未确认停止，请刷新检查");
+      } else if (action !== "stop" && d && canChange) {
+        const result = await deliveryAction(d.taskId, action);
+        say(
+          action === "cancel"
+            ? "已撤销排队请求"
+            : result === "unknown"
+              ? "还没有新回执，未重发"
+              : "已查询回执，未重发",
+        );
+      }
+    } catch {
+      say("操作未确认，请刷新状态");
+    } finally {
+      lock(false);
+    }
+  };
+  const copy = async (value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      say("已复制");
+    } catch {
+      say("无法访问剪贴板，请选中文字复制");
+    }
+  };
+  const info = (label: string, value?: string, compact = false) =>
+    value ? (
+      <div className="tk-pair">
+        <dt>{label}</dt>
+        <dd title={value}>{compact ? short(value) : value}</dd>
+        {compact && (
+          <button className="tk-copy" aria-label={"复制" + label} onClick={() => void copy(value)}>
+            <Copy size={13} />
+          </button>
+        )}
+      </div>
+    ) : null;
+  return (
+    <div className="page-inner workdesk tasks">
+      <Head title="任务中心">
+        <button
+          className={"btn sm ghost " + (busy ? "tk-spin" : "")}
+          title="刷新任务"
+          aria-label="刷新任务"
+          disabled={busy}
+          onClick={async () => {
+            lock(true);
+            try {
+              await refresh();
+              say("已刷新");
+            } catch {
+              say("刷新失败");
+            } finally {
+              lock(false);
+            }
+          }}
+        >
+          <RefreshCw />
+        </button>
+        <button className="btn sm" onClick={() => navigate("/deliveries")}>
+          派发记录与后台
+        </button>
+        <button className="btn primary sm" onClick={() => navigate("/dispatch")}>
+          <Plus />
+          新建任务
+        </button>
+      </Head>
+      <nav className="tk-nav" aria-label="任务视图">
+        {[false, true].map((mode) => (
+          <button
+            key={String(mode)}
+            aria-pressed={caps === mode}
+            onClick={() => {
+              showCaps(mode);
+              reset();
+            }}
+          >
+            {mode ? "执行能力" : "任务列表"}
+          </button>
+        ))}
+        <div className="spacer" />
+        <small>
+          <Monitor size={14} />
+          {devices.filter((n) => n.online).length} / {devices.length} 台在线
+        </small>
+      </nav>
+      {!isDemo && link.cloud !== "online" && (
+        <p className="tk-note">
+          <WifiOff size={14} />
+          {authLocked ? "主控尚未解锁" : "主控未连接"}，仅显示可用的本机数据。
+        </p>
+      )}
+      <div className="desk-tools tk-tools">
+        <Find
+          label={caps ? "搜索设备或 Agent" : "搜索任务、目录或请求号"}
+          value={query}
+          set={(v) => {
+            search(v);
+            back();
+          }}
+        />
+        <Filter
+          value={node}
+          set={(v) => {
+            pickNode(v);
+            back();
+          }}
+          label="筛选设备"
+          all="全部设备"
+          options={[
+            ...new Set([...devices.map((n) => n.nodeId), ...rows.map((r) => r.nodeId).filter(Boolean)]),
+          ].map((id) => [id, name(id)])}
+        />
+        <Filter
+          value={agent}
+          set={(v) => {
+            pickAgent(v);
+            back();
+          }}
+          label="筛选 Agent"
+          all="全部 Agent"
+          options={[...new Set([...options.map((o) => o.a.type), ...rows.map((r) => r.agent)])].map((id) => [
+            id,
+            agentMeta(id).name,
+          ])}
+        />
+      </div>
+      {caps ? (
+        <section className="tk-caps">
+          <div className="tk-cap">
+            <span>Agent / 设备</span>
+            <span>会话观察</span>
+            <span>派发任务</span>
+            <span>指定目录</span>
+            <span>可停止进程</span>
+            <span />
+          </div>
+          {tools.map(({ n, a }) => {
+            const c = a.capabilities,
+              can = n.online && c.l2Dispatch;
+            const count = n.sessions.filter(
+              (x) =>
+                x.adapterType === a.type && x.metadata?.canStop === true && x.metadata.managedByKivo === true,
+            ).length;
+            const flag = (v: boolean) =>
+              !n.online ? "离线" : v ? <Check aria-label="支持" size={16} /> : "—";
+            return (
+              <div className="tk-cap" key={JSON.stringify([n.nodeId, a.type])}>
+                <div>
+                  <AgentIcon type={a.type} size={26} />
+                  <div>
+                    <b>{agentMeta(a.type).name}</b>
+                    <small>{n.displayName}</small>
+                  </div>
+                </div>
+                <span>{flag(c.l1Watch)}</span>
+                <span>{can ? flag(true) : n.online ? "仅观察" : "离线"}</span>
+                <span>{flag(can && c.workspaceDispatch !== false)}</span>
+                <span>{n.online && count ? count + " 个" : "—"}</span>
+                <button
+                  className="btn sm"
+                  aria-label={"派发至 " + n.displayName + " " + agentMeta(a.type).name}
+                  disabled={!can}
+                  onClick={() =>
+                    navigate("/dispatch?" + new URLSearchParams({ node: n.nodeId, agent: a.type }))
+                  }
+                >
+                  派发
+                  <ArrowUpRight />
+                </button>
+              </div>
+            );
+          })}
+          {!tools.length && <p className="tk-blank">没有匹配的 Agent</p>}
+          <footer>由各设备上报，登录与额度需另行确认。仅显示能精确停止的托管进程。</footer>
+        </section>
+      ) : (
+        <>
+          <div className="tk-filters">
+            {tabs.map(([key, title]) => (
+              <button
+                key={key}
+                aria-pressed={key === scope}
+                onClick={() => {
+                  setScope(key);
+                  back();
+                }}
+              >
+                {title}
+                <span>
+                  {key === "all" ? filtered.length : filtered.filter((x) => bucket(x.phase) === key).length}
+                </span>
+              </button>
+            ))}
+          </div>
+          {!list.length ? (
+            <div className="tk-blank">
+              <Inbox />
+              <b>{rows.length ? "没有匹配的任务" : "还没有任务"}</b>
+              <button className="btn sm" onClick={() => (rows.length ? reset() : navigate("/pilot"))}>
+                {rows.length ? "清空筛选" : "前往 Kivo 调度"}
+              </button>
+            </div>
+          ) : (
+            <div className="tk-split">
+              <section className="tk-list" aria-label="任务">
+                {list.map((r) => (
+                  <button
+                    className="tk-row"
+                    key={r.key}
+                    aria-pressed={t?.key === r.key}
+                    onClick={() => choose(r.key)}
+                  >
+                    <AgentIcon type={r.agent} size={25} />
+                    <div>
+                      <b>{r.title}</b>
+                      <small>
+                        {agentMeta(r.agent).short} <span>·</span> {name(r.nodeId)}
+                        {r.path && "  /  " + basename(r.path)}
+                      </small>
+                    </div>
+                    <div>
+                      <State t={r} />
+                      <small title={stamp(r.updated)}>{relTime(r.updated)}</small>
+                    </div>
+                  </button>
+                ))}
+              </section>
+              {!t ? (
+                <aside className="tk-blank">
+                  <b>此任务已不在当前列表</b>
+                  <button className="btn sm" onClick={reset}>
+                    返回全部任务
+                  </button>
+                </aside>
+              ) : (
+                <aside key={t.key} className="tk-detail">
+                  <div className="tk-kicker">
+                    <span>
+                      {t.hive
+                        ? "蜂巢 · " + t.hive.title
+                        : t.approval
+                          ? "权限审批"
+                          : d
+                            ? "普通派发"
+                            : m?.managedByKivo
+                              ? "Kivo 托管"
+                              : "会话观察"}
+                    </span>
+                    <State t={t} />
+                  </div>
+                  <h2>{t.title}</h2>
+                  <div className="tk-owner">
+                    <AgentIcon type={t.agent} size={18} />
+                    {agentMeta(t.agent).name}
+                    <ChevronRight size={13} />
+                    {name(t.nodeId)}
+                  </div>
+                  <section className="tk-summary">
+                    <strong>
+                      {t.phase === "approval" ? (
+                        <ShieldCheck />
+                      ) : t.phase === "done" ? (
+                        <CircleCheck />
+                      ) : t.phase === "queued" ? (
+                        <Clock3 />
+                      ) : (
+                        <Activity />
+                      )}
+                      {t.phase === "approval" ? "审批内容" : s ? "最近动态" : "当前进度"}
+                    </strong>
+                    <p>{summary(t)}</p>
+                    {s?.progress && s.progress.total > 0 && (
+                      <div className="tk-progress">
+                        <progress value={s.progress.done} max={s.progress.total} />
+                        {s.progress.done} / {s.progress.total}
+                      </div>
+                    )}
+                  </section>
+                  {t.path && (
+                    <div className="tk-path">
+                      <Folder />
+                      <span>{t.path}</span>
+                      <button className="tk-copy" aria-label="复制目录" onClick={() => void copy(t.path!)}>
+                        <Copy size={14} />
+                      </button>
+                    </div>
+                  )}
+                  <dl>
+                    {(d?.createdAt || t.approval?.createdAt) &&
+                      info("提交时间", stamp(d?.createdAt || t.approval?.createdAt || ""))}
+                    {!s?.startedAt && info("最近更新", stamp(t.updated))}
+                    {s?.startedAt && info("启动时间", stamp(s.startedAt))}
+                    {typeof m?.endedAt === "string" && info("退出时间", stamp(m.endedAt))}
+                    {typeof m?.exitCode === "number" && info("退出码", String(m.exitCode))}
+                    {info(
+                      "请求编号",
+                      d?.requestId ||
+                        t.worker?.attemptId ||
+                        (typeof m?.requestId === "string" ? m.requestId : undefined),
+                      true,
+                    )}
+                    {info("会话编号", s?.sessionId || d?.sessionId, true)}
+                    {info("模型", s?.model)}
+                  </dl>
+                  {m?.wrapper === true && <small>批处理启动器仅跟踪入口进程。请在目标电脑核实子进程。</small>}
+                  <div className="tk-actions">
+                    {t.phase === "approval" && n?.online && (
+                      <button
+                        className="btn sm primary"
+                        onClick={() =>
+                          navigate(
+                            "/approvals?" +
+                              new URLSearchParams({
+                                node: t.nodeId,
+                                ...(t.approval ? { approval: t.approval.approvalId } : {}),
+                              }),
+                          )
+                        }
+                      >
+                        核对审批
+                        <ChevronRight />
+                      </button>
+                    )}
+                    {s && (
+                      <button className="btn sm" onClick={() => navigate(sessionRoute(s))}>
+                        查看会话
+                        <ArrowUpRight />
+                      </button>
+                    )}
+                    {t.hive && (
+                      <button className="btn sm" onClick={() => navigate("/hive")}>
+                        查看蜂巢
+                      </button>
+                    )}
+                    {again && (
+                      <button
+                        className="btn sm"
+                        onClick={() =>
+                          transfer(navigate, "dispatch", {
+                            node: t.nodeId,
+                            agent: t.agent,
+                            dir: t.path,
+                            body: "",
+                            origin: JSON.stringify([
+                              isDemo ? "demo" : "live",
+                              settings.cloudUrl,
+                              settings.localUrl,
+                            ]),
+                          })
+                        }
+                      >
+                        在此目录新建
+                      </button>
+                    )}
+                    {d && d.status === "unknown" && (
+                      <button
+                        disabled={!canChange || busy}
+                        className="btn sm"
+                        onClick={() => void act("check")}
+                      >
+                        核实回执
+                      </button>
+                    )}
+                    {d?.status === "queued" && (
+                      <button
+                        disabled={!canChange || busy}
+                        className="btn sm"
+                        onClick={() => ask({ key: t.key, identity, action: "cancel" })}
+                      >
+                        撤销排队
+                      </button>
+                    )}
+                    {t.stopId && !isDemo && (
+                      <button
+                        disabled={busy}
+                        className="btn danger sm"
+                        onClick={() => ask({ key: t.key, identity, action: "stop" })}
+                      >
+                        <Square />
+                        停止执行
+                      </button>
+                    )}
+                  </div>
+                  {confirm?.key === t.key &&
+                    confirm.identity === identity &&
+                    ((confirm.action === "stop" && t.stopId) ||
+                      (confirm.action === "cancel" && d?.status === "queued")) && (
+                      <Dialog
+                        title={confirm.action === "stop" ? "停止此执行？" : "撤销排队请求？"}
+                        close={() => ask(undefined)}
+                      >
+                        <p>
+                          {name(t.nodeId)} · {agentMeta(t.agent).name} · {t.title}
+                        </p>
+                        <p>
+                          {confirm.action === "stop"
+                            ? "将请求终止本次 CLI 进程。已写入的文件会保留，独立子进程可能继续运行。"
+                            : "撤销后不会再向目标设备投递此请求。"}
+                        </p>
+                        <div className="tk-actions">
+                          <button className="btn" onClick={() => ask(undefined)}>
+                            取消
+                          </button>
+                          <button className="btn danger" onClick={() => void act(confirm.action)}>
+                            确认{confirm.action === "stop" ? "停止" : "撤销"}
+                          </button>
+                        </div>
+                      </Dialog>
+                    )}
+                </aside>
+              )}
+            </div>
+          )}
+        </>
+      )}
+      {toast}
+    </div>
+  );
+}

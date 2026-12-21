@@ -1,0 +1,472 @@
+.app .tasks {
+  max-width: 1300px;
+  font-variant-numeric: tabular-nums;
+  --tk-border: 1px solid var(--line-2);
+}
+.tasks .desk-head {
+  margin-bottom: 13px;
+}
+.tk-nav,
+.tk-nav small,
+.tk-note,
+.tk-filters,
+.tk-filters button,
+.tk-status,
+.tk-kicker,
+.tk-owner,
+.tk-pair,
+.tk-summary strong,
+.tk-path,
+.tk-actions,
+.tk-progress,
+.tk-cap > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tk-nav {
+  border-bottom: var(--tk-border);
+  gap: 23px;
+}
+.tk-nav button,
+.tk-filters button,
+.tk-row,
+.tk-copy {
+  border: 0;
+  background: none;
+  color: var(--text-2);
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    background-color 0.16s;
+}
+.tk-nav button {
+  padding: 8px 1px 11px;
+  font-weight: 550;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.tk-nav button[aria-pressed="true"] {
+  color: var(--text-0);
+  border-color: var(--sel);
+}
+.tk-nav small {
+  gap: 6px;
+}
+.tk-tools {
+  margin: 17px 0 12px;
+}
+.tk-tools .studio-input {
+  max-width: 100%;
+}
+.tk-tools .studio-input:has(select) {
+  max-width: 26%;
+}
+.tk-tools select {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  width: 100%;
+}
+.tk-filters {
+  gap: 4px;
+  flex-wrap: wrap;
+  margin: 0 0 15px;
+}
+.tk-filters button {
+  padding: 5px 10px;
+  gap: 7px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+.tk-filters button span {
+  font-size: 11px;
+  font-weight: 550;
+  opacity: 0.85;
+}
+.tk-filters button[aria-pressed="true"] {
+  background: var(--brand-soft);
+  color: var(--sel);
+  font-weight: 600;
+}
+.tk-note {
+  color: var(--warn);
+  font-size: 12px;
+}
+.tk-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.23fr) minmax(328px, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+.tk-list,
+.tk-blank,
+.tk-detail,
+.tk-caps {
+  border: var(--tk-border);
+  border-radius: 12px;
+  box-shadow: var(--sheet);
+  background: var(--bg-2);
+  min-width: 0;
+}
+.tk-list,
+.tk-detail {
+  max-height: max(430px, calc(100vh - 276px));
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.tk-row {
+  position: relative;
+  width: 100%;
+  padding: 15px 16px;
+  display: grid;
+  grid-template-columns: 29px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  min-height: 77px;
+}
+.tk-row + .tk-row {
+  border-top: 1px solid var(--line-1);
+}
+.tk-row > div {
+  min-width: 0;
+}
+.tk-row > div:last-child {
+  display: grid;
+  justify-items: end;
+}
+.tk-row b,
+.tk-row small,
+.tk-cap b,
+.tk-cap small {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  max-width: 100%;
+}
+.tk-row b,
+.tk-cap b {
+  color: var(--text-0);
+  font-weight: 560;
+  font-size: 13.5px;
+}
+.tk-row small,
+.tk-cap small {
+  margin-top: 4px;
+}
+.tk-row small span {
+  margin: 0 3px;
+}
+.tk-nav button:hover,
+.tk-copy:hover {
+  color: var(--text-0);
+}
+.tk-row:hover,
+.tk-filters button:hover,
+.tk-cap:not(:first-child):hover {
+  background-color: var(--bg-3);
+}
+.tk-row[aria-pressed="true"] {
+  background: var(--brand-soft);
+}
+.tk-row[aria-pressed="true"]:before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 20%;
+  bottom: 20%;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--sel);
+}
+.tk-status {
+  font-size: 12px;
+  color: var(--text-2);
+  gap: 6px;
+  white-space: nowrap;
+}
+.tk-status i {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  background: currentColor;
+  border-radius: 50%;
+}
+.tk-status.live {
+  color: var(--ok);
+}
+.tk-status.attention {
+  color: var(--warn);
+}
+.tk-status.failed {
+  color: var(--err);
+}
+.tk-status.live i {
+  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 12%, transparent);
+}
+.tk-row > div:last-child small {
+  font-size: 11px;
+}
+.tk-detail {
+  padding: 19px 21px 20px;
+  overflow-wrap: anywhere;
+  animation: tk-enter 0.18s var(--ease);
+}
+.tk-kicker {
+  justify-content: space-between;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.tk-detail h2 {
+  margin: 14px 0 7px;
+  font-size: 18px;
+  letter-spacing: -0.15px;
+  line-height: 1.5;
+  display: block;
+}
+.tk-owner {
+  color: var(--text-1);
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}
+.tk-owner > svg {
+  color: var(--text-3);
+}
+.tk-summary {
+  margin: 20px 0 14px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-1);
+  padding: 13px 15px;
+  border-radius: 9px;
+}
+.tk-summary strong {
+  font-size: 12px;
+  font-weight: 550;
+}
+.tk-summary strong svg,
+.tk-path > svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: var(--sel);
+}
+.tk-summary p {
+  white-space: pre-wrap;
+  color: var(--text-1);
+  margin: 7px 0 0;
+  line-height: 1.7;
+  max-height: 130px;
+  overflow: auto;
+}
+.tk-progress {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.tk-progress progress {
+  height: 5px;
+  border: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  flex: 1;
+  width: 0;
+  accent-color: var(--sel);
+}
+.tk-progress progress::-webkit-progress-bar {
+  background: var(--bg-4);
+}
+.tk-progress progress::-webkit-progress-value {
+  background: var(--sel);
+}
+.tk-path {
+  margin: 13px 0;
+  color: var(--text-1);
+  font-size: 12.5px;
+}
+.tk-path span {
+  flex: 1;
+}
+.tk-path > svg {
+  color: var(--text-3);
+}
+.tk-copy {
+  padding: 4px;
+  display: flex;
+  border-radius: 4px;
+}
+.tk-copy:hover {
+  background: var(--bg-4);
+}
+.tk-detail dl {
+  margin: 13px 0 0;
+  padding: 10px 0;
+  border-block: 1px solid var(--line-1);
+}
+.tk-pair {
+  padding: 4px 0;
+  min-height: 29px;
+  font-size: 12px;
+}
+.tk-pair dt {
+  color: var(--text-2);
+  flex: none;
+}
+.tk-pair dd {
+  margin-left: auto;
+  text-align: right;
+  user-select: text;
+  color: var(--text-1);
+}
+.tk-actions {
+  margin-top: 17px;
+  flex-wrap: wrap;
+}
+.tk-actions:empty {
+  display: none;
+}
+.tk-blank {
+  padding: 50px 15px;
+  display: grid;
+  gap: 15px;
+  place-items: center;
+  color: var(--text-2);
+}
+.tk-cap {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.85fr) repeat(4, minmax(70px, 1fr)) 76px;
+  align-items: center;
+  padding: 13px 18px;
+  gap: 8px;
+  border-bottom: 1px solid var(--line-1);
+}
+.tk-cap:first-child,
+.tk-caps footer {
+  color: var(--text-2);
+  font-size: 12px;
+  padding: 13px 18px;
+}
+.tk-cap > span:not(:first-child) {
+  text-align: center;
+  font-size: 12px;
+}
+.tk-cap > span svg {
+  color: var(--ok);
+  vertical-align: middle;
+}
+.tk-cap > div,
+.tk-cap > div > div {
+  min-width: 0;
+}
+.tk-cap button {
+  justify-self: end;
+}
+.app[data-density="compact"] .tk-row {
+  min-height: 62px;
+  padding-block: 10px;
+}
+.tk-spin svg {
+  animation: tk-spin 0.85s linear infinite;
+}
+@keyframes tk-enter {
+  from {
+    opacity: 0.72;
+    transform: translateY(3px);
+  }
+}
+@keyframes tk-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (max-width: 1140px) {
+  .tk-split {
+    gap: 10px;
+    grid-template-columns: minmax(0, 1.1fr) minmax(288px, 1fr);
+  }
+  .tk-row {
+    padding-inline: 11px;
+    gap: 7px;
+  }
+  .tk-detail {
+    padding: 15px;
+  }
+  .tk-cap {
+    padding-inline: 12px;
+    gap: 4px;
+  }
+}
+@media (max-width: 955px) {
+  .tk-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tk-list {
+    max-height: 310px;
+  }
+  .tk-detail {
+    max-height: none;
+  }
+  .tk-tools {
+    flex-wrap: wrap;
+  }
+  .tk-tools .studio-input:has(input) {
+    flex-basis: 100%;
+  }
+  .tk-tools .studio-input:has(select) {
+    max-width: 48%;
+    flex: 1;
+  }
+  .tk-cap {
+    grid-template-columns: minmax(100px, 1fr) repeat(4, 58px) 66px;
+    font-size: 11px;
+  }
+  .tasks .desk-head {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 700px) {
+  .tk-caps {
+    overflow: auto;
+  }
+  .tk-cap {
+    min-width: 530px;
+  }
+  .tk-nav {
+    gap: 13px;
+  }
+  .tk-row {
+    min-height: 66px;
+  }
+  .tk-filters button {
+    padding-inline: 6px;
+  }
+  .tk-nav small {
+    font-size: 11px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tk-spin svg,
+  .tk-detail {
+    animation: none;
+  }
+}
+
+.pair-checklist {
+  display: grid;
+  gap: 9px;
+  padding: 16px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-2);
+  border-radius: 9px;
+}
+.pair-checklist span,
+.pair-checklist small {
+  color: var(--text-2);
+  font-size: 12px;
+}
+.pair-checklist span[data-done="true"] {
+  color: var(--ok);
+}
+.pair-checklist button {
+  justify-self: start;
+}

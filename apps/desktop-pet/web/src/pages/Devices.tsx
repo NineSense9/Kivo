@@ -78,6 +78,9 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
     docker: `git clone https://github.com/NineSense9/Kivo.git && cd Kivo\ncp deploy/.env.example deploy/.env\ndocker compose -f deploy/docker-compose.yml up -d --build`,
   };
 
+  const hasLock = !!(authInfo?.passwordEnabled || serverInfo?.requiresConsoleToken);
+  const hasPairing = !!(authInfo?.requirePairing || serverInfo?.requiresNodeToken);
+
   const onGenerateCode = async () => {
     setGenBusy(true);
     const r = await generatePairingCode();
@@ -130,7 +133,7 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
       <div className="page-head">
         <div>
           <div className="page-title">添加设备与访问设置</div>
-          <div className="page-desc">{serverInfo?.localOnly ? "当前主控只监听本机。请先设置控制台密码、开启强制配对，再到「派发记录」重启后台。" : "在主控生成一次性配对码，再到另一台电脑输入。"}</div>
+          <div className="page-desc">{serverInfo?.localOnly ? "当前仅允许本机访问。完成下方三步后，即可连接另一台电脑。" : "在主控生成一次性配对码，再到另一台电脑输入。"}</div>
         </div>
         <div className="page-actions">
           {serverInfo?.lanUrls && serverInfo.lanUrls.length > 0 && (
@@ -153,7 +156,7 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
             onClick={() => setPwdModalOpen(true)}
           >
             {authInfo?.passwordEnabled ? <Lock /> : <LockOpen />}
-            {authInfo?.passwordEnabled ? "密码锁已开启" : "设置公网密码锁"}
+            {authInfo?.passwordEnabled ? "密码锁已开启" : "设置主控密码"}
           </button>
         </div>
       </div>
@@ -174,7 +177,16 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
             )}
           </div>
 
-          {activeCode ? (
+          {serverInfo?.localOnly && <section className="pair-checklist">
+            <strong>开启局域网连接</strong>
+            <span data-done={hasLock}>{hasLock?"✓":"1"}　保护主控访问</span>
+            <span data-done={hasPairing}>{hasPairing?"✓":"2"}　限制未配对设备</span>
+            <span>3　重启后台后，在这里复制地址</span>
+            {!hasLock?<button className="btn sm" onClick={()=>setPwdModalOpen(true)}>设置密码</button>:
+              hasPairing?<button className="btn sm primary" onClick={()=>navigate("/deliveries")}>前往后台管理</button>:
+              <small>打开下方「仅允许已配对设备接入」开关。</small>}
+          </section>}
+          {!serverInfo?.localOnly && activeCode ? (
             <div className="pair-code-box">
               <div>
                 <div className="dim" style={{ fontSize: 11, marginBottom: 2 }}>6 位一次性配对码 · {fmtClock(activeCode.remainSec)} 后失效</div>
@@ -360,7 +372,7 @@ function PasswordModal({
         <div className="modal-head">
           <div className="modal-title hstack" style={{ gap: 8 }}>
             <Lock style={{ width: 16, height: 16, color: "#93c5fd" }} />
-            {enabled ? "修改或关闭公网密码锁" : "开启自托管公网密码锁"}
+            {enabled ? "修改或关闭主控密码锁" : "设置主控访问密码"}
           </div>
           <button className="btn ghost icon sm" onClick={onClose}>
             <X />

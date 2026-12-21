@@ -1,3 +1,4 @@
+import { Tasks } from "../pages/Tasks";
 import { Deliveries } from "../pages/Deliveries";
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Info } from "lucide-react";
@@ -41,6 +42,7 @@ const TITLES: Record<string, string> = {
   usage: "用量分析",
 
   hive: "蜂巢模式",
+  tasks: "任务中心",
   deliveries: "派发记录",
   dispatch: "派发任务",
   approvals: "审批中心",
@@ -146,6 +148,9 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
     case "hive":
       content = <HivePage groups={groups} navigate={navigate} />;
       break;
+    case "tasks":
+      content = <Tasks navigate={navigate} />;
+      break;
     case "deliveries":
       content = <Deliveries navigate={navigate} />;
       break;
@@ -223,6 +228,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
               "extensions",
               "usage",
               "pilot",
+              "tasks",
               "deliveries",
             ].includes(page) && (
               <div className="page-inner" style={{ animation: "none" }}>

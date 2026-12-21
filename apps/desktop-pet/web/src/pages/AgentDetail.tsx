@@ -453,15 +453,15 @@ export function AgentDetail({ group, navigate }: Props) {
                     快速追问
                   </button>
                 )}
-                {live && group.hosts.some((h) => h.node.nodeId === current.nodeId && h.adapter.capabilities.l2Abort) && (
+                {live && current.metadata?.canStop === true && typeof current.metadata.runId==="string" && group.hosts.some((h) => h.node.nodeId === current.nodeId && h.adapter.capabilities.l2Abort) && (
                   <button
                     className="btn sm danger"
                     disabled={busyAction}
                     onClick={async () => {
                       setBusyAction(true);
-                      const ok = await abortSession(current.nodeId, current.adapterType, current.sessionId);
+                      const ok = await abortSession(current.nodeId, current.adapterType, current.sessionId, String(current.metadata!.runId));
                       setBusyAction(false);
-                      showToast(ok ? "已发送中止信号" : "中止请求失败");
+                      showToast(ok ? "已确认 CLI 退出" : "未确认退出，请刷新状态");
                     }}
                   >
                     <Square />

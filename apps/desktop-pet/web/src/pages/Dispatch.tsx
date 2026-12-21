@@ -136,7 +136,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [remoteBrowserOpen, setRemoteBrowserOpen] = useState(false);
-  const [result, setResult] = useState<{ ok: boolean; message: string; records?:boolean } | null>(null);
+  const [result, setResult] = useState<{ ok: boolean; message: string; records?:boolean; task?:string } | null>(null);
   const [toast, showToast] = useToast();
 
   const chosenHost = hosts.find((h) => h.node.nodeId === nodeId);
@@ -320,7 +320,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
       });
       if(r.queued||r.requiresApproval||r.uncertain)setSubmitted(fingerprint);
       if(!r.uncertain)retry.current=null;
-      setResult({ ok: r.dispatched || Boolean(r.queued) || Boolean(r.requiresApproval), message: r.message,records:!!r.taskId&&!r.requiresApproval });
+      setResult({ ok: r.dispatched || Boolean(r.queued) || Boolean(r.requiresApproval), message: r.message,task:r.taskId,records:!!r.taskId&&!r.requiresApproval });
       if (r.dispatched) {
         showToast(`已派发给 ${group.meta.name} ✓`);
         setPrompt("");
@@ -646,7 +646,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                     className="btn sm"
                     onClick={() =>
                       navigate(
-                        result.records?"/deliveries":result.message.includes("审批") || result.message.includes("approval")
+                        result.task?"/tasks?id="+encodeURIComponent(result.task):result.records?"/tasks":result.message.includes("审批") || result.message.includes("approval")
                           ? "/approvals"
                           : `/agent/${group?.type ?? agent}`,
                       )

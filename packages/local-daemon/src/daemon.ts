@@ -1030,7 +1030,9 @@ export class KivoLocalDaemon {
           let reply: WireMessage;
           try {
             const result =
-              msg.method === "stop_worker"
+              msg.method === "dispatch_receipt" && msg.params.attemptId && msg.params.adapterType
+                ? { attemptId:msg.params.attemptId, receipt:this.lookupDispatch(msg.params.attemptId,msg.params.adapterType) }
+              : msg.method === "stop_worker"
                 ? await this.stopWorker(msg.params)
                 : msg.method === "list_dirs"
                 ? await this.listDirectories(msg.params.dirPath)

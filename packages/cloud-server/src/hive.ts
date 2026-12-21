@@ -23,6 +23,7 @@ export interface HiveManagerDeps {
   getNodes: () => MachineNode[];
   getVoiceConfig: () => VoiceConfig;
   dispatchTask: (req: DispatchTaskRequest) => Promise<DispatchTaskResult>;
+  lookupDispatch?: (nodeId:string, adapterType:string, attemptId:string) => Promise<DispatchTaskResult | null>;
   withdrawApproval?: (nodeId: string, approvalId: string) => Promise<boolean>;
   abortSession: (nodeId: string, adapterType: AgentAdapterType, sessionId: string) => Promise<boolean>;
   fetchSessionDetail: (
@@ -135,7 +136,7 @@ function concurrency(value: unknown): number {
 
 function assertEditable(hive: HiveSession): void {
   if (hive.queenApprovalId || hive.status === "running" || hive.status === "reviewing" ||
-      hive.workers.some(w => w.status === "stop_unconfirmed")) {
+      hive.workers.some(w => w.status === "stop_unconfirmed" || w.status === "reconciling")) {
     throw new HivePlanError("请先停止执行并核实中止结果，再修改计划");
   }
 }
@@ -155,6 +156,7 @@ export class HiveManager {
   private tickTimer?: NodeJS.Timeout;
   private ticking = false;
   private writes: Promise<void> = Promise.resolve();
+  private snapshotFailed = false;
 
   constructor(deps: HiveManagerDeps) {
     this.deps = deps;
@@ -178,6 +180,11 @@ export class HiveManager {
             }
           }
         }
+        if (h.status === "running") {
+          for (const w of h.workers) {
+            if (w.status === "running" && !w.sessionId && w.attemptId) this.awaitReceipt(w);
+          }
+        }
         this.hives.set(h.hiveId, h);
       }
     } catch {
@@ -199,10 +206,12 @@ export class HiveManager {
         try {
           await fsp.writeFile(tmp, content, { encoding: "utf8", mode: 0o600 });
           await fsp.rename(tmp, file);
+          this.snapshotFailed = false;
         } finally {
           await fsp.rm(tmp, { force: true });
         }
       }).catch(err => {
+        this.snapshotFailed = true;
         console.error("Hive snapshot could not be saved", err instanceof Error ? err.message : err);
       });
     }
@@ -680,7 +689,7 @@ export class HiveManager {
 
     if (hive.queenApprovalId || hive.status === "planning" || hive.status === "reviewing") throw new HivePlanError("当前阶段无法启动");
     validateGraph(hive.workers);
-    if (hive.workers.some(w => w.status === "stop_unconfirmed")) throw new HivePlanError("尚有中止结果待确认");
+    if (hive.workers.some(w => w.status === "stop_unconfirmed" || w.status === "reconciling")) throw new HivePlanError("尚有派发或中止结果待确认");
     for (const w of hive.workers) {
       if (w.status === "draft" || (hive.status !== "running" && (w.status === "aborted" || w.status === "error"))) {
         prepare(w);
@@ -707,7 +716,7 @@ export class HiveManager {
 
     validateGraph(hive.workers);
     if (hive.queenApprovalId || hive.status === "planning" || hive.status === "reviewing" ||
-        hive.workers.some(w => w.status === "stop_unconfirmed")) throw new HivePlanError("当前阶段无法启动");
+        hive.workers.some(w => w.status === "stop_unconfirmed" || w.status === "reconciling")) throw new HivePlanError("当前阶段无法启动");
     if (worker.status === "running" || worker.status === "waiting_approval" || worker.status === "queued") return hive;
     if (hive.status === "running" && worker.status !== "draft") {
       throw new HivePlanError("还有任务正在执行，请结束本轮后再重跑");
@@ -744,6 +753,15 @@ export class HiveManager {
     w.summary = "正在请求中止";
     w.tokPerSec = undefined;
     let confirmed = prior === "queued";
+    if (!confirmed && !w.sessionId && !w.approvalId && w.nodeId && attempt && this.deps.lookupDispatch) {
+      const evidence = await this.deps.lookupDispatch(w.nodeId,w.adapterType,attempt).catch(()=>null);
+      if (w.attemptId !== attempt) return;
+      if (evidence && evidence.nodeId === w.nodeId && evidence.adapterType === w.adapterType && !evidence.uncertain) {
+        if (evidence.dispatched) w.sessionId = evidence.sessionId;
+        else if (evidence.requiresApproval) w.approvalId = evidence.approvalId;
+        else confirmed = true;
+      }
+    }
     if (!confirmed && w.nodeId) {
       if (w.sessionId) {
         confirmed = await this.deps.abortSession(w.nodeId, w.adapterType, w.sessionId).catch(() => false);
@@ -939,6 +957,18 @@ export class HiveManager {
     worker.currentStep = "正在启动工蜂…";
     this.emitChanged();
 
+    // Never hand work to a node before the recovery key has reached the cloud snapshot.
+    if (this.persistPath) {
+      await this.writes;
+      if (worker.attemptId !== attempt || worker.status !== "running" || hive.status !== "running") return;
+      if (this.snapshotFailed) {
+        worker.status = "error";
+        worker.summary = "无法保存派发编号，未启动任务";
+        worker.currentStep = undefined;
+        this.emitChanged();
+        return;
+      }
+    }
     const res = await this.deps.dispatchTask({
       requestId: attempt,
       nodeId: worker.nodeId,
@@ -982,8 +1012,7 @@ export class HiveManager {
       worker.summary = res.message;
       this.appendBlackboard(hive, `工蜂 ${worker.workerId}`, "warning", `等待审批：${res.message}`);
     } else if (res.uncertain) {
-      worker.status = "stop_unconfirmed";
-      worker.summary = "派发状态未知，请先核实目标设备：" + res.message;
+      this.awaitReceipt(worker);
     } else if (res.queued) {
       worker.status = "queued";
       worker.summary = res.message;
@@ -1025,7 +1054,7 @@ export class HiveManager {
     if (skipped) this.emitChanged();
 
     for (const w of hive.workers) {
-      if (hive.status !== "running" || hive.workers.some(d => d.status === "stop_unconfirmed")) return;
+      if (hive.status !== "running" || hive.workers.some(d => d.status === "stop_unconfirmed" || d.status === "reconciling")) return;
       // Re-evaluate after every await, including simultaneous manual starts and ticks.
       if (hive.workers.filter(d => d.status === "running" || d.status === "waiting_approval").length >= hive.maxConcurrency) return;
       if (w.status !== "queued") continue;
@@ -1061,6 +1090,19 @@ export class HiveManager {
     if (hive.queenApprovalId) {
       const node = this.deps.getNodes().find(n => n.nodeId === hive.queen.nodeId);
       const apr = node?.pendingApprovals.find(a => a.approvalId === hive.queenApprovalId);
+      if (!apr && attempt && node?.online && hive.queen.adapterType && this.deps.lookupDispatch) {
+        const adapter = hive.queen.adapterType;
+        const r = await this.deps.lookupDispatch(node.nodeId,adapter,attempt).catch(()=>null);
+        if (hive.status !== "planning" || hive.queenAttemptId !== attempt || !r || r.uncertain ||
+            r.nodeId !== node.nodeId || r.adapterType !== adapter || r.requiresApproval) return;
+        hive.queenApprovalId = undefined;
+        if (!r.dispatched) {
+          hive.status = "error";
+          hive.queenStatusNote = "蜂后审批已失效，请重新发起规划";
+        } else hive.queenSessionId = r.sessionId;
+        this.emitChanged();
+        return;
+      }
       if (!apr || apr.status === "pending" || (apr.status === "approved" && !apr.dispatchResult)) return;
       hive.queenApprovalId = undefined;
       if (!apr.dispatchResult?.dispatched) {
@@ -1122,6 +1164,41 @@ export class HiveManager {
     }
   }
 
+  private awaitReceipt(w: HiveWorkerTask): void {
+    w.status = "reconciling";
+    w.currentStep = undefined;
+    w.summary = "等待目标设备确认是否接单，未自动重发";
+  }
+
+  private async reconcile(hive: HiveSession, w: HiveWorkerTask): Promise<boolean> {
+    const {nodeId,adapterType,attemptId,status} = w;
+    if (!this.deps.lookupDispatch || !nodeId || !attemptId ||
+        !this.deps.getNodes().some(n=>n.online && n.nodeId===nodeId)) return false;
+    const r = await this.deps.lookupDispatch(nodeId,adapterType,attemptId).catch(()=>null);
+    if (hive.status !== "running" || w.status !== status || w.attemptId !== attemptId ||
+        !r || r.nodeId !== nodeId || r.adapterType !== adapterType) return false;
+    if (r.uncertain) {
+      if (w.status === "reconciling") return false;
+      this.awaitReceipt(w);
+    } else if (r.dispatched && r.sessionId) {
+      w.sessionId = r.sessionId;
+      w.status = "running";
+      w.approvalId = w.summary = undefined;
+      w.currentStep = "已找回签收记录，等待会话更新";
+    } else if (r.requiresApproval && r.approvalId) {
+      if (w.approvalId && r.approvalId !== w.approvalId) return false;
+      if (w.status === "waiting_approval") return false;
+      w.approvalId = r.approvalId;
+      w.status = "waiting_approval";
+      w.summary = "等待原审批";
+    } else if (!r.dispatched && !r.requiresApproval && !r.queued) {
+      w.status = "aborted";
+      w.summary = r.message || "原请求已关闭";
+      w.finishedAt = new Date().toISOString();
+    } else return false;
+    return true;
+  }
+
   async tick(): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;
@@ -1144,10 +1221,16 @@ export class HiveManager {
 
         let changed = false;
         for (const w of hive.workers) {
+          if (w.status === "reconciling") {
+            if (await this.reconcile(hive,w)) changed = true;
+            continue;
+          }
           if (w.status === "waiting_approval" && w.approvalId && w.nodeId) {
             const node = this.deps.getNodes().find((n) => n.nodeId === w.nodeId);
             const apr = node?.pendingApprovals.find((a) => a.approvalId === w.approvalId);
-            if (apr?.status === "denied" || apr?.status === "expired") {
+            if (!apr) {
+              if (await this.reconcile(hive,w)) changed = true;
+            } else if (apr.status === "denied" || apr.status === "expired") {
               w.status = "aborted";
               w.summary = apr.status === "denied" ? "审批已拒绝" : "审批已超时";
               w.finishedAt = new Date().toISOString();
@@ -1155,6 +1238,11 @@ export class HiveManager {
             } else if (apr?.status === "approved") {
               const result = apr.dispatchResult;
               if (!result) continue;
+              if (result.uncertain || result.nodeId !== w.nodeId || result.adapterType !== w.adapterType) {
+                this.awaitReceipt(w);
+                changed = true;
+                continue;
+              }
               w.status = result.dispatched ? "running" : "error";
               w.sessionId = result.sessionId;
               w.summary = result.dispatched ? undefined : result.message;
@@ -1206,10 +1294,10 @@ export class HiveManager {
         await this.scheduleHiveWorkers(hive);
 
         const stillActive = hive.workers.some(
-          (w) => w.status === "queued" || w.status === "running" || w.status === "waiting_approval"
+          (w) => w.status === "reconciling" || w.status === "queued" || w.status === "running" || w.status === "waiting_approval"
         );
         const uncertain = hive.workers.some(w => w.status === "stop_unconfirmed");
-        const tracking = hive.workers.some(w => w.status === "running" || w.status === "waiting_approval");
+        const tracking = hive.workers.some(w => w.status === "reconciling" || w.status === "running" || w.status === "waiting_approval");
         if ((!stillActive || (uncertain && !tracking)) && hive.workers.length > 0 && hive.status === "running") {
           const doneCount = hive.workers.filter((w) => w.status === "done").length;
           const errCount = hive.workers.filter((w) => w.status === "error").length;

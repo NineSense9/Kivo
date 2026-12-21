@@ -335,3 +335,100 @@ test("a completed upstream worker cannot be rerun during downstream execution", 
   await assert.rejects(mgr.launchSingleWorker(h.hiveId,"A"), /执行/);
   assert.equal(calls.length, 2);
 });
+
+// Reconnect probes deliberately provide evidence independently of dispatchTask.
+const missingAck = { ...receipt(""), sessionId:undefined, dispatched:false, uncertain:true };
+function reconnect(lookup: (id:string)=>Promise<DispatchTaskResult|null>, wait=false) {
+  const f=fixture(async req=>req.title?.startsWith("[A]") ?
+    (wait ? {...missingAck,uncertain:false,requiresApproval:true,approvalId:"initial"} : missingAck) : receipt("second"));
+  const deps = { ...f.mgr["deps"], lookupDispatch:async (id:string,adapter:string,attempt:string) => {
+    assert.equal(id,"N"); assert.equal(adapter,"codex");
+    return lookup(attempt);
+  }};
+  return {...f,mgr:new HiveManager(deps)};
+}
+test("a lost ACK is reconciled by attempt, without an early downstream launch", async()=>{
+  let queried="";
+  const {mgr,calls,n}=reconnect(async attempt=>{queried=attempt;return receipt("session-from-receipt")});
+  const h=await mgr.createHive({goal:"fixture",workers:chain,queen});
+  await mgr.launchHive(h.hiveId);
+  await mgr.tick();
+  assert.equal(queried,h.workers[0].attemptId);
+  assert.equal(h.workers[0].sessionId,"session-from-receipt");
+  assert.equal(h.workers[0].status,"running");
+  assert.equal(h.workers[1].status,"queued");
+  assert.equal(calls.length,1);
+  n.sessions=[session("session-from-receipt","done")];
+  await mgr.tick();
+  assert.equal(calls.length,2);
+});
+test("a missing approval after restart can be closed without executing downstream", async()=>{
+  const {mgr,calls}=reconnect(async()=>({...missingAck,uncertain:false,message:"closed"}),true);
+  const h=await mgr.createHive({goal:"fixture",workers:chain,queen});
+  await mgr.launchHive(h.hiveId);
+  await mgr.tick();
+  assert.deepEqual(h.workers.map(w=>w.status),["aborted","aborted"]);
+  assert.equal(calls.length,1);
+});
+test("missing, uncertain or mismatched evidence cannot dispatch or fail the dependency",async()=>{
+  for (const evidence of [null,missingAck,{...receipt("wrong"),nodeId:"other"},{...receipt("wrong"),adapterType:"dsh"}]){
+    const {mgr,calls,n}=reconnect(async()=>evidence);
+    const h=await mgr.createHive({goal:"fixture",workers:chain,queen});
+    await mgr.launchHive(h.hiveId);
+    n.sessions=[session("wrong","done")];
+    await mgr.tick();
+    assert.equal(h.workers[1].status,"queued");
+    assert.equal(h.workers[0].sessionId,undefined);
+    assert.equal(calls.length,1);
+    await assert.rejects(mgr.launchHive(h.hiveId));
+  }
+});
+test("a stop during receipt lookup cannot resurrect the worker",async()=>{
+  let release!:(res:DispatchTaskResult)=>void;
+  let probes=0;
+  const {mgr,calls}=reconnect(async()=>probes++ ? null : new Promise(r=>{release=r}));
+  const h=await mgr.createHive({goal:"fixture",workers:chain,queen});
+  await mgr.launchHive(h.hiveId);
+  const tick=mgr.tick();
+  await Promise.resolve();
+  await mgr.abortHive(h.hiveId);
+  release(receipt("late"));
+  await tick;
+  assert.equal(h.workers[0].status,"stop_unconfirmed");
+  assert.equal(calls.length,1);
+});
+test("an approved request with lost dispatch evidence stays under review",async()=>{
+  const {mgr,n,calls}=reconnect(async()=>null,true);
+  const h=await mgr.createHive({goal:"fixture",workers:chain,queen});
+  await mgr.launchHive(h.hiveId);
+  n.pendingApprovals.push({approvalId:"initial",status:"approved",dispatchResult:missingAck} as MachineNode["pendingApprovals"][number]);
+  await mgr.tick();
+  assert.equal(h.workers[1].status,"queued");
+  assert.equal(h.status,"running");
+  assert.equal(calls.length,1);
+});
+
+test("a configured daemon can supply the real dispatch receipt over WebSocket after restart",async t=>{
+  const fs=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const dir=await fs.mkdtemp(join(tmpdir(),"receipt-rpc-"));
+  const hub=new KivoCloudServer({port:0,host:"127.0.0.1",configFilePath:false});
+  const {port}=await hub.start();
+  let launches=0;
+  const make=()=>new KivoLocalDaemon({port:0,host:"127.0.0.1",nodeId:"N",nodeConfigFilePath:join(dir,"node.json"),
+    cloudUrl:"ws://127.0.0.1:"+port+"/ws/node",pollIntervalMs:0,adapters:[{
+      type:"codex",displayName:"fixture",discover:async()=>node().adapters[0],listSessions:async()=>[],
+      dispatchTask:async()=>({sessionId:"rpc-"+(++launches)})}]});
+  const first=make(), next=make();
+  t.after(async()=>{await next.stop();await hub.stop();await fs.rm(dir,{recursive:true,force:true,maxRetries:3})});
+  await first.dispatchTask({requestId:"rpc-attempt",nodeId:"N",adapterType:"codex",prompt:"fixture"});
+  await first.stop();
+  await next.start();
+  for(let i=0;i<80&&!hub.getClusterSnapshot().nodes.some(n=>n.nodeId==="N"&&n.online);i++)await new Promise(r=>setTimeout(r,25));
+  const lookup=hub["hiveManager"]["deps"].lookupDispatch!;
+  assert.equal((await lookup("N","codex","rpc-attempt"))?.sessionId,"rpc-1");
+  assert.equal(await lookup("N","codex","other"),null);
+  assert.equal(await lookup("N","dsh","rpc-attempt"),null);
+  assert.equal(launches,1);
+});

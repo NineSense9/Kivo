@@ -449,6 +449,7 @@ export interface HiveQueenConfig {
 }
 
 export type HiveWorkerStatus =
+  | "reconciling"
   | "stop_unconfirmed"
   | "draft"
   | "queued"
@@ -570,8 +571,8 @@ export type WireMessage =
   | {
       type: "rpc_request";
       requestId: string;
-      method: "session_detail" | "quota" | "list_dirs" | "stop_worker";
-      params: { adapterType?: AgentAdapterType; sessionId?: string; dirPath?: string; approvalId?: string };
+      method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt";
+      params: { adapterType?: AgentAdapterType; sessionId?: string; dirPath?: string; approvalId?: string; attemptId?: string };
     }
   | {
       type: "rpc_response";

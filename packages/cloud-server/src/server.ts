@@ -321,6 +321,16 @@ export class KivoCloudServer {
       getVoiceConfig: () => this.voiceConfig,
       // Hive is its own queue. Never also enqueue a second offline copy here.
       dispatchTask: (req) => this.dispatchTask(req, false),
+      lookupDispatch: async (nodeId, adapterType, attemptId) => {
+        const out = await this.requestNodeRpc(nodeId,"dispatch_receipt",{adapterType,attemptId});
+        const evidence = out.result as {attemptId?:string; receipt?:DispatchTaskResult} | undefined;
+        if (out.error || evidence?.attemptId !== attemptId || !evidence.receipt) return null;
+        const r = evidence.receipt;
+        if (r.nodeId !== nodeId || r.adapterType !== adapterType || typeof r.dispatched !== "boolean"
+          || (r.sessionId !== undefined && typeof r.sessionId !== "string")
+          || (r.approvalId !== undefined && typeof r.approvalId !== "string")) return null;
+        return r;
+      },
       abortSession: async (nodeId, adapterType, sessionId) => {
         const out = await this.requestNodeRpc(nodeId, "stop_worker", { adapterType, sessionId });
         return out.result === true;
@@ -1060,8 +1070,8 @@ export class KivoCloudServer {
 
   private requestNodeRpc(
     nodeId: string,
-    method: "session_detail" | "quota" | "list_dirs" | "stop_worker",
-    params: { adapterType?: string; sessionId?: string; dirPath?: string; approvalId?: string }
+    method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt",
+    params: { adapterType?: string; sessionId?: string; dirPath?: string; approvalId?: string; attemptId?: string }
   ): Promise<{ result?: unknown; error?: string }> {
     const sock = this.nodeSockets.get(nodeId);
     if (!sock || sock.readyState !== WebSocket.OPEN) {
@@ -1924,6 +1934,8 @@ export class KivoCloudServer {
             this.nodes.set(boundNodeId, { ...msg.node, online: true });
             this.broadcastCluster();
             await this.flushOfflineQueueForNode(boundNodeId);
+          } else if (!boundNodeId || this.nodeSockets.get(boundNodeId) !== ws) {
+            return; // Discard delayed updates from a replaced connection.
           } else if (msg.type === "heartbeat" && boundNodeId) {
             const node = this.nodes.get(boundNodeId);
             if (node) {

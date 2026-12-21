@@ -61,10 +61,10 @@ export function Approvals() {
                     <span className="pill sm warn">{ACTION_LABEL[a.actionClass] ?? a.actionClass}</span>
                   </div>
                   <div className="muted" style={{ marginTop: 6 }}>{a.detail}</div>
-                  <div className="hstack dim" style={{ marginTop: 8, fontSize: 12, gap: 14 }}>
+                  <div className="hstack dim" style={{ marginTop: 8, fontSize: 12, gap: 14, flexWrap:"wrap" }}>
                     <span>{agentMeta(a.adapterType).name} @ {node.displayName}</span>
                     {a.targetPath && (
-                      <span className="hstack mono" style={{ gap: 4 }}>
+                      <span className="hstack mono approval-detail" style={{ gap: 4 }}>
                         <FolderOpen style={{ width: 12, height: 12 }} />
                         {a.targetPath}
                       </span>

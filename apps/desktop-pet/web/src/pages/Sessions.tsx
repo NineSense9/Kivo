@@ -1,0 +1,250 @@
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, ChevronDown, ChevronRight, Folder, RefreshCw } from "lucide-react";
+import { Find, Filter, Head } from "../components/Desk";
+import { AgentIcon } from "../components/ui";
+import { basename, relTime, fmtNum } from "../lib/format";
+import { useKivo } from "../lib/store";
+import { sessionDisplayTitle } from "../lib/settings";
+import { agentMeta, STATE_META } from "../lib/agents";
+import type { SessionDetail, AgentSessionSnapshot } from "../lib/types";
+import { useLibrary, sessionRoute, type StudioProps, type Note } from "../lib/studio";
+import { Editor } from "./Prompts";
+
+export function Sessions({ groups, navigate }: StudioProps) {
+  const { settings, nodes, fetchDetail, source } = useKivo();
+  const [type, filter] = useState(""),
+    [q, query] = useState(""),
+    [mode, group] = useState(true);
+  const [pick, select] = useState(""),
+    [detail, load] = useState<SessionDetail | null>(),
+    [tab, set] = useState("全部");
+  const [draft, edit] = useState<Note>(),
+    [word, search] = useState(""),
+    [tick, refresh] = useState(0);
+  const notes = useLibrary<Note>("notes");
+  const [saved, mark] = useState(false);
+  const sessionKey = (s: AgentSessionSnapshot) => JSON.stringify([s.nodeId, s.adapterType, s.sessionId]);
+  const all = groups.flatMap((g) => g.sessions).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const host = (s: AgentSessionSnapshot) => nodes.find((n) => n.nodeId === s.nodeId)?.displayName || s.nodeId;
+  const title = (s: AgentSessionSnapshot) => sessionDisplayTitle(s, settings.sessionMeta);
+  const active = all.find((s) => sessionKey(s) === pick);
+  const ref = useRef(fetchDetail);
+  ref.current = fetchDetail;
+  useEffect(() => {
+    load(undefined);
+    let live = true;
+    if (active && active.state !== "offline")
+      void ref.current(active.nodeId, active.adapterType, active.sessionId).then((d) => {
+        if (live)
+          load(
+            d &&
+              d.nodeId === active.nodeId &&
+              d.adapterType === active.adapterType &&
+              d.sessionId === active.sessionId
+              ? d
+              : null,
+          );
+      });
+    return () => {
+      live = false;
+    };
+  }, [
+    pick,
+    tick,
+    source,
+    !!active,
+    active?.state === "offline",
+    settings.cloudUrl,
+    settings.localUrl,
+    settings.cloudToken,
+  ]);
+  const matched = all.filter(
+    (s) =>
+      (!type || s.adapterType === type) &&
+      [title(s), s.title, s.workspacePath, s.sessionId, s.summary, s.model, host(s), agentMeta(s.adapterType).name]
+        .join(" ")
+        .toLowerCase()
+        .includes(q.trim().toLowerCase()),
+  );
+  const clusters = new Map<string, AgentSessionSnapshot[]>();
+  for (const s of matched) {
+    const key = mode ? JSON.stringify([s.nodeId, s.workspacePath || ""]) : "all";
+    if (!clusters.has(key)) clusters.set(key, []);
+    clusters.get(key)!.push(s);
+  }
+  const steps = (detail?.steps || []).filter(
+    (s) =>
+      (tab === "全部" || (tab === "工具" ? s.kind === "tool" : ["user", "message"].includes(s.kind))) &&
+      [s.title, s.detail, s.tool].join(" ").toLowerCase().includes(word.trim().toLowerCase()),
+  );
+  return (
+    <div className="page-inner workdesk">
+      <Head title={pick ? "会话回放" : "会话库"}>
+        {pick && (
+          <button
+            className="btn sm"
+            onClick={() => {
+              select("");
+              search("");
+              set("全部");
+              mark(false);
+            }}
+          >
+            <ArrowLeft />
+            返回列表
+          </button>
+        )}
+      </Head>
+      {!pick ? (
+        <>
+          <div className="desk-tools">
+            <Filter
+              value={type}
+              set={filter}
+              label="会话 Agent"
+              all="全部 Agent"
+              options={groups.map((g) => [g.type, g.meta.name])}
+            />
+            <Find label="搜索历史会话" value={q} set={query} />
+            <div className="fleet-filter">
+              {["按时间", "按项目"].map((x, i) => (
+                <button key={x} aria-pressed={mode === !!i} onClick={() => group(!!i)}>
+                  {x}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="desk-meta">当前设备快照 · {matched.length} 个会话 · 可搜索标题、设备、目录和会话 ID</div>
+          <section className="archive">
+            {[...clusters].map(([key, ss]) => (
+              <details open key={key}>
+                <summary>
+                  <ChevronDown />
+                  <Folder />
+                  <b>{mode ? basename(ss[0].workspacePath) || "未上报目录" : "最近更新"}</b>
+                  {mode && (
+                    <small className="truncate">
+                      {host(ss[0])}　{ss[0].workspacePath}
+                    </small>
+                  )}
+                  <div className="spacer" />
+                  {ss.length}
+                </summary>
+                {ss.map((s) => (
+                  <button key={sessionKey(s)} className="archive-item" onClick={() => select(sessionKey(s))}>
+                    <AgentIcon type={s.adapterType} size={21} />
+                    <b className="truncate">{title(s)}</b>
+                    <span>{agentMeta(s.adapterType).name}</span>
+                    <small>{STATE_META[s.state].label}</small>
+                    <small>{relTime(s.updatedAt)}</small>
+                    <ChevronRight />
+                  </button>
+                ))}
+              </details>
+            ))}
+            {!matched.length && <div className="desk-empty">当前范围暂无会话</div>}
+          </section>
+        </>
+      ) : !active ? (
+        <p>会话已不在设备快照中。</p>
+      ) : (
+        <>
+          <div className="desk-tools">
+            <AgentIcon type={active.adapterType} size={24} />
+            <h2 className="truncate">{title(active)}</h2>
+            <small>{host(active)}</small>
+            <div className="spacer" />
+            <button aria-label="重新读取" onClick={() => refresh((v) => v + 1)}>
+              <RefreshCw size={14} />
+            </button>
+            <button className="btn sm" onClick={() => navigate(sessionRoute(active))}>
+              查看会话详情
+              <ChevronRight />
+            </button>
+          </div>
+          {!detail ? (
+            <p className="desk-empty">
+              {active.state === "offline"
+                ? "设备离线，暂时无法读取。"
+                : detail === undefined
+                  ? "正在读取…"
+                  : "没有可用的匹配记录。"}
+            </p>
+          ) : (
+            <>
+              <div className="desk-meta">
+                {active.workspacePath || "未上报目录"}　·　{detail.metrics?.toolCalls ?? "—"} 次工具调用　·　输出{" "}
+                {fmtNum(detail.metrics?.outputTokens)} tokens　·　仅显示适配器提供的步骤
+              </div>
+              <div className="desk-tools">
+                <div className="fleet-filter">
+                  {["全部", "对话", "工具"].map((x) => (
+                    <button key={x} aria-pressed={tab === x} onClick={() => set(x)}>
+                      {x}
+                    </button>
+                  ))}
+                </div>
+                <Find value={word} set={search} label="搜索步骤" />
+                {saved && <small>已保存到提示词库</small>}
+              </div>
+              <div className="read-layout">
+                <div className="read-main">
+                  {steps.map((s, i) => (
+                    <section className={"read-step " + s.kind} id={"step-" + i} key={i}>
+                      <small>
+                        {s.kind === "user" ? "我" : s.tool || agentMeta(active.adapterType).name}　
+                        {new Date(s.startedAt).toLocaleTimeString()}
+                      </small>
+                      <b>{s.title}</b>
+                      {s.detail && s.detail !== s.title && <p>{s.detail}</p>}
+                      {s.kind === "user" && (
+                        <button
+                          className="btn sm"
+                          onClick={() =>
+                            edit({
+                              id: crypto.randomUUID(),
+                              title: title(active).slice(0, 80),
+                              body: s.detail || s.title,
+                            })
+                          }
+                        >
+                          存为提示词
+                        </button>
+                      )}
+                    </section>
+                  ))}
+                  {!steps.length && <div className="desk-empty">没有匹配的步骤</div>}
+                </div>
+                <aside>
+                  <h3>步骤目录 · {steps.length}</h3>
+                  {steps.map((s, i) => (
+                    <button
+                      className="truncate"
+                      key={i}
+                      title={s.title}
+                      onClick={() => document.getElementById("step-" + i)?.scrollIntoView({ block: "nearest" })}
+                    >
+                      {i + 1}　{s.title}
+                    </button>
+                  ))}
+                </aside>
+              </div>
+            </>
+          )}
+        </>
+      )}
+      {notes.error && <p role="alert">{notes.error}</p>}
+      {draft && (
+        <Editor
+          note={draft}
+          close={() => edit(undefined)}
+          onSave={(n) => {
+            const ok = notes.save([n, ...notes.items]);
+            mark(ok);
+            return ok;
+          }}
+        />
+      )}
+    </div>
+  );
+}

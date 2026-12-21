@@ -202,10 +202,12 @@ function useSocket(url: string, onMessage: (data: unknown) => void, enabled = tr
         return;
       }
       ws.onopen = () => {
+        if (closed) return;
         attempt = 0;
         setState("online");
       };
       ws.onmessage = (ev) => {
+        if (closed) return;
         try {
           handler.current(JSON.parse(String(ev.data)));
         } catch {
@@ -279,6 +281,9 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       });
     }
   }, []);
+
+  useEffect(()=>{setLocal(null);setLocalEvents([])},[settings.localUrl]);
+  useEffect(()=>{setCloud(null)},[settings.cloudUrl,settings.cloudToken]);
 
   const localLink = useSocket(wsUrl(settings.localUrl, "/ws"), (data) => {
     const msg = data as { type?: string; node?: MachineNode; policy?: PolicyConfig; cloudConnected?: boolean; event?: AgentEvent };
@@ -591,6 +596,11 @@ export function KivoProvider({ children }: { children: ReactNode }) {
 
   const listNodeDirs = useCallback(
     async (nodeId: string, dirPath?: string): Promise<DirListResult> => {
+      if (isDemo && nodeId!=="studio-win32") {
+        const base=nodeId==="macbook-air"?"/Users/studio/Projects":"/home/lab";
+        return {currentPath:dirPath||base,roots:[{label:"项目",path:base}],parentPath:dirPath?base:undefined,
+          entries:dirPath===base+"/Kivo"?[]:[{name:"Kivo",path:base+"/Kivo"}],platform:nodeId==="macbook-air"?"darwin":"linux"};
+      }
       if (isDemo) {
         const cur = dirPath || "D:\\";
         return {

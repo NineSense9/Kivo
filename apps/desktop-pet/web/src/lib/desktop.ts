@@ -1,5 +1,6 @@
 export interface KivoDesktopBridge {
   isDesktop: true;
+  updates?(action?:boolean|"check"): Promise<{enabled:boolean;last?:number;message:string}>;
   platform: string;
   petClick(): void;
   petDrag(dx: number, dy: number): void;

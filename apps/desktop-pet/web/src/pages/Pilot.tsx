@@ -1,0 +1,261 @@
+import { useState } from "react";
+import { ArrowRight, Bookmark, ChevronRight, FolderOpen, Plus, Sparkles, Trash2 } from "lucide-react";
+import { Head } from "../components/Desk";
+import { KivoAvatar, AgentIcon, OsIcon } from "../components/ui";
+import { RemoteFolderModal } from "../components/RemoteFolderModal";
+import { useKivo } from "../lib/store";
+import { directoryValid, transfer, useLibrary, type StudioProps, type Project } from "../lib/studio";
+import { basename, fmtTps } from "../lib/format";
+import { agentMeta } from "../lib/agents";
+
+export function Pilot({ groups, navigate }: StudioProps) {
+  const { nodes, settings, isDemo, hives, pairedDevices } = useKivo();
+  const origin = JSON.stringify([isDemo ? "demo" : "live", settings.cloudUrl, settings.localUrl]);
+  const projects = useLibrary<Project>("projects");
+  const [id, setId] = useState(""),
+    [agent, choose] = useState(""),
+    [dir, path] = useState("");
+  const [body, edit] = useState(""),
+    [browse, open] = useState(false),
+    [name, title] = useState("");
+  const online = (n: (typeof nodes)[number]) =>
+    n.online && !pairedDevices.some((p) => p.nodeId === n.nodeId && p.status === "revoked");
+  const node = nodes.find((n) => n.nodeId === id && online(n));
+  const adapters = node?.adapters.filter((a) => a.installed && !settings.hiddenAgents.includes(a.type)) || [];
+  const valid =
+    !!node &&
+    directoryValid(dir, node.osPlatform) &&
+    adapters.some(
+      (a) => a.type === agent && a.capabilities.l2Dispatch && a.capabilities.workspaceDispatch !== false,
+    );
+  const count = groups.reduce((s, g) => s + g.active.length, 0);
+  const pending = groups.reduce((s, g) => s + g.approvals.length, 0);
+  const list = projects.items.filter((p) => p.origin === origin);
+  const active = list.find((p) => p.node === id && p.agent === agent && p.dir === dir);
+  const select = (key: string) => {
+    if (key === id) return;
+    setId(key);
+    choose("");
+    path("");
+    title("");
+    open(false);
+  };
+  const pick = (p: Project) => {
+    select(p.node);
+    choose(p.agent);
+    path(p.dir);
+    title(p.name);
+  };
+  const recents = [
+    ...new Set(node?.sessions.map((s) => s.workspacePath).filter((v): v is string => !!v) || []),
+  ].slice(0, 4);
+  const waiting = hives
+    .flatMap((h) => h.workers)
+    .filter((w) => w.status === "reconciling" || w.status === "stop_unconfirmed").length;
+  return (
+    <div className="page-inner workdesk pilot">
+      <Head title="Kivo 调度">
+        <button className="btn sm" onClick={() => navigate("/hive")}>
+          蜂巢协作
+          <ChevronRight />
+        </button>
+      </Head>
+      <div className="pilot-intro">
+        <KivoAvatar mood={count ? "running" : "idle"} size={70} shadow={false} />
+        <div>
+          <h2>{count ? count + " 个会话正在工作" : "准备好接收任务"}</h2>
+          <div>
+            {nodes.filter(online).length} 台设备在线　·　{pending} 项待审批　·　{waiting} 项待核实
+          </div>
+        </div>
+        <div className="spacer" />
+        {pending > 0 && (
+          <button className="btn sm" onClick={() => navigate("/approvals")}>
+            查看审批
+          </button>
+        )}
+        <button className="btn sm" onClick={() => navigate("/chat")}>
+          <Sparkles />与 Kivo 对话
+        </button>
+      </div>
+      <div className="pilot-grid">
+        <section className="desk-pane plan">
+          <h2>指定执行位置</h2>
+          <h3>设备</h3>
+          <div className="desk-chips">
+            {nodes.map((n) => (
+              <button
+                key={n.nodeId}
+                disabled={!online(n)}
+                aria-pressed={node === n}
+                onClick={() => select(n.nodeId)}
+              >
+                <OsIcon platform={n.osPlatform} tags={n.tags} />
+                {n.displayName}
+                <i className={"dot " + (online(n) ? "ok" : "muted")} />
+              </button>
+            ))}
+            <button onClick={() => navigate("/devices")}>
+              <Plus />
+              管理设备
+            </button>
+          </div>
+          <h3>执行 Agent</h3>
+          <div className="desk-chips">
+            {adapters.map((a) => {
+              const can = a.capabilities.l2Dispatch && a.capabilities.workspaceDispatch !== false;
+              return (
+                <button
+                  disabled={!can}
+                  key={a.type}
+                  aria-pressed={a.type === agent && can}
+                  onClick={() => choose(a.type)}
+                >
+                  <AgentIcon type={a.type} size={18} />
+                  {agentMeta(a.type).name}
+                  {!can && <small>{a.capabilities.l2Dispatch ? "不支持目录" : "仅监控"}</small>}
+                </button>
+              );
+            })}
+            {!adapters.length && <small>{node ? "这台设备没有可见的 Agent" : "先选择在线设备"}</small>}
+          </div>
+          <h3>项目文件夹</h3>
+          <div className="desk-tools">
+            <input
+              className="input"
+              aria-label="项目目录"
+              disabled={!node}
+              placeholder="目标电脑上的绝对路径"
+              value={dir}
+              onChange={(e) => path(e.target.value)}
+            />
+            <button disabled={!node} className="btn" onClick={() => open(true)}>
+              <FolderOpen />
+              浏览目录
+            </button>
+          </div>
+          <div className="recent-paths">
+            {recents.map((x) => (
+              <button key={x} onClick={() => path(x)} title={x}>
+                <FolderOpen />
+                {basename(x)}
+              </button>
+            ))}
+          </div>
+          <h3>任务内容</h3>
+          <textarea
+            aria-label="调度任务"
+            className="input"
+            placeholder="例如，运行项目测试，汇总失败原因并给出修改建议。"
+            value={body}
+            onChange={(e) => edit(e.target.value)}
+          />
+          {((id && !node) ||
+            (agent && !adapters.some((a) => a.type === agent)) ||
+            (dir && node && !directoryValid(dir, node.osPlatform))) && (
+            <p role="alert">请核对设备、Agent 和绝对目录，目标不可用时不会改投其他设备。</p>
+          )}
+          <div className="desk-actions">
+            <small>下一步可插入提示词并核对目标</small>
+            <button
+              className="btn primary"
+              disabled={!valid}
+              onClick={() => transfer(navigate, "dispatch", { agent, node: id, dir, body, origin })}
+            >
+              核对派发
+              <ArrowRight />
+            </button>
+          </div>
+        </section>
+        <aside>
+          <section className="desk-pane">
+            <h2>
+              <Bookmark />
+              常用项目
+            </h2>
+            <small>在本机记住设备、Agent 和目录</small>
+            <div className="desk-tools">
+              <input
+                aria-label="项目名称"
+                className="input"
+                maxLength={40}
+                value={name}
+                placeholder={basename(dir) || "项目名称"}
+                onChange={(e) => title(e.target.value)}
+              />
+              <button
+                className="btn sm"
+                disabled={!valid}
+                onClick={() =>
+                  projects.save([
+                    { name: name.trim() || basename(dir) || dir, agent, node: id, dir, origin },
+                    ...projects.items.filter((p) => p !== active),
+                  ])
+                }
+              >
+                {active ? "更新" : "保存项目"}
+              </button>
+            </div>
+            {projects.error && <p role="alert">{projects.error}</p>}
+            {list.map((p) => (
+              <div className="project-link" key={JSON.stringify(p)}>
+                <button onClick={() => pick(p)} aria-pressed={active === p}>
+                  <b>{p.name}</b>
+                  <small>
+                    {nodes.find((n) => n.nodeId === p.node)?.displayName || "不可用"} · {agentMeta(p.agent).name}
+                  </small>
+                  <small className="truncate" title={p.dir}>
+                    {p.dir}
+                  </small>
+                </button>
+                <button title="移除快捷方式" onClick={() => projects.save(projects.items.filter((x) => x !== p))}>
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            ))}
+          </section>
+          <section className="desk-pane">
+            <h2>正在运行</h2>
+            {groups.flatMap((g) =>
+              g.active.map((s) => (
+                <button
+                  className="pilot-live"
+                  key={JSON.stringify([g.type, s.nodeId, s.sessionId])}
+                  onClick={() =>
+                    navigate(
+                      "/agent/" +
+                        encodeURIComponent(g.type) +
+                        "?" +
+                        new URLSearchParams({ node: s.nodeId, session: s.nodeId + ":" + s.sessionId }),
+                    )
+                  }
+                >
+                  <AgentIcon type={g.type} size={23} />
+                  <span>
+                    <b>{g.meta.name}</b>
+                    <small>{nodes.find((n) => n.nodeId === s.nodeId)?.displayName}</small>
+                  </span>
+                  <small>{fmtTps(s.tokPerSec)} tok/s</small>
+                </button>
+              )),
+            )}
+            {!count && <small>暂无活跃会话</small>}
+          </section>
+        </aside>
+      </div>
+      {node && browse && (
+        <RemoteFolderModal
+          key={id}
+          node={node}
+          initialPath={dir || undefined}
+          bookmarks={recents}
+          onClose={() => open(false)}
+          onSelect={(x) => {
+            path(x);
+            open(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}

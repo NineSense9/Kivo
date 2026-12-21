@@ -160,13 +160,19 @@ export function CommandPalette({
         ),
         run: () => {
           onClose();
-          navigate(`/agent/${s.adapterType}?session=${encodeURIComponent(`${s.nodeId}:${s.sessionId}`)}`);
+          navigate(`/agent/${s.adapterType}?session=${encodeURIComponent(`${s.nodeId}:${s.sessionId}`)}&node=${encodeURIComponent(s.nodeId)}`);
         },
       });
     }
 
     const pages: Array<{ path: string; label: string; kw: string; icon: ReactNode }> = [
       { path: "/", label: "工作室总览", kw: "overview home 总览 首页", icon: <LayoutDashboard style={{ width: 16, height: 16 }} /> },
+      { path: "/pilot", label: "Kivo 调度", kw: "pilot", icon: <LayoutDashboard size={16}/> },
+      { path: "/sessions", label: "会话库", kw: "sessions", icon: <LayoutDashboard size={16}/> },
+      { path: "/prompts", label: "提示词库", kw: "prompts", icon: <LayoutDashboard size={16}/> },
+      { path: "/accounts", label: "账号与额度", kw: "accounts", icon: <LayoutDashboard size={16}/> },
+      { path: "/extensions", label: "扩展管理", kw: "extensions", icon: <LayoutDashboard size={16}/> },
+      { path: "/usage", label: "用量分析", kw: "usage", icon: <LayoutDashboard size={16}/> },
       { path: "/chat", label: "对话与呼叫", kw: "chat ai 对话 聊天", icon: <MessageSquareText style={{ width: 16, height: 16 }} /> },
       { path: "/approvals", label: "审批中心", kw: "approvals 审批 确认", icon: <ShieldCheck style={{ width: 16, height: 16 }} /> },
       { path: "/devices", label: "设备与多机部署", kw: "devices docker node 设备 多机", icon: <MonitorSmartphone style={{ width: 16, height: 16 }} /> },

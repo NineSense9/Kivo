@@ -68,7 +68,7 @@ export function RemoteFolderModal({
 
   const isLocal = node.nodeId === localNodeId;
   const currentPath = data?.currentPath ?? "";
-  const canConfirm = Boolean(currentPath.trim());
+  const canConfirm = !loading && !data?.error && !!currentPath.trim() && currentPath===pathInput.trim();
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -245,7 +245,7 @@ export function RemoteFolderModal({
             <button
               type="button"
               className="btn sm primary"
-              disabled={!canConfirm && !pathInput.trim()}
+              disabled={!canConfirm}
               onClick={() => onSelect((currentPath || pathInput).trim())}
             >
               <Check />

@@ -1,3 +1,4 @@
+import { clearDraft, getDraft, stored, directoryValid, type Addon, type Note } from "../lib/studio";
 import { useEffect, useMemo, useState, type DragEvent } from "react";
 import {
   AlertTriangle,
@@ -105,17 +106,29 @@ function rememberWorkspaceForNode(nodeKey: string, dir: string): Record<string, 
 }
 
 export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate: (p: string) => void }) {
-  const { dispatch, policy, localNodeId, settings } = useKivo();
-  const initial = hashQuery().get("agent") ?? groups.find((g) => g.canDispatch)?.type ?? "antigravity";
+  const { dispatch, policy, localNodeId, settings, isDemo, pairedDevices } = useKivo();
+  const [draft] = useState(getDraft);
+  const [notes] = useState(() => stored<Note>("notes"));
+  const [addons] = useState(() => stored<Addon>("addons"));
+  const locked = !!draft?.origin;
+  const [sent, markSent] = useState(false);
+  const initial =
+    draft?.agent ?? hashQuery().get("agent") ?? groups.find((g) => g.canDispatch)?.type ?? "antigravity";
   const [agent, setAgent] = useState(initial);
   const group = groups.find((g) => g.type === agent);
   const allHosts = group?.hosts ?? [];
   const hosts = allHosts.filter((h) => h.adapter.capabilities.l2Dispatch);
-  const [nodeId, setNodeId] = useState<string | undefined>(() => hashQuery().get("node") ?? hosts[0]?.node.nodeId);
-  const [savedWorkspacesMap, setSavedWorkspacesMap] = useState<Record<string, string[]>>(() => readSavedWorkspacesMap());
+  const [nodeId, setNodeId] = useState<string | undefined>(
+    () => draft?.node ?? hashQuery().get("node") ?? hosts[0]?.node.nodeId,
+  );
+  const [savedWorkspacesMap, setSavedWorkspacesMap] = useState<Record<string, string[]>>(() =>
+    readSavedWorkspacesMap(),
+  );
   const [savedModelMap, setSavedModelMap] = useState<Record<string, string>>(() => readSavedModelMap());
   const [workspace, setWorkspace] = useState("");
-  const [prompt, setPrompt] = useState("");
+  const [prompt, setPrompt] = useState(draft?.body || "");
+  const entries = [...notes, ...addons.filter((x) => x.agents.includes(agent)).flatMap((x) => x.actions)];
+  const expired = hashQuery().has("draft") && !draft;
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [remoteBrowserOpen, setRemoteBrowserOpen] = useState(false);
@@ -127,6 +140,22 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const chosenNodeKey = chosenNode?.nodeId ?? "__default__";
   const isTargetLocal = Boolean(chosenNode && localNodeId && chosenNode.nodeId === localNodeId);
 
+  const invalid =
+    expired ||
+    (!!workspace &&
+      (!chosenNode ||
+        !directoryValid(workspace, chosenNode.osPlatform) ||
+        chosenHost?.adapter.capabilities.workspaceDispatch === false)) ||
+    pairedDevices.some((p) => p.nodeId === nodeId && p.status === "revoked") ||
+    (locked &&
+      (!chosenNode?.online ||
+        !directoryValid(workspace, chosenNode.osPlatform) ||
+        draft?.origin !== JSON.stringify([isDemo ? "demo" : "live", settings.cloudUrl, settings.localUrl]) ||
+        draft?.node !== nodeId ||
+        draft?.agent !== agent ||
+        draft?.dir !== workspace ||
+        sent));
+
   const availableModels = useMemo(() => {
     const out: Array<{ id: string; label: string }> = [];
     const push = (id?: string, label?: string) => {
@@ -135,18 +164,16 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
       out.push({ id: v, label: label?.trim() || v });
     };
     for (const m of chosenHost?.adapter.availableModels ?? []) push(m.id, m.label);
-    for (const h of hosts) {
-      for (const m of h.adapter.availableModels ?? []) push(m.id, m.label);
-    }
     if (group?.type !== "dsh") {
       for (const s of group?.sessions ?? []) {
-        if (s.model) push(s.model, s.model);
+        if (s.nodeId === chosenNode?.nodeId && s.model) push(s.model, s.model);
       }
     }
     return out;
   }, [chosenHost, hosts, group]);
 
-  const selectedModelRaw = group ? (savedModelMap[group.type] ?? "") : "";
+  const modelKey = JSON.stringify([chosenNodeKey, agent]);
+  const selectedModelRaw = group ? (savedModelMap[modelKey] ?? "") : "";
   const selectedModel = availableModels.some((m) => m.id === selectedModelRaw) ? selectedModelRaw : "";
   const selectedModelLabel = availableModels.find((m) => m.id === selectedModel)?.label;
 
@@ -159,7 +186,8 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   // Scope quick workspace chips strictly to the selected target device so paths never mix across machines.
   const recentWorkspaces = useMemo(() => {
     const out: string[] = [];
-    const isNoisyTemp = (p: string) => /\\appdata\\local\\temp\\|~[0-9a-f]{4}~|\/tmp\/|__workbuddy_cli_host__/i.test(p);
+    const isNoisyTemp = (p: string) =>
+      /\\appdata\\local\\temp\\|~[0-9a-f]{4}~|\/tmp\/|__workbuddy_cli_host__/i.test(p);
     const push = (w?: string) => {
       const v = w?.trim();
       if (!v || isNoisyTemp(v) || out.some((x) => x.toLowerCase() === v.toLowerCase())) return;
@@ -181,7 +209,8 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
 
   // Reset workspace suggestion whenever switching target device so Machine A's path isn't sent to Machine B.
   useEffect(() => {
-    setWorkspace(recentWorkspaces[0] ?? "");
+    setWorkspace(locked ? (draft?.dir ?? "") : "");
+    setRemoteBrowserOpen(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chosenNodeKey]);
 
@@ -222,22 +251,50 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
 
   const preview = useMemo(() => {
     if (!chosenNode) return { tone: "warn" as const, outcome: "尚未选择设备", text: "请选择支持派发的目标设备。" };
-    if (!policy) return { tone: "info" as const, outcome: "节点默认策略", text: "未读取到权限配置，将使用节点默认策略。" };
-    if (policy.tier === "observer") return { tone: "err" as const, outcome: "将被拦截", text: "当前为「只读观察」模式，所有远程派活都会被拒绝。" };
+    if (!policy)
+      return { tone: "info" as const, outcome: "节点默认策略", text: "未读取到权限配置，将使用节点默认策略。" };
+    if (policy.tier === "observer")
+      return {
+        tone: "err" as const,
+        outcome: "将被拦截",
+        text: "当前为「只读观察」模式，所有远程派活都会被拒绝。",
+      };
     const wl = policy.workspaceWhitelist;
-    const inWl = wl.length === 0 || (workspace && wl.some((w) => workspace.toLowerCase().startsWith(w.toLowerCase())));
-    if (!inWl) return { tone: "warn" as const, outcome: "需人工审批", text: "目录不在白名单内，任务会先进入审批中心等待你确认。" };
-    if (chosenNode && !chosenNode.online) return { tone: "warn" as const, outcome: "离线排队", text: "目标设备离线，主控端将临时保留请求，重连后重新检查权限。重启主控端会丢失未派发的普通请求。" };
-    if (!isTargetLocal && policy.tier === "copilot") return { tone: "warn" as const, outcome: "可能需审批", text: "跨设备派发默认需要人工审批。" };
+    const inWl =
+      wl.length === 0 ||
+      (workspace &&
+        wl.some(
+          (w) =>
+            workspace === w ||
+            workspace.startsWith(w.replace(/[\\/]+$/, "") + (chosenNode.osPlatform === "win32" ? "\\" : "/")),
+        ));
+    if (!inWl)
+      return {
+        tone: "warn" as const,
+        outcome: "需人工审批",
+        text: "目录不在白名单内，任务会先进入审批中心等待你确认。",
+      };
+    if (chosenNode && !chosenNode.online)
+      return {
+        tone: "warn" as const,
+        outcome: "离线排队",
+        text: "目标设备离线，主控端将临时保留请求，重连后重新检查权限。重启主控端会丢失未派发的普通请求。",
+      };
+    if (!isTargetLocal && policy.tier === "copilot")
+      return { tone: "warn" as const, outcome: "可能需审批", text: "跨设备派发默认需要人工审批。" };
     return { tone: "ok" as const, outcome: "等待下发", text: "实际执行与审批以主控端和目标节点的检查结果为准。" };
   }, [policy, workspace, chosenNode, isTargetLocal]);
 
   const submit = async () => {
-    if (!prompt.trim() || !group || !chosenNode) return;
+    if (busy || invalid || !prompt.trim() || !group || !chosenNode) return;
     setBusy(true);
     setResult(null);
     if (workspace.trim()) setSavedWorkspacesMap(rememberWorkspaceForNode(chosenNodeKey, workspace));
     try {
+      if (locked) {
+        markSent(true);
+        clearDraft();
+      }
       const r = await dispatch({
         nodeId: chosenNode?.nodeId,
         adapterType: group.type,
@@ -252,21 +309,21 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         setPrompt("");
       }
     } catch (e) {
-      setResult({ ok: false, message: e instanceof Error ? e.message : "派发失败" });
+      setResult({ ok: false, message: "派发未确认，请先核实执行状态。" + (e instanceof Error ? e.message : "") });
     } finally {
       setBusy(false);
     }
   };
 
   const accent = group?.meta.accent ?? "#60a5fa";
-  const recentSessions = (group?.sessions ?? []).filter(s => s.nodeId === chosenNode?.nodeId).slice(0, 4);
+  const recentSessions = (group?.sessions ?? []).filter((s) => s.nodeId === chosenNode?.nodeId).slice(0, 4);
 
   return (
     <div className="page-inner dispatch-page" style={{ ["--accent" as string]: accent }}>
       <div className="page-head">
         <div>
           <div className="page-title">派发任务</div>
-          <div className="page-desc">选好 Agent、设备与项目目录，写下一句话即可跨机调度；云端与本机双层策略会自动护航。</div>
+          <div className="page-desc">提交前请核对设备、目录和任务内容。留空目录时使用客户端默认位置。</div>
         </div>
         <div className="page-actions">
           <button className="btn sm" onClick={() => navigate("/policy")}>
@@ -276,7 +333,35 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         </div>
       </div>
 
-      {!group && <div className="banner"><AlertTriangle />目标 Agent 不可用，请重新选择。</div>}
+      {expired && (
+        <div className="banner">
+          临时草稿已失效，请重新选择项目或提示词。
+          <button className="btn" onClick={() => navigate("/pilot")}>
+            返回调度
+          </button>
+        </div>
+      )}
+      {locked && (
+        <div className="banner info">
+          <ShieldCheck />
+          <span className="grow">
+            {sent ? "本次派发已提交，请先核实处理结果" : invalid ? "目标不可用，禁止派发" : "已锁定执行位置"} ·{" "}
+            {chosenNode?.displayName || nodeId} / {group?.meta.name} / {draft?.dir}
+          </span>
+          <button className="btn sm" onClick={() => navigate("/pilot")}>
+            返回调度
+          </button>
+        </div>
+      )}
+      {!locked && workspace && invalid && (
+        <div className="banner">请检查目标设备和目录。需要本地绝对路径及支持目录派发的客户端。</div>
+      )}
+      {!group && (
+        <div className="banner">
+          <AlertTriangle />
+          目标 Agent 不可用，请重新选择。
+        </div>
+      )}
       {/* Top visual Agent roster deck */}
       <section className="dispatch-roster" aria-label="选择目标 Agent">
         {groups.map((g) => {
@@ -288,8 +373,12 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               type="button"
               className={`d-agent${selected ? " on" : ""}${!g.canDispatch ? " locked" : ""}`}
               style={{ ["--a-accent" as string]: g.meta.accent }}
-              disabled={!g.canDispatch}
-              title={g.canDispatch ? `派发给 ${g.meta.name}` : `${g.meta.name} 当前为仅监控模式（未检测到 CLI 派活入口）`}
+              disabled={locked || !g.canDispatch}
+              title={
+                g.canDispatch
+                  ? `派发给 ${g.meta.name}`
+                  : `${g.meta.name} 当前为仅监控模式（未检测到 CLI 派活入口）`
+              }
               onClick={() => {
                 setAgent(g.type);
                 // Keep explicit device selection across agent changes. Do not silently redirect.
@@ -337,7 +426,12 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
             setDragOver(true);
           }}
           onDragLeave={() => setDragOver(false)}
-          onDrop={onDropFolder}
+          onDrop={(e) => {
+            if (locked) {
+              e.preventDefault();
+              setDragOver(false);
+            } else onDropFolder(e);
+          }}
         >
           <div className="composer-top">
             <div className="composer-ctx-group">
@@ -358,10 +452,14 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                       <button
                         key={h.node.nodeId}
                         type="button"
-                        disabled={!canSend}
+                        disabled={locked || !canSend}
                         className={`c-pill${active ? " on" : ""}`}
                         style={!canSend ? { opacity: 0.48, cursor: "not-allowed" } : undefined}
-                        title={canSend ? `派发到 ${h.node.displayName}` : `${h.node.displayName} 上的 ${group?.meta.name} 当前仅监控（${h.adapter.notes ?? "未检测到 CLI 派活入口"}）`}
+                        title={
+                          canSend
+                            ? `派发到 ${h.node.displayName}`
+                            : `${h.node.displayName} 上的 ${group?.meta.name} 当前仅监控（${h.adapter.notes ?? "未检测到 CLI 派活入口"}）`
+                        }
                         onClick={() => canSend && setNodeId(h.node.nodeId)}
                       >
                         <span className={`dot ${!canSend ? "muted" : h.node.online ? "ok" : "warn"}`} />
@@ -382,18 +480,25 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               <div className="composer-ws-box">
                 <input
                   className="composer-ws-input mono"
+                  readOnly={locked}
                   placeholder="可选，点右侧选择或拖入文件夹"
                   value={workspace}
                   onChange={(e) => setWorkspace(e.target.value)}
                 />
-                {workspace && (
-                  <button type="button" className="composer-ws-clear" onClick={() => setWorkspace("")} title="不指定工作目录">
+                {workspace && !locked && (
+                  <button
+                    type="button"
+                    className="composer-ws-clear"
+                    onClick={() => setWorkspace("")}
+                    title="不指定工作目录"
+                  >
                     ×
                   </button>
                 )}
                 <button
                   type="button"
                   className="composer-browse"
+                  disabled={locked}
                   onClick={() => void browseFolder()}
                   title={
                     isTargetLocal && desktop?.pickDirectory
@@ -417,7 +522,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   <select
                     className="composer-model-select"
                     value={selectedModel}
-                    onChange={(e) => setSavedModelMap(saveModelForAgent(group.type, e.target.value))}
+                    onChange={(e) => setSavedModelMap(saveModelForAgent(modelKey, e.target.value))}
                     title="选择派发此任务时使用的模型"
                   >
                     <option value="">默认模型（跟随客户端）</option>
@@ -428,7 +533,11 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                     ))}
                   </select>
                 ) : (
-                  <span className="c-pill" style={{ opacity: 0.7, cursor: "default" }} title="该 Agent 的 CLI 将自动使用其配置文件中的默认模型">
+                  <span
+                    className="c-pill"
+                    style={{ opacity: 0.7, cursor: "default" }}
+                    title="该 Agent 的 CLI 将自动使用其配置文件中的默认模型"
+                  >
                     跟随客户端配置
                   </span>
                 )}
@@ -436,7 +545,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
             )}
           </div>
 
-          {recentWorkspaces.length > 0 && (
+          {!locked && recentWorkspaces.length > 0 && (
             <div className="composer-ws-quick">
               <span className="dim">{chosenNode ? `${chosenNode.displayName} 常用目录` : "常用目录"}</span>
               {recentWorkspaces.map((w) => (
@@ -473,6 +582,23 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               }}
             />
 
+            {entries.length > 0 && (
+              <div className="composer-starters">
+                <span className="composer-starters-tag">我的指令</span>
+                {entries.map((st, i) => (
+                  <button
+                    type="button"
+                    key={i}
+                    className="starter-chip"
+                    aria-label={"插入 " + st.title}
+                    title={st.body.slice(0, 240)}
+                    onClick={() => setPrompt((v) => (v ? v + "\n\n" + st.body : st.body))}
+                  >
+                    {st.title}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="composer-starters">
               <span className="composer-starters-tag">
                 <Sparkles />
@@ -483,7 +609,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   key={st.label}
                   type="button"
                   className="starter-chip"
-                  onClick={() => setPrompt(st.prompt)}
+                  onClick={() => setPrompt((v) => (v ? v + "\n\n" + st.prompt : st.prompt))}
                 >
                   {st.label}
                 </button>
@@ -500,7 +626,11 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   <button
                     className="btn sm"
                     onClick={() =>
-                      navigate(result.message.includes("审批") || result.message.includes("approval") ? "/approvals" : `/agent/${group?.type ?? agent}`)
+                      navigate(
+                        result.message.includes("审批") || result.message.includes("approval")
+                          ? "/approvals"
+                          : `/agent/${group?.type ?? agent}`,
+                      )
                     }
                   >
                     查看进度
@@ -513,13 +643,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
 
           <div className="composer-foot">
             <div className={`preflight-pill tone-${preview.tone}`} title={preview.text}>
-              {preview.tone === "ok" ? (
-                <CheckCircle2 />
-              ) : preview.tone === "err" ? (
-                <XCircle />
-              ) : (
-                <AlertTriangle />
-              )}
+              {preview.tone === "ok" ? <CheckCircle2 /> : preview.tone === "err" ? <XCircle /> : <AlertTriangle />}
               <span>{preview.outcome}</span>
               <span className="preflight-note truncate">{preview.text}</span>
             </div>
@@ -529,7 +653,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               <button
                 type="button"
                 className="btn primary composer-send"
-                disabled={busy || !prompt.trim() || !chosenNode}
+                disabled={invalid || busy || !prompt.trim() || !chosenNode}
                 onClick={() => void submit()}
               >
                 <Send />
@@ -553,7 +677,9 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   </div>
                 </div>
               </div>
-              <span className={`pill sm ${preview.tone === "ok" ? "ok" : preview.tone === "err" ? "err" : "warn"}`}>
+              <span
+                className={`pill sm ${preview.tone === "ok" ? "ok" : preview.tone === "err" ? "err" : "warn"}`}
+              >
                 {policy ? TIER_LABEL[policy.tier] : "默认"}
               </span>
             </div>
@@ -578,25 +704,31 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 <div>
                   <div className="flight-step-name">2. 本机节点复核</div>
                   <div className="flight-step-sub">
-                    {chosenNode?.online ? `${chosenNode.displayName} 在线 · 本地拒绝优先` : "设备离线 · 暂存于主控端内存"}
+                    {chosenNode?.online
+                      ? `${chosenNode.displayName} 在线 · 本地拒绝优先`
+                      : "设备离线 · 暂存于主控端内存"}
                   </div>
                 </div>
               </div>
 
               <div className="flight-step">
-                <span className={`flight-dot ${preview.tone === "ok" ? "run" : preview.tone === "err" ? "err" : "warn"}`}>
+                <span
+                  className={`flight-dot ${preview.tone === "ok" ? "run" : preview.tone === "err" ? "err" : "warn"}`}
+                >
                   {preview.tone === "ok" ? <Send /> : preview.tone === "err" ? <XCircle /> : <AlertTriangle />}
                 </span>
                 <div>
                   <div className="flight-step-name">3. {preview.outcome}</div>
-                  <div className="flight-step-sub">
-                    敏感动作（删文件 / git push / 桌面操控）会触发人工确认
-                  </div>
+                  <div className="flight-step-sub">是否触发审批取决于生效的权限规则</div>
                 </div>
               </div>
             </div>
 
-            <button className="btn sm" style={{ width: "100%", marginTop: 12 }} onClick={() => navigate("/policy")}>
+            <button
+              className="btn sm"
+              style={{ width: "100%", marginTop: 12 }}
+              onClick={() => navigate("/policy")}
+            >
               <ShieldCheck />
               管理白名单与权限档位
             </button>
@@ -617,34 +749,41 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 {recentSessions.map((s) => {
                   const displayTitle = sessionDisplayTitle(s, settings.sessionMeta);
                   return (
-                  <div key={`${s.nodeId}:${s.sessionId}`} className="recent-row">
-                    <button
-                      type="button"
-                      className="recent-main"
-                      onClick={() => navigate(`/agent/${s.adapterType}?session=${encodeURIComponent(`${s.nodeId}:${s.sessionId}`)}`)}
-                      title={displayTitle}
-                    >
-                      <StateDot state={s.state} />
-                      <span className="truncate">{displayTitle}</span>
-                    </button>
-                    <div className="recent-sub">
-                      <span>{relTime(s.updatedAt)}</span>
-                      {s.workspacePath && (
-                        <button
-                          type="button"
-                          className="recent-ws mono"
-                          onClick={() => {
-                            if (hosts.some((h) => h.node.nodeId === s.nodeId)) setNodeId(s.nodeId);
-                            setWorkspace(s.workspacePath ?? "");
-                            if (s.workspacePath) setSavedWorkspacesMap(rememberWorkspaceForNode(s.nodeId, s.workspacePath));
-                          }}
-                          title={`填入目录：${s.workspacePath}`}
-                        >
-                          用此目录 · {basename(s.workspacePath)}
-                        </button>
-                      )}
+                    <div key={`${s.nodeId}:${s.sessionId}`} className="recent-row">
+                      <button
+                        type="button"
+                        className="recent-main"
+                        onClick={() =>
+                          navigate(
+                            `/agent/${s.adapterType}?session=${encodeURIComponent(`${s.nodeId}:${s.sessionId}`)}`,
+                          )
+                        }
+                        title={displayTitle}
+                      >
+                        <StateDot state={s.state} />
+                        <span className="truncate">{displayTitle}</span>
+                      </button>
+                      <div className="recent-sub">
+                        <span>{relTime(s.updatedAt)}</span>
+                        {s.workspacePath && (
+                          <button
+                            type="button"
+                            className="recent-ws mono"
+                            disabled={locked}
+                            onClick={() => {
+                              if (hosts.some((h) => h.node.nodeId === s.nodeId)) setNodeId(s.nodeId);
+                              if (locked) return;
+                              setWorkspace(s.workspacePath ?? "");
+                              if (s.workspacePath)
+                                setSavedWorkspacesMap(rememberWorkspaceForNode(s.nodeId, s.workspacePath));
+                            }}
+                            title={`填入目录：${s.workspacePath}`}
+                          >
+                            用此目录 · {basename(s.workspacePath)}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
                   );
                 })}
               </div>

@@ -16,7 +16,7 @@ interface Msg {
 const WELCOME: Msg = {
   id: 0,
   role: "kivo",
-  text: "你好，我是 Kivo。我能实时看到你所有设备上的 Agent、子代理和任务进度；你也可以直接对我说“让 Codex 在 D:\\Kivo 跑一下测试”来自然语言派活，或点右上角语音呼叫我。",
+  text: "我是 Kivo，可以汇总已连接设备的状态。精确派发时请使用 Kivo 调度，选择电脑、Agent 和项目目录。对话中的操作请求也可能触发派发或审批。",
 };
 
 const QUICK = [

@@ -14,7 +14,7 @@ const platforms:Record<string,string> = {win32:"Windows",darwin:"macOS",linux:"L
 
 function Instance({g,online,navigate}:{g:AgentGroup;online:boolean;navigate:Navigate}) {
   const {node,adapter}=g.hosts[0];
-  const {item,pct,quota,value}=useFirstQuota(node.nodeId,g.type,online);
+  const {item,pct,quota,value,low}=useFirstQuota(node.nodeId,g.type,online);
   const dispatchable=online&&adapter.capabilities.l2Dispatch;
   const name=node.displayName+" 的 "+g.meta.name;
   const state=online?g.state:"offline";
@@ -33,7 +33,7 @@ function Instance({g,online,navigate}:{g:AgentGroup;online:boolean;navigate:Navi
       <small className="truncate" title={online?step:undefined}>{!online?"暂停更新":g.active.length?g.active.length+" 个活跃会话":step || "暂无会话"}</small>
     </div>
     <div className="instance-quota" title={online?[quotaLabel, item?.resetAt ? "重置于 "+new Date(item.resetAt).toLocaleString() : quota?.note].filter(Boolean).join(" · "):undefined}>
-      <span>{online?value:"—"}{online&&pct!==null&&<i className="quota-track"><i style={{width:pct+"%",background:pct<15?"var(--warn)":g.meta.accent}}/></i>}</span>
+      <span>{online?value:"—"}{online&&pct!==null&&<i className="quota-track"><i style={{width:pct+"%",background:low?"var(--warn)":g.meta.accent}}/></i>}</span>
       <small className="truncate">{quotaLabel}</small>
     </div>
     <span className="num instance-rate">{online&&g.active.length?fmtTps(g.tokPerSec):"—"}</span>
@@ -136,9 +136,9 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
           <CircleHelp size={16}/><span className="truncate">{agentMeta(w.adapterType).name} · {w.title}</span>
           <b>{w.status==="reconciling"?"核对签收中":"停止待核实"}</b><ChevronRight size={14}/></button>)}</div>}
         <div className="fleet-section"><h3>Agent 实例</h3><span>{active.agents.length}</span>
-          <small>{active.revoked?"访问权限已撤销":active.online?"额度每分钟刷新":"离线设备仅保留上次记录"}</small></div>
+          <small>{active.revoked?"访问权限已撤销":active.online?(settings.pollSeconds?"额度每 "+settings.pollSeconds+" 秒刷新":"进入页面时刷新"):"离线设备仅保留上次记录"}</small></div>
         <div className="instance-table">
-          <div className="instance-grid instance-head"><span>Agent</span><span>状态</span><span>剩余额度</span><span>tok/s</span><span>操作</span></div>
+          <div className="instance-grid instance-head"><span>Agent</span><span>状态</span><span>{settings.quotaUsed?"已用 / 余额":"剩余额度"}</span><span>tok/s</span><span>操作</span></div>
           {active.agents.map(g=><Instance key={g.type} g={g} online={active.online} navigate={navigate}/>)}
           {!active.agents.length&&<div className="fleet-no-host">{active.revoked?"设备访问已吊销": "暂无可见的 Agent 实例"}</div>}
         </div>

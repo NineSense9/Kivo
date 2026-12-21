@@ -77,7 +77,8 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
       <header className="studio-heading">
         <h1>工作室总览</h1>
         {source === "demo" && <span className="sample-badge" title="当前使用模拟数据">演示数据</span>}
-        <div className="view-switch">
+        <button className="btn sm" style={{marginLeft:"auto"}} onClick={()=>navigate("/pilot")}><MonitorSmartphone/>按项目派发</button>
+        <div className="view-switch" style={{marginLeft:0}}>
           <button aria-label="会话列表" title="会话列表" aria-pressed={view === "list"} onClick={() => switchView("list")}><List /></button>
           <button aria-label="像素工位" title="像素工位" aria-pressed={view === "office"} onClick={() => switchView("office")}><LayoutGrid /></button>
         </div>
@@ -100,8 +101,8 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
         </button>
         <div title="仅统计在线设备正在执行或思考的会话"><span><Gauge />实时速度</span>
           <strong>{fmtTps(speed)} <small>tok/s</small></strong></div>
-        <div title="当前可见 Agent 已上报的会话窗口输出总和，可能不完整"><span><Activity />近期输出</span>
-          <strong>{output ? fmtNum(output) : "—"} <small>tokens</small></strong></div>
+        <button onClick={()=>navigate("/usage")} title="查看当前可见会话的上报覆盖和输出分布"><span><Activity />近期输出<ArrowUpRight/></span>
+          <strong>{output ? fmtNum(output) : "—"} <small>tokens</small></strong></button>
       </section>
       {view === "office" ? (
       <section className="stage">

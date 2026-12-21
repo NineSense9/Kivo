@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Info } from "lucide-react";
-import { Sidebar } from "../components/Sidebar";
+import { Sidebar, prefSections } from "../components/Sidebar";
 import { Topbar } from "../components/Topbar";
 import { CallView } from "../components/CallView";
 import { AgentManagerModal } from "../components/AgentManager";
@@ -23,8 +23,22 @@ import { Policy } from "../pages/Policy";
 import { Alerts } from "../pages/Alerts";
 import { SettingsPage } from "../pages/Settings";
 
+import { Pilot } from "../pages/Pilot";
+import { Sessions } from "../pages/Sessions";
+import { Prompts } from "../pages/Prompts";
+import { Accounts } from "../pages/Accounts";
+import { Extensions } from "../pages/Extensions";
+import { Usage } from "../pages/Usage";
+
 const TITLES: Record<string, string> = {
   "": "工作室总览",
+  pilot: "Kivo 调度",
+  sessions: "会话库",
+  prompts: "提示词库",
+  accounts: "账号与额度",
+  extensions: "扩展管理",
+  usage: "用量分析",
+
   hive: "蜂巢模式",
   dispatch: "派发任务",
   approvals: "审批中心",
@@ -43,7 +57,10 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
   const [cmdOpen, setCmdOpen] = useState(false);
 
   const allGroups = useMemo(() => groupAgents(nodes), [nodes]);
-  const groups = useMemo(() => filterVisibleGroups(allGroups, settings.hiddenAgents), [allGroups, settings.hiddenAgents]);
+  const groups = useMemo(
+    () => filterVisibleGroups(allGroups, settings.hiddenAgents),
+    [allGroups, settings.hiddenAgents],
+  );
   const hiddenCount = Math.max(0, allGroups.length - groups.length);
   const approvals = groups.reduce((n, g) => n + g.approvals.length, 0);
   const working = groups.filter((g) => g.active.length > 0).length;
@@ -71,25 +88,59 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
   }, []);
 
   const page = route[0] ?? "";
+  useEffect(() => {
+    const main = document.querySelector(".app .page");
+    if (main) main.scrollTop = 0;
+    if (page !== "settings") sessionStorage.setItem("kivo.return", window.location.hash.slice(1) || "/");
+  }, [page, route[1]]);
   const targetNode = page === "agent" ? hashQuery().get("node") : null;
-  const device = targetNode ? nodes.find(n => n.nodeId === targetNode) : undefined;
-  const detailGroups = useMemo(() => device ? groupAgents([device]) : allGroups, [device, allGroups]);
-  const crumbs = page === "agent" ? ["Agents", agentMeta(route[1] ?? "").name] : ["Kivo", TITLES[page] ?? "工作室总览"];
+  const device = targetNode ? nodes.find((n) => n.nodeId === targetNode) : undefined;
+  const detailGroups = useMemo(() => (device ? groupAgents([device]) : allGroups), [device, allGroups]);
+  const crumbs =
+    page === "settings"
+      ? ["设置", prefSections.find(([id]) => id === route[1])?.[1] ?? "通用"]
+      : page === "agent"
+        ? ["Agents", agentMeta(route[1] ?? "").name]
+        : ["Kivo", TITLES[page] ?? "工作室总览"];
 
   let content;
   switch (page) {
     case "agent": {
-      const group = detailGroups.find(g => g.type === route[1]);
-      content = targetNode && (!device || !group?.installed && !group?.sessions.length) ? (
-        <div className="page-inner"><div className="banner">
-          <AlertTriangle /><span className="grow">目标设备不可用</span>
-          <button className="btn sm" onClick={() => navigate("/devices")}>查看设备</button>
-        </div></div>
-      ) : (
-        <AgentDetail key={window.location.hash} group={group} navigate={navigate} />
-      );
+      const group = detailGroups.find((g) => g.type === route[1]);
+      content =
+        targetNode && (!device || (!group?.installed && !group?.sessions.length)) ? (
+          <div className="page-inner">
+            <div className="banner">
+              <AlertTriangle />
+              <span className="grow">目标设备不可用</span>
+              <button className="btn sm" onClick={() => navigate("/devices")}>
+                查看设备
+              </button>
+            </div>
+          </div>
+        ) : (
+          <AgentDetail key={window.location.hash} group={group} navigate={navigate} />
+        );
       break;
     }
+    case "pilot":
+      content = <Pilot groups={groups} navigate={navigate} />;
+      break;
+    case "sessions":
+      content = <Sessions groups={groups} navigate={navigate} />;
+      break;
+    case "prompts":
+      content = <Prompts groups={groups} navigate={navigate} />;
+      break;
+    case "accounts":
+      content = <Accounts groups={groups} navigate={navigate} />;
+      break;
+    case "extensions":
+      content = <Extensions groups={groups} navigate={navigate} />;
+      break;
+    case "usage":
+      content = <Usage groups={groups} navigate={navigate} />;
+      break;
     case "hive":
       content = <HivePage groups={groups} navigate={navigate} />;
       break;
@@ -103,7 +154,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
       content = <Chat onCall={() => setCalling(true)} navigate={navigate} />;
       break;
     case "devices":
-      content = <Devices navigate={navigate} manage={()=>setManagingAgents(true)} />;
+      content = <Devices navigate={navigate} manage={() => setManagingAgents(true)} />;
       break;
     case "models":
       content = <Models />;
@@ -115,7 +166,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
       content = <Alerts />;
       break;
     case "settings":
-      content = <SettingsPage />;
+      content = <SettingsPage section={route[1] || "general"} navigate={navigate} />;
       break;
     default:
       content = (
@@ -129,7 +180,14 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
   }
 
   return (
-    <div className="app">
+    <div
+      className="app"
+      data-density={settings.compact ? "compact" : "normal"}
+      data-side={settings.collapsed ? "rail" : "full"}
+      data-accent={settings.accent}
+      data-surface={settings.surface}
+      data-motion={settings.reduced ? "reduce" : "full"}
+    >
       <Sidebar
         route={route}
         navigate={navigate}
@@ -142,22 +200,31 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
         <Topbar
           crumbs={crumbs}
           workingCount={working}
-          totalTps={totalTps}
+          totalTps={settings.hideSpeed ? 0 : totalTps}
           onRefresh={() => void refresh()}
           onCall={() => setCalling(true)}
           onOpenSearch={() => setCmdOpen(true)}
         />
         <div className="page">
-          {source === "demo" && page !== "" && (
-            <div className="page-inner" style={{ animation: "none" }}>
-              <div className="banner info">
-                <Info />
-                <span className="grow">
-                  当前为演示模式，设备、会话和额度均为模拟数据。
-                </span>
+          {source === "demo" &&
+            ![
+              "",
+              "settings",
+              "devices",
+              "sessions",
+              "prompts",
+              "accounts",
+              "extensions",
+              "usage",
+              "pilot",
+            ].includes(page) && (
+              <div className="page-inner" style={{ animation: "none" }}>
+                <div className="banner info">
+                  <Info />
+                  <span className="grow">当前为演示模式，设备、会话和额度均为模拟数据。</span>
+                </div>
               </div>
-            </div>
-          )}
+            )}
           {source === "offline" && link.local !== "connecting" && (
             <div className="page-inner" style={{ animation: "none" }}>
               <div className="banner">

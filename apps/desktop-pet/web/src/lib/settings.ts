@@ -7,6 +7,15 @@ export interface KivoSettings {
   cloudUrl: string;
   cloudToken: string;
   userName: string;
+  compact: boolean;
+  collapsed: boolean;
+  reduced: boolean;
+  hideSpeed: boolean;
+  quotaUsed: boolean;
+  lowQuota: number;
+  pollSeconds: number;
+  surface: "graphite" | "midnight" | "slate";
+  accent: "blue" | "mint" | "violet";
   botStyle: "pixel" | "vector";
   agentIndicator: "bot" | "dot";
   botBody: BotBody;
@@ -39,8 +48,10 @@ export const DEFAULT_SETTINGS: KivoSettings = {
   cloudUrl: defaultCloudUrl(),
   cloudToken: "",
   userName: "",
+  compact:false, collapsed:false, reduced:false, hideSpeed:false, quotaUsed:false, lowQuota:15, pollSeconds:60,
+  surface:"graphite", accent:"blue",
   botStyle: "pixel",
-  agentIndicator: "bot",
+  agentIndicator: "dot",
   botBody: "pearl",
   botAccent: "#67e8f9",
   petSize: 96,

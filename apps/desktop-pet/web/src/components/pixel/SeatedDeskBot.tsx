@@ -420,7 +420,8 @@ export function SeatedDeskBot({
   // Deterministic phase desync so seated robots in a row don't type in creepy robotic unison!
   let hash = 0;
   for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) | 0;
-  const delayMs = -Math.abs(hash % totalMs);
+  // Start every frame in its active timeline, including on the first paint.
+  const delayMs = -totalMs - Math.abs(hash % totalMs);
 
   const height = Math.round((width * H) / W);
 

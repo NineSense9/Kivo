@@ -115,7 +115,6 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
           groups={groups}
           hiddenCount={hiddenCount}
           navigate={navigate}
-          onCall={() => setCalling(true)}
           onManageAgents={() => setManagingAgents(true)}
         />
       );
@@ -141,7 +140,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
           onOpenSearch={() => setCmdOpen(true)}
         />
         <div className="page">
-          {source === "demo" && (
+          {source === "demo" && page !== "" && (
             <div className="page-inner" style={{ animation: "none" }}>
               <div className="banner info">
                 <Info />

@@ -18,7 +18,8 @@
   .pxbot .pxf {
     animation: none !important;
   }
-  .pxbot .pxf:first-child {
+  /* Seated sprites have an inline <style> before the first frame. */
+  .pxbot g.pxf:first-of-type {
     visibility: visible;
   }
 }

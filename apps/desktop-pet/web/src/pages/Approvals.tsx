@@ -17,15 +17,16 @@ const ACTION_LABEL: Record<string, string> = {
 };
 
 export function Approvals() {
-  const { nodes, resolveApproval, isDemo } = useKivo();
+  const { nodes, resolveApproval } = useKivo();
   const [toast, showToast] = useToast();
   const all = nodes.flatMap((n) => n.pendingApprovals.map((a) => ({ a, node: n })));
   const pending = all.filter((x) => x.a.status === "pending");
   const history = all.filter((x) => x.a.status !== "pending").slice(0, 20);
 
   const act = async (nodeId: string, id: string, allow: boolean) => {
-    await resolveApproval(nodeId, id, allow);
-    showToast(isDemo ? "演示模式：操作未真正下发" : allow ? "已批准，任务继续执行" : "已拒绝");
+    const result = await resolveApproval(nodeId, id, allow);
+    showToast(result === "demo" ? "演示模式，未下发操作" : result === "failed" ? "审批未确认，请检查连接并刷新"
+      : result === "sent" ? "已转发审批决定，等待目标设备确认" : allow ? "已批准" : "已拒绝");
   };
 
   return (
@@ -48,7 +49,7 @@ export function Approvals() {
           {pending.map(({ a, node }) => {
             const remain = Math.max(0, (Date.parse(a.expiresAt) - Date.now()) / 1000);
             return (
-              <div key={a.approvalId} className="card card-pad" style={{ display: "grid", gridTemplateColumns: "64px minmax(0,1fr) auto", gap: 18, alignItems: "center", borderColor: "rgba(251,191,36,0.28)" }}>
+              <div key={JSON.stringify([node.nodeId, a.approvalId])} className="card card-pad" style={{ display: "grid", gridTemplateColumns: "64px minmax(0,1fr) auto", gap: 18, alignItems: "center", borderColor: "rgba(251,191,36,0.28)" }}>
                 <AgentBot type={a.adapterType} state="waiting_approval" size={60} shadow={false} />
                 <div style={{ minWidth: 0 }}>
                   <div className="hstack" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -93,7 +94,7 @@ export function Approvals() {
           </div>
           <div style={{ padding: "8px 0" }}>
             {history.map(({ a, node }) => (
-              <div key={a.approvalId} className="feed-item">
+              <div key={JSON.stringify([node.nodeId, a.approvalId])} className="feed-item">
                 <AgentBot type={a.adapterType} state={a.status === "approved" ? "done" : "paused"} size={28} shadow={false} />
                 <div style={{ minWidth: 0 }}>
                   <div className="feed-title truncate">{a.title}</div>

@@ -115,7 +115,7 @@ export interface KivoContextValue {
   dispatch: (req: DispatchTaskRequest) => Promise<DispatchTaskResult>;
   abortSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
   focusSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
-  resolveApproval: (nodeId: string, approvalId: string, allow: boolean) => Promise<void>;
+  resolveApproval: (nodeId: string, approvalId: string, allow: boolean) => Promise<"sent" | "resolved" | "demo" | "failed">;
   savePolicy: (policy: PolicyConfig) => Promise<boolean>;
   chat: (message: string) => Promise<string>;
   chatStream: (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal) => Promise<void>;
@@ -402,10 +402,10 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       await jsonFetch(`${settings.localUrl}/api/discover`, { method: "POST" }).catch(() => undefined);
     }
     if (cloudLink === "online") {
-      const snap = await jsonFetch<CloudSnapshot>(`${settings.cloudUrl}/api/cluster`).catch(() => null);
-      if (snap) setCloud(snap);
+      const snap = await jsonFetch<CloudSnapshot>(`${settings.cloudUrl}/api/cluster`, { headers: cloudHeaders }).catch(() => null);
+      if (Array.isArray(snap?.nodes)) setCloud(snap);
     }
-  }, [localLink, cloudLink, settings.localUrl, settings.cloudUrl]);
+  }, [localLink, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]);
 
   const fetchDetail = useCallback(
     async (nodeId: string, adapterType: string, sessionId: string) => {
@@ -514,17 +514,27 @@ export function KivoProvider({ children }: { children: ReactNode }) {
 
   const resolveApproval = useCallback(
     async (nodeId: string, approvalId: string, allow: boolean) => {
-      if (isDemo) return;
+      if (isDemo) return "demo" as const;
       const enc = encodeURIComponent;
       const body = JSON.stringify({ allow, resolvedBy: "kivo-console" });
-      if (isLocalNode(nodeId)) {
-        await jsonFetch(`${settings.localUrl}/api/approvals/${enc(approvalId)}/resolve`, { method: "POST", body });
-      } else {
-        await jsonFetch(`${settings.cloudUrl}/api/approvals/${enc(nodeId)}/${enc(approvalId)}/resolve`, { method: "POST", body });
+      try {
+        if (isLocalNode(nodeId)) {
+          const out = await jsonFetch<{ approval?: { status: string } }>(
+            settings.localUrl + "/api/approvals/" + enc(approvalId) + "/resolve", { method: "POST", body });
+          if (out.approval?.status !== (allow ? "approved" : "denied")) return "failed" as const;
+          await refresh();
+          return "resolved" as const;
+        }
+        const out = await jsonFetch<{ forwarded?: boolean }>(
+          settings.cloudUrl + "/api/approvals/" + enc(nodeId) + "/" + enc(approvalId) + "/resolve",
+          { method: "POST", headers: cloudHeaders, body });
+        // The live node snapshot is authoritative. HTTP only acknowledges forwarding.
+        return out.forwarded ? "sent" as const : "failed" as const;
+      } catch {
+        return "failed" as const;
       }
-      await refresh();
     },
-    [isDemo, isLocalNode, settings.localUrl, settings.cloudUrl, refresh]
+    [isDemo, isLocalNode, settings.localUrl, settings.cloudUrl, cloudHeaders, refresh]
   );
 
   const setHiddenAgents = useCallback(
@@ -1066,7 +1076,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       if (cloudLink !== "online") return false;
       const r = await jsonFetch<{ ok?: boolean }>(
         `${settings.cloudUrl}/api/hives/${encodeURIComponent(hiveId)}/abort`,
-        { method: "POST", headers: cloudHeaders }
+        { method: "POST", headers: cloudHeaders },
+        20_000
       ).catch(() => ({ ok: false }));
       return Boolean(r.ok);
     },

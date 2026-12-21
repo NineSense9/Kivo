@@ -35,6 +35,7 @@ export function groupAgents(nodes: MachineNode[], options?: { includeAllKnown?: 
   }
 
   const groups: AgentGroup[] = [];
+  const onlineIds = new Set(nodes.filter(n => n.online).map(n => n.nodeId));
   for (const type of types) {
     const hosts: AgentGroup["hosts"] = [];
     for (const node of nodes) {
@@ -43,7 +44,7 @@ export function groupAgents(nodes: MachineNode[], options?: { includeAllKnown?: 
     }
     const sessions = nodes
       .flatMap((n) => n.sessions.filter((s) => s.adapterType === type))
-      .map((s) => ({ ...s, state: effectiveState(s) }))
+      .map((s) => ({ ...s, state: onlineIds.has(s.nodeId) ? effectiveState(s) : "offline" as const }))
       .sort((a, b) => {
         const p = PRIORITY[b.state] - PRIORITY[a.state];
         return p !== 0 ? p : Date.parse(b.updatedAt) - Date.parse(a.updatedAt);

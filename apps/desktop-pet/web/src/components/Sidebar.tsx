@@ -57,12 +57,11 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
   const linkTone = source === "cloud" || source === "local" ? "ok" : source === "demo" ? "warn" : "err";
 
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" aria-label="主导航">
       <div className="sb-brand">
         <KivoAvatar mood={working > 0 ? "running" : "idle"} size={34} shadow={false} />
         <div>
           <div className="sb-brand-name">Kivo</div>
-          <div className="sb-brand-sub">Agent Studio</div>
         </div>
       </div>
 
@@ -70,7 +69,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
         <button className={`nav-item${page === "" ? " active" : ""}`} onClick={() => navigate("/")}>
           <LayoutDashboard />
           <span className="grow">工作室总览</span>
-          {working > 0 && <span className="nav-badge soft">{working} 忙碌</span>}
+          {working > 0 && <span className="nav-badge soft">{working}</span>}
         </button>
 
         <div className="sb-section">
@@ -110,22 +109,21 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
               onClick={() => navigate(`/agent/${g.type}`)}
               title={`${g.meta.name} · ${STATE_META[g.state].label}`}
             >
-              <AgentIcon type={g.type} size={34} />
+              <AgentIcon type={g.type} size={23} />
               <span style={{ minWidth: 0 }}>
                 <span className="agent-row-name-line">
                   <span className="agent-row-name truncate">{g.meta.name}</span>
-                  {g.tokPerSec > 0 && <span className="agent-row-tps">{Math.round(g.tokPerSec)} t/s</span>}
                 </span>
                 <span className="agent-row-sub">
                   {settings.agentIndicator === "bot" && <StateDot state={g.state} />}
-                  <span className="truncate">{sub}</span>
+                  <span className="truncate" title={sub}>{g.active.length > 0 ? STATE_META[g.state].label + (g.tokPerSec ? " · " + Math.round(g.tokPerSec) + " tok/s" : "") : sub}</span>
                 </span>
               </span>
               <span className="agent-indicator">
                 {settings.agentIndicator === "dot" ? (
                   <GlowDot state={g.state} progress={g.active.length > 0 ? g.lead?.progress : undefined} />
                 ) : (
-                  <AgentBot type={g.type} state={g.state} size={32} lastActivityMs={g.lastActivityMs} shadow={false} tool={g.lead?.currentTool} step={g.lead?.currentStep} />
+                  <AgentBot type={g.type} state={g.state} size={25} lastActivityMs={g.lastActivityMs} shadow={false} tool={g.lead?.currentTool} step={g.lead?.currentStep} />
                 )}
                 {g.approvals.length > 0 && <span className="nav-badge">{g.approvals.length}</span>}
               </span>
@@ -140,7 +138,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
           "hive",
           "蜂巢模式",
           <Hexagon />,
-          buzzingWorkers > 0 ? <span className="nav-badge soft">{buzzingWorkers} 干活</span> : undefined
+          buzzingWorkers > 0 ? <span className="nav-badge soft">{buzzingWorkers}</span> : undefined
         )}
         {item("dispatch", "派发任务", <Send />)}
         {item("approvals", "审批中心", <ShieldCheck />, approvals > 0 ? <span className="nav-badge">{approvals}</span> : undefined)}
@@ -163,7 +161,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
             <div className="link-card-title">{linkLabel}</div>
             <div className="link-card-sub truncate">
               {source === "demo"
-                ? "启动本机节点后自动切换为真实数据"
+                ? "正在显示模拟数据"
                 : `${online}/${nodes.length} 台设备在线 · 本机 ${link.local === "online" ? "✓" : "×"} · 云端 ${link.cloud === "online" ? "✓" : "×"}`}
             </div>
           </div>

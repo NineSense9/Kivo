@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles/app.css";
 import "./styles/bot.css";
+import "./styles/studio.css";
 import { KivoProvider } from "./lib/store";
 import { useHashRoute } from "./lib/router";
 import { ConsoleApp } from "./views/ConsoleApp";

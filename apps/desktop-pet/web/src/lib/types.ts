@@ -312,6 +312,7 @@ export interface HiveQueenConfig {
 }
 
 export type HiveWorkerStatus =
+  | "stop_unconfirmed"
   | "draft"
   | "queued"
   | "running"
@@ -331,6 +332,8 @@ export interface HiveWorkerTask {
   workspacePath?: string;
   dependsOn?: string[];
   status: HiveWorkerStatus;
+  /** One transport identity per attempt. The logical key is hiveId + workerId. */
+  attemptId?: string;
   sessionId?: string;
   approvalId?: string;
   currentStep?: string;
@@ -365,6 +368,8 @@ export interface HiveSession {
   status: HiveStatus;
   queen: HiveQueenConfig;
   queenSessionId?: string;
+  queenApprovalId?: string;
+  queenAttemptId?: string;
   queenStatusNote?: string;
   planFilePath?: string;
   maxConcurrency: number;

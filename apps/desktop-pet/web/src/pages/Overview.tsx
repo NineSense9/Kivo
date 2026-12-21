@@ -1,19 +1,21 @@
-import { Activity, ArrowUpRight, BarChart3, Gauge, MonitorSmartphone, Phone, Send, ShieldAlert, SlidersHorizontal, Zap } from "lucide-react";
-import { AgentBot, AgentIcon, OsIcon, Sparkline, StateDot, TpsChip } from "../components/ui";
+import { useEffect, useState } from "react";
+import { Activity, ArrowUpRight, ChevronRight, Gauge, LayoutGrid, List, MonitorSmartphone,
+  Plus, Radio, Search, ShieldCheck, SlidersHorizontal, X } from "lucide-react";
+import { AgentBot, AgentIcon, OsIcon, TpsChip } from "../components/ui";
+import { QuotaStrip } from "../components/QuotaStrip";
 import { ACTIVITY_LABEL } from "../components/pixel/sprites";
 import { activityFor } from "../lib/activity";
 import type { AgentGroup } from "../lib/aggregate";
-import { agentMeta, STATE_META } from "../lib/agents";
-import { fmtNum, fmtTps, greeting, relTime } from "../lib/format";
+import { STATE_META } from "../lib/agents";
+import { fmtNum, fmtTps, relTime } from "../lib/format";
 import { sessionDisplayTitle } from "../lib/settings";
 import { useKivo } from "../lib/store";
-import { useEffect, useRef, useState } from "react";
+
 
 interface Props {
   groups: AgentGroup[];
   hiddenCount?: number;
   navigate: (path: string) => void;
-  onCall: () => void;
   onManageAgents?: () => void;
 }
 
@@ -28,86 +30,80 @@ function bubbleText(g: AgentGroup): { text: string; tone?: string } {
   return { text: idleMin > 30 ? "Zzz… 有活叫我" : "空闲中，随时待命", tone: "quiet" };
 }
 
-export function Overview({ groups, hiddenCount = 0, navigate, onCall, onManageAgents }: Props) {
-  const { nodes, settings, events, localNodeId } = useKivo();
-  const hiddenSet = new Set(settings.hiddenAgents ?? []);
-  const installed = groups.filter((g) => g.installed);
-  const working = groups.filter((g) => g.active.length > 0);
+type Scope = "all" | "running" | "attention";
+const VIEW_KEY = "kivo.overview.view";
+
+export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: Props) {
+  const { nodes, settings, source, events } = useKivo();
+  const [view, setView] = useState(() => localStorage.getItem(VIEW_KEY) === "office" ? "office" : "list");
+  const [nodeId, setNodeId] = useState("");
+  const [query, setQuery] = useState("");
+  const [scope, setScope] = useState<Scope>("all");
+  const [limit, setLimit] = useState(20);
+  const [showEvents, setShowEvents] = useState(false);
+  const selected = nodes.find(n => n.nodeId === nodeId);
+  const visible = new Set(groups.map(g => g.type));
+  const running = groups.flatMap(g => g.active);
   const approvals = groups.reduce((n, g) => n + g.approvals.length, 0);
-  const totalTps = groups.reduce((n, g) => n + g.tokPerSec, 0);
-  const online = nodes.filter((n) => n.online);
-  const runningSessions = groups.reduce((n, g) => n + g.active.length, 0);
-  const recentOutput = groups.flatMap((g) => g.sessions).reduce((n, s) => n + (s.outputTokens ?? 0), 0);
-
-  const agentStats = installed.map((g) => {
-    const outTok = g.sessions.reduce((sum, s) => sum + (s.outputTokens ?? 0), 0);
-    const tpsSamples = g.sessions.map((s) => s.tokPerSec ?? 0).filter((v) => v > 0);
-    const peakTps = tpsSamples.length ? Math.max(...tpsSamples) : 0;
-    return {
-      group: g,
-      outTok,
-      peakTps,
-      sessions: g.sessions.length,
-      active: g.active.length,
-    };
-  });
-  const maxAgentTok = Math.max(1, ...agentStats.map((x) => x.outTok));
-
-  // keep a short rolling history of the cluster-wide speed for the KPI sparkline
-  const [tpsHistory, setTpsHistory] = useState<number[]>([]);
-  const lastPush = useRef(0);
-  useEffect(() => {
-    if (Date.now() - lastPush.current < 1500) return;
-    lastPush.current = Date.now();
-    setTpsHistory((h) => [...h.slice(-29), Math.round(totalTps * 10) / 10]);
-  }, [totalTps]);
-
-  const name = settings.userName || nodes.find((n) => n.nodeId === localNodeId)?.displayName || "";
-
-  const feed = events.filter((e) => !hiddenSet.has(e.adapterType)).slice(0, 7);
-  const sessionFeed = nodes
-    .flatMap((n) => n.sessions.filter((s) => !hiddenSet.has(s.adapterType)).map((s) => ({ s, node: n })))
-    .sort((a, b) => Date.parse(b.s.updatedAt) - Date.parse(a.s.updatedAt))
-    .slice(0, 7);
+  const speed = groups.reduce((n, g) => n + g.tokPerSec, 0);
+  const output = groups.flatMap(g => g.sessions).reduce((sum, s) => sum + (s.outputTokens ?? 0), 0);
+  const target = selected && groups.find(g => g.hosts.some(h => h.node.nodeId === selected.nodeId &&
+    h.adapter.capabilities.l2Dispatch));
+  const scoped = groups.flatMap(g => g.sessions.map(s => ({ s, g, node: nodes.find(n => n.nodeId === s.nodeId) })))
+    .filter(row => !nodeId || row.s.nodeId === nodeId)
+    .map(({s, g, node}) => {
+      const title = sessionDisplayTitle(s, settings.sessionMeta);
+      const state = node?.online ? s.state : "offline";
+      const active = state === "running" || state === "thinking";
+      const attention = state === "waiting_approval" || state === "error";
+      const rank = attention ? 0 : active ? 1 : 2;
+      return {s, g, node, title, state, active, attention, rank};
+    }).sort((a, b) => a.rank - b.rank || Date.parse(b.s.updatedAt) - Date.parse(a.s.updatedAt));
+  const q = query.trim().toLowerCase();
+  const rows = scoped.filter(r => (scope === "all" || (scope === "running" ? r.active : r.attention)) &&
+    (!q || [r.title, r.g.meta.name, r.s.model, r.node?.displayName, r.s.workspacePath, r.s.currentStep]
+      .join(" ").toLowerCase().includes(q)));
+  const tabs = [
+    ["all", "全部", scoped.length], ["running", "运行中", scoped.filter(r => r.active).length],
+    ["attention", "待处理", scoped.filter(r => r.attention).length],
+  ] as const;
+  const feed = events.filter(e => visible.has(e.adapterType)).slice(0, 10);
+  const reset = () => { setQuery(""); setNodeId(""); setScope("all"); };
+  useEffect(() => setLimit(20), [scope, nodeId, query]);
+  const switchView = (v: string) => { setView(v); localStorage.setItem(VIEW_KEY, v); };
 
   return (
-    <div className="page-inner">
-      <div className="hero">
-        <div>
-          <div className="hero-hello">
-            {greeting()}
-            {name ? "，" : ""}
-            <span>{name}</span>
-          </div>
-          <div className="hero-sub">
-            {working.length > 0 ? (
-              <>
-                <b>{working.length}</b> 个 Agent 正在为你工作
-              </>
-            ) : (
-              "所有 Agent 都在待命"
-            )}
-            {approvals > 0 && (
-              <>
-                ，<b style={{ color: "var(--warn)" }}>{approvals}</b> 项操作等你确认
-              </>
-            )}
-            {" · "}
-            {online.length}/{nodes.length} 台设备在线
-          </div>
+    <div className="page-inner studio">
+      <header className="studio-heading">
+        <h1>工作室总览</h1>
+        {source === "demo" && <span className="sample-badge" title="当前使用模拟数据">演示数据</span>}
+        <div className="view-switch">
+          <button aria-label="会话列表" title="会话列表" aria-pressed={view === "list"} onClick={() => switchView("list")}><List /></button>
+          <button aria-label="像素工位" title="像素工位" aria-pressed={view === "office"} onClick={() => switchView("office")}><LayoutGrid /></button>
         </div>
-        <div className="page-actions">
-          <button className="btn" onClick={onCall}>
-            <Phone />
-            呼叫
-          </button>
-          <button className="btn primary" onClick={() => navigate("/dispatch")}>
-            <Send />
-            派发任务
-          </button>
-        </div>
-      </div>
-
+        <button className="btn primary" disabled={view === "list" && !!nodeId && !target}
+          title={view === "list" && nodeId ? target ? "派发到 " + selected?.displayName : "当前设备没有可派发的 Agent" : "新建任务"}
+          onClick={() => navigate(view === "list" && selected && target ?
+            "/dispatch?" + new URLSearchParams({ agent: target.type, node: selected.nodeId }) : "/dispatch")}><Plus />派发任务</button>
+      </header>
+      <section className="pulse-strip" aria-label="全部设备概况">
+        <button onClick={() => navigate("/devices")} title="管理设备">
+          <span><MonitorSmartphone />在线设备<ArrowUpRight /></span>
+          <strong>{nodes.filter(n => n.online).length}<small> / {nodes.length}</small></strong>
+        </button>
+        <button onClick={() => { switchView("list"); reset(); setScope("running"); }} title="仅查看所有设备的运行会话">
+          <span><Radio />活跃会话<ArrowUpRight /></span>
+          <strong>{running.length}<small> / {groups.reduce((sum,g) => sum + g.sessions.length, 0)}</small></strong>
+        </button>
+        <button className={approvals ? "alert" : ""} onClick={() => navigate("/approvals")}>
+          <span><ShieldCheck />待审批<ArrowUpRight /></span><strong>{approvals}</strong>
+        </button>
+        <div title="仅统计在线设备正在执行或思考的会话"><span><Gauge />实时速度</span>
+          <strong>{fmtTps(speed)} <small>tok/s</small></strong></div>
+        <div title="当前可见 Agent 已上报的会话窗口输出总和，可能不完整"><span><Activity />近期输出</span>
+          <strong>{output ? fmtNum(output) : "—"} <small>tokens</small></strong></div>
+      </section>
+      {view === "office" ? (
       <section className="stage">
         <div className="stage-floor" />
         <div className="stage-head">
@@ -184,191 +180,66 @@ export function Overview({ groups, hiddenCount = 0, navigate, onCall, onManageAg
         </div>
         )}
       </section>
-
-      <div className="grid g-4" style={{ marginBottom: 16 }}>
-        <div className="card kpi">
-          <div className="kpi-label">
-            <span className="kpi-icon" style={{ color: "#93c5fd" }}>
-              <Gauge />
-            </span>
-            实时总输出速度
-          </div>
-          <div className="kpi-value">
-            {fmtTps(totalTps)}
-            <small>tok/s</small>
-          </div>
-          <div className="kpi-foot">{runningSessions} 个会话正在生成</div>
-          <div className="kpi-spark">
-            <Sparkline data={tpsHistory.length > 1 ? tpsHistory : [0, 0]} width={130} height={46} />
-          </div>
-        </div>
-        <div className="card kpi">
-          <div className="kpi-label">
-            <span className="kpi-icon" style={{ color: "#5eead4" }}>
-              <Zap />
-            </span>
-            活跃 Agent
-          </div>
-          <div className="kpi-value">
-            {working.length}
-            <small>/ {installed.length}</small>
-          </div>
-          <div className="kpi-foot">近期输出 {fmtNum(recentOutput)} tokens</div>
-        </div>
-        <div className="card kpi">
-          <div className="kpi-label">
-            <span className="kpi-icon" style={{ color: "#c4b5fd" }}>
-              <MonitorSmartphone />
-            </span>
-            在线设备
-          </div>
-          <div className="kpi-value">
-            {online.length}
-            <small>/ {nodes.length}</small>
-          </div>
-          <div className="kpi-foot">{nodes.length - online.length > 0 ? `${nodes.length - online.length} 台离线，任务会排队` : "全部在线"}</div>
-        </div>
-        <button className="card kpi" style={{ textAlign: "left" }} onClick={() => navigate("/approvals")}>
-          <div className="kpi-label">
-            <span className="kpi-icon" style={{ color: "#fcd34d" }}>
-              <ShieldAlert />
-            </span>
-            待审批
-          </div>
-          <div className="kpi-value" style={{ color: approvals > 0 ? "var(--warn)" : undefined }}>
-            {approvals}
-          </div>
-          <div className="kpi-foot hstack" style={{ gap: 4 }}>
-            {approvals > 0 ? "前往审批中心" : "暂无需要确认的操作"}
-            {approvals > 0 && <ArrowUpRight style={{ width: 13, height: 13 }} />}
-          </div>
-        </button>
-      </div>
-
-      <div className="grid" style={{ gridTemplateColumns: "minmax(0, 1.5fr) minmax(0, 1fr)" }}>
-        <div className="card">
-          <div className="card-head">
-            <div className="card-title">
-              <Activity />
-              最近动态
+      ) : (
+        <section className="sessions" aria-label="跨设备会话">
+          <div className="session-tools">
+            <div className="session-tabs">
+              {tabs.map(([key, label, count]) => <button key={key} aria-pressed={scope === key}
+                onClick={() => setScope(key)}>{label}<span>{count}</span></button>)}
             </div>
-            <span className="card-sub">跨设备实时同步</span>
-          </div>
-          <div className="feed" style={{ padding: "10px 0 6px" }}>
-            {(feed.length > 0
-              ? feed.map((e) => ({
-                  key: e.eventId,
-                  type: e.adapterType,
-                  state: e.state ?? (e.kind === "approval_requested" ? "waiting_approval" : "idle"),
-                  title: e.title ?? e.kind,
-                  sub: `${agentMeta(e.adapterType).name} · ${e.summary ?? ""}`,
-                  time: e.timestamp,
-                  href:
-                    e.kind === "approval_requested"
-                      ? "/approvals"
-                      : e.sessionId
-                        ? `/agent/${e.adapterType}?session=${encodeURIComponent(`${e.nodeId}:${e.sessionId}`)}`
-                        : `/agent/${e.adapterType}`,
-                }))
-              : sessionFeed.map(({ s, node }) => ({
-                  key: `${s.adapterType}:${s.sessionId}`,
-                  type: s.adapterType,
-                  state: s.state,
-                  title: sessionDisplayTitle(s, settings.sessionMeta),
-                  sub: `${agentMeta(s.adapterType).name} · ${node.displayName}${s.currentStep ? ` · ${s.currentStep}` : ""}`,
-                  time: s.updatedAt,
-                  href: `/agent/${s.adapterType}?session=${encodeURIComponent(`${s.nodeId}:${s.sessionId}`)}`,
-                }))
-            ).map((row) => (
-              <button type="button" className="feed-item feed-item-btn" key={row.key} onClick={() => navigate(row.href)}>
-                <AgentIcon type={row.type} size={30} />
-                <div style={{ minWidth: 0 }}>
-                  <div className="feed-title truncate">{row.title}</div>
-                  <div className="feed-sub truncate">{row.sub}</div>
-                </div>
-                <span className="dim" style={{ fontSize: 12 }}>
-                  {relTime(row.time)}
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="card">
-          <div className="card-head">
-            <div className="card-title">
-              <MonitorSmartphone />
-              设备
+            <label className="studio-input device-filter"><MonitorSmartphone />
+              <select aria-label="筛选设备" value={nodeId} onChange={e => setNodeId(e.target.value)}>
+                <option value="">全部设备</option>
+                {nodeId && !selected && <option value={nodeId}>已断开</option>}
+                {nodes.map(n => <option value={n.nodeId} key={n.nodeId}>{n.displayName}{n.online ? "" : " · 离线"}</option>)}
+              </select>
+            </label>
+            <div className="studio-input query">
+              <Search /><input aria-label="搜索会话" type="search" placeholder="搜索会话、模型…" value={query}
+                onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === "Escape") setQuery(""); }} />
+              {query && <button aria-label="清空搜索" onClick={() => setQuery("")}><X /></button>}
             </div>
-            <button className="btn sm ghost" onClick={() => navigate("/devices")}>
-              管理
-            </button>
           </div>
-          <div style={{ padding: "10px 0 6px" }}>
-            {nodes.map((n, i) => (
-              <div className="dev-row" key={n.nodeId} style={i === 0 ? { borderTop: "none" } : undefined}>
-                <span className="dev-icon">
-                  <OsIcon platform={n.osPlatform} tags={n.tags} />
-                  <span className={`dot ${n.online ? "ok" : "muted"}`} />
-                </span>
-                <div style={{ minWidth: 0 }}>
-                  <div className="dev-name truncate">{n.displayName}</div>
-                  <div className="dev-sub truncate">
-                    {n.nodeId === localNodeId ? "此电脑 · " : ""}
-                    {n.online
-                      ? `${n.adapters.filter((a) => a.installed && !hiddenSet.has(a.type)).length} 个 Agent · ${n.sessions.filter((s) => !hiddenSet.has(s.adapterType) && (s.state === "running" || s.state === "thinking")).length} 个运行中`
-                      : `离线 · ${relTime(n.lastHeartbeatAt)}`}
-                  </div>
-                </div>
-                <span className="hstack" style={{ gap: 4 }}>
-                  {n.adapters
-                    .filter((a) => a.installed && !hiddenSet.has(a.type))
-                    .slice(0, 4)
-                    .map((a) => {
-                      const st = n.sessions.find((s) => s.adapterType === a.type && (s.state === "running" || s.state === "thinking"))?.state;
-                      return <StateDot key={a.type} state={n.online ? (st ?? "idle") : "offline"} />;
-                    })}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-      {agentStats.length > 0 && (
-        <div className="card" style={{ marginTop: 16 }}>
-          <div className="card-head">
-            <div className="card-title">
-              <BarChart3 />
-              算力与效率概览
+          <div className="session-table">
+            <div className="session-columns session-labels">
+              <span>会话 / 当前步骤</span><span>Agent</span><span>设备</span><span>状态</span>
+              <span>速度 <small>tok/s</small></span><span>更新</span><span />
             </div>
-            <span className="card-sub">按 Agent 汇总近期窗口输出 Token、会话数与峰值速度</span>
-          </div>
-          <div className="analytics-grid">
-            {agentStats.map(({ group: g, outTok, peakTps, sessions: cnt, active: act }) => {
-              const pct = outTok > 0 ? Math.max(6, Math.round((outTok / maxAgentTok) * 100)) : 2;
+            {rows.slice(0, limit).map(({s, g, title, node, state, active}) => {
+              const meta = STATE_META[state];
+              const sub = s.currentStep || s.model || s.workspacePath || s.summary;
               return (
-                <button key={g.type} className="analytics-row" onClick={() => navigate(`/agent/${g.type}`)}>
-                  <div className="hstack" style={{ gap: 10, minWidth: 0 }}>
-                    <AgentIcon type={g.type} size={24} />
-                    <span style={{ fontWeight: 700, fontSize: 13 }} className="truncate">{g.meta.name}</span>
-                    {act > 0 && <span className="pill sm run">{act} 活跃</span>}
-                  </div>
-                  <div className="analytics-track">
-                    <div className="analytics-fill" style={{ width: `${pct}%`, background: g.meta.accent }} />
-                  </div>
-                  <div className="analytics-nums num">
-                    <span>{fmtNum(outTok)} tok</span>
-                    <span className="dim">{cnt} 会话</span>
-                    <span style={{ color: peakTps > 0 ? "#a5c8ff" : "var(--text-3)" }}>
-                      {peakTps > 0 ? `${fmtTps(peakTps)} t/s` : "—"}
-                    </span>
-                  </div>
+                <button key={JSON.stringify([s.nodeId, g.type, s.sessionId])} className="session-columns session-row"
+                  onClick={() => navigate("/agent/" + encodeURIComponent(g.type) + "?session=" + encodeURIComponent(s.nodeId + ":" + s.sessionId))}>
+                  <span className="session-name" title={[title, sub, s.model, s.workspacePath].filter(Boolean).join("\n")}>
+                    <b className="truncate">{title}</b>{sub && <small className="truncate">{sub}</small>}
+                  </span>
+                  <span className="client-cell" title={g.meta.name}><AgentIcon type={g.type} size={21} /><span className="truncate">{g.meta.name}</span></span>
+                  <span className="machine-cell" title={node?.displayName}><OsIcon platform={node?.osPlatform ?? ""} tags={node?.tags} />
+                    <span className="truncate">{node?.displayName ?? s.nodeId}</span></span>
+                  <span className={"state-cell " + meta.tone}><i />{meta.label}</span>
+                  <span className={"rate num" + (active ? " live" : "")}>{active ? fmtTps(s.tokPerSec) : "—"}</span>
+                  <span title={new Date(s.updatedAt).toLocaleString()}>{relTime(s.updatedAt)}</span><ChevronRight />
                 </button>
               );
             })}
+            {!rows.length && <div className="studio-empty">
+              {nodeId || scope !== "all" || q ? <>没有匹配的会话<button onClick={reset}>清除筛选</button></> :
+                groups.length ? <>暂无会话<button onClick={() => navigate("/devices")}>查看设备</button></> :
+                  <>所有 Agent 均已隐藏<button onClick={onManageAgents}>管理显示</button></>}
+            </div>}
+            {rows.length > limit && <button className="more-sessions" onClick={() => setLimit(n => n + 20)}>加载更多 · 剩余 {rows.length - limit} 条</button>}
           </div>
-        </div>
+        </section>
       )}
+      <QuotaStrip groups={groups} nodeId={view === "list" ? nodeId : ""} navigate={navigate} />
+      {feed.length > 0 && <section className="studio-events">
+        <button aria-expanded={showEvents} onClick={() => setShowEvents(!showEvents)}><Activity />最近动态 · {feed.length}<ChevronRight /></button>
+        {showEvents && feed.map(e => <button key={e.eventId} onClick={() => navigate(e.kind === "approval_requested"
+          ? "/approvals" : "/agent/" + e.adapterType + (e.sessionId ? "?session=" + encodeURIComponent(e.nodeId + ":" + e.sessionId) : ""))}>
+          <AgentIcon type={e.adapterType} size={19} /><span className="truncate">{e.title ?? e.summary ?? e.kind}</span>{relTime(e.timestamp)}
+        </button>)}
+      </section>}
     </div>
   );
 }

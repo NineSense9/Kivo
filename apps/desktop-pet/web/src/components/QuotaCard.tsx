@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BatteryMedium, ChevronDown, ChevronUp, RefreshCw, Timer, Wallet } from "lucide-react";
+import { hashQuery } from "../lib/router";
 import { useKivo } from "../lib/store";
 import type { AgentGroup } from "../lib/aggregate";
 import type { AgentQuota, QuotaItem } from "../lib/types";
@@ -72,7 +73,8 @@ function QuotaRow({ item }: { item: QuotaItem }) {
 
 export function QuotaCard({ group }: { group: AgentGroup }) {
   const { fetchQuota } = useKivo();
-  const host = group.hosts.find((h) => h.node.online) ?? group.hosts[0];
+  const node = hashQuery().get("node");
+  const host = group.hosts.find(h => h.node.nodeId === node) ?? group.hosts.find((h) => h.node.online) ?? group.hosts[0];
   const hostNodeId = host?.node.nodeId;
   const cacheKey = hostNodeId ? `${hostNodeId}:${group.type}` : "";
 
@@ -139,6 +141,7 @@ export function QuotaCard({ group }: { group: AgentGroup }) {
         <div className="card-title">
           {isBalance ? <Wallet /> : <BatteryMedium />}
           剩余额度
+          <span className="card-sub">{host.node.displayName}</span>
           {quota?.plan && <span className="pill sm ok">{quota.plan}</span>}
           {quota?.account && <span className="card-sub" style={{ fontWeight: 600 }}>{quota.account}</span>}
         </div>

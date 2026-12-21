@@ -111,7 +111,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const group = groups.find((g) => g.type === agent) ?? groups[0];
   const allHosts = group?.hosts ?? [];
   const hosts = allHosts.filter((h) => h.adapter.capabilities.l2Dispatch);
-  const [nodeId, setNodeId] = useState<string | undefined>(hosts[0]?.node.nodeId);
+  const [nodeId, setNodeId] = useState<string | undefined>(() => hashQuery().get("node") ?? hosts[0]?.node.nodeId);
   const [savedWorkspacesMap, setSavedWorkspacesMap] = useState<Record<string, string[]>>(() => readSavedWorkspacesMap());
   const [savedModelMap, setSavedModelMap] = useState<Record<string, string>>(() => readSavedModelMap());
   const [workspace, setWorkspace] = useState("");
@@ -122,7 +122,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [toast, showToast] = useToast();
 
-  const chosenHost = hosts.find((h) => h.node.nodeId === nodeId) ?? hosts[0];
+  const chosenHost = hosts.find((h) => h.node.nodeId === nodeId);
   const chosenNode = chosenHost?.node;
   const chosenNodeKey = chosenNode?.nodeId ?? "__default__";
   const isTargetLocal = Boolean(chosenNode && localNodeId && chosenNode.nodeId === localNodeId);
@@ -151,7 +151,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const selectedModelLabel = availableModels.find((m) => m.id === selectedModel)?.label;
 
   useEffect(() => {
-    if (hosts.length > 0 && !hosts.some((h) => h.node.nodeId === nodeId)) {
+    if (hosts.length > 0 && !nodeId) {
       setNodeId(hosts[0].node.nodeId);
     }
   }, [hosts, nodeId]);
@@ -223,17 +223,19 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   };
 
   const preview = useMemo(() => {
+    if (!chosenNode) return { tone: "warn" as const, outcome: "尚未选择设备", text: "请选择支持派发的目标设备。" };
     if (!policy) return { tone: "info" as const, outcome: "节点默认策略", text: "未读取到权限配置，将使用节点默认策略。" };
     if (policy.tier === "observer") return { tone: "err" as const, outcome: "将被拦截", text: "当前为「只读观察」模式，所有远程派活都会被拒绝。" };
     const wl = policy.workspaceWhitelist;
     const inWl = wl.length === 0 || (workspace && wl.some((w) => workspace.toLowerCase().startsWith(w.toLowerCase())));
     if (!inWl) return { tone: "warn" as const, outcome: "需人工审批", text: "目录不在白名单内，任务会先进入审批中心等待你确认。" };
-    if (chosenNode && !chosenNode.online) return { tone: "warn" as const, outcome: "离线排队", text: "目标设备当前离线，任务会暂存云端，上线后自动执行。" };
-    return { tone: "ok" as const, outcome: "直接执行", text: "符合双重安全策略，下发后会立即启动执行。" };
-  }, [policy, workspace, chosenNode]);
+    if (chosenNode && !chosenNode.online) return { tone: "warn" as const, outcome: "离线排队", text: "目标设备离线，主控端将临时保留请求，重连后重新检查权限。重启主控端会丢失未派发的普通请求。" };
+    if (!isTargetLocal && policy.tier === "copilot") return { tone: "warn" as const, outcome: "可能需审批", text: "跨设备派发默认需要人工审批。" };
+    return { tone: "ok" as const, outcome: "等待下发", text: "实际执行与审批以主控端和目标节点的检查结果为准。" };
+  }, [policy, workspace, chosenNode, isTargetLocal]);
 
   const submit = async () => {
-    if (!prompt.trim() || !group || hosts.length === 0) return;
+    if (!prompt.trim() || !group || !chosenNode) return;
     setBusy(true);
     setResult(null);
     if (workspace.trim()) setSavedWorkspacesMap(rememberWorkspaceForNode(chosenNodeKey, workspace));
@@ -527,7 +529,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               <button
                 type="button"
                 className="btn primary composer-send"
-                disabled={busy || !prompt.trim() || hosts.length === 0}
+                disabled={busy || !prompt.trim() || !chosenNode}
                 onClick={() => void submit()}
               >
                 <Send />
@@ -576,7 +578,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 <div>
                   <div className="flight-step-name">2. 本机节点复核</div>
                   <div className="flight-step-sub">
-                    {chosenNode?.online ? `${chosenNode.displayName} 在线 · 本地拒绝优先` : "设备离线 · 将进入持久化队列"}
+                    {chosenNode?.online ? `${chosenNode.displayName} 在线 · 本地拒绝优先` : "设备离线 · 暂存于主控端内存"}
                   </div>
                 </div>
               </div>

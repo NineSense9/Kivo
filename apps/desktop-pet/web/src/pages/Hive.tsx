@@ -50,10 +50,11 @@ const HIVE_STATUS_META: Record<HiveStatus, { label: string; tone: string }> = {
   reviewing: { label: "蜂后验收中", tone: "run" },
   completed: { label: "已完成", tone: "ok" },
   aborted: { label: "已急停", tone: "err" },
-  error: { label: "规划异常", tone: "err" },
+  error: { label: "需要处理", tone: "err" },
 };
 
 const WORKER_STATUS_META: Record<HiveWorkerStatus, { label: string; tone: string; agentState: AgentState }> = {
+  stop_unconfirmed: { label: "待核实", tone: "warn", agentState: "paused" },
   draft: { label: "待放蜂", tone: "muted", agentState: "idle" },
   queued: { label: "排队中", tone: "warn", agentState: "idle" },
   running: { label: "干活中", tone: "run", agentState: "running" },
@@ -287,7 +288,8 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
   };
 
   const addBlankWorker = async (hive: HiveSession) => {
-    const idx = hive.workers.length + 1;
+    let idx = 1;
+    while (hive.workers.some(w => w.workerId === "w-" + idx)) idx++;
     const altNode =
       dispatchableNodes[idx % Math.max(1, dispatchableNodes.length)] ?? defaultQueenNode;
     const altAdapter = dispatchableAdaptersOnNode(altNode)[0]?.type ?? "antigravity";
@@ -327,6 +329,8 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const nodeDisplayName = (nodeId?: string) =>
     nodes.find((n) => n.nodeId === nodeId)?.displayName ?? nodeId ?? "自动分配";
 
+  const pendingStop = Boolean(activeHive?.queenApprovalId) || activeHive?.workers.some(w => w.status === "stop_unconfirmed");
+  const locked = pendingStop || activeHive?.status === "running" || activeHive?.status === "reviewing";
   const activeTotalTps = (activeHive?.workers ?? []).reduce((s, w) => s + (w.tokPerSec ?? 0), 0);
   const activeDoneCount = (activeHive?.workers ?? []).filter((w) => w.status === "done").length;
   const activeRunningCount = (activeHive?.workers ?? []).filter((w) => w.status === "running").length;
@@ -344,7 +348,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
             </span>
           </div>
           <div className="page-desc">
-            自选「客户端顶级 Agent（如 Gemini 4 Neon / Codex）」或「大模型 API」当蜂后拆单，跨多台设备混编工蜂并行执行，共享黑板 + 一键急停。
+            由蜂后拆分任务，按依赖顺序分配到不同设备。
           </div>
         </div>
         <div className="page-actions">
@@ -677,12 +681,12 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 <button
                   type="button"
                   className="btn primary"
-                  disabled={busyAction || activeHive.workers.length === 0 || activeHive.status === "planning"}
+                  disabled={busyAction || locked || activeHive.workers.length === 0 || activeHive.status === "planning" || activeHive.status === "completed"}
                   onClick={async () => {
                     setBusyAction(true);
                     const ok = await launchHive(activeHive.hiveId);
                     setBusyAction(false);
-                    showToast(ok ? "蜂群已放飞！所有就绪工蜂开始并行干活 ✓" : "启动失败");
+                    showToast(ok ? "已开始调度，进度以工蜂回执为准" : "启动失败");
                   }}
                 >
                   <Play />
@@ -691,7 +695,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 <button
                   type="button"
                   className="btn sm"
-                  disabled={busyAction}
+                  disabled={busyAction || locked || activeHive.status === "planning"}
                   onClick={async () => {
                     setBusyAction(true);
                     const r = await planHive(activeHive.hiveId);
@@ -706,17 +710,17 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 <button
                   type="button"
                   className="btn sm"
-                  disabled={busyAction || activeHive.workers.length === 0}
+                  disabled={busyAction || activeHive.status !== "completed"}
                   onClick={async () => {
                     setBusyAction(true);
                     const ok = await reviewHive(activeHive.hiveId);
                     setBusyAction(false);
-                    showToast(ok ? "已将全部工蜂产出汇总回传给蜂后验收 ✓" : "验收请求失败");
+                    showToast(ok ? "汇总请求已处理，请查看蜂后反馈" : "验收请求失败");
                   }}
                   title="汇总全部工蜂结果和共享黑板，交给蜂后统一审查"
                 >
                   <CheckCircle2 />
-                  回传蜂后验收
+                  请求蜂后汇总
                 </button>
                 <button
                   type="button"
@@ -726,7 +730,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                     setBusyAction(true);
                     const ok = await abortHive(activeHive.hiveId);
                     setBusyAction(false);
-                    showToast(ok ? "已触发一键全员急停！" : "急停请求失败");
+                    showToast(ok ? "已请求停止调度，请核对各工蜂状态" : "急停请求失败");
                   }}
                   title="立即向所有运行中的工蜂和蜂后发送中止信号"
                 >
@@ -737,9 +741,10 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   type="button"
                   className="btn icon sm ghost"
                   onClick={async () => {
-                    await deleteHive(activeHive.hiveId);
-                    showToast("已删除该蜂巢记录");
+                    const ok = await deleteHive(activeHive.hiveId);
+                    showToast(ok ? "已删除该蜂巢记录" : "删除失败，请检查运行状态");
                   }}
+                  disabled={locked || activeHive.status === "planning"}
                   title="删除此蜂巢记录"
                 >
                   <Trash2 />
@@ -758,6 +763,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 <button
                   type="button"
                   className="btn sm ghost"
+                  disabled={locked}
                   onClick={() => setPastePlanOpen((v) => !v)}
                   title="如果蜂后回复未自动捕获，可直接把它的 JSON 计划贴进来"
                 >
@@ -783,7 +789,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   <button
                     type="button"
                     className="btn sm primary"
-                    disabled={!pastePlanText.trim()}
+                    disabled={locked || !pastePlanText.trim()}
                     onClick={async () => {
                       const r = await applyHivePlan(activeHive.hiveId, pastePlanText);
                       if (r.ok) {
@@ -847,7 +853,9 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                         <div className="seat-bubble truncate" title={w.currentStep ?? w.summary ?? w.title}>
                           {w.status === "done"
                             ? "已完成 ✓"
-                            : w.currentStep ?? w.summary ?? (w.status === "queued" ? "排队等位…" : w.title)}
+                            : w.status === "waiting_approval"
+                              ? "等待审批 · " + nodeDisplayName(w.nodeId)
+                              : w.currentStep ?? w.summary ?? (w.status === "queued" ? "排队等位…" : w.title)}
                         </div>
                         <div className="seat-stage">
                           <SeatedDeskBot
@@ -897,7 +905,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   工蜂任务看板
                   <span className="tl-count num">{activeHive.workers.length}</span>
                 </div>
-                <button type="button" className="btn sm" onClick={() => void addBlankWorker(activeHive)}>
+                <button type="button" className="btn sm" disabled={locked || activeHive.workers.length >= 16} onClick={() => void addBlankWorker(activeHive)}>
                   <Plus />
                   添加工蜂
                 </button>
@@ -918,7 +926,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 ) : (
                   activeHive.workers.map((w) => {
                     const stMeta = WORKER_STATUS_META[w.status];
-                    const isEditing = editingWorkerId === w.workerId;
+                    const isEditing = !locked && editingWorkerId === w.workerId;
                     const wNode = nodes.find((n) => n.nodeId === w.nodeId);
                     const wAdapters = dispatchableAdaptersOnNode(wNode);
                     const wAdapterObj =
@@ -942,6 +950,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                                 <span className={`dot ${stMeta.tone}`} />
                                 {stMeta.label}
                               </span>
+                              {w.attemptId && <span className="dim mono" style={{fontSize: 11}} title={"本次派发编号 " + w.attemptId}>#{w.attemptId.slice(0, 8)}</span>}
                               {w.tokPerSec ? (
                                 <span className="num" style={{ fontSize: 11.5, color: "#93c5fd" }}>
                                   {fmtTps(w.tokPerSec)} tok/s
@@ -982,12 +991,12 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                                 <ArrowUpRight />
                               </button>
                             )}
-                            {w.status === "running" ? (
+                            {["running", "queued", "waiting_approval", "stop_unconfirmed"].includes(w.status) ? (
                               <button
                                 type="button"
                                 className="btn sm danger"
                                 onClick={() => void hiveWorkerAction(activeHive.hiveId, w.workerId, "abort")}
-                                title="中止这只工蜂"
+                                title={w.status === "stop_unconfirmed" ? "重试中止" : "撤销排队或中止任务"}
                               >
                                 <Square />
                               </button>
@@ -997,8 +1006,9 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                                 className="btn sm"
                                 onClick={async () => {
                                   const ok = await hiveWorkerAction(activeHive.hiveId, w.workerId, "launch");
-                                  showToast(ok ? `已启动工蜂 ${w.workerId}` : "启动失败");
+                                  showToast(ok ? `已提交工蜂 ${w.workerId}` : "启动失败");
                                 }}
+                                disabled={pendingStop || (locked && w.status !== "draft") || w.dependsOn?.some(id => !activeHive.workers.some(dep => dep.workerId === id && dep.status === "done"))}
                                 title={w.status === "done" || w.status === "error" ? "重跑这只工蜂" : "单独启动这只工蜂"}
                               >
                                 {w.status === "done" || w.status === "error" || w.status === "aborted" ? (
@@ -1012,6 +1022,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                               type="button"
                               className={`btn icon sm ${isEditing ? "primary" : "ghost"}`}
                               onClick={() => setEditingWorkerId(isEditing ? null : w.workerId)}
+                              disabled={locked}
                               title="编辑工蜂配置与指令"
                             >
                               <Edit3 />
@@ -1020,6 +1031,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                               type="button"
                               className="btn icon sm ghost"
                               onClick={() => void removeWorker(activeHive, w.workerId)}
+                              disabled={locked}
                               title="移除工蜂"
                             >
                               <Trash2 />

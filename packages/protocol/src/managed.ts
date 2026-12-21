@@ -166,7 +166,7 @@ export class ManagedRuns {
       child.signalCode !== null ||
       (expected !== undefined && expected !== r.runId)
     )
-      throw Error("执行已变更或不支持安全停止，请刷新");
+      throw Error("No managed process accepted the stop request");
     await new Promise<void>((resolve, reject) => {
       const close = () => {
         clearTimeout(timer);

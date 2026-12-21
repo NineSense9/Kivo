@@ -295,6 +295,7 @@ if (!app.requestSingleInstanceLock()) {
     }
     if (app.isPackaged || process.argv.includes("--console") || process.env.KIVO_OPEN_CONSOLE === "1") openConsole("/");
 
+    require("./history.cjs").registerHistory({app,dialog,ipcMain,window:()=>consoleWin,ui:path.resolve(UI_FILE)});
     require("./updates.cjs").register({app,dialog,ipcMain,shell,readState,writeState,window:()=>consoleWin,ui:path.resolve(UI_FILE)});
     ipcMain.on("kivo:pet-click", () => togglePopover(false));
     ipcMain.on("kivo:pet-menu", () => showPetMenu());

@@ -23,6 +23,12 @@ export function Find({ value, set, label }: { value: string; set: (v: string) =>
       <input
         type="search"
         aria-label={label}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && value) {
+            e.stopPropagation();
+            set("");
+          }
+        }}
         placeholder={label}
         value={value}
         onChange={(e) => set(e.target.value)}
@@ -62,7 +68,15 @@ export function Filter({
     </label>
   );
 }
-export function Dialog({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
+export function Dialog({
+  title,
+  close,
+  children,
+}: {
+  title: string;
+  close: () => void;
+  children: ReactNode;
+}) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const d = ref.current!;

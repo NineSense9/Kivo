@@ -1,3 +1,4 @@
+import { History } from "./History";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, Folder, RefreshCw } from "lucide-react";
 import { Find, Filter, Head } from "../components/Desk";
@@ -11,6 +12,7 @@ import { useLibrary, sessionRoute, type StudioProps, type Note } from "../lib/st
 import { Editor } from "./Prompts";
 
 export function Sessions({ groups, navigate }: StudioProps) {
+  const [local, switchTab] = useState(() => location.hash.split("?")[0] === "#/sessions/local");
   const { settings, nodes, fetchDetail, source } = useKivo();
   const [type, filter] = useState(""),
     [q, query] = useState(""),
@@ -24,7 +26,9 @@ export function Sessions({ groups, navigate }: StudioProps) {
   const notes = useLibrary<Note>("notes");
   const [saved, mark] = useState(false);
   const sessionKey = (s: AgentSessionSnapshot) => JSON.stringify([s.nodeId, s.adapterType, s.sessionId]);
-  const all = groups.flatMap((g) => g.sessions).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const all = groups
+    .flatMap((g) => g.sessions)
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   const host = (s: AgentSessionSnapshot) => nodes.find((n) => n.nodeId === s.nodeId)?.displayName || s.nodeId;
   const title = (s: AgentSessionSnapshot) => sessionDisplayTitle(s, settings.sessionMeta);
   const active = all.find((s) => sessionKey(s) === pick);
@@ -61,7 +65,16 @@ export function Sessions({ groups, navigate }: StudioProps) {
   const matched = all.filter(
     (s) =>
       (!type || s.adapterType === type) &&
-      [title(s), s.title, s.workspacePath, s.sessionId, s.summary, s.model, host(s), agentMeta(s.adapterType).name]
+      [
+        title(s),
+        s.title,
+        s.workspacePath,
+        s.sessionId,
+        s.summary,
+        s.model,
+        host(s),
+        agentMeta(s.adapterType).name,
+      ]
         .join(" ")
         .toLowerCase()
         .includes(q.trim().toLowerCase()),
@@ -80,6 +93,16 @@ export function Sessions({ groups, navigate }: StudioProps) {
   return (
     <div className="page-inner workdesk">
       <Head title={pick ? "会话回放" : "会话库"}>
+        {!pick && (
+          <div className="fleet-filter">
+            <button aria-pressed={!local} onClick={() => switchTab(false)}>
+              当前设备
+            </button>
+            <button aria-pressed={local} onClick={() => switchTab(true)}>
+              本机历史
+            </button>
+          </div>
+        )}
         {pick && (
           <button
             className="btn sm"
@@ -95,7 +118,9 @@ export function Sessions({ groups, navigate }: StudioProps) {
           </button>
         )}
       </Head>
-      {!pick ? (
+      {local ? (
+        <History />
+      ) : !pick ? (
         <>
           <div className="desk-tools">
             <Filter
@@ -114,7 +139,9 @@ export function Sessions({ groups, navigate }: StudioProps) {
               ))}
             </div>
           </div>
-          <div className="desk-meta">当前设备快照 · {matched.length} 个会话 · 可搜索标题、设备、目录和会话 ID</div>
+          <div className="desk-meta">
+            当前设备快照 · {matched.length} 个会话 · 可搜索标题、设备、目录和会话 ID
+          </div>
           <section className="archive">
             {[...clusters].map(([key, ss]) => (
               <details open key={key}>
@@ -173,8 +200,8 @@ export function Sessions({ groups, navigate }: StudioProps) {
           ) : (
             <>
               <div className="desk-meta">
-                {active.workspacePath || "未上报目录"}　·　{detail.metrics?.toolCalls ?? "—"} 次工具调用　·　输出{" "}
-                {fmtNum(detail.metrics?.outputTokens)} tokens　·　仅显示适配器提供的步骤
+                {active.workspacePath || "未上报目录"}　·　{detail.metrics?.toolCalls ?? "—"}{" "}
+                次工具调用　·　输出 {fmtNum(detail.metrics?.outputTokens)} tokens　·　仅显示适配器提供的步骤
               </div>
               <div className="desk-tools">
                 <div className="fleet-filter">
@@ -222,7 +249,9 @@ export function Sessions({ groups, navigate }: StudioProps) {
                       className="truncate"
                       key={i}
                       title={s.title}
-                      onClick={() => document.getElementById("step-" + i)?.scrollIntoView({ block: "nearest" })}
+                      onClick={() =>
+                        document.getElementById("step-" + i)?.scrollIntoView({ block: "nearest" })
+                      }
                     >
                       {i + 1}　{s.title}
                     </button>

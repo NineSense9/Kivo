@@ -125,7 +125,11 @@ function Connection() {
             className="btn primary sm"
             disabled={!valid}
             onClick={() => {
-              updateSettings({ localUrl: endpoint(local), cloudUrl: endpoint(cloud), cloudToken: token.trim() });
+              updateSettings({
+                localUrl: endpoint(local),
+                cloudUrl: endpoint(cloud),
+                cloudToken: token.trim(),
+              });
               tell("已保存，连接状态见上方");
             }}
           >
@@ -393,6 +397,11 @@ export function SettingsPage({ section, navigate }: { section: string; navigate:
         <>
           <h2>本机资料</h2>
           <div className="pref-list">
+            <Row name="历史索引" hint="本机 Codex 与 Claude Code 的可搜索对话正文">
+              <button className="btn sm" onClick={() => navigate("/sessions/local")}>
+                管理本机历史
+              </button>
+            </Row>
             <Row
               name={"提示词库 · " + stored<Note>("notes").length + " 条"}
               hint="导出包含提示词正文的明文文件，请妥善保管。"
@@ -404,7 +413,11 @@ export function SettingsPage({ section, navigate }: { section: string; navigate:
                 导出 JSON
               </button>
             </Row>
-            {go("常用项目 · " + stored<Project>("projects").length + " 个", "pilot", "管理设备和项目目录快捷方式")}
+            {go(
+              "常用项目 · " + stored<Project>("projects").length + " 个",
+              "pilot",
+              "管理设备和项目目录快捷方式",
+            )}
             {go(
               "扩展管理 · " + stored<Addon>("addons").length + " 项",
               "extensions",

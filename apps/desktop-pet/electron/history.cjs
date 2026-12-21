@@ -1,0 +1,77 @@
+const { Worker } = require("node:worker_threads");
+const { pathToFileURL } = require("node:url");
+const path = require("node:path");
+const os = require("node:os");
+const fs = require("node:fs");
+function registerHistory({ app, ipcMain, window, ui, dialog }) {
+  let current = null,
+    tail = Promise.resolve();
+  const opts = {
+    db: path.join(app.getPath("userData"), "history-v1.sqlite"),
+    codex: process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+    claude: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
+  };
+  const active = (e) =>
+    window() &&
+    !window().isDestroyed() &&
+    e.sender === window().webContents &&
+    e.senderFrame === e.sender.mainFrame &&
+    e.sender.getURL().split("#")[0] === pathToFileURL(ui).href;
+  const run = (action, args, signal) =>
+    new Promise((resolve, reject) => {
+      const w = new Worker(path.join(__dirname, "library-worker.cjs"), {
+        workerData: { opts, action, args, signal },
+      });
+      w.on("message", (result) => {
+        if (result.status) {
+          if (current?.signal === signal) current.status = result.status;
+        } else if (result.error) reject(Error(result.error));
+        else resolve(result.data);
+      });
+      w.on("error", () => reject(Error("本机索引不可用，请检查桌面版本。")));
+      w.on("exit", () => reject(Error("读取中断，请重试。")));
+    });
+  ipcMain.handle("kivo:history", async (e, action, args) => {
+    if (!active(e)) throw Error("仅限本机控制台");
+    if (action === "status") return current?.status || null;
+    if (action === "cancel") {
+      if (current) Atomics.store(new Int32Array(current.signal), 0, 1);
+      return !!current;
+    }
+    if (!["scan", "clear", "read", "pin", "search", "info"].includes(action)) throw Error("未知操作");
+    if (!fs.existsSync(opts.db) && action === "info") return { total: 0, messages: 0, pinned: 0 };
+    if (current) throw Error("索引正在更新");
+    const signal = new SharedArrayBuffer(4);
+    const mutate = action === "scan" || action === "clear";
+    if (mutate) current = { signal, status: { visited: 0 } };
+    const work = tail.then(async () => {
+      if (!active(e)) throw Error("控制台已关闭");
+      if (mutate) {
+        const scan = action === "scan";
+        const ans = await dialog.showMessageBox(window(), {
+          type: "question",
+          title: "Kivo · 本机历史",
+          message: scan ? "更新本机对话索引？" : "清除本机对话索引和收藏？",
+          detail: scan
+            ? "仅从本机 Codex 和 Claude Code 记录提取用户及助手文本，明文存入 Kivo 本机数据库。对话可能含私人信息。原文件只读，不会同步到其他设备。"
+            : "不删除原始会话和已保存的提示词。清除后需重新建立索引。",
+          buttons: [scan ? "开始索引" : "清除索引", "取消"],
+          defaultId: 1,
+          cancelId: 1,
+        });
+        if (ans.response !== 0 || !active(e) || Atomics.load(new Int32Array(signal), 0)) return null;
+      }
+      return run(action, args, signal);
+    });
+    tail = work.catch(() => {});
+    try {
+      return await work;
+    } finally {
+      if (mutate) current = null;
+    }
+  });
+  app.on("before-quit", () => {
+    if (current) Atomics.store(new Int32Array(current.signal), 0, 1);
+  });
+}
+module.exports = { registerHistory };

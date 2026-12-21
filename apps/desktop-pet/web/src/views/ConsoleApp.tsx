@@ -29,7 +29,7 @@ const TITLES: Record<string, string> = {
   dispatch: "派发任务",
   approvals: "审批中心",
   chat: "对话与呼叫",
-  devices: "设备与多机部署",
+  devices: "设备中心",
   models: "模型接入",
   policy: "权限策略",
   alerts: "告警通道",
@@ -103,7 +103,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
       content = <Chat onCall={() => setCalling(true)} navigate={navigate} />;
       break;
     case "devices":
-      content = <Devices />;
+      content = <Devices navigate={navigate} manage={()=>setManagingAgents(true)} />;
       break;
     case "models":
       content = <Models />;

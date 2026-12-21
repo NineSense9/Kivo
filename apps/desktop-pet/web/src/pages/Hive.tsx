@@ -32,6 +32,7 @@ import { agentMeta } from "../lib/agents";
 import { desktop } from "../lib/desktop";
 import { basename, fmtNum, fmtTps, relTime } from "../lib/format";
 import { sessionDisplayTitle } from "../lib/settings";
+import { hashQuery } from "../lib/router";
 import { useKivo } from "../lib/store";
 import type {
   AgentState,
@@ -54,6 +55,7 @@ const HIVE_STATUS_META: Record<HiveStatus, { label: string; tone: string }> = {
 };
 
 const WORKER_STATUS_META: Record<HiveWorkerStatus, { label: string; tone: string; agentState: AgentState }> = {
+  reconciling: { label: "核对签收", tone: "warn", agentState: "paused" },
   stop_unconfirmed: { label: "待核实", tone: "warn", agentState: "paused" },
   draft: { label: "待放蜂", tone: "muted", agentState: "idle" },
   queued: { label: "排队中", tone: "warn", agentState: "idle" },
@@ -104,7 +106,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
   } = useKivo();
 
   const [toast, showToast] = useToast();
-  const [selectedHiveId, setSelectedHiveId] = useState<string | null>(() => hives[0]?.hiveId ?? null);
+  const [selectedHiveId, setSelectedHiveId] = useState<string | null>(() => hashQuery().get("id") ?? hives[0]?.hiveId ?? null);
   const [creating, setCreating] = useState(() => hives.length === 0);
 
   // New Hive form state
@@ -329,7 +331,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const nodeDisplayName = (nodeId?: string) =>
     nodes.find((n) => n.nodeId === nodeId)?.displayName ?? nodeId ?? "自动分配";
 
-  const pendingStop = Boolean(activeHive?.queenApprovalId) || activeHive?.workers.some(w => w.status === "stop_unconfirmed");
+  const pendingStop = Boolean(activeHive?.queenApprovalId) || activeHive?.workers.some(w => w.status === "stop_unconfirmed" || w.status === "reconciling");
   const locked = pendingStop || activeHive?.status === "running" || activeHive?.status === "reviewing";
   const activeTotalTps = (activeHive?.workers ?? []).reduce((s, w) => s + (w.tokPerSec ?? 0), 0);
   const activeDoneCount = (activeHive?.workers ?? []).filter((w) => w.status === "done").length;
@@ -991,7 +993,7 @@ export function HivePage({ groups, navigate }: { groups: AgentGroup[]; navigate:
                                 <ArrowUpRight />
                               </button>
                             )}
-                            {["running", "queued", "waiting_approval", "stop_unconfirmed"].includes(w.status) ? (
+                            {["running", "queued", "waiting_approval", "reconciling", "stop_unconfirmed"].includes(w.status) ? (
                               <button
                                 type="button"
                                 className="btn sm danger"

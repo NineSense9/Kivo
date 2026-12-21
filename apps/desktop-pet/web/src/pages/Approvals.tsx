@@ -2,6 +2,7 @@ import { Check, Clock3, FolderOpen, ShieldCheck, X } from "lucide-react";
 import { AgentBot, Empty, useToast } from "../components/ui";
 import { agentMeta } from "../lib/agents";
 import { fmtClock, relTime } from "../lib/format";
+import { hashQuery } from "../lib/router";
 import { useKivo } from "../lib/store";
 
 const ACTION_LABEL: Record<string, string> = {
@@ -19,7 +20,9 @@ const ACTION_LABEL: Record<string, string> = {
 export function Approvals() {
   const { nodes, resolveApproval } = useKivo();
   const [toast, showToast] = useToast();
-  const all = nodes.flatMap((n) => n.pendingApprovals.map((a) => ({ a, node: n })));
+  const scope=hashQuery().get("node");
+  const target=nodes.find(n=>n.nodeId===scope);
+  const all = nodes.filter(n=>!scope||n.nodeId===scope).flatMap((n) => n.pendingApprovals.map((a) => ({ a, node: n })));
   const pending = all.filter((x) => x.a.status === "pending");
   const history = all.filter((x) => x.a.status !== "pending").slice(0, 20);
 
@@ -34,7 +37,8 @@ export function Approvals() {
       <div className="page-head">
         <div>
           <div className="page-title">审批中心</div>
-          <div className="page-desc">所有需要你点头的操作都在这里。超时未处理时会按「告警通道」升级提醒你。</div>
+          <div className="page-desc">{scope ? <>当前设备 · {target?.displayName??"设备不可用"}　<a href="#/approvals">查看全部设备</a></> :
+            "核对设备和工作目录后再批准。超过有效期的请求将自动关闭。"}</div>
         </div>
       </div>
 
@@ -67,16 +71,16 @@ export function Approvals() {
                     )}
                     <span className="hstack" style={{ gap: 4, color: remain < 60 ? "var(--warn)" : undefined }}>
                       <Clock3 style={{ width: 12, height: 12 }} />
-                      {fmtClock(remain)} 后升级提醒
+                      {node.online ? fmtClock(remain)+" 后失效" : "设备离线"}
                     </span>
                   </div>
                 </div>
                 <div className="hstack">
-                  <button className="btn danger" onClick={() => void act(node.nodeId, a.approvalId, false)}>
+                  <button className="btn danger" disabled={!node.online || remain <= 0} onClick={() => void act(node.nodeId, a.approvalId, false)}>
                     <X />
                     拒绝
                   </button>
-                  <button className="btn success" onClick={() => void act(node.nodeId, a.approvalId, true)}>
+                  <button className="btn success" disabled={!node.online || remain <= 0} onClick={() => void act(node.nodeId, a.approvalId, true)}>
                     <Check />
                     批准
                   </button>

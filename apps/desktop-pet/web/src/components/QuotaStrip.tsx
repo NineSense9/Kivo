@@ -5,28 +5,34 @@ import { useKivo } from "../lib/store";
 import type { AgentQuota } from "../lib/types";
 import { AgentIcon } from "./ui";
 
-function QuotaEntry({ group, nodeId, name, open }: {
-  group: AgentGroup; nodeId: string; name: string; open: () => void;
-}) {
+export function useFirstQuota(nodeId:string, type:string, online=true) {
   const { fetchQuota } = useKivo();
   const [quota, setQuota] = useState<AgentQuota | null | undefined>();
   useEffect(() => {
+    if (!online) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
-      const q = await fetchQuota(nodeId, group.type);
+      const q = await fetchQuota(nodeId, type);
       if (disposed) return;
       setQuota(q);
       timer = setTimeout(poll, 60_000);
     };
     void poll();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [fetchQuota, nodeId, group.type]);
+  }, [fetchQuota, nodeId, type, online]);
   const item = quota?.items.find(i => i.remainingFraction != null || i.remaining != null);
   const pct = item?.remainingFraction == null ? null : Math.max(0, Math.min(100, Math.round(item.remainingFraction * 100)));
   const value = pct != null ? pct + "%" : item?.remaining != null ?
     (item.unit === "¥" || item.unit === "$" ? item.unit + item.remaining.toFixed(2) :
       item.remaining + (item.unit ?? "")) : "—";
+  return {item,pct,value,quota};
+}
+
+function QuotaEntry({ group, nodeId, name, open }: {
+  group: AgentGroup; nodeId: string; name: string; open: () => void;
+}) {
+  const {item,pct,value,quota}=useFirstQuota(nodeId,group.type);
   return (
     <button className="quota-entry" onClick={open} title={[group.meta.name, name, item?.label,
       item?.resetAt ? "重置 " + new Date(item.resetAt).toLocaleString() : quota?.note,

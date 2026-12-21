@@ -1,7 +1,7 @@
-import { CheckCircle2, Eye, EyeOff, SlidersHorizontal, X } from "lucide-react";
-import { AgentIcon, StateDot, Switch } from "./ui";
+import { useEffect, useRef, useState } from "react";
+import { Search, X } from "lucide-react";
+import { AgentIcon } from "./ui";
 import { groupAgents } from "../lib/aggregate";
-import { STATE_META } from "../lib/agents";
 import { useKivo } from "../lib/store";
 
 export function AgentManagerList({ compact = false }: { compact?: boolean }) {
@@ -10,6 +10,10 @@ export function AgentManagerList({ compact = false }: { compact?: boolean }) {
   const hiddenSet = new Set(settings.hiddenAgents ?? []);
   const enabledCount = all.filter((g) => !hiddenSet.has(g.type)).length;
 
+  const [query,setQuery] = useState("");
+  const [scope,setScope] = useState("全部");
+  const shown=all.filter(g=>(scope==="全部"||(scope==="已安装"?g.installed:hiddenSet.has(g.type))) &&
+    [g.type,g.meta.vendor,g.meta.name,...g.hosts.map(h=>h.node.displayName)].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const showInstalledOnly = () => {
     const toHide = all.filter((g) => !g.installed).map((g) => g.type);
     void setHiddenAgents(toHide);
@@ -21,73 +25,59 @@ export function AgentManagerList({ compact = false }: { compact?: boolean }) {
 
   return (
     <div className="agent-mgr">
-      <div className="agent-mgr-bar">
-        <span className="muted" style={{ fontSize: 12 }}>
-          已开启 <b style={{ color: "var(--text-0)" }}>{enabledCount}</b> / {all.length} 个 Agent（隐藏后将从侧栏、工位、派发、桌宠与 AI 汇报中同步隐藏）
-        </span>
-        <div className="hstack" style={{ gap: 6, flexShrink: 0 }}>
-          <button type="button" className="btn sm ghost" onClick={showInstalledOnly}>
-            <EyeOff />
-            仅显示已安装
-          </button>
-          {hiddenSet.size > 0 && (
-            <button type="button" className="btn sm ghost" onClick={showAll}>
-              <Eye />
-              全部开启
-            </button>
-          )}
-        </div>
+      <div className="manager-filters">
+        <div className="fleet-filter">{["全部","已安装","已隐藏"].map(key=><button key={key} aria-pressed={scope===key} onClick={()=>setScope(key)}>{key}</button>)}</div>
+        <label className="studio-input"><Search size={15}/><input type="search" aria-label="搜索 Agent" placeholder="搜索 Agent 或设备"
+          value={query} onChange={e=>setQuery(e.target.value)}/>{query&&<button aria-label="清空搜索" onClick={()=>setQuery("")}><X size={14}/></button>}</label>
       </div>
-
       <div className={`agent-mgr-list${compact ? " compact" : ""}`}>
-        {all.map((g) => {
+        {!shown.length&&<div className="fleet-no-host">没有匹配的 Agent</div>}
+        {shown.map((g) => {
           const visible = !hiddenSet.has(g.type);
           return (
             <div key={g.type} className={`agent-mgr-row${visible ? "" : " is-hidden"}`}>
-              <AgentIcon type={g.type} size={34} />
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div className="hstack" style={{ gap: 8, flexWrap: "wrap" }}>
-                  <span style={{ fontWeight: 700, fontSize: 13.5 }}>{g.meta.name}</span>
-                  <span className="dim" style={{ fontSize: 11.5 }}>{g.meta.vendor}</span>
-                  {g.installed ? (
-                    <span className="pill sm ok">
-                      <CheckCircle2 style={{ width: 11, height: 11 }} />
-                      已安装
-                    </span>
-                  ) : (
-                    <span className="tag">未安装</span>
-                  )}
-                  {g.canDispatch && <span className="tag">可派活</span>}
-                  {g.active.length > 0 && (
-                    <span className="pill sm run">
-                      <StateDot state={g.state} />
-                      {STATE_META[g.state].label}
-                    </span>
-                  )}
-                </div>
-                <div className="muted truncate" style={{ fontSize: 12, marginTop: 2 }}>
-                  {g.meta.blurb}
-                </div>
+              <AgentIcon type={g.type} size={29}/>
+              <div className="manager-name"><b className="truncate">{g.meta.name}</b>
+                <small className="truncate">{g.hosts.map(h=>h.node.displayName).join(" · ") || g.meta.vendor}</small>
               </div>
-              <Switch on={visible} onChange={(on) => void setAgentVisible(g.type, on)} />
+              <span className="manager-can">{g.hosts.some(h=>h.node.online && h.adapter.capabilities.l2Dispatch)?"可派发":g.online?"仅监控":g.installed?"设备离线":"未安装"}</span>
+              <button className={"switch"+(visible?" on":"")} aria-label={"显示 "+g.meta.name} aria-pressed={visible}
+                onClick={()=>void setAgentVisible(g.type,!visible)}/>
             </div>
           );
         })}
+      </div>
+      <div className="manager-tools"><span>已启用显示 {enabledCount} / {all.length}</span>
+        <button onClick={showInstalledOnly}>仅显示已安装</button>
+        <button onClick={showAll} disabled={!hiddenSet.size}>全部显示</button>
       </div>
     </div>
   );
 }
 
 export function AgentManagerModal({ onClose }: { onClose: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    const before=document.activeElement;
+    ref.current?.querySelector("input")?.focus();
+    return ()=>{if(before instanceof HTMLElement)before.focus()};
+  },[]);
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" style={{ width: 580 }} onClick={(e) => e.stopPropagation()}>
+      <div ref={ref} className="modal manager-modal" role="dialog" aria-modal="true" aria-label="管理 Agent"
+        onClick={e=>e.stopPropagation()} onKeyDown={e=>{
+          if(e.key==="Escape"){e.preventDefault();onClose()}
+          if(e.key==="Tab"){
+            const items=ref.current?.querySelectorAll<HTMLElement>("button:enabled, input");
+            if(!items?.length)return;
+            const end=items[items.length-1],start=items[0];
+            if(e.shiftKey&&document.activeElement===start){e.preventDefault();end.focus()}
+            if(!e.shiftKey&&document.activeElement===end){e.preventDefault();start.focus()}
+          }
+        }}>
         <div className="modal-head">
-          <div className="modal-title hstack" style={{ gap: 8 }}>
-            <SlidersHorizontal style={{ width: 17, height: 17, color: "#93c5fd" }} />
-            管理显示的 Agent
-          </div>
-          <button className="btn ghost icon sm" onClick={onClose}>
+          <div><div className="modal-title">管理 Agent</div><small>隐藏后将从工作室和派发列表移除，正在运行的任务会继续。</small></div>
+          <button className="btn ghost icon sm" aria-label="关闭" onClick={onClose}>
             <X />
           </button>
         </div>

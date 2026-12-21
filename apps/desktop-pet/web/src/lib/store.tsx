@@ -540,6 +540,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   const setHiddenAgents = useCallback(
     async (hidden: string[]) => {
       const next = [...new Set(hidden.filter(Boolean))];
+      hiddenAgentsRef.current = next;
       updateSettings({ hiddenAgents: next });
       if (cloudLink === "online") {
         await jsonFetch(`${settings.cloudUrl}/api/preferences`, {

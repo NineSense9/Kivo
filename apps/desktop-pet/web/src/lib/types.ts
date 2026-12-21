@@ -312,6 +312,7 @@ export interface HiveQueenConfig {
 }
 
 export type HiveWorkerStatus =
+  | "reconciling"
   | "stop_unconfirmed"
   | "draft"
   | "queued"

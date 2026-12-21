@@ -1,3 +1,4 @@
+import { dispatchCwd } from "@kivo/protocol";
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -276,7 +277,7 @@ export class DshAdapter implements AgentAdapter {
 
     const resumeId = req.sessionId?.trim();
     const sessionId = resumeId || `kivo-dsh-${crypto.randomUUID().slice(0, 8)}`;
-    const cwd = req.workspacePath && fs.existsSync(req.workspacePath) ? req.workspacePath : process.cwd();
+    const cwd = dispatchCwd(req.workspacePath);
     const nowIso = new Date().toISOString();
 
     const args = resumeId

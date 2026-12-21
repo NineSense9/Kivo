@@ -1,3 +1,4 @@
+import { dispatchCwd } from "@kivo/protocol";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -560,7 +561,7 @@ export class CodexAdapter implements AgentAdapter {
       : undefined;
 
     const sessionId = resumeTarget ?? `kivo-codex-${crypto.randomUUID().slice(0, 8)}`;
-    const cwd = req.workspacePath && fs.existsSync(req.workspacePath) ? req.workspacePath : process.cwd();
+    const cwd = dispatchCwd(req.workspacePath);
     const nowIso = new Date().toISOString();
     const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cli);
 

@@ -21,6 +21,7 @@ export type AgentAdapterType = BuiltinAdapterType | (string & {});
 export interface AdapterCapabilities {
   l1Watch: boolean;
   l2Dispatch: boolean;
+  workspaceDispatch?: boolean;
   l2Approve: boolean;
   l2Abort: boolean;
   l2FocusWindow: boolean;

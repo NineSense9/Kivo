@@ -333,6 +333,8 @@ export class KivoLocalDaemon {
     request: DispatchTaskRequest,
     cloudDecision: PolicyDecision = "allow"
   ): Promise<DispatchTaskResult> {
+    if (request.nodeId !== undefined && request.nodeId !== this.nodeId)
+      return {dispatched:false,nodeId:this.nodeId,adapterType:request.adapterType,message:"Target node mismatch"};
     const id = request.requestId;
     if (id === undefined) return this.dispatchOnce(request, cloudDecision);
     if (typeof id !== "string" || !id.trim() || id.length > 256)

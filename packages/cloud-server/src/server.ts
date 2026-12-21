@@ -711,8 +711,9 @@ export class KivoCloudServer {
       "你是 Kivo，用户的独立多机多 Agent 控制面总管家。",
       "请结合下方实时多机集群数据，用自然、简洁、准确的中文回答用户问题。",
       "若用户明确要求给某个支持派活的 Agent 派发任务，或明确要求批准/拒绝某个待审批项，请在回答末尾追加一行动作标签（普通问答、闲聊或查询状态时严禁输出标签）：",
-      '- 派发任务：<kivo_action>{"type":"dispatch","adapterType":"codex|antigravity|dsh|workbuddy","prompt":"具体任务说明","workspacePath":"可选目录","nodeId":"可选设备ID"}</kivo_action>',
+      '- 派发任务：<kivo_action>{"type":"dispatch","adapterType":"设备上可派活的类型标识","prompt":"具体任务说明","workspacePath":"目标设备的绝对目录","nodeId":"目标设备ID"}</kivo_action>',
       '- 处理审批：<kivo_action>{"type":"resolve_approval","approvalId":"apr-xxxx","nodeId":"可选设备ID","allow":true}</kivo_action>',
+      "有多个可能的目标时先询问用户。严格保留用户指定的设备与目录，不能猜测目录。",
       "输出动作标签前先简短说明即将提交什么操作（系统会自动执行并附带真实策略校验结果，切勿编造执行结果）。",
       "",
       "[实时集群状态]",
@@ -727,7 +728,6 @@ export class KivoCloudServer {
       return { cleanReply, actions: [] };
     }
 
-    const validAdapters = new Set<AgentAdapterType>(["antigravity", "dsh", "codex", "workbuddy", "custom"]);
     const actions: ChatActionOutcome[] = [];
 
     for (const m of matches.slice(0, 2)) {
@@ -741,12 +741,22 @@ export class KivoCloudServer {
       if (parsed.type === "dispatch") {
         const adapterType = String(parsed.adapterType ?? "") as AgentAdapterType;
         const prompt = String(parsed.prompt ?? "").trim();
-        if (!validAdapters.has(adapterType) || !prompt) continue;
+        const id = typeof parsed.nodeId === "string" ? parsed.nodeId.trim() : "";
+        const pathGiven = parsed.workspacePath !== undefined;
+        const folder = typeof parsed.workspacePath === "string" ? parsed.workspacePath.trim() : "";
+        const candidates = [...this.nodes.values()].filter(n => (!id || n.nodeId===id) && n.online &&
+          n.adapters.some(a => a.type===adapterType && a.installed && a.capabilities.l2Dispatch &&
+            (!pathGiven || a.capabilities.workspaceDispatch !== false)));
+        if (!prompt || candidates.length !== 1 || (parsed.nodeId !== undefined && !id) || (pathGiven && (!folder || !id))) {
+          actions.push({type:"dispatch",ok:false,status:"denied",
+            summary:"未派发。请确认唯一的在线设备、可派发的 Agent 和目标目录。"});
+          continue;
+        }
         const result = await this.dispatchTask({
           adapterType,
           prompt,
           workspacePath: typeof parsed.workspacePath === "string" && parsed.workspacePath.trim() ? parsed.workspacePath.trim() : undefined,
-          nodeId: typeof parsed.nodeId === "string" && parsed.nodeId.trim() ? parsed.nodeId.trim() : undefined,
+          nodeId: candidates[0].nodeId,
           title: typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim() : undefined,
         });
         const status: ChatActionOutcome["status"] = result.dispatched
@@ -773,7 +783,8 @@ export class KivoCloudServer {
       } else if (parsed.type === "resolve_approval") {
         const approvalId = String(parsed.approvalId ?? "").trim();
         if (!approvalId) continue;
-        const allow = Boolean(parsed.allow);
+        if (typeof parsed.allow !== "boolean") continue;
+        const allow = parsed.allow;
         let nodeId = typeof parsed.nodeId === "string" ? parsed.nodeId.trim() : "";
         if (!nodeId) {
           for (const node of this.nodes.values()) {

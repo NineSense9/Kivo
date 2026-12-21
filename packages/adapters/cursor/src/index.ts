@@ -1,3 +1,4 @@
+import { dispatchCwd } from "@kivo/protocol";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -193,7 +194,7 @@ export class CursorAdapter implements AgentAdapter {
     if (!agentBin) {
       throw new Error("未检测到 cursor-agent CLI（请先安装 Cursor CLI 后即可远程派活）");
     }
-    const cwd = req.workspacePath && fs.existsSync(req.workspacePath) ? req.workspacePath : process.cwd();
+    const cwd = dispatchCwd(req.workspacePath);
     const sessionId = `cursor-dispatch-${Date.now()}`;
     const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(agentBin);
     const child = spawn(agentBin, ["-p", req.prompt], {

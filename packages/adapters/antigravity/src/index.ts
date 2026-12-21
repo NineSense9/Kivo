@@ -1,3 +1,4 @@
+import { dispatchCwd } from "@kivo/protocol";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -284,6 +285,7 @@ export class AntigravityAdapter implements AgentAdapter {
       capabilities: {
         l1Watch: installed,
         l2Dispatch: lsReachable || Boolean(cliPath),
+        workspaceDispatch: Boolean(cliPath),
         l2Approve: false,
         l2Abort: Boolean(cliPath),
         l2FocusWindow: false,
@@ -828,7 +830,7 @@ export class AntigravityAdapter implements AgentAdapter {
   async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {
     const { address, csrfToken, projectId } = this.getLsConfig();
     const cliPath = this.getCliPath();
-    const cwd = req.workspacePath && fs.existsSync(req.workspacePath) ? req.workspacePath : process.cwd();
+    const cwd = dispatchCwd(req.workspacePath);
 
     // 1. Continue an existing resumable Antigravity CLI conversation natively
     if (req.sessionId?.trim()) {
@@ -847,6 +849,7 @@ export class AntigravityAdapter implements AgentAdapter {
 
     // 3. Fallback when only Antigravity Desktop App is installed (no agy CLI): use official ConversationService
     if (address && csrfToken) {
+      if (req.workspacePath) throw new Error("指定目录需要本机安装 agy CLI，桌面接口无法绑定目录。");
       const payload: Record<string, unknown> = {
         title: req.title ?? req.prompt.slice(0, 48),
         model: req.model?.trim() || "flash",

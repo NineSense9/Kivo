@@ -1,3 +1,4 @@
+import { dispatchCwd } from "@kivo/protocol";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -506,7 +507,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     if (!bin) {
       throw new Error("Claude Code CLI 未安装或不在 PATH 中（可通过 npm i -g @anthropic-ai/claude-code 安装）");
     }
-    const cwd = req.workspacePath && fs.existsSync(req.workspacePath) ? req.workspacePath : process.cwd();
+    const cwd = dispatchCwd(req.workspacePath);
     const resumeId = req.sessionId?.trim();
     const sessionId = resumeId || `claude-dispatch-${Date.now()}`;
     const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);

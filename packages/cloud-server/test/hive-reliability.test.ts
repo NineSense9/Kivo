@@ -432,3 +432,12 @@ test("a configured daemon can supply the real dispatch receipt over WebSocket af
   assert.equal(await lookup("N","dsh","rpc-attempt"),null);
   assert.equal(launches,1);
 });
+
+test("Kivo asks for a target if two hosts can dispatch the same agent",async ()=>{
+  const hub=new KivoCloudServer({configFilePath:false});
+  hub["nodes"].set("one",node("one"));
+  hub["nodes"].set("two",node("two"));
+  const out=await hub["executeChatActions"]('<kivo_action>{"type":"dispatch","adapterType":"codex","prompt":"fixture"}</kivo_action>');
+  assert.equal(out.actions[0]?.status,"denied");
+  assert.equal(hub["offlineQueue"].length,0);
+});

@@ -95,3 +95,11 @@ test("policy changes during approval can revoke the dispatch",async t=>{
   assert.equal((await d.resolveApproval(a.approvalId!,true)).approval?.status,"denied");
   assert.equal(calls.length,0);
 });
+
+test("a request addressed to another device never runs locally",async t=>{
+  const {make,calls}=setup(t);
+  const r=await make().dispatchTask({...req,nodeId:"another"});
+  assert.equal(r.dispatched,false);
+  assert.equal(r.requiresApproval,undefined);
+  assert.deepEqual(calls,[]);
+});

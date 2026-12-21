@@ -1,3 +1,4 @@
+import {validateSandbox} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -259,6 +260,7 @@ export class KivoLocalDaemon {
       }
     }
     this.polledSessions = allSessions;
+    this.journal?.observe(allSessions);
 
     // Expire overdue pending approvals
     const nowMs = Date.now();
@@ -345,6 +347,9 @@ export class KivoLocalDaemon {
   private async dispatchChecked(request: DispatchTaskRequest, cloudDecision: PolicyDecision): Promise<DispatchTaskResult> {
     if (request.nodeId !== undefined && request.nodeId !== this.nodeId)
       return {dispatched:false,nodeId:this.nodeId,adapterType:request.adapterType,message:"Target node mismatch"};
+    try { validateSandbox(request,true); }
+    catch(e) {return {dispatched:false,nodeId:this.nodeId,adapterType:request.adapterType,
+        message:e instanceof Error?e.message:"执行权限无效"}}
     const id = request.requestId;
     if (id === undefined) return this.dispatchOnce(request, cloudDecision);
     if (typeof id !== "string" || !id.trim() || id.length > 256)
@@ -421,7 +426,7 @@ export class KivoLocalDaemon {
       };
     }
 
-    if (finalDecision === "require_approval") {
+    if (finalDecision === "require_approval" || request.codexSandbox==="workspace-write") {
       const approvalId = `apr-${crypto.randomUUID().slice(0, 8)}`;
       const now = Date.now();
       const approval: PendingApproval = {
@@ -430,7 +435,7 @@ export class KivoLocalDaemon {
         adapterType: request.adapterType,
         actionClass,
         title: request.title ?? `Dispatch to ${request.adapterType}`,
-        detail: `${localEval.reason} — Prompt: ${request.prompt.slice(0, 140)}`,
+        detail: request.codexSandbox==="workspace-write" ? "授权本次 Codex 工作区写入 · "+request.prompt : `${localEval.reason} — Prompt: ${request.prompt.slice(0, 140)}`,
         targetPath: request.workspacePath,
         createdAt: new Date(now).toISOString(),
         expiresAt: new Date(now + this.policy.approvalTimeoutSec * 1000).toISOString(),
@@ -458,7 +463,7 @@ export class KivoLocalDaemon {
         approvalId,
         nodeId: this.nodeId,
         adapterType: request.adapterType,
-        message: `Waiting for user approval (${approvalId}): ${localEval.reason}`,
+        message: request.codexSandbox==="workspace-write"?"本次工作区写入等待审批":`Waiting for user approval (${approvalId}): ${localEval.reason}`,
       };
     }
 

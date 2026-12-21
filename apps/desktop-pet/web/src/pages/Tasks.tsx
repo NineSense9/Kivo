@@ -46,7 +46,77 @@ const stamp = (s: string) =>
         hour12: false,
       })
     : "—";
+function ExecutionTrace({ t }: { t: TaskRow }) {
+  const d = t.delivery;
+  if (!d || t.worker) return null;
+  const proof = d.execution?.state === t.phase ? d.execution : undefined;
+  const accepted = d.status === "accepted",
+    closed = ["closed", "cancelled"].includes(d.status);
+  const second = accepted
+    ? "已签收"
+    : closed
+      ? labels[t.phase]
+      : t.phase === "approval"
+        ? "待审批"
+        : t.phase === "unknown"
+          ? "待核实"
+          : "待签收";
+  const last = proof
+    ? labels[proof.state]
+    : t.phase === "accepted"
+      ? "待回执"
+      : accepted
+        ? labels[t.phase]
+        : closed
+          ? "未执行"
+          : "待执行";
+  return (
+    <section className="exec-proof" aria-label="派发进度">
+      <ol>
+        {["已提交", second, last].map((text, i) => (
+          <li
+            key={i}
+            className={
+              i === 0 || (i === 1 && accepted) || (i === 2 && proof?.state === "done")
+                ? "ok"
+                : (i === 1 && closed) || (i === 2 && proof)
+                  ? "closed"
+                  : (i === 1 && !accepted) || (i === 2 && accepted)
+                    ? "current"
+                    : ""
+            }
+          >
+            <i />
+            {text}
+          </li>
+        ))}
+      </ol>
+      {(proof || d.codexSandbox) && (
+        <div>
+          {d.codexSandbox && <span>{d.codexSandbox === "workspace-write" ? "工作区写入" : "只读"}</span>}
+          {proof && <span title={new Date(proof.endedAt).toLocaleString()}>已存回执</span>}
+          {proof?.exitCode != null && <span>退出码 {proof.exitCode}</span>}
+          {proof?.startedAt && (
+            <span>{((Date.parse(proof.endedAt) - Date.parse(proof.startedAt)) / 1000).toFixed(1)} 秒</span>
+          )}
+          {proof?.toolCalls != null && <span>{proof.toolCalls} 次工具调用</span>}
+          {proof?.outputTokens != null && <span>输出 {proof.outputTokens.toLocaleString()} tokens</span>}
+        </div>
+      )}
+    </section>
+  );
+}
 function summary(t: TaskRow) {
+  if (
+    t.delivery?.execution &&
+    t.phase === t.delivery.execution.state &&
+    (!t.session || t.session.state !== t.phase)
+  )
+    return t.phase === "error"
+      ? "执行端报告异常，请核对原设备日志。"
+      : t.phase === "stopped"
+        ? "执行端已确认停止。"
+        : "进程正常退出。请在目标目录核对实际产物。";
   if (t.phase === "unknown")
     return t.worker?.status === "stop_unconfirmed"
       ? "尚未确认停止，请在蜂巢中复核。"
@@ -105,16 +175,26 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
     const id = hashQuery().get("id");
     return id ? JSON.stringify(["delivery", id]) : undefined;
   });
-  const [confirm, ask] = useState<{ key: string; action: "stop" | "cancel"; identity: string }>();
+  const [confirm, ask] = useState<{
+    key: string;
+    action: "stop" | "cancel";
+    identity: string;
+  }>();
   const visible = (type: string) => !settings.hiddenAgents.includes(type);
   const devices = nodes.map((n) => ({
     ...n,
     online: n.online && !pairedDevices.some((x) => x.nodeId === n.nodeId && x.status === "revoked"),
     sessions: n.sessions.map((s) => {
       if (isDemo && s.sessionId === "demo-agy-1")
-        return { ...s, metadata: { source: "agy-cli", requestId: "demo-ced81b96" } };
+        return {
+          ...s,
+          metadata: { source: "agy-cli", requestId: "demo-ced81b96" },
+        };
       if (isDemo && s.sessionId === "demo-cdx-2")
-        return { ...s, metadata: { managedByKivo: true, requestId: "demo-ab54dd0e" } };
+        return {
+          ...s,
+          metadata: { managedByKivo: true, requestId: "demo-ab54dd0e" },
+        };
       return s;
     }),
   }));
@@ -145,6 +225,10 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
     s = t?.session,
     d = t?.delivery,
     m = s?.metadata;
+  const proof = d?.execution && t?.phase === d.execution.state ? d.execution : undefined;
+  const startedAt =
+    proof?.startedAt ?? (typeof m?.turnStartedAt === "string" ? m.turnStartedAt : s?.startedAt);
+  const endedAt = proof?.endedAt ?? (typeof m?.endedAt === "string" ? m.endedAt : undefined);
   const options = devices.flatMap((n) =>
     n.adapters.filter((a) => a.installed && visible(a.type)).map((a) => ({ n, a })),
   );
@@ -444,6 +528,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                     <ChevronRight size={13} />
                     {name(t.nodeId)}
                   </div>
+                  <ExecutionTrace t={t} />
                   <section className="tk-summary">
                     <strong>
                       {t.phase === "approval" ? (
@@ -477,10 +562,10 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                   <dl>
                     {(d?.createdAt || t.approval?.createdAt) &&
                       info("提交时间", stamp(d?.createdAt || t.approval?.createdAt || ""))}
-                    {!s?.startedAt && info("最近更新", stamp(t.updated))}
-                    {s?.startedAt && info("启动时间", stamp(s.startedAt))}
-                    {typeof m?.endedAt === "string" && info("退出时间", stamp(m.endedAt))}
-                    {typeof m?.exitCode === "number" && info("退出码", String(m.exitCode))}
+                    {!startedAt && !endedAt && info("最近更新", stamp(t.updated))}
+                    {startedAt && info("启动时间", stamp(startedAt))}
+                    {endedAt && info("退出时间", stamp(endedAt))}
+                    {!proof && typeof m?.exitCode === "number" && info("退出码", String(m.exitCode))}
                     {info(
                       "请求编号",
                       d?.requestId ||
@@ -541,15 +626,16 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                         在此目录新建
                       </button>
                     )}
-                    {d && d.status === "unknown" && (
-                      <button
-                        disabled={!canChange || busy}
-                        className="btn sm"
-                        onClick={() => void act("check")}
-                      >
-                        核实回执
-                      </button>
-                    )}
+                    {d &&
+                      (d.status === "unknown" || (d.status === "accepted" && !d.execution && !t.stopId)) && (
+                        <button
+                          disabled={!canChange || busy}
+                          className="btn sm"
+                          onClick={() => void act("check")}
+                        >
+                          核实回执
+                        </button>
+                      )}
                     {d?.status === "queued" && (
                       <button
                         disabled={!canChange || busy}

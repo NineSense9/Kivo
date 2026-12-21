@@ -1,0 +1,77 @@
+import type { ManagedRun, TimelineStep } from "@kivo/protocol";
+
+const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+const names = new Map([
+  ["command_execution", "运行命令"],
+  ["file_change", "修改文件"],
+  ["mcp_tool_call", "调用 MCP 工具"],
+  ["web_search", "网页检索"],
+  ["collab_tool_call", "协作调用"],
+]);
+
+// Only expose supported structured events. Ignore reasoning, tool arguments and raw diagnostics.
+export function codexEvent(run: ManagedRun, raw: string) {
+  let ev;
+  try {
+    ev = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!ev || typeof ev.type !== "string") return;
+  if (ev.type === "thread.started" && typeof ev.thread_id === "string" && /^[\w-]{1,128}$/.test(ev.thread_id))
+    run.threadId = ev.thread_id;
+  if (ev.type === "turn.failed") {
+    run.failedTurn = true;
+    run.summary = "Agent 报告本轮执行失败";
+    return;
+  }
+  const u = ev.usage;
+  if (ev.type === "turn.completed" && count(u?.input_tokens) && count(u?.output_tokens)) {
+    run.usage = {
+      inputTokens: u.input_tokens,
+      outputTokens: u.output_tokens,
+      cacheReadTokens: count(u.cached_input_tokens) ? u.cached_input_tokens : undefined,
+    };
+    return;
+  }
+  const item = ev.item;
+  if (!["item.started", "item.completed"].includes(ev.type) || !item || typeof item.type !== "string") return;
+  const message = item.type === "agent_message";
+  const title = message ? "回复用户" : names.get(item.type);
+  if (!title || (message && (typeof item.text !== "string" || ev.type !== "item.completed"))) return;
+  const steps = (run.steps ??= []);
+  const id =
+    typeof item.id === "string" && /^[\w-]{1,128}$/.test(item.id) ? item.id : "event-" + (run.stepCount ?? 0);
+  const index = steps.findIndex((step) => step.id === id),
+    old = steps[index],
+    now = new Date().toISOString();
+  const error =
+    ["failed", "error", "declined"].includes(item.status) ||
+    (Number.isInteger(item.exit_code) && item.exit_code !== 0);
+  const step: TimelineStep = {
+    id,
+    kind: message ? "message" : "tool",
+    title,
+    tool: message ? undefined : item.type,
+    status: error ? "error" : ev.type === "item.completed" ? "done" : "running",
+    startedAt: old?.startedAt ?? now,
+    detail: message
+      ? item.text.slice(0, 8192)
+      : Number.isInteger(item.exit_code)
+        ? "退出码 " + item.exit_code
+        : Array.isArray(item.changes)
+          ? item.changes.length + " 项文件变更"
+          : undefined,
+  };
+  if (old) {
+    if (old.status !== "running" && step.status === "running") return;
+    step.durationMs = Date.parse(now) - Date.parse(old.startedAt);
+    steps[index] = step;
+  } else {
+    run.stepCount = (run.stepCount ?? 0) + 1;
+    run.toolCalls = (run.toolCalls ?? 0) + (message ? 0 : 1);
+    steps.push(step);
+    if (steps.length > 60) steps.shift();
+  }
+  run.summary = message ? item.text.slice(0, 240) : title + (error ? " · 失败" : "");
+}

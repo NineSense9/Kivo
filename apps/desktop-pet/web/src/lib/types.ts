@@ -12,6 +12,7 @@ export interface AdapterCapabilities {
   l1Watch: boolean;
   l2Dispatch: boolean;
   workspaceDispatch?: boolean;
+  codexSandbox?: boolean;
   l2Approve: boolean;
   l2Abort: boolean;
   l2FocusWindow: boolean;
@@ -169,6 +170,8 @@ export interface PlanItem {
 }
 
 export interface SessionMetrics {
+  usageReported?: boolean;
+  stepsReported?: boolean;
   outputTokens: number;
   inputTokens: number;
   cacheReadTokens?: number;
@@ -232,7 +235,17 @@ export interface NotificationRecord {
 
 export type LlmApiProtocol = "openai-chat" | "openai-responses" | "anthropic-messages" | "gemini-generate" | "ollama-native";
 
+export interface ExecutionProof {
+  state: "done" | "error" | "stopped";
+  endedAt: string;
+  startedAt?: string;
+  exitCode?: number;
+  toolCalls?: number;
+  outputTokens?: number;
+}
+
 export interface DispatchTaskRequest {
+  codexSandbox?: "read-only" | "workspace-write";
   requestId?: string;
   nodeId?: string;
   adapterType: string;
@@ -245,11 +258,14 @@ export interface DispatchTaskRequest {
 }
 
 export interface Delivery {
+  execution?: ExecutionProof;
+  codexSandbox?: DispatchTaskRequest["codexSandbox"];
   requestId:string; taskId:string; targetNodeId:string; adapterType:string; workspacePath?:string;
   status:"queued"|"sending"|"approval"|"accepted"|"cancelled"|"closed"|"unknown";
   updatedAt:string; createdAt:string; approvalId?:string; sessionId?:string;
 }
 export interface DispatchTaskResult {
+  execution?: ExecutionProof;
   requestId?: string;
   taskId?: string;
   uncertain?: boolean;

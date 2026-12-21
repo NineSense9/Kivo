@@ -1,3 +1,4 @@
+import {validateSandbox} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
 import { Deliveries, deviceKey, reply, signature, supports, type Delivery } from "./deliveries.js";
 import crypto from "node:crypto";
@@ -1031,6 +1032,7 @@ export class KivoCloudServer {
           const v=request[key as keyof DispatchTaskRequest];
           return v!==undefined && (typeof v!=="string" || (["nodeId","requestId","workspacePath"].includes(key)&&!v.trim()));
         }) || (request.requestId?.length??0)>256) return refuse("请求无效或主控正在停止");
+    try{validateSandbox(request)}catch{return refuse("请检查 Codex 工作区和执行权限")}
     if(allowOfflineQueue && request.requestId){
       const prior=this.deliveries.find(request.requestId);
       if(prior){
@@ -1093,7 +1095,7 @@ export class KivoCloudServer {
     try{
       const result=await this.sendDispatchOverSocket(sock,item.taskId,item.targetNodeId,request,decision);
       saved=this.deliveries.resolve(item,result);
-      if(saved?.status==="approval")this.observeApprovals(item.targetNodeId);
+      this.observeApprovals(item.targetNodeId);
     }catch{
       try{saved=this.deliveries.change(item,"unknown")}catch{}
     }
@@ -1160,7 +1162,7 @@ export class KivoCloudServer {
 
   private observeApprovals(nodeId:string){
     const n=this.nodes.get(nodeId);
-    if(!n || this.deliveries.fault)return;
+    if(!n || this.deliveries.fault || this.pairedDevices.get(nodeId)?.status==="revoked")return;
     const device = deviceKey(n,this.pairedDevices.get(nodeId)?.tokenHash);
     for(const t of this.deliveries.forNode(nodeId)){
       if(t.status!=="approval" || t.device!==device)continue;
@@ -1170,17 +1172,19 @@ export class KivoCloudServer {
         else if(a?.status==="approved"&&a.dispatchResult)this.deliveries.resolve(t,a.dispatchResult);
       }catch{return}
     }
+    try{this.deliveries.observe(n,device)}catch{ /* Storage fault blocks dispatch/update. */ }
   }
 
   private async reconcile(item:Delivery){
     const id=item.targetNodeId, sock=this.nodeSockets.get(id), node=this.nodes.get(id);
     if(!sock||!node||this.deliveries.fault||this.reconciling.has(item.taskId)||
-      !["approval","unknown"].includes(item.status)||deviceKey(node,this.pairedDevices.get(id)?.tokenHash)!==item.device)return;
+      item.execution || this.pairedDevices.get(id)?.status==="revoked" || !["approval","unknown","accepted"].includes(item.status)||deviceKey(node,this.pairedDevices.get(id)?.tokenHash)!==item.device)return;
     this.reconciling.add(item.taskId);
     try{
       const out=await this.requestNodeRpc(id,"dispatch_receipt",{adapterType:item.adapterType,attemptId:item.requestId});
       const proof=out.result as {attemptId?:string;receipt?:DispatchTaskResult}|undefined;
-      if(out.error||this.nodeSockets.get(id)!==sock)return;
+      if(out.error||this.nodeSockets.get(id)!==sock || this.pairedDevices.get(id)?.status==="revoked" ||
+         deviceKey(node,this.pairedDevices.get(id)?.tokenHash)!==item.device)return;
       if(proof?.attemptId===item.requestId&&proof.receipt)this.deliveries.resolve(item,proof.receipt);
       else if(item.status==="approval"&&!this.nodes.get(id)?.pendingApprovals.some(a=>a.approvalId===item.approvalId))
         this.deliveries.change(item,"unknown");
@@ -1249,10 +1253,11 @@ export class KivoCloudServer {
       if (d.status === "unknown") return "派发回执待核实";
       if (d.status === "sending") return "正在派发任务";
       if (d.status === "queued") return "有离线排队任务，请等待上线或撤销排队";
-      if (d.status !== "accepted") continue;
+      if (d.status !== "accepted" || d.execution) continue;
       // A delivery receipt acknowledges a handoff, not process completion.
       const n = this.nodes.get(d.targetNodeId);
-      const session = n?.sessions.find(s => s.adapterType === d.adapterType && s.metadata?.requestId === d.requestId);
+      const matches = n?.sessions.filter(s => s.adapterType === d.adapterType && s.metadata?.requestId === d.requestId);
+      const session = matches?.length===1 && matches[0].sessionId===d.sessionId ? matches[0] : undefined;
       if (session && ["done","error"].includes(session.state) || (session?.state==="paused" && session.metadata?.endedAt)) {
         this.confirmedFinished.add(d.requestId);
       } else if (Date.parse(d.updatedAt) >= this.runtimeStart && !this.confirmedFinished.has(d.requestId)) {
@@ -2132,11 +2137,14 @@ export class KivoCloudServer {
             this.nodeSockets.set(boundNodeId, ws);
             old?.close(4002,"Connection replaced");
             this.nodes.set(boundNodeId, { ...msg.node, online: true });
-            this.broadcastCluster();
             this.observeApprovals(boundNodeId);
+            this.broadcastCluster();
             const recover=this.deliveries.forNode(boundNodeId).filter(t=>["approval","unknown"].includes(t.status));
             await this.flushOfflineQueueForNode(boundNodeId);
             for(const item of recover)await this.reconcile(item);
+            // Bounded read-only receipt lookups. A dropped response is never permission to re-run.
+            if(this.nodeSockets.get(boundNodeId)===ws)
+              await Promise.all(this.deliveries.pendingEvidence(boundNodeId).map(t=>this.reconcile(t)));
           } else if (!boundNodeId || this.nodeSockets.get(boundNodeId) !== ws) {
             return; // Discard delayed updates from a replaced connection.
           } else if (msg.type === "heartbeat" && boundNodeId) {

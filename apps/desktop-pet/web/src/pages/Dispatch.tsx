@@ -1,3 +1,4 @@
+import "../styles/execution.css";
 import { fields } from "../lib/intents";
 import { Variables,type TextItem } from "../components/Template";
 import { clearDraft, getDraft, stored, directoryValid, type Addon, type Note } from "../lib/studio";
@@ -130,6 +131,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   );
   const [savedModelMap, setSavedModelMap] = useState<Record<string, string>>(() => readSavedModelMap());
   const [workspace, setWorkspace] = useState("");
+  const [access, setAccess] = useState<"default"|"read-only"|"workspace-write">("default");
   const [prompt, setPrompt] = useState(draft?.body || "");
   const entries = [...notes, ...addons.filter((x) => x.agents.includes(agent)).flatMap((x) => x.actions)];
   const expired = hashQuery().has("draft") && !draft;
@@ -144,7 +146,13 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const chosenNodeKey = chosenNode?.nodeId ?? "__default__";
   const isTargetLocal = Boolean(link.local==="online" && chosenNode && localNodeId && chosenNode.nodeId === localNodeId);
 
+  const supportsAccess=agent==="codex" && chosenHost?.adapter.capabilities.codexSandbox===true;
+  const writing=access==="workspace-write";
+  const missingDir=writing && (!/^(?:[a-z]:[\\/]|\/)[^\\/]/i.test(workspace.trim()) ||
+    workspace.split(/[\\/]/).some(x=>x==="."||x===".."));
+  useEffect(()=>setAccess("default"),[nodeId,agent,settings.cloudUrl,settings.localUrl]);
   const invalid =
+    (access!=="default"&&!supportsAccess) || missingDir ||
     expired ||
     (!!workspace &&
       (!chosenNode ||
@@ -254,7 +262,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   };
 
   const busyRef=useRef(false);
-  const fingerprint=JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl,nodeId,agent,selectedModel,workspace.trim(),prompt.trim()]);
+  const fingerprint=JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl,nodeId,agent,selectedModel,access,workspace.trim(),prompt.trim()]);
   const retry=useRef<{key:string;id:string}|null>(null);
   const [submitted,setSubmitted]=useState("");
   const duplicate=!!submitted&&submitted===fingerprint;
@@ -263,6 +271,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
     if(unavailable)return {tone:"err" as const,outcome:"暂不可派发",text:"请在派发记录中检查主控连接与存储状态。"};
     if(duplicate)return {tone:"info" as const,outcome:"已提交",text:"请先核对派发记录或审批状态。"};
     if (!chosenNode) return { tone: "warn" as const, outcome: "尚未选择设备", text: "请选择支持派发的目标设备。" };
+    if (missingDir) return {tone:"warn" as const,outcome:"请选择工作目录",text:"写入任务需要目标设备上的具体文件夹。"};
     if (!policy)
       return { tone: "info" as const, outcome: "节点默认策略", text: "未读取到权限配置，将使用节点默认策略。" };
     if (policy.tier === "observer")
@@ -292,10 +301,11 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         outcome: "离线排队",
         text: deliveryMode==="disk"?"排队期间，主控会将任务正文以明文保存在本机，重连后复核设备和权限。":"仅在主控内存中排队，主控重启后会丢失。",
       };
+    if (writing) return {tone:"warn" as const,outcome:"需逐次审批",text:"请在审批中心核对设备、目录和指令。"};
     if (!isTargetLocal && policy.tier === "copilot")
       return { tone: "warn" as const, outcome: "可能需审批", text: "跨设备派发默认需要人工审批。" };
     return { tone: "ok" as const, outcome: "等待下发", text: "实际执行与审批以主控端和目标节点的检查结果为准。" };
-  }, [policy, workspace, chosenNode, isTargetLocal, deliveryMode, unavailable, duplicate]);
+  }, [policy, workspace, chosenNode, isTargetLocal, deliveryMode, unavailable, duplicate, missingDir, writing]);
 
   const submit = async () => {
     if (busyRef.current || busy || invalid || duplicate || unavailable || !prompt.trim() || !group || !chosenNode) return;
@@ -313,17 +323,20 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         requestId:retry.current.id,
         nodeId: chosenNode?.nodeId,
         adapterType: group.type,
+        codexSandbox: access==="default"?undefined:access,
         model: selectedModel || undefined,
         prompt: prompt.trim(),
         workspacePath: workspace.trim() || undefined,
         source: "pet",
       });
       if(r.queued||r.requiresApproval||r.uncertain)setSubmitted(fingerprint);
+      if(writing && (r.queued||r.requiresApproval) && !r.uncertain){setPrompt("");setAccess("default");}
       if(!r.uncertain)retry.current=null;
       setResult({ ok: r.dispatched || Boolean(r.queued) || Boolean(r.requiresApproval), message: r.message,task:r.taskId,records:!!r.taskId&&!r.requiresApproval });
       if (r.dispatched) {
         showToast(`已派发给 ${group.meta.name} ✓`);
         setPrompt("");
+        setAccess("default");
       }
     } catch (e) {
       setResult({ ok: false, records:!isTargetLocal, message: "派发未确认，请先核实执行状态。" + (e instanceof Error ? e.message : "") });
@@ -341,7 +354,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
       <div className="page-head">
         <div>
           <div className="page-title">派发任务</div>
-          <div className="page-desc">提交前请核对设备、目录和任务内容。留空目录时使用客户端默认位置。</div>
+          <div className="page-desc">{writing?"请核对目标设备和文件夹。批准后，Codex 才会在该工作区执行。":"提交前请核对设备、目录和任务内容。留空目录时使用客户端默认位置。"}</div>
         </div>
         <div className="page-actions">
           <button className="btn sm" onClick={() => navigate("/deliveries")}><History/>派发记录</button>
@@ -590,6 +603,20 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
             </div>
           )}
 
+          {supportsAccess && (
+            <div className="exec-access">
+              <span><ShieldCheck size={14}/> 执行权限</span>
+              <div role="group" aria-label="本次 Codex 执行权限">
+                {([["default","沿用 CLI"],["read-only","只读"],["workspace-write","工作区写入"]] as const)
+                  .map(([value,label])=><button key={value} type="button" disabled={busy}
+                    aria-pressed={access===value} onClick={()=>setAccess(value)}>{label}</button>)}
+              </div>
+              <small className={writing?"caution":""} aria-live="polite">
+                {missingDir?"请选择具体文件夹":writing?"本次写入需审批":access==="read-only"?"请求只读沙箱":"使用设备端默认配置"}
+              </small>
+            </div>
+          )}
+          {writing && workspace && !invalid && <div className="exec-target" title={workspace}><FolderOpen size={13}/><span>{chosenNode?.displayName}</span><code>{workspace}</code></div>}
           <div className="composer-body">
             <textarea
               className="composer-textarea"
@@ -738,7 +765,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 </span>
                 <div>
                   <div className="flight-step-name">3. {preview.outcome}</div>
-                  <div className="flight-step-sub">是否触发审批取决于生效的权限规则</div>
+                  <div className="flight-step-sub">{writing?"工作区写入需经本次审批，拒绝策略优先":"是否触发审批取决于生效的权限规则"}</div>
                 </div>
               </div>
             </div>

@@ -1,3 +1,4 @@
+import { cleanExecution, terminalSessions, type ExecutionProof, type AgentSessionSnapshot } from "@kivo/protocol";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -10,6 +11,7 @@ interface Receipt {
   fingerprint: string;
   adapterType: string;
   stage: Stage;
+  execution?:ExecutionProof;
   ownerPid: number;
   approvalId?: string;
   sessionId?: string;
@@ -18,7 +20,7 @@ interface Receipt {
 const hash = (value: string) => crypto.createHash("sha256").update(value).digest("hex");
 export function fingerprint(req: DispatchTaskRequest, decision: PolicyDecision): string {
   return hash(JSON.stringify([req.nodeId, req.nodeTag, req.adapterType, req.sessionId, req.prompt,
-    req.title, req.workspacePath, req.model, req.source, decision]));
+    req.title, req.workspacePath, req.model, req.source, decision, ...(req.codexSandbox===undefined?[]:[req.codexSandbox])]));
 }
 
 export function unknownDispatch(nodeId: string, adapterType: string): DispatchTaskResult {
@@ -77,9 +79,28 @@ export class DispatchJournal {
       : current.stage === "launching" ? ["accepted","closed"] : [];
     if (!allowed.includes(stage) || current.ownerPid !== process.pid ||
         (current.approvalId && current.approvalId !== approvalId)) throw Error("Unexpected receipt state");
+    this.replace(file,{...current,stage,approvalId,sessionId});
+  }
+
+  private readonly recorded = new Set<string>();
+  observe(sessions:AgentSessionSnapshot[]) {
+    for(const [id,proof] of terminalSessions(this.nodeId,sessions)){
+      if(this.recorded.has(id))continue;
+      try{
+        const r=this.read(id);
+        if(r.stage!=="accepted" || r.sessionId!==proof.sessionId || r.adapterType!==proof.adapterType ||
+          r.ownerPid!==process.pid || r.execution)continue;
+        this.replace(this.file(id).file,{...r,execution:proof.execution});
+        if(this.recorded.size>=1024)this.recorded.delete(this.recorded.values().next().value!);
+        this.recorded.add(id);
+      }catch{ /* Keep the original admission lock. Retry on the next snapshot. */ }
+    }
+  }
+
+  private replace(file:string,receipt:Receipt){
     const tmp = file + "." + crypto.randomUUID() + ".tmp";
     try {
-      this.write(fs.openSync(tmp,"wx",0o600),{...current,stage,approvalId,sessionId});
+      this.write(fs.openSync(tmp,"wx",0o600),receipt);
       fs.renameSync(tmp,file);
     } finally { fs.rmSync(tmp,{force:true}); }
   }
@@ -95,7 +116,7 @@ export class DispatchJournal {
     if (r.adapterType !== adapterType || (fp && r.fingerprint !== fp)) {
       return fp ? {...base,message:"Request ID already used for different work"} : null;
     }
-    if (r.stage === "accepted") return {...base,dispatched:true,sessionId:r.sessionId,message:"已签收，复用原会话"};
+    if (r.stage === "accepted") return {...base,dispatched:true,sessionId:r.sessionId,execution:cleanExecution(r.execution),message:"已签收，复用原会话"};
     if (r.stage === "pending" && r.approvalId) {
       if (pending(r.approvalId)) return {...base,requiresApproval:true,approvalId:r.approvalId,message:"等待原审批"};
       // A different, still active daemon might own the approval. Do not claim it was cancelled.

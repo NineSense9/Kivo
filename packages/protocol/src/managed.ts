@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { AgentSessionSnapshot, DispatchTaskRequest, SessionDetail, AgentState } from "./types.js";
+import type { AgentSessionSnapshot, DispatchTaskRequest, SessionDetail, AgentState, TimelineStep } from "./types.js";
 
 export interface ManagedRun {
   sessionId: string;
@@ -20,6 +20,12 @@ export interface ManagedRun {
   exitCode?: number | null;
   signal?: string | null;
   wrapper: boolean;
+  steps?: TimelineStep[];
+  usage?: {outputTokens:number; inputTokens:number; cacheReadTokens?:number};
+  stepCount?: number;
+  toolCalls?: number;
+  failedTurn?: boolean;
+  codexSandbox?: DispatchTaskRequest["codexSandbox"];
 }
 
 // Keep user text out of shell evaluation. Windows shims get a conservative
@@ -70,6 +76,7 @@ export class ManagedRuns {
       initial?: string;
       onLine?: (r: ManagedRun, line: string) => void;
       hideOutput?: boolean;
+      structured?: boolean;
     } = {},
   ) {
     if (this.get(id)?.child || [...this.runs.values()].some((r) => r.child && r.threadId === id))
@@ -86,6 +93,7 @@ export class ManagedRuns {
     const r: ManagedRun = {
       sessionId: id,
       requestId: req.requestId,
+      codexSandbox: req.codexSandbox,
       runId: randomUUID(),
       threadId: opts.threadId,
       title: req.title?.trim() || this.type + " 任务",
@@ -114,7 +122,7 @@ export class ManagedRuns {
       for (const l of lines) line(l);
     });
     child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
-      if (!opts.hideOutput && chunk.trim()) {
+      if (!opts.structured && !opts.hideOutput && chunk.trim()) {
         r.summary = chunk.trim().slice(-240);
         r.updatedAt = now();
       }
@@ -129,8 +137,10 @@ export class ManagedRuns {
       r.signal = signal;
       r.endedAt = r.updatedAt = now();
       r.child = undefined;
-      r.state = r.stopRequested ? "paused" : code === 0 ? "done" : "error";
+      r.state = r.stopRequested ? "paused" : code === 0 && !r.failedTurn ? "done" : "error";
       if (r.stopRequested) r.summary = "停止请求后，CLI 进程已退出";
+      else if (r.failedTurn) r.summary = "Agent 报告本轮执行失败";
+      else if (code !== 0 && opts.structured) r.summary = "CLI 异常退出，请检查本机 Agent 日志";
       else if (!r.summary || r.summary === opts.initial || r.summary === "等待 Agent 输出")
         r.summary = code === 0 ? "CLI 正常退出" : "CLI 异常退出";
       this.prune();
@@ -202,10 +212,13 @@ export class ManagedRuns {
         currentStep: r.summary,
         summary: r.summary,
         pid: r.child?.pid,
+        outputTokens: r.usage?.outputTokens,
         startedAt: r.startedAt,
         updatedAt: r.updatedAt,
         metadata: {
           managedByKivo: true,
+          codexSandbox:r.codexSandbox,
+          toolCalls:r.toolCalls,
           requestId: r.requestId,
           runId: r.runId,
           exitCode: r.exitCode,
@@ -229,7 +242,8 @@ export class ManagedRuns {
       workspacePath: r.workspacePath,
       currentStep: r.summary,
       plan: [],
-      steps: [
+      steps: r.steps?.length ? r.steps.map(step => r.endedAt && step.status==="running"
+        ? {...step,status:"error",detail:"进程已退出，未收到此步骤的结束事件"} : step) : [
         {
           id: "launch",
           kind: "tool",
@@ -240,11 +254,15 @@ export class ManagedRuns {
         },
       ],
       metrics: {
-        outputTokens: 0,
-        inputTokens: 0,
+        usageReported: !!r.usage,
+        stepsReported: !!r.steps?.length,
+        outputTokens: r.usage?.outputTokens ?? 0,
+        inputTokens: r.usage?.inputTokens ?? 0,
+        cacheReadTokens: r.usage?.cacheReadTokens,
+        model: r.model,
         tokPerSecHistory: [],
-        stepCount: 1,
-        toolCalls: 1,
+        stepCount: r.stepCount ?? 1,
+        toolCalls: r.toolCalls ?? 0,
         durationSec: Math.round(
           (Date.parse(r.endedAt || new Date().toISOString()) - Date.parse(r.startedAt)) / 1000,
         ),

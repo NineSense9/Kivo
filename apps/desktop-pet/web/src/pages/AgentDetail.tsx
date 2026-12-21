@@ -185,7 +185,8 @@ export function AgentDetail({ group, navigate }: Props) {
 
   const m = detail?.metrics;
   // A managed CLI entry currently reports one launch, without model usage or a tool trace.
-  const launchOnly = detail?.source === "kivo-managed";
+  const launchOnly = detail?.source === "kivo-managed" && !m?.stepsReported;
+  const noUsage = detail?.source === "kivo-managed" && !m?.usageReported;
   const liveTps = live ? (current?.tokPerSec ?? m?.lastTokPerSec) : undefined;
   const plan = detail?.plan ?? [];
   const planDone = plan.filter((p) => p.status === "done" || p.status === "skipped").length;
@@ -655,9 +656,9 @@ export function AgentDetail({ group, navigate }: Props) {
                 <div className="metric-label">
                   <Zap style={{ color: "#5eead4" }} /> 输出 Tokens
                 </div>
-                <div className="metric-value">{launchOnly ? "—" : fmtNum(m?.outputTokens)}</div>
+                <div className="metric-value">{noUsage ? "—" : fmtNum(m?.outputTokens)}</div>
                 <div className="metric-sub">
-                  {launchOnly ? <span>用量未上报</span> : <span>输入 {fmtNum(m?.inputTokens)}</span>}
+                  {noUsage ? <span>用量未上报</span> : <span>输入 {fmtNum(m?.inputTokens)}</span>}
                   {m?.cacheReadTokens ? <span>缓存 {fmtNum(m.cacheReadTokens)}</span> : null}
                 </div>
               </div>

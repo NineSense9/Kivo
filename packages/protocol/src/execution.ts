@@ -1,0 +1,64 @@
+import type { AgentSessionSnapshot, ExecutionProof } from "./types.js";
+
+function instant(x: unknown) {
+  if (typeof x !== "string" || !Number.isFinite(Date.parse(x))) return;
+  const iso = new Date(x).toISOString();
+  return iso === x ? iso : undefined;
+}
+const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+
+// Project untrusted wire data onto a small, immutable set of facts. No command, prompt or answer.
+export function cleanExecution(value: unknown): ExecutionProof | undefined {
+  if (!value || typeof value !== "object") return;
+  const { state, endedAt, startedAt, exitCode, toolCalls, outputTokens } = value as ExecutionProof;
+  if (
+    !["done", "error", "stopped"].includes(state) ||
+    !instant(endedAt) ||
+    (startedAt !== undefined && (!instant(startedAt) || startedAt > endedAt)) ||
+    (exitCode != null && !Number.isSafeInteger(exitCode)) ||
+    (state === "done" && exitCode !== 0)
+  )
+    return;
+  return {
+    state,
+    endedAt,
+    ...(startedAt ? { startedAt } : {}),
+    ...(exitCode != null ? { exitCode } : {}),
+    ...(count(toolCalls) ? { toolCalls } : {}),
+    ...(count(outputTokens) ? { outputTokens } : {}),
+  };
+}
+
+export function terminalSessions(nodeId: string, sessions: AgentSessionSnapshot[]) {
+  const unique = new Map<string, AgentSessionSnapshot | null>();
+  for (const s of sessions) {
+    const id = s.metadata?.requestId;
+    if (s.nodeId !== nodeId || typeof id !== "string" || !id) continue;
+    unique.set(id, unique.has(id) ? null : s);
+  }
+  const result = new Map<string, { sessionId: string; adapterType: string; execution: ExecutionProof }>();
+  for (const [id, s] of unique) {
+    const m = s?.metadata;
+    if (!s || !m || (m.managedByKivo !== true && m.source !== "agy-cli") || s.activeSubagents || s.pid)
+      continue;
+    const agy = m.source === "agy-cli";
+    const execution = cleanExecution({
+      state: s.state === "paused" && m.stopRequested === true ? "stopped" : s.state,
+      startedAt: agy ? m.turnStartedAt : s.startedAt,
+      endedAt: m.endedAt,
+      exitCode: m.exitCode,
+      toolCalls: m.toolCalls,
+      outputTokens: agy ? m.turnOutputTokens : s.outputTokens,
+    });
+    if (execution)
+      result.set(id, {
+        sessionId:
+          agy && s.adapterType === "antigravity" && typeof m.deliverySessionId === "string"
+            ? m.deliverySessionId
+            : s.sessionId,
+        adapterType: s.adapterType,
+        execution,
+      });
+  }
+  return result;
+}

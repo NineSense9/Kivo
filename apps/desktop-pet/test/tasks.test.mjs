@@ -16,7 +16,12 @@ const job = {
   adapterType: "codex",
   title: "A",
   state: "running",
-  metadata: { requestId: "a", managedByKivo: true, canStop: true, runId: "live" },
+  metadata: {
+    requestId: "a",
+    managedByKivo: true,
+    canStop: true,
+    runId: "live",
+  },
 };
 const node = (sessions = [job], pendingApprovals = []) => ({
   nodeId: "A",
@@ -65,7 +70,13 @@ test("hive worker and its live evidence are counted once; stale receipt never im
   assert.equal(x.length, 1);
   assert.equal(x[0].worker, worker);
   assert.ok(!x[0].stopId);
-  const a = { nodeId: "A", adapterType: "codex", approvalId: "approve", status: "pending", title: "manual" };
+  const a = {
+    nodeId: "A",
+    adapterType: "codex",
+    approvalId: "approve",
+    status: "pending",
+    title: "manual",
+  };
   const [p] = taskRows([node([], [a])], [{ ...receipt, status: "approval", approvalId: "approve" }], []);
   assert.equal(p.approval, a);
   assert.equal(p.phase, "approval");
@@ -83,4 +94,42 @@ test("raw observed activity never gets a stop action, paused never counts as don
   const x = taskRows([node([{ ...job, metadata: { canStop: true, runId: "fake" } }])], [], []);
   assert.ok(!x[0].stopId);
   assert.equal(taskRows([node([{ ...job, state: "paused" }])], [receipt], [])[0].phase, "paused");
+});
+
+test("persisted completion survives offline and eviction, same request on a different session cannot finish a task", () => {
+  const proof = {
+    ...receipt,
+    execution: {
+      state: "error",
+      endedAt: "2026-12-22T00:00:00.000Z",
+      exitCode: 1,
+    },
+  };
+  for (const nodes of [[], [node([])], [{ ...node(), online: false }]]) {
+    const [x] = taskRows(nodes, [proof], []);
+    assert.equal(x.phase, "error");
+    assert.equal(x.updated, proof.execution.endedAt);
+    assert.ok(!x.stopId);
+  }
+  const other = { ...job, state: "done", sessionId: "different" };
+  assert.equal(taskRows([node([other])], [receipt], []).find((x) => x.delivery)?.phase, "accepted");
+});
+
+test("late Antigravity binding matches only its initial acknowledgment and stays active until exit", () => {
+  const d = { ...receipt, adapterType: "antigravity", sessionId: "agy-pending-x" };
+  const agy = {
+    ...job,
+    sessionId: "real",
+    adapterType: "antigravity",
+    state: "done",
+    metadata: {
+      requestId: "a",
+      source: "agy-cli",
+      turnStartedAt: "2026-12-21",
+      deliverySessionId: d.sessionId,
+    },
+  };
+  const rows = taskRows([node([agy])], [d], []);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].phase, "running");
 });

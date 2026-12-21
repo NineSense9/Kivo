@@ -22,6 +22,7 @@ export interface AdapterCapabilities {
   l1Watch: boolean;
   l2Dispatch: boolean;
   workspaceDispatch?: boolean;
+  codexSandbox?: boolean;
   l2Approve: boolean;
   l2Abort: boolean;
   l2FocusWindow: boolean;
@@ -118,6 +119,8 @@ export interface PlanItem {
 }
 
 export interface SessionMetrics {
+  usageReported?: boolean;
+  stepsReported?: boolean;
   outputTokens: number;
   inputTokens: number;
   cacheReadTokens?: number;
@@ -184,7 +187,17 @@ export interface MachineNode {
   pendingApprovals: PendingApproval[];
 }
 
+export interface ExecutionProof {
+  state: "done" | "error" | "stopped";
+  endedAt: string;
+  startedAt?: string;
+  exitCode?: number;
+  toolCalls?: number;
+  outputTokens?: number;
+}
+
 export interface DispatchTaskRequest {
+  codexSandbox?: "read-only" | "workspace-write";
   requestId?: string;
   nodeId?: string;
   nodeTag?: string;
@@ -199,6 +212,7 @@ export interface DispatchTaskRequest {
 }
 
 export interface DispatchTaskResult {
+  execution?: ExecutionProof;
   requestId?: string;
   taskId?: string;
   /** The node may have started work despite a missing acknowledgement. */

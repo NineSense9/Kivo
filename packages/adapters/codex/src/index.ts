@@ -1,3 +1,5 @@
+import { codexEvent } from "./events.js";
+import { validateSandbox } from "@kivo/protocol";
 import { dispatchCwd, ManagedRuns } from "@kivo/protocol";
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
@@ -199,6 +201,7 @@ export class CodexAdapter implements AgentAdapter {
         l1Watch: installed,
         l2Dispatch: Boolean(cli),
         workspaceDispatch: Boolean(cli),
+        codexSandbox: Boolean(cli),
         l2Approve: false,
         l2Abort: true,
         l2FocusWindow: false,
@@ -510,6 +513,7 @@ export class CodexAdapter implements AgentAdapter {
       throw new Error("未检测到 Codex CLI（可安装 Codex 桌面端或设置环境变量 KIVO_CODEX_BIN）。");
     }
 
+    validateSandbox(req, true);
     const requestedId = req.sessionId?.trim();
     const resumeTarget = requestedId
       ? (this.managedRuns.get(requestedId)?.threadId ??
@@ -523,31 +527,12 @@ export class CodexAdapter implements AgentAdapter {
     const modelArgs = req.model?.trim() ? ["-m", req.model.trim()] : [];
     const args = resumeTarget
       ? ["exec", "resume", ...modelArgs, "--skip-git-repo-check", "--json", resumeTarget, "-"]
-      : ["exec", ...modelArgs, "--cd", cwd, "--skip-git-repo-check", "--json", "-"];
+      : ["exec", ...modelArgs, ...(req.codexSandbox ? ["--sandbox",req.codexSandbox] : []), "--cd", cwd, "--skip-git-repo-check", "--json", "-"];
 
     await this.managedRuns.launch(req,sessionId,cli,args,cwd,{
       threadId: resumeTarget, stdin:true, initial:resumeTarget ? "正在原 Codex 会话中继续执行追问" : "由 Kivo 启动的 Codex 任务",
-      onLine(record,raw) {
-      const line = raw.trim();
-      if (!line) return;
-      try {
-        const ev = JSON.parse(line) as {
-          type?: string;
-          thread_id?: string;
-          item?: { type?: string; text?: string; command?: string };
-          error?: { message?: string };
-          message?: string;
-        };
-        if (ev.thread_id) record.threadId = ev.thread_id;
-        if (ev.item?.text) record.summary = ev.item.text.slice(0, 240);
-        else if (ev.item?.command) record.summary = `执行命令：${ev.item.command.slice(0, 180)}`;
-        else if (ev.item?.type === "reasoning") record.summary = "Codex 思考中…";
-        else if (ev.error?.message) record.summary = ev.error.message.slice(0, 240);
-        else if (ev.message) record.summary = ev.message.slice(0, 240);
-      } catch {
-        record.summary = line.slice(-240);
-      }
-    }});
+      structured:true, onLine:codexEvent,
+    });
 
     return {
       sessionId,

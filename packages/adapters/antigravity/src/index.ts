@@ -54,6 +54,12 @@ interface QuickCacheEntry {
 }
 
 interface ManagedAgyCliSession {
+  deliverySessionId?: string;
+  turnStartedAt?: string;
+  endedAt?: string;
+  exitCode?: number|null;
+  turnOutputTokens?: number;
+  turnTools?: number;
   requestId?: string;
   sessionId: string;
   title: string;
@@ -164,7 +170,7 @@ export class AntigravityAdapter implements AgentAdapter {
       };
       for (const s of raw.sessions ?? []) {
         if (!s?.sessionId) continue;
-        if (s.state === "running" || s.state === "thinking") s.state = "idle";
+        if (s.state === "running" || s.state === "thinking" || (s.turnStartedAt && !s.endedAt)) s.state = "idle";
         this.cliSessions.set(s.sessionId, s);
       }
     } catch {
@@ -336,6 +342,12 @@ export class AntigravityAdapter implements AgentAdapter {
         metadata: {
           source: "agy-cli",
           requestId: cli.requestId,
+          deliverySessionId:cli.deliverySessionId,
+          turnStartedAt:cli.turnStartedAt,
+          endedAt:cli.endedAt,
+          exitCode:cli.exitCode,
+          turnOutputTokens:cli.turnOutputTokens,
+          toolCalls:cli.turnTools,
           resumable: true,
           numTurns: cli.numTurns,
         },
@@ -591,6 +603,12 @@ export class AntigravityAdapter implements AgentAdapter {
         };
 
     session.requestId = req.requestId;
+    session.deliverySessionId = undefined;
+    session.turnStartedAt = nowIso;
+    session.endedAt = undefined;
+    session.exitCode = undefined;
+    session.turnOutputTokens = session.turnTools = undefined;
+    const baseTokens = session.outputTokens, baseTools = session.toolCalls;
     session.steps.push({
       id: `t${turnNo}-u-${Date.now()}`,
       kind: "user",
@@ -623,6 +641,7 @@ export class AntigravityAdapter implements AgentAdapter {
         if (settled) return;
         settled = true;
         clearTimeout(initTimer);
+        session.deliverySessionId = sid;
         resolve({
           sessionId: sid,
           message: resumeId
@@ -735,7 +754,8 @@ export class AntigravityAdapter implements AgentAdapter {
           const r = ev.result;
           rebindId(r.conversation_id);
           const ok = (r.status ?? "").toUpperCase() === "SUCCESS";
-          session.state = ok ? "done" : "error";
+          // A result message may precede the actual process exit.
+          session.state = ok ? "running" : "error";
           if (typeof r.num_turns === "number" && r.num_turns > 0) session.numTurns = r.num_turns;
           if (r.usage) {
             const outTok = (r.usage.output_tokens ?? 0) + (r.usage.thinking_tokens ?? 0);
@@ -771,8 +791,8 @@ export class AntigravityAdapter implements AgentAdapter {
         }
       };
 
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdoutBuf += chunk.toString("utf8");
+      child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+        stdoutBuf += chunk;
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() ?? "";
         for (const l of lines) handleJsonLine(l);
@@ -796,8 +816,12 @@ export class AntigravityAdapter implements AgentAdapter {
         }
       });
 
-      child.on("exit", (code) => {
+      child.on("close", (code) => {
         if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
+        session.endedAt=new Date().toISOString();
+        session.exitCode=code;
+        session.turnTools=session.toolCalls-baseTools;
+        if(session.outputTokens>baseTokens)session.turnOutputTokens=session.outputTokens-baseTokens;
         if (this.spawnedCli.get(activeKey) === child) this.spawnedCli.delete(activeKey);
 
         if (code !== 0) {

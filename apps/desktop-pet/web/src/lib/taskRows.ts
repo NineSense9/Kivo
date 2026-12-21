@@ -98,7 +98,16 @@ export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: Hi
             (s) => s.nodeId === nodeId && s.adapterType === agent && s.metadata?.requestId === req,
           )
         : undefined;
-    const s = extra ?? (matches?.length === 1 ? matches[0] : undefined);
+    const s =
+      extra ??
+      (matches?.length === 1 &&
+      (!d?.sessionId ||
+        matches[0].sessionId === d.sessionId ||
+        (agent === "antigravity" &&
+          matches[0].metadata?.source === "agy-cli" &&
+          matches[0].metadata.deliverySessionId === d.sessionId))
+        ? matches[0]
+        : undefined);
     if (s) used.add(s);
     if (a?.sessionId)
       for (const x of node?.sessions || [])
@@ -109,7 +118,11 @@ export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: Hi
     let phase: Phase = w ? workerPhase[w.status] : (d?.status ?? "unknown");
     if (a) phase = "approval";
     else if (s && (!w || w.status === "running")) {
-      if (s.state === "running" || s.state === "thinking")
+      if (
+        s.state === "running" ||
+        s.state === "thinking" ||
+        (m?.source === "agy-cli" && m.turnStartedAt && !m.endedAt && s.state !== "idle")
+      )
         phase = managed ? (m?.stopRequested ? "stopping" : "running") : "observed";
       else if (s.state === "paused" && m?.stopRequested && m.endedAt) phase = "stopped";
       else if (s.state === "waiting_approval") phase = "approval";
@@ -121,6 +134,9 @@ export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: Hi
       (w?.status === "running" && !s)
     )
       phase = "unknown";
+    const proof = !w && d?.status === "accepted" ? d.execution : undefined;
+    if (proof && (!s || !node?.online || !["running", "thinking", "waiting_approval"].includes(s.state)))
+      phase = proof.state;
     const stopId =
       phase === "running" &&
       !h &&
@@ -149,7 +165,14 @@ export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: Hi
         "派发请求",
       path: w?.workspacePath || d?.workspacePath || s?.workspacePath || a?.targetPath,
       updated:
-        s?.updatedAt || a?.createdAt || w?.finishedAt || w?.startedAt || d?.updatedAt || h?.updatedAt || "",
+        (proof?.state === phase ? proof?.endedAt : undefined) ||
+        s?.updatedAt ||
+        a?.createdAt ||
+        w?.finishedAt ||
+        w?.startedAt ||
+        d?.updatedAt ||
+        h?.updatedAt ||
+        "",
     });
   }
   for (const h of hives)

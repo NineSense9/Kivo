@@ -1,3 +1,4 @@
+import { terminalSessions, cleanExecution, type ExecutionProof } from "@kivo/protocol";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,6 +13,8 @@ export interface Delivery {
   adapterType: string;
   workspacePath?: string;
   signature: string;
+  codexSandbox?: DispatchTaskRequest["codexSandbox"];
+  execution?: ExecutionProof;
   createdAt: string;
   updatedAt: string;
   status: State;
@@ -32,6 +35,7 @@ export const signature = (r: DispatchTaskRequest) =>
     r.sessionId,
     r.source,
     r.model,
+    ...(r.codexSandbox === undefined ? [] : [r.codexSandbox]),
   ]);
 export const deviceKey = (n: MachineNode, pairing?: string) =>
   hash([n.nodeId, n.hostname, n.osPlatform, pairing || ""]);
@@ -40,6 +44,7 @@ export const supports = (n: MachineNode, r: DispatchTaskRequest) =>
     (a) =>
       a.type === r.adapterType &&
       a.installed &&
+      (r.codexSandbox === undefined || a.capabilities.codexSandbox === true) &&
       a.capabilities.l2Dispatch &&
       (r.workspacePath === undefined || a.capabilities.workspaceDispatch !== false),
   );
@@ -65,6 +70,7 @@ export function reply(t: Delivery): DispatchTaskResult {
     uncertain: t.status === "unknown" || t.status === "sending",
     approvalId: t.approvalId,
     sessionId: t.sessionId,
+    execution: t.execution,
     message,
   };
 }
@@ -96,6 +102,7 @@ export class Deliveries {
               item.signature !== signature(item.request)))
         )
           throw Error("bad entry");
+        if (item.execution) item.execution = cleanExecution(item.execution);
         keys.add(item.requestId);
         if (item.status === "sending") item.status = "unknown";
       }
@@ -159,6 +166,7 @@ export class Deliveries {
       workspacePath: r.workspacePath,
       device,
       signature: signature(r),
+      codexSandbox: r.codexSandbox,
       createdAt: now,
       updatedAt: now,
       status: online ? "sending" : "queued",
@@ -176,6 +184,7 @@ export class Deliveries {
       updatedAt: new Date().toISOString(),
       approvalId: proof?.approvalId ?? t.approvalId,
       sessionId: proof?.sessionId,
+      execution: status === "accepted" ? cleanExecution(proof?.execution) : undefined,
     };
     this.commit([...this.items.filter((row) => row !== t), next]);
     return next;
@@ -190,12 +199,54 @@ export class Deliveries {
       this.commit(
         this.items.map((t) =>
           tasks.includes(t)
-            ? { ...t, status: "cancelled", updatedAt: new Date().toISOString(), request: undefined }
+            ? {
+                ...t,
+                status: "cancelled",
+                updatedAt: new Date().toISOString(),
+                request: undefined,
+              }
             : t,
         ),
       );
   }
+  observe(n: MachineNode, device: string) {
+    const byId = terminalSessions(n.nodeId, n.sessions);
+    if (!byId.size) return;
+    let changed = false;
+    const next = this.items.map((t) => {
+      if (t.status !== "accepted" || t.execution || t.device !== device || t.targetNodeId !== n.nodeId)
+        return t;
+      const proof = byId.get(t.requestId);
+      if (!proof || proof.adapterType !== t.adapterType || proof.sessionId !== t.sessionId) return t;
+      changed = true;
+      return { ...t, execution: proof.execution };
+    });
+    if (changed) this.commit(next);
+  }
+  pendingEvidence(id: string) {
+    return this.items
+      .filter((t) => t.targetNodeId === id && t.status === "accepted" && !t.execution)
+      .slice(-16);
+  }
   resolve(t: Delivery, r: DispatchTaskResult) {
+    if (t.status === "accepted") {
+      const execution = cleanExecution(r.execution);
+      if (
+        !this.items.includes(t) ||
+        t.execution ||
+        !execution ||
+        r.nodeId !== t.targetNodeId ||
+        r.adapterType !== t.adapterType ||
+        r.uncertain ||
+        r.requiresApproval ||
+        r.dispatched !== true ||
+        r.sessionId !== t.sessionId
+      )
+        return;
+      const next = { ...t, execution };
+      this.commit(this.items.map((row) => (row === t ? next : row)));
+      return next;
+    }
     if (r.nodeId !== t.targetNodeId || r.adapterType !== t.adapterType || r.uncertain)
       return this.change(t, "unknown");
     if (r.dispatched === true && !r.requiresApproval && typeof r.sessionId === "string" && r.sessionId.trim())

@@ -7,6 +7,8 @@ export function sessionBlocker(node: MachineNode): string | null {
   for (const s of node.sessions) {
     if (s.metadata?.managedByKivo !== true && s.metadata?.source !== "agy-cli")
       continue;
+    if(s.metadata?.source==="agy-cli" && s.metadata.turnStartedAt && !s.metadata.endedAt && s.state!=="idle")
+      return "等待 Antigravity 退出";
     if (s.state === "paused" && s.metadata?.endedAt) continue;
     if (
       !["done", "error", "idle"].includes(s.state) ||

@@ -518,7 +518,7 @@
   border-top: 1px solid var(--line-1);
   margin-top: 8px;
 }
-.pilot-live > span,
+.pilot-live > span:not(.agent-icon),
 .project-link > button:first-child {
   display: grid;
   flex: 1;
@@ -615,8 +615,15 @@
   overflow-wrap: anywhere;
 }
 .read-step small {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
   margin-bottom: 7px;
-  display: block;
+}
+.read-step time {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
 }
 .read-step.user {
   background: var(--brand-soft);

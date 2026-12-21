@@ -192,8 +192,8 @@ export function Sessions({ groups, navigate }: StudioProps) {
                   {steps.map((s, i) => (
                     <section className={"read-step " + s.kind} id={"step-" + i} key={i}>
                       <small>
-                        {s.kind === "user" ? "我" : s.tool || agentMeta(active.adapterType).name}　
-                        {new Date(s.startedAt).toLocaleTimeString()}
+                        <span>{s.kind === "user" ? "我" : s.tool || agentMeta(active.adapterType).name}</span>
+                        <time dateTime={s.startedAt}>{new Date(s.startedAt).toLocaleTimeString()}</time>
                       </small>
                       <b>{s.title}</b>
                       {s.detail && s.detail !== s.title && <p>{s.detail}</p>}

@@ -1,5 +1,6 @@
-import { dispatchCwd } from "@kivo/protocol";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { dispatchCwd, ManagedRuns } from "@kivo/protocol";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -332,7 +333,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
   private readonly claudeHome: string;
   private readonly explicitBin?: string;
   private readonly maxSessions: number;
-  private readonly spawned = new Map<string, ChildProcess>();
+  private readonly managedRuns = new ManagedRuns(this.type);
   private readonly sessionFiles = new Map<string, string>();
   private cachedBin?: string | null;
 
@@ -355,7 +356,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const hasHome = fs.existsSync(this.claudeHome) || fs.existsSync(projectsDir);
     const installed = Boolean(bin || hasHome);
     const sessions = installed ? await this.listSessions("local-probe") : [];
-    const running = sessions.some((s) => s.state === "running" || s.state === "thinking") || this.spawned.size > 0;
+    const running = sessions.some((s) => s.state === "running" || s.state === "thinking") || this.managedRuns.active;
 
     const availableModels: AgentModelOption[] = [];
     const pushModel = (id?: string, label?: string) => {
@@ -381,6 +382,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
       capabilities: {
         l1Watch: installed,
         l2Dispatch: Boolean(bin),
+        workspaceDispatch: Boolean(bin),
         l2Approve: false,
         l2Abort: Boolean(bin),
         l2FocusWindow: false,
@@ -442,7 +444,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         updatedAt: parsed.updatedAt,
       });
     }
-    return snaps;
+    return this.managedRuns.snapshots(nodeId).concat(snaps.filter(s=>!this.managedRuns.has(s.sessionId)));
   }
 
   async getSessionDetail(nodeId: string, sessionId: string): Promise<SessionDetail | null> {
@@ -452,7 +454,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
       const found = files.find((f) => path.basename(f.filePath, ".jsonl") === sessionId);
       filePath = found?.filePath;
     }
-    if (!filePath || !fs.existsSync(filePath)) return null;
+    if (!filePath || !fs.existsSync(filePath)) return this.managedRuns.detail(nodeId, sessionId);
     const parsed = await parseClaudeSessionFile(filePath);
     if (!parsed) return null;
 
@@ -509,30 +511,20 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     }
     const cwd = dispatchCwd(req.workspacePath);
     const resumeId = req.sessionId?.trim();
-    const sessionId = resumeId || `claude-dispatch-${Date.now()}`;
-    const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+    if (resumeId?.startsWith("claude-dispatch-")) throw Error("旧任务缺少可续接的 Claude 会话编号。");
+    const sessionId = resumeId || randomUUID();
     const modelArgs = req.model?.trim() ? ["--model", req.model.trim()] : [];
     const args = resumeId
       ? ["--resume", resumeId, ...modelArgs, "-p", req.prompt, "--output-format", "stream-json", "--verbose"]
-      : [...modelArgs, "-p", req.prompt, "--output-format", "stream-json", "--verbose"];
-    const child = spawn(bin, args, {
-      cwd,
-      stdio: "ignore",
-      shell: useShell,
-      windowsHide: true,
-    });
-    this.spawned.set(sessionId, child);
-    child.on("exit", () => this.spawned.delete(sessionId));
-    child.on("error", () => this.spawned.delete(sessionId));
+      : ["--session-id", sessionId, ...modelArgs, "-p", req.prompt, "--output-format", "stream-json", "--verbose"];
+    await this.managedRuns.launch(req, sessionId, bin, args, cwd, {hideOutput:true});
     return {
       sessionId,
       message: resumeId ? "已向原 Claude Code 会话发送追问" : `已在 ${cwd} 启动 Claude Code 任务`,
     };
   }
 
-  async abortSession(sessionId: string): Promise<void> {
-    const child = this.spawned.get(sessionId);
-    if (!child || !child.kill("SIGTERM")) throw new Error("No managed process accepted the stop request");
-    this.spawned.delete(sessionId);
+  async abortSession(sessionId: string, runId?: string): Promise<void> {
+    await this.managedRuns.stop(sessionId, runId);
   }
 }

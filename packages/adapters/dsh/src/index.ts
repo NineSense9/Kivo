@@ -1,5 +1,4 @@
-import { dispatchCwd } from "@kivo/protocol";
-import { spawn, type ChildProcess } from "node:child_process";
+import { dispatchCwd, ManagedRuns } from "@kivo/protocol";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -25,16 +24,6 @@ export interface DshAdapterOptions {
   maxSessions?: number;
 }
 
-interface ManagedDshRun {
-  sessionId: string;
-  title: string;
-  workspacePath?: string;
-  state: AgentState;
-  startedAt: string;
-  updatedAt: string;
-  summary: string;
-  child?: ChildProcess;
-}
 
 function decodeDshWorkspaceSlug(slug: string): string {
   const trimmed = slug.replace(/^--+|--+$/g, "");
@@ -48,7 +37,7 @@ export class DshAdapter implements AgentAdapter {
   readonly type = "dsh" as const;
   readonly displayName = "DeepSeek Harness (DSH)";
   private readonly maxSessions: number;
-  private readonly managedRuns = new Map<string, ManagedDshRun>();
+  private readonly managedRuns = new ManagedRuns(this.type);
   private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
   private readonly opts: DshAdapterOptions;
 
@@ -106,6 +95,7 @@ export class DshAdapter implements AgentAdapter {
       capabilities: {
         l1Watch: installed,
         l2Dispatch: Boolean(bin),
+        workspaceDispatch: Boolean(bin),
         l2Approve: false,
         l2Abort: true,
         l2FocusWindow: false,
@@ -117,23 +107,7 @@ export class DshAdapter implements AgentAdapter {
   }
 
   async listSessions(nodeId: string): Promise<AgentSessionSnapshot[]> {
-    const results: AgentSessionSnapshot[] = [];
-
-    for (const run of this.managedRuns.values()) {
-      results.push({
-        sessionId: run.sessionId,
-        nodeId,
-        adapterType: this.type,
-        title: run.title,
-        workspacePath: run.workspacePath,
-        state: run.state,
-        summary: run.summary,
-        pid: run.child?.pid,
-        startedAt: run.startedAt,
-        updatedAt: run.updatedAt,
-        metadata: { managedByKivo: true },
-      });
-    }
+    const results = this.managedRuns.snapshots(nodeId);
 
     const dirs = this.resolveSessionDirs();
     const now = Date.now();
@@ -196,7 +170,7 @@ export class DshAdapter implements AgentAdapter {
       }
     }
 
-    const final = results.slice(0, this.maxSessions);
+    const final = results.sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
     await Promise.all(
       final
         .filter((s) => typeof s.metadata?.sessionDir === "string")
@@ -229,26 +203,9 @@ export class DshAdapter implements AgentAdapter {
 
   async getSessionDetail(nodeId: string, sessionId: string): Promise<SessionDetail | null> {
     const known = this.lastKnown.get(sessionId);
-    const managed = this.managedRuns.get(sessionId);
-    if (managed) {
-      return {
-        sessionId,
-        nodeId,
-        adapterType: this.type,
-        title: managed.title,
-        state: managed.state,
-        workspacePath: managed.workspacePath,
-        currentStep: managed.summary,
-        plan: [],
-        steps: [
-          { id: "m0", kind: "user", title: "Kivo 派发任务", detail: managed.title, status: "done", startedAt: managed.startedAt },
-          { id: "m1", kind: "tool", tool: "dsh run", title: "DSH 执行中", detail: managed.summary, status: managed.state === "running" ? "running" : managed.state === "error" ? "error" : "done", startedAt: managed.startedAt },
-        ],
-        metrics: { outputTokens: 0, inputTokens: 0, tokPerSecHistory: [], stepCount: 2, toolCalls: 1, durationSec: Math.round((Date.parse(managed.updatedAt) - Date.parse(managed.startedAt)) / 1000) },
-        updatedAt: managed.updatedAt,
-        source: "kivo-managed",
-      };
-    }
+    const managed = this.managedRuns.detail(nodeId, sessionId);
+    if (managed) return managed;
+
     const dir = typeof known?.metadata?.sessionDir === "string" ? known.metadata.sessionDir : undefined;
     if (!dir) return null;
     const parsed = await this.loadEvents(dir, known?.state === "running");
@@ -278,57 +235,14 @@ export class DshAdapter implements AgentAdapter {
     const resumeId = req.sessionId?.trim();
     const sessionId = resumeId || `kivo-dsh-${crypto.randomUUID().slice(0, 8)}`;
     const cwd = dispatchCwd(req.workspacePath);
-    const nowIso = new Date().toISOString();
 
     const args = resumeId
       ? ["--profile", "headless", "--json", "--session-id", resumeId, "-"]
       : ["--profile", "headless", "--json", "-"];
 
-    const child = spawn(bin, args, {
-      cwd,
-      shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(bin),
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
+    await this.managedRuns.launch(req, sessionId, bin, args, cwd, {
+      stdin:true,initial:resumeId ? "正在原 DSH 会话中继续执行追问" : "由 Kivo 启动的 DSH 任务",
     });
-    child.stdin?.end(req.prompt, "utf8");
-
-    const record: ManagedDshRun = {
-      sessionId,
-      title: req.title ?? this.lastKnown.get(sessionId)?.title ?? req.prompt.slice(0, 48),
-      workspacePath: cwd,
-      state: "running",
-      startedAt: nowIso,
-      updatedAt: nowIso,
-      summary: resumeId ? "正在原 DSH 会话中继续执行追问" : "Spawned via Kivo DSH adapter",
-      child,
-    };
-    this.managedRuns.set(sessionId, record);
-
-    let outputTail = "";
-    child.stdout?.on("data", (chunk: Buffer) => {
-      outputTail = (outputTail + chunk.toString("utf8")).slice(-400);
-      record.summary = outputTail.trim().split(/\r?\n/).slice(-2).join(" ");
-      record.updatedAt = new Date().toISOString();
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      outputTail = (outputTail + chunk.toString("utf8")).slice(-400);
-      record.updatedAt = new Date().toISOString();
-    });
-    child.on("close", (code) => {
-      record.state = code === 0 ? "done" : "error";
-      record.updatedAt = new Date().toISOString();
-      if (!record.summary) {
-        record.summary = `Exited with code ${code ?? -1}`;
-      }
-      record.child = undefined;
-    });
-    child.on("error", (err) => {
-      record.state = "error";
-      record.summary = err.message;
-      record.updatedAt = new Date().toISOString();
-      record.child = undefined;
-    });
-
     return {
       sessionId,
       message: resumeId ? "已向原 DSH 会话发送追问" : `已在 ${cwd} 启动 DSH 任务`,
@@ -386,11 +300,7 @@ export class DshAdapter implements AgentAdapter {
     }
   }
 
-  async abortSession(sessionId: string): Promise<void> {
-    const run = this.managedRuns.get(sessionId);
-    if (!run?.child || !run.child.kill()) throw new Error("No managed process accepted the stop request");
-    run.state = "paused";
-    run.summary = "Aborted by user via Kivo";
-    run.updatedAt = new Date().toISOString();
+  async abortSession(sessionId: string, runId?: string): Promise<void> {
+    await this.managedRuns.stop(sessionId, runId);
   }
 }

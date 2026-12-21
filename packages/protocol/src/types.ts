@@ -278,7 +278,7 @@ export interface AgentAdapter {
   getQuota?(): Promise<AgentQuota | null>;
   dispatchTask?(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }>;
   respondApproval?(approvalId: string, allow: boolean, reason?: string): Promise<void>;
-  abortSession?(sessionId: string): Promise<void>;
+  abortSession?(sessionId: string, runId?: string): Promise<void>;
   focusSession?(sessionId: string): Promise<void>;
 }
 

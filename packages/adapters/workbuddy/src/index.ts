@@ -157,7 +157,6 @@ export class WorkBuddyAdapter implements AgentAdapter {
   readonly displayName = "WorkBuddy";
   private readonly homeDir: string;
   private readonly maxSessions: number;
-  private readonly pidMap = new Map<string, number>();
   private readonly cwdMap = new Map<string, string>();
   private readonly sessionFileMap = new Map<string, string>();
   private processCache?: { at: number; running: boolean };
@@ -254,7 +253,7 @@ export class WorkBuddyAdapter implements AgentAdapter {
         l1Watch: installed,
         l2Dispatch: false,
         l2Approve: false,
-        l2Abort: installed,
+        l2Abort: false,
         l2FocusWindow: Boolean(exe),
       },
       notes: installed
@@ -263,16 +262,6 @@ export class WorkBuddyAdapter implements AgentAdapter {
           : "已就绪 · 支持实时解析 projects JSONL 会话日志、窗口切换与 Webhook"
         : "WorkBuddy directory not detected on this machine",
     };
-  }
-
-  async abortSession(sessionId: string): Promise<void> {
-    const pid = this.pidMap.get(sessionId);
-    if (!pid || !isPidAlive(pid)) return;
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
-      /* ignore if already exited or insufficient permission */
-    }
   }
 
   async focusSession(sessionId: string): Promise<void> {
@@ -639,7 +628,6 @@ export class WorkBuddyAdapter implements AgentAdapter {
             }
 
             const workspaceName = data.cwd ? path.basename(data.cwd) : undefined;
-            if (data.pid) this.pidMap.set(sessionId, data.pid);
             if (data.cwd) this.cwdMap.set(sessionId, data.cwd);
 
             records.push({

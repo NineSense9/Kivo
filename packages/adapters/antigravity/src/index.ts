@@ -1,4 +1,4 @@
-import { dispatchCwd } from "@kivo/protocol";
+import { cliCommand, dispatchCwd } from "@kivo/protocol";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -550,11 +550,12 @@ export class AntigravityAdapter implements AgentAdapter {
     cwd: string,
     resumeId?: string
   ): Promise<{ sessionId: string; message: string }> {
-    const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cliPath);
+    if (resumeId && this.spawnedCli.has(resumeId)) throw Error("此会话仍在执行。");
     const args: string[] = [];
     if (resumeId) args.push("--conversation", resumeId);
     if (req.model?.trim()) args.push("--model", req.model.trim());
     args.push("--output-format", "stream-json", "--print", req.prompt);
+    const cmd = cliCommand(cliPath,args);
 
     const nowIso = new Date().toISOString();
     let activeKey = resumeId || `agy-pending-${crypto.randomUUID().slice(0, 8)}`;
@@ -605,9 +606,9 @@ export class AntigravityAdapter implements AgentAdapter {
     let turnPrevCache = session.cacheReadTokens;
 
     return new Promise((resolve, reject) => {
-      const child = spawn(cliPath, args, {
+      const child = spawn(cmd.bin, cmd.args, {
         cwd,
-        shell: isBatch,
+        windowsVerbatimArguments: cmd.wrapper,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });

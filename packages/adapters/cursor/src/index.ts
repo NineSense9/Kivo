@@ -1,5 +1,6 @@
-import { dispatchCwd } from "@kivo/protocol";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { dispatchCwd, ManagedRuns } from "@kivo/protocol";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -73,7 +74,7 @@ export class CursorAdapter implements AgentAdapter {
   private readonly explicitAgentBin?: string;
   private readonly maxSessions: number;
   private readonly workspaceMap = new Map<string, string>();
-  private readonly spawned = new Map<string, ChildProcess>();
+  private readonly managedRuns = new ManagedRuns(this.type);
   private cachedBin?: string | null;
   private cachedAgentBin?: string | null;
 
@@ -107,7 +108,7 @@ export class CursorAdapter implements AgentAdapter {
     const hasStorage = fs.existsSync(this.storageDir);
     const installed = Boolean(bin || agentBin || hasStorage);
     const sessions = installed ? await this.listSessions("local-probe") : [];
-    const running = sessions.some((s) => s.state === "running") || this.spawned.size > 0;
+    const running = sessions.some((s) => s.state === "running") || this.managedRuns.active;
 
     return {
       type: this.type,
@@ -119,6 +120,7 @@ export class CursorAdapter implements AgentAdapter {
       capabilities: {
         l1Watch: installed,
         l2Dispatch: Boolean(agentBin),
+        workspaceDispatch: Boolean(agentBin),
         l2Approve: false,
         l2Abort: Boolean(agentBin),
         l2FocusWindow: Boolean(bin),
@@ -132,7 +134,8 @@ export class CursorAdapter implements AgentAdapter {
   }
 
   async listSessions(nodeId: string): Promise<AgentSessionSnapshot[]> {
-    if (!fs.existsSync(this.storageDir)) return [];
+    const managed = this.managedRuns.snapshots(nodeId);
+    if (!fs.existsSync(this.storageDir)) return managed;
     try {
       const entries = await fsp.readdir(this.storageDir, { withFileTypes: true });
       const items: Array<{ sortMs: number; snap: AgentSessionSnapshot }> = [];
@@ -173,10 +176,14 @@ export class CursorAdapter implements AgentAdapter {
       }
 
       items.sort((a, b) => b.sortMs - a.sortMs);
-      return items.slice(0, this.maxSessions).map((x) => x.snap);
+      return managed.concat(items.slice(0, this.maxSessions).map((x) => x.snap));
     } catch {
-      return [];
+      return managed;
     }
+  }
+
+  async getSessionDetail(nodeId:string, sessionId:string) {
+    return this.managedRuns.detail(nodeId,sessionId);
   }
 
   async getQuota(): Promise<AgentQuota | null> {
@@ -195,24 +202,14 @@ export class CursorAdapter implements AgentAdapter {
       throw new Error("未检测到 cursor-agent CLI（请先安装 Cursor CLI 后即可远程派活）");
     }
     const cwd = dispatchCwd(req.workspacePath);
-    const sessionId = `cursor-dispatch-${Date.now()}`;
-    const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(agentBin);
-    const child = spawn(agentBin, ["-p", req.prompt], {
-      cwd,
-      stdio: "ignore",
-      shell: useShell,
-      windowsHide: true,
-    });
-    this.spawned.set(sessionId, child);
-    child.on("exit", () => this.spawned.delete(sessionId));
-    child.on("error", () => this.spawned.delete(sessionId));
+    if (req.sessionId?.trim()) throw Error("Cursor 当前仅支持新建任务。");
+    const sessionId = "cursor-dispatch-"+randomUUID();
+    await this.managedRuns.launch(req, sessionId, agentBin, ["-p",req.prompt],cwd,{hideOutput:true});
     return { sessionId, message: `Dispatched task to cursor-agent in ${cwd}` };
   }
 
-  async abortSession(sessionId: string): Promise<void> {
-    const child = this.spawned.get(sessionId);
-    if (!child || !child.kill("SIGTERM")) throw new Error("No managed process accepted the stop request");
-    this.spawned.delete(sessionId);
+  async abortSession(sessionId: string, runId?: string): Promise<void> {
+    await this.managedRuns.stop(sessionId, runId);
   }
 
   async focusSession(sessionId: string): Promise<void> {

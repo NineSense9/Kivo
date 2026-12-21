@@ -1,0 +1,256 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import type { AgentSessionSnapshot, DispatchTaskRequest, SessionDetail, AgentState } from "./types.js";
+
+export interface ManagedRun {
+  sessionId: string;
+  requestId?: string;
+  runId: string;
+  threadId?: string;
+  title: string;
+  workspacePath: string;
+  model?: string;
+  state: AgentState;
+  startedAt: string;
+  updatedAt: string;
+  endedAt?: string;
+  summary: string;
+  child?: ChildProcess;
+  stopRequested?: boolean;
+  exitCode?: number | null;
+  signal?: string | null;
+  wrapper: boolean;
+}
+
+// Keep user text out of shell evaluation. Windows shims get a conservative
+// argument subset. Prefer stdin for prompts and a native executable for control.
+export function cliCommand(bin: string, args: string[]) {
+  if (process.platform !== "win32" || !/\.(cmd|bat)$/i.test(bin)) return { bin, args, wrapper: false };
+  if ([bin, ...args].some((x) => /["%!\r\n\0^&|<>]/.test(x)))
+    throw Error("此批处理入口无法安全传递该参数，请使用原生 CLI。");
+  const line = [bin, ...args].map((x) => '"' + x + '"').join(" ");
+  return {
+    bin: process.env.ComSpec || "cmd.exe",
+    args: ["/d", "/s", "/v:off", "/c", '"' + line + '"'],
+    wrapper: true,
+  };
+}
+
+export class ManagedRuns {
+  private runs = new Map<string, ManagedRun>();
+  constructor(
+    private type: string,
+    private historyLimit = 32,
+  ) {}
+  get(id: string) {
+    return this.runs.get(id);
+  }
+  has(id: string) {
+    return this.runs.has(id) || [...this.runs.values()].some((r) => r.threadId === id);
+  }
+  get active() {
+    return [...this.runs.values()].some((r) => !!r.child);
+  }
+  private prune() {
+    const finished = [...this.runs.values()]
+      .filter((x) => x.endedAt)
+      .sort((a, b) => a.endedAt!.localeCompare(b.endedAt!));
+    for (const r of finished.slice(0, Math.max(0, finished.length - this.historyLimit)))
+      this.runs.delete(r.sessionId);
+  }
+  async launch(
+    req: DispatchTaskRequest,
+    id: string,
+    bin: string,
+    args: string[],
+    cwd: string,
+    opts: {
+      stdin?: boolean;
+      threadId?: string;
+      initial?: string;
+      onLine?: (r: ManagedRun, line: string) => void;
+      hideOutput?: boolean;
+    } = {},
+  ) {
+    if (this.get(id)?.child || [...this.runs.values()].some((r) => r.child && r.threadId === id))
+      throw Error("此会话仍在执行，请等待上一轮结束。");
+    const cmd = cliCommand(bin, args);
+    const child = spawn(cmd.bin, cmd.args, {
+      cwd,
+      stdio: [opts.stdin ? "pipe" : "ignore", "pipe", "pipe"],
+      windowsHide: true,
+      windowsVerbatimArguments: cmd.wrapper,
+    });
+    const now = () => new Date().toISOString(),
+      time = now();
+    const r: ManagedRun = {
+      sessionId: id,
+      requestId: req.requestId,
+      runId: randomUUID(),
+      threadId: opts.threadId,
+      title: req.title?.trim() || this.type + " 任务",
+      workspacePath: cwd,
+      model: req.model,
+      state: "running",
+      startedAt: time,
+      updatedAt: time,
+      summary: opts.initial || "等待 Agent 输出",
+      child,
+      wrapper: cmd.wrapper,
+    };
+    const prior = this.get(id);
+    this.runs.set(id, r);
+    let tail = "",
+      started = false;
+    const line = (s: string) => {
+      if (!s.trim() || opts.hideOutput) return;
+      if (opts.onLine) opts.onLine(r, s);
+      else r.summary = s.trim().slice(-240);
+      r.updatedAt = now();
+    };
+    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+      const lines = (tail + chunk).split(/\r?\n/);
+      tail = lines.pop()!.slice(-65536);
+      for (const l of lines) line(l);
+    });
+    child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
+      if (!opts.hideOutput && chunk.trim()) {
+        r.summary = chunk.trim().slice(-240);
+        r.updatedAt = now();
+      }
+    });
+    child.stdin?.on("error", () => {
+      r.summary = "CLI 提前关闭了输入流";
+    });
+    child.once("close", (code, signal) => {
+      if (!started) return;
+      line(tail);
+      r.exitCode = code;
+      r.signal = signal;
+      r.endedAt = r.updatedAt = now();
+      r.child = undefined;
+      r.state = r.stopRequested ? "paused" : code === 0 ? "done" : "error";
+      if (r.stopRequested) r.summary = "停止请求后，CLI 进程已退出";
+      else if (!r.summary || r.summary === opts.initial || r.summary === "等待 Agent 输出")
+        r.summary = code === 0 ? "CLI 正常退出" : "CLI 异常退出";
+      this.prune();
+    });
+    await new Promise<void>((resolve, reject) => {
+      child.on("error", (err) => {
+        if (!started) {
+          if (prior) this.runs.set(id, prior);
+          else this.runs.delete(id);
+          reject(err);
+        } else {
+          r.summary = err.message.slice(0, 240);
+          r.updatedAt = now();
+        }
+      });
+      child.once("spawn", () => {
+        started = true;
+        if (opts.stdin) child.stdin!.end(req.prompt, "utf8");
+        resolve();
+      });
+    });
+    return r;
+  }
+  async stop(id: string, expected?: string) {
+    const r = this.get(id),
+      child = r?.child;
+    if (
+      !r ||
+      !child ||
+      r.wrapper ||
+      r.stopRequested ||
+      child.exitCode !== null ||
+      child.signalCode !== null ||
+      (expected !== undefined && expected !== r.runId)
+    )
+      throw Error("执行已变更或不支持安全停止，请刷新");
+    await new Promise<void>((resolve, reject) => {
+      const close = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        child.off("close", close);
+        reject(Error("未确认 CLI 退出"));
+      }, 4000);
+      child.once("close", close);
+      try {
+        if (!child.kill("SIGTERM")) throw Error("CLI 未接受停止请求");
+        r.stopRequested = true;
+        r.updatedAt = new Date().toISOString();
+      } catch (e) {
+        clearTimeout(timer);
+        child.off("close", close);
+        reject(e);
+      }
+    });
+  }
+  snapshots(nodeId: string): AgentSessionSnapshot[] {
+    return [...this.runs.values()]
+      .filter((r) => r.child?.pid || r.endedAt)
+      .map((r) => ({
+        nodeId,
+        adapterType: this.type,
+        sessionId: r.sessionId,
+        title: r.title,
+        workspacePath: r.workspacePath,
+        state: r.state,
+        model: r.model,
+        currentStep: r.summary,
+        summary: r.summary,
+        pid: r.child?.pid,
+        startedAt: r.startedAt,
+        updatedAt: r.updatedAt,
+        metadata: {
+          managedByKivo: true,
+          requestId: r.requestId,
+          runId: r.runId,
+          exitCode: r.exitCode,
+          signal: r.signal,
+          endedAt: r.endedAt,
+          wrapper: r.wrapper,
+          stopRequested: r.stopRequested,
+          canStop: !!r.child && !r.wrapper && !r.stopRequested,
+        },
+      }));
+  }
+  detail(nodeId: string, id: string): SessionDetail | null {
+    const r = this.get(id);
+    if (!r) return null;
+    return {
+      nodeId,
+      sessionId: id,
+      adapterType: this.type,
+      title: r.title,
+      state: r.state,
+      workspacePath: r.workspacePath,
+      currentStep: r.summary,
+      plan: [],
+      steps: [
+        {
+          id: "launch",
+          kind: "tool",
+          title: this.type + " CLI",
+          detail: r.summary,
+          status: r.child ? "running" : r.state === "done" ? "done" : "error",
+          startedAt: r.startedAt,
+        },
+      ],
+      metrics: {
+        outputTokens: 0,
+        inputTokens: 0,
+        tokPerSecHistory: [],
+        stepCount: 1,
+        toolCalls: 1,
+        durationSec: Math.round(
+          (Date.parse(r.endedAt || new Date().toISOString()) - Date.parse(r.startedAt)) / 1000,
+        ),
+      },
+      updatedAt: r.updatedAt,
+      source: "kivo-managed",
+    };
+  }
+}

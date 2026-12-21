@@ -1,5 +1,5 @@
-import { dispatchCwd } from "@kivo/protocol";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { dispatchCwd, ManagedRuns } from "@kivo/protocol";
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -11,7 +11,6 @@ import {
   type AgentDiscoveryResult,
   type AgentModelOption,
   type AgentSessionSnapshot,
-  type AgentState,
   type AgentQuota,
   type DispatchTaskRequest,
   type SessionDetail,
@@ -33,17 +32,6 @@ interface CodexIndexRecord {
   updated_at?: string;
 }
 
-interface ManagedCodexRun {
-  sessionId: string;
-  threadId?: string;
-  title: string;
-  workspacePath?: string;
-  state: AgentState;
-  startedAt: string;
-  updatedAt: string;
-  summary: string;
-  child?: ChildProcess;
-}
 
 interface RolloutCacheEntry {
   mtimeMs: number;
@@ -72,7 +60,7 @@ export class CodexAdapter implements AgentAdapter {
   readonly displayName = "Codex";
   private readonly codexHome: string;
   private readonly maxSessions: number;
-  private readonly managedRuns = new Map<string, ManagedCodexRun>();
+  private readonly managedRuns = new ManagedRuns(this.type);
   private readonly opts: CodexAdapterOptions;
   private rolloutIndex = new Map<string, string>();
   private rolloutIndexBuiltAt = 0;
@@ -209,6 +197,7 @@ export class CodexAdapter implements AgentAdapter {
       capabilities: {
         l1Watch: installed,
         l2Dispatch: Boolean(cli),
+        workspaceDispatch: Boolean(cli),
         l2Approve: false,
         l2Abort: true,
         l2FocusWindow: false,
@@ -331,24 +320,7 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async listSessions(nodeId: string): Promise<AgentSessionSnapshot[]> {
-    const results: AgentSessionSnapshot[] = [];
-
-    for (const run of this.managedRuns.values()) {
-      results.push({
-        sessionId: run.sessionId,
-        nodeId,
-        adapterType: this.type,
-        title: run.title,
-        workspacePath: run.workspacePath,
-        state: run.state,
-        summary: run.summary,
-        currentStep: run.summary,
-        pid: run.child?.pid,
-        startedAt: run.startedAt,
-        updatedAt: run.updatedAt,
-        metadata: { managedByKivo: true },
-      });
-    }
+    const results = this.managedRuns.snapshots(nodeId);
 
     const indexPath = path.join(this.codexHome, "session_index.jsonl");
     if (fs.existsSync(indexPath)) {
@@ -391,7 +363,7 @@ export class CodexAdapter implements AgentAdapter {
     const todayIds = await this.scanTodayRollouts();
     const seen = new Set(results.map((r) => r.sessionId.toLowerCase()));
     for (const id of todayIds) {
-      if (seen.has(id)) continue;
+      if (seen.has(id) || this.managedRuns.has(id)) continue;
       seen.add(id);
       results.unshift({
         sessionId: id,
@@ -437,33 +409,16 @@ export class CodexAdapter implements AgentAdapter {
     );
 
     results.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-    const final = results.slice(0, this.maxSessions);
+    let observed=0;
+    const final = results.filter(s=>s.metadata?.managedByKivo || observed++ < this.maxSessions);
     for (const s of final) this.lastKnown.set(s.sessionId, s);
     return final;
   }
 
   async getSessionDetail(nodeId: string, sessionId: string): Promise<SessionDetail | null> {
     const known = this.lastKnown.get(sessionId);
-    const managed = this.managedRuns.get(sessionId);
-    if (managed) {
-      return {
-        sessionId,
-        nodeId,
-        adapterType: this.type,
-        title: managed.title,
-        state: managed.state,
-        workspacePath: managed.workspacePath,
-        currentStep: managed.summary,
-        plan: [],
-        steps: [
-          { id: "m0", kind: "user", title: "Kivo 派发任务", detail: managed.title, status: "done", startedAt: managed.startedAt },
-          { id: "m1", kind: "tool", tool: "codex exec", title: "Codex 执行中", detail: managed.summary, status: managed.state === "running" ? "running" : managed.state === "error" ? "error" : "done", startedAt: managed.startedAt },
-        ],
-        metrics: { outputTokens: 0, inputTokens: 0, tokPerSecHistory: [], stepCount: 2, toolCalls: 1, durationSec: Math.round((Date.parse(managed.updatedAt) - Date.parse(managed.startedAt)) / 1000) },
-        updatedAt: managed.updatedAt,
-        source: "kivo-managed",
-      };
-    }
+    const managed = this.managedRuns.detail(nodeId, sessionId);
+    if (managed) return managed;
 
     const parsed = await this.loadRollout(sessionId, 4 * 1024 * 1024);
     if (!parsed) return null;
@@ -560,39 +515,18 @@ export class CodexAdapter implements AgentAdapter {
           (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedId) ? requestedId : undefined))
       : undefined;
 
+    if (requestedId && !resumeTarget) throw Error("没有找到可续接的 Codex 线程，请改用新会话。");
     const sessionId = resumeTarget ?? `kivo-codex-${crypto.randomUUID().slice(0, 8)}`;
     const cwd = dispatchCwd(req.workspacePath);
-    const nowIso = new Date().toISOString();
-    const isBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cli);
 
     const modelArgs = req.model?.trim() ? ["-m", req.model.trim()] : [];
     const args = resumeTarget
       ? ["exec", "resume", ...modelArgs, "--skip-git-repo-check", "--json", resumeTarget, "-"]
       : ["exec", ...modelArgs, "--cd", cwd, "--skip-git-repo-check", "--json", "-"];
 
-    const child = spawn(cli, args, {
-      cwd,
-      shell: isBatch,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    child.stdin?.end(req.prompt, "utf8");
-
-    const record: ManagedCodexRun = {
-      sessionId,
-      threadId: resumeTarget,
-      title: req.title ?? this.lastKnown.get(sessionId)?.title ?? req.prompt.slice(0, 48),
-      workspacePath: cwd,
-      state: "running",
-      startedAt: nowIso,
-      updatedAt: nowIso,
-      summary: resumeTarget ? "正在原 Codex 会话中继续执行追问" : "由 Kivo 启动的 Codex 任务",
-      child,
-    };
-    this.managedRuns.set(sessionId, record);
-
-    let outBuf = "";
-    const handleLine = (raw: string) => {
+    await this.managedRuns.launch(req,sessionId,cli,args,cwd,{
+      threadId: resumeTarget, stdin:true, initial:resumeTarget ? "正在原 Codex 会话中继续执行追问" : "由 Kivo 启动的 Codex 任务",
+      onLine(record,raw) {
       const line = raw.trim();
       if (!line) return;
       try {
@@ -612,34 +546,7 @@ export class CodexAdapter implements AgentAdapter {
       } catch {
         record.summary = line.slice(-240);
       }
-      record.updatedAt = new Date().toISOString();
-    };
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      outBuf += chunk.toString("utf8");
-      const lines = outBuf.split(/\r?\n/);
-      outBuf = lines.pop() ?? "";
-      for (const l of lines) handleLine(l);
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      const errTxt = chunk.toString("utf8").trim();
-      if (errTxt && record.summary === "由 Kivo 启动的 Codex 任务") {
-        record.summary = errTxt.slice(-240);
-        record.updatedAt = new Date().toISOString();
-      }
-    });
-    child.on("close", (code) => {
-      if (outBuf.trim()) handleLine(outBuf);
-      record.state = code === 0 ? "done" : "error";
-      record.updatedAt = new Date().toISOString();
-      record.child = undefined;
-    });
-    child.on("error", (err) => {
-      record.state = "error";
-      record.summary = err.message;
-      record.updatedAt = new Date().toISOString();
-      record.child = undefined;
-    });
+    }});
 
     return {
       sessionId,
@@ -647,11 +554,7 @@ export class CodexAdapter implements AgentAdapter {
     };
   }
 
-  async abortSession(sessionId: string): Promise<void> {
-    const run = this.managedRuns.get(sessionId);
-    if (!run?.child || !run.child.kill()) throw new Error("No managed process accepted the stop request");
-    run.state = "paused";
-    run.summary = "已由 Kivo 中断";
-    run.updatedAt = new Date().toISOString();
+  async abortSession(sessionId: string, runId?: string): Promise<void> {
+    await this.managedRuns.stop(sessionId, runId);
   }
 }

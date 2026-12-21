@@ -1710,9 +1710,17 @@ export class KivoCloudServer {
             sendJson(res, 409, { error: `Node ${nodeId} is offline` });
             return;
           }
-          const wire: WireMessage = { type: "abort_session", adapterType, sessionId };
-          sock.send(JSON.stringify(wire));
-          sendJson(res, 200, { ok: true, forwarded: true });
+          const attemptId = url.searchParams.get("run") ?? undefined;
+          if (attemptId) {
+            const run = this.nodes.get(nodeId)?.sessions.find(s=>s.adapterType===adapterType && s.sessionId===sessionId);
+            if (run?.metadata?.runId !== attemptId || run.metadata.canStop !== true) {
+              sendJson(res, 409, {ok:false,error:"Run no longer active"});
+              return;
+            }
+          }
+          const ack = await this.requestNodeRpc(nodeId, "stop_worker", {adapterType,sessionId,attemptId});
+          const ok = ack.result === true;
+          sendJson(res, ok ? 200 : 409, {ok});
           return;
         }
 

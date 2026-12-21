@@ -196,10 +196,11 @@ export class KivoLocalDaemon {
   getNodeSnapshot(): MachineNode {
     const mergedSessions = new Map<string, AgentSessionSnapshot>();
     for (const s of this.polledSessions) {
-      mergedSessions.set(`${s.adapterType}:${s.sessionId}`, s);
+      mergedSessions.set(JSON.stringify([s.adapterType, s.sessionId]), s);
     }
     for (const s of this.hookSessions.values()) {
-      mergedSessions.set(`${s.adapterType}:${s.sessionId}`, s);
+      const key = JSON.stringify([s.adapterType, s.sessionId]);
+      if (!mergedSessions.get(key)?.metadata?.managedByKivo) mergedSessions.set(key, s);
     }
 
     const sessions = [...mergedSessions.values()].sort(
@@ -509,7 +510,7 @@ export class KivoLocalDaemon {
     }
   }
 
-  private async stopWorker(params: { adapterType?: string; sessionId?: string; approvalId?: string }): Promise<boolean> {
+  private async stopWorker(params: { attemptId?: string; adapterType?: string; sessionId?: string; approvalId?: string }): Promise<boolean> {
     if (params.approvalId) {
       const { approval } = await this.resolveApproval(params.approvalId, false, "hive-stop");
       if (!approval) return false;
@@ -520,7 +521,8 @@ export class KivoLocalDaemon {
     if (!params.adapterType || !params.sessionId) return false;
     const adapter = this.adapters.get(params.adapterType);
     if (!adapter?.abortSession) return false;
-    await adapter.abortSession(params.sessionId);
+    if (params.attemptId && !["cursor","codex","dsh","claude-code"].includes(params.adapterType)) return false;
+    await adapter.abortSession(params.sessionId, params.attemptId);
     await this.refresh();
     return true;
   }
@@ -1248,10 +1250,9 @@ export class KivoLocalDaemon {
 
         const abortMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)\/abort$/);
         if (req.method === "POST" && abortMatch) {
-          const adapter = this.adapters.get(decodeURIComponent(abortMatch[1]));
-          await adapter?.abortSession?.(decodeURIComponent(abortMatch[2]));
-          await this.refresh();
-          sendJson(res, 200, { ok: true });
+          const attemptId = url.searchParams.get("run") ?? undefined;
+          const ok = await this.stopWorker({adapterType:decodeURIComponent(abortMatch[1]),sessionId:decodeURIComponent(abortMatch[2]),attemptId}).catch(()=>false);
+          sendJson(res, ok ? 200 : 409, { ok });
           return;
         }
 

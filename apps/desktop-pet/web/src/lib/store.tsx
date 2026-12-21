@@ -22,6 +22,7 @@ import type {
   VoiceStreamEvent,
 } from "./types";
 import { desktop } from "./desktop";
+import { savePolicyTargets, type PolicySaveResult } from "./policySave";
 
 type LinkState = "connecting" | "online" | "offline";
 
@@ -122,7 +123,8 @@ export interface KivoContextValue {
   abortSession: (nodeId: string, adapterType: string, sessionId: string, runId?:string) => Promise<boolean>;
   focusSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
   resolveApproval: (nodeId: string, approvalId: string, allow: boolean) => Promise<"sent" | "resolved" | "demo" | "failed">;
-  savePolicy: (policy: PolicyConfig) => Promise<boolean>;
+  savePolicy: (policy: PolicyConfig) => Promise<PolicySaveResult>;
+  controllerPolicy?: PolicyConfig;
   chat: (message: string) => Promise<string>;
   chatStream: (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal) => Promise<void>;
   resetChat: () => Promise<void>;
@@ -645,16 +647,15 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   );
 
   const savePolicy = useCallback(
-    async (p: PolicyConfig) => {
-      if (isDemo) return true;
-      const body = JSON.stringify(p);
-      const results = await Promise.all([
-        localLink === "online" ? jsonFetch(`${settings.localUrl}/api/policy`, { method: "PUT", body }).then(() => true).catch(() => false) : Promise.resolve(false),
-        cloudLink === "online" ? jsonFetch(`${settings.cloudUrl}/api/policy`, { method: "PUT", body }).then(() => true).catch(() => false) : Promise.resolve(false),
-      ]);
-      return results.some(Boolean);
-    },
-    [isDemo, localLink, cloudLink, settings.localUrl, settings.cloudUrl]
+    (p: PolicyConfig) => savePolicyTargets(p, {
+      localUrl: settings.localUrl,
+      cloudUrl: settings.cloudUrl,
+      cloudHeaders,
+      localOnline: localLink === "online",
+      cloudOnline: cloudLink === "online",
+      demo: isDemo,
+    }),
+    [isDemo, localLink, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
   );
 
   const chat = useCallback(
@@ -1155,6 +1156,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     nodes,
     localNodeId,
     policy: isDemo ? demoPolicy : policy,
+    controllerPolicy: isDemo || cloudLink !== "online" ? undefined : cloud?.policy,
     events,
     notifications: cloud?.notifications ?? [],
     llmProfile: cloud?.llmProfile,

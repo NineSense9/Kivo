@@ -184,6 +184,8 @@ export function AgentDetail({ group, navigate }: Props) {
   const steps = useMemo(() => filteredSteps.slice(0, limit), [filteredSteps, limit]);
 
   const m = detail?.metrics;
+  // A managed CLI entry currently reports one launch, without model usage or a tool trace.
+  const launchOnly = detail?.source === "kivo-managed";
   const liveTps = live ? (current?.tokPerSec ?? m?.lastTokPerSec) : undefined;
   const plan = detail?.plan ?? [];
   const planDone = plan.filter((p) => p.status === "done" || p.status === "skipped").length;
@@ -653,9 +655,9 @@ export function AgentDetail({ group, navigate }: Props) {
                 <div className="metric-label">
                   <Zap style={{ color: "#5eead4" }} /> 输出 Tokens
                 </div>
-                <div className="metric-value">{fmtNum(m?.outputTokens)}</div>
+                <div className="metric-value">{launchOnly ? "—" : fmtNum(m?.outputTokens)}</div>
                 <div className="metric-sub">
-                  <span>输入 {fmtNum(m?.inputTokens)}</span>
+                  {launchOnly ? <span>用量未上报</span> : <span>输入 {fmtNum(m?.inputTokens)}</span>}
                   {m?.cacheReadTokens ? <span>缓存 {fmtNum(m.cacheReadTokens)}</span> : null}
                 </div>
               </div>
@@ -664,11 +666,11 @@ export function AgentDetail({ group, navigate }: Props) {
                   <Wrench style={{ color: "#c4b5fd" }} /> 步骤 / 工具调用
                 </div>
                 <div className="metric-value">
-                  {m?.stepCount ?? "—"}
-                  <small>/ {m?.toolCalls ?? 0}</small>
+                  {launchOnly ? "—" : m?.stepCount ?? "—"}
+                  <small>/ {launchOnly ? "—" : m?.toolCalls ?? "—"}</small>
                 </div>
                 <div className="metric-sub">
-                  <span>{plan.length ? `计划 ${planDone}/${plan.length}` : "无显式计划"}</span>
+                  <span>{launchOnly ? "执行明细未上报" : plan.length ? `计划 ${planDone}/${plan.length}` : "无显式计划"}</span>
                 </div>
               </div>
               <div className="card metric">

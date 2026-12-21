@@ -3,6 +3,7 @@ import { Ban, CheckCircle2, Eye, FolderLock, FolderSearch, Plus, Rocket, Save, S
 import { Switch, useToast } from "../components/ui";
 import { AGENT_ORDER, agentMeta } from "../lib/agents";
 import { desktop } from "../lib/desktop";
+import { policyKey, type PolicySaveResult } from "../lib/policySave";
 import { useKivo } from "../lib/store";
 import type { ActionClass, PermissionRule, PolicyConfig } from "../lib/types";
 
@@ -32,23 +33,50 @@ const DECISIONS = [
 const FALLBACK: PolicyConfig = { tier: "copilot", approvalTimeoutSec: 180, escalateToIm: true, escalateToEmail: true, workspaceWhitelist: [], commandBlacklist: [], rules: [] };
 
 export function Policy() {
-  const { policy, savePolicy, nodes } = useKivo();
+  const { policy, controllerPolicy, link, savePolicy, nodes, isDemo } = useKivo();
+  const [saving, setSaving] = useState(false);
+  const [receipt, setReceipt] = useState<PolicySaveResult>();
+  const [dirty, setDirty] = useState(false);
+  const differs = !isDemo && link.local === "online" && !!controllerPolicy && !!policy &&
+    policyKey(policy) !== policyKey(controllerPolicy);
+  const prior = policyKey(policy);
+  const status = { saved: "已确认", auth: "未授权，请重新登录", offline: "离线", failed: "未确认，请重试", demo: "演示" };
   const [draft, setDraft] = useState<PolicyConfig>(policy ?? FALLBACK);
   const [newPath, setNewPath] = useState("");
   const [newCmd, setNewCmd] = useState("");
   const [toast, showToast] = useToast();
 
   useEffect(() => {
-    if (policy) setDraft(policy);
+    if (policy && !dirty && !saving) setDraft(policy);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [policy?.tier]);
+  }, [prior, dirty, saving]);
 
-  const set = (patch: Partial<PolicyConfig>) => setDraft((d) => ({ ...d, ...patch }));
+  const set = (patch: Partial<PolicyConfig>) => {
+    if (saving) return;
+    setDirty(true);
+    setReceipt(undefined);
+    setDraft((d) => ({ ...d, ...patch }));
+  };
   const setRule = (id: string, patch: Partial<PermissionRule>) => set({ rules: draft.rules.map((r) => (r.id === id ? { ...r, ...patch } : r)) });
 
   const save = async () => {
-    const ok = await savePolicy(draft);
-    showToast(ok ? "权限策略已保存并实时生效" : "保存失败：本机节点与云端都未连接");
+    if (saving) return;
+    setSaving(true);
+    setReceipt(undefined);
+    try {
+      const result = await savePolicy(draft);
+      if (result.local === "demo") {
+        showToast("演示模式未写入设备配置");
+      } else if (result.local === "saved" && result.cloud === "saved") {
+        setDirty(false);
+        showToast("本机与主控均已确认策略");
+      } else {
+        setReceipt(result);
+        setDirty(true);
+      }
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -59,13 +87,23 @@ export function Policy() {
           <div className="page-desc">决定 Kivo 能替你做到哪一步。策略同时下发到云端与本机节点，两端独立校验，以更严格的结果为准。</div>
         </div>
         <div className="page-actions">
-          <button className="btn primary" onClick={() => void save()}>
+          <button className="btn primary" disabled={saving || !policy} onClick={() => void save()}>
             <Save />
-            保存策略
+            {saving ? "等待确认…" : "保存策略"}
           </button>
         </div>
       </div>
 
+      {receipt && (
+        <div className="banner" role="alert" style={{ marginBottom: 12 }}>
+          策略未完全同步。本机{status[receipt.local]}，主控{status[receipt.cloud]}。已确认的一端会独立生效。
+        </div>
+      )}
+      {differs && (
+        <div className="banner" role="status" style={{ marginBottom: 12 }}>
+          本机与主控策略不同。当前按本机配置编辑，保存会同时更新两端，请先核对。
+        </div>
+      )}
       <div className="grid g-3" style={{ marginBottom: 16 }}>
         {TIERS.map((t) => {
           const Icon = t.icon;

@@ -663,17 +663,22 @@ export function KivoProvider({ children }: { children: ReactNode }) {
 
   const chat = useCallback(
     async (message: string) => {
+      if (isDemo) return "演示模式仅支持本机指令。";
       if (cloudLink !== "online") {
         return "Kivo 云端服务未连接。启动 `npm run dev:cloud` 后，就能用你自己配置的模型和我对话。";
       }
-      const r = await jsonFetch<{ reply?: string; error?: string }>(`${settings.cloudUrl}/api/chat`, { method: "POST", body: JSON.stringify({ message }) }, 60000);
+      const r = await jsonFetch<{ reply?: string; error?: string }>(`${settings.cloudUrl}/api/chat`, { method: "POST", headers: cloudHeaders, body: JSON.stringify({ message }) }, 60000);
       return r.reply ?? r.error ?? "（无回复）";
     },
-    [cloudLink, settings.cloudUrl]
+    [isDemo, cloudLink, settings.cloudUrl, cloudHeaders]
   );
 
   const chatStream = useCallback(
     async (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal) => {
+      if (isDemo) {
+        onEvent({ type: "done", reply: "演示模式仅支持本机指令。请试试「汇总当前状态」。", actions: [] });
+        return;
+      }
       if (cloudLink !== "online") {
         const msg = "Kivo 云端服务未连接。启动 `npm run dev:cloud` 后，就能用你自己配置的模型和我对话。";
         onEvent({ type: "token", text: msg });
@@ -682,7 +687,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       }
       const res = await fetch(`${settings.cloudUrl}/api/chat/stream`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...cloudHeaders },
         body: JSON.stringify({ message }),
         signal,
       });
@@ -690,7 +695,10 @@ export function KivoProvider({ children }: { children: ReactNode }) {
         onEvent({ type: "error", error: `HTTP ${res.status}` });
         return;
       }
-      if (!res.body) return;
+      if (!res.body) {
+        onEvent({ type: "error", error: "服务未返回内容" });
+        return;
+      }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
@@ -710,16 +718,21 @@ export function KivoProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [cloudLink, settings.cloudUrl]
+    [isDemo, cloudLink, settings.cloudUrl, cloudHeaders]
   );
 
   const resetChat = useCallback(async () => {
-    if (cloudLink !== "online") return;
-    await jsonFetch(`${settings.cloudUrl}/api/chat/reset`, { method: "POST" }).catch(() => undefined);
-  }, [cloudLink, settings.cloudUrl]);
+    if (isDemo || cloudLink !== "online") return;
+    await jsonFetch(`${settings.cloudUrl}/api/chat/reset`, { method: "POST", headers: cloudHeaders }).catch(() => undefined);
+  }, [isDemo, cloudLink, settings.cloudUrl, cloudHeaders]);
 
   const voiceTurn = useCallback(
     async (text: string, onEvent: (ev: VoiceStreamEvent) => void, signal?: AbortSignal) => {
+      if (isDemo) {
+        onEvent({ type: "sentence", text: "演示模式仅支持本机指令。" });
+        onEvent({ type: "done" });
+        return;
+      }
       if (cloudLink !== "online") {
         onEvent({ type: "sentence", text: "云端服务还没有启动，我暂时只能听，不能回答你。" });
         onEvent({ type: "done" });
@@ -727,11 +740,14 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       }
       const res = await fetch(`${settings.cloudUrl}/api/voice/turn`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...cloudHeaders },
         body: JSON.stringify({ text }),
         signal,
       });
-      if (!res.body) return;
+      if (!res.ok || !res.body) {
+        onEvent({ type: "error", error: "通话服务不可用（HTTP " + res.status + "）" });
+        return;
+      }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
@@ -751,17 +767,17 @@ export function KivoProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [cloudLink, settings.cloudUrl]
+    [isDemo, cloudLink, settings.cloudUrl, cloudHeaders]
   );
 
   const voiceInterrupt = useCallback(async () => {
-    if (cloudLink !== "online") return;
+    if (isDemo || cloudLink !== "online") return;
     await jsonFetch(`${settings.cloudUrl}/api/voice/interrupt`, { method: "POST", headers: cloudHeaders }).catch(() => undefined);
-  }, [cloudLink, settings.cloudUrl, cloudHeaders]);
+  }, [isDemo, cloudLink, settings.cloudUrl, cloudHeaders]);
 
   const transcribeWav = useCallback(
     async (wav: Blob) => {
-      if (cloudLink !== "online") return { ok: false, error: "云端服务未连接" };
+      if (isDemo || cloudLink !== "online") return { ok: false, error: "云端服务未连接" };
       try {
         const res = await fetch(`${settings.cloudUrl}/api/voice/transcribe`, {
           method: "POST",
@@ -773,12 +789,12 @@ export function KivoProvider({ children }: { children: ReactNode }) {
         return { ok: false, error: e instanceof Error ? e.message : "语音识别请求失败" };
       }
     },
-    [cloudLink, settings.cloudUrl, cloudHeaders]
+    [isDemo, cloudLink, settings.cloudUrl, cloudHeaders]
   );
 
   const fetchTtsAudio = useCallback(
     async (text: string, signal?: AbortSignal): Promise<Blob | null> => {
-      if (cloudLink !== "online") return null;
+      if (isDemo || cloudLink !== "online") return null;
       try {
         const res = await fetch(`${settings.cloudUrl}/api/voice/tts`, {
           method: "POST",
@@ -792,7 +808,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
         return null;
       }
     },
-    [cloudLink, settings.cloudUrl, cloudHeaders]
+    [isDemo, cloudLink, settings.cloudUrl, cloudHeaders]
   );
 
   const applyModel = useCallback(

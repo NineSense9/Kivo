@@ -140,6 +140,7 @@ export function History() {
   const [draft, edit] = useState<Note>(),
     notes = useLibrary<Note>("notes");
   const mounted = useRef(true);
+  const retain = useRef("");
   const term = q.trim(),
     sample = !api && isDemo;
   const listRef = useRef<HTMLDivElement>(null);
@@ -221,7 +222,8 @@ export function History() {
           }
           show(r);
           listRef.current?.scrollTo(0, 0);
-          const first = r.rows[0];
+          const first = r.rows.find((x) => x.id === retain.current) ?? r.rows[0];
+          retain.current = "";
           select(first);
           setStart(Math.floor((first?.hit || 0) / 80) * 80);
         } catch (e) {
@@ -297,6 +299,7 @@ export function History() {
     }
   }
   async function pin(r: Entry) {
+    retain.current = r.id;
     try {
       if (api) stats(await api<Info>("pin", { id: r.id, value: !r.star }));
       else {

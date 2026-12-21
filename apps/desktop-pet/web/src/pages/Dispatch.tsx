@@ -1,3 +1,5 @@
+import { fields } from "../lib/intents";
+import { Variables,type TextItem } from "../components/Template";
 import { clearDraft, getDraft, stored, directoryValid, type Addon, type Note } from "../lib/studio";
 import { useEffect, useMemo, useState, type DragEvent } from "react";
 import {
@@ -108,6 +110,8 @@ function rememberWorkspaceForNode(nodeKey: string, dir: string): Record<string, 
 export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate: (p: string) => void }) {
   const { dispatch, policy, localNodeId, settings, isDemo, pairedDevices } = useKivo();
   const [draft] = useState(getDraft);
+  const [template,showTemplate]=useState<TextItem>();
+  const append=(body:string)=>setPrompt(v=>v?v+"\n\n"+body:body);
   const [notes] = useState(() => stored<Note>("notes"));
   const [addons] = useState(() => stored<Addon>("addons"));
   const locked = !!draft?.origin;
@@ -592,7 +596,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                     className="starter-chip"
                     aria-label={"插入 " + st.title}
                     title={st.body.slice(0, 240)}
-                    onClick={() => setPrompt((v) => (v ? v + "\n\n" + st.body : st.body))}
+                    onClick={() => fields(st.body).length ? showTemplate(st) : append(st.body)}
                   >
                     {st.title}
                   </button>
@@ -805,6 +809,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
           onClose={() => setRemoteBrowserOpen(false)}
         />
       )}
+      {template && <Variables item={template} close={()=>showTemplate(undefined)} insert={append}/>}
       {toast}
     </div>
   );

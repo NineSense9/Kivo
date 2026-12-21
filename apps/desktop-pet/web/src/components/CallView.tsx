@@ -1,3 +1,5 @@
+import {localAction} from "../lib/localActions";
+import {transfer} from "../lib/studio";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, Keyboard, Mic, MicOff, Phone, PhoneOff, Radio, Send, Volume2, VolumeX } from "lucide-react";
 import { type BotMood } from "./KivoBot";
@@ -31,8 +33,11 @@ function pickBestChineseVoice(): SpeechSynthesisVoice | null {
   );
 }
 
-export function CallView({ onClose, compact }: { onClose?: () => void; compact?: boolean }) {
-  const { settings, voiceTurn, voiceInterrupt, transcribeWav, fetchTtsAudio, llmProfile, voiceProfile } = useKivo();
+export function CallView({ onClose, compact,onNavigate }: { onClose?: () => void; compact?: boolean; onNavigate?:(path:string)=>void }) {
+  const ctx=useKivo();
+  const ctxRef=useRef({ctx,onNavigate});
+  ctxRef.current={ctx,onNavigate};
+  const { settings, voiceTurn, voiceInterrupt, transcribeWav, fetchTtsAudio, llmProfile, voiceProfile } = ctx;
   const [phase, setPhase] = useState<Phase>("ready");
   const [seconds, setSeconds] = useState(0);
   const [muted, setMuted] = useState(false);
@@ -223,7 +228,16 @@ export function CallView({ onClose, compact }: { onClose?: () => void; compact?:
       let started = false;
 
       try {
-        await voiceTurn(
+        const {ctx:current,onNavigate:open}=ctxRef.current;
+        const local=localAction(t,current);
+        if(local){
+          if(open&&local.page!==undefined){open("/"+local.page);return}
+          if(open&&local.draft){transfer(open,"dispatch",local.draft);return}
+          const answer=local.page!==undefined||local.draft?"请在工作室通话中使用这个指令。没有发送任务。":local.text;
+          setPhase("speaking");
+          setReply(answer);
+          if (!current.isDemo) enqueueSentence(answer,seq,controller.signal);
+        }else await voiceTurn(
           t,
           (ev) => {
             if (turnSeqRef.current !== seq) return;
@@ -283,6 +297,12 @@ export function CallView({ onClose, compact }: { onClose?: () => void; compact?:
   );
 
   const start = useCallback(async () => {
+    if (ctxRef.current.ctx.isDemo) {
+      setTyping(true);
+      setPhase("listening");
+      setReply("演示模式仅支持本机指令，请使用键盘输入。");
+      return;
+    }
     setSeconds(0);
     setReply("");
     setYou("");
@@ -434,7 +454,7 @@ export function CallView({ onClose, compact }: { onClose?: () => void; compact?:
         <div>
           {reply ||
             (phase === "ready"
-              ? "像打电话一样直接开口说话，或按住空格键对讲，随时可点击打断。"
+              ? (ctx.isDemo ? "演示模式使用键盘输入，不开启麦克风。" : "像打电话一样直接开口说话，或按住空格键对讲，随时可点击打断。")
               : statusHint ?? "直接开口说，或按住空格键说话…")}
         </div>
       </div>
@@ -448,7 +468,7 @@ export function CallView({ onClose, compact }: { onClose?: () => void; compact?:
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && text.trim()) {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing && text.trim()) {
                 void ask(text);
                 setText("");
               }
@@ -471,7 +491,7 @@ export function CallView({ onClose, compact }: { onClose?: () => void; compact?:
       <div className="call-controls">
         {phase === "ready" || phase === "ended" ? (
           <div>
-            <button className="call-btn start" onClick={() => void start()}>
+            <button aria-label={phase === "ended" ? "重新呼叫" : "开始通话"} className="call-btn start" onClick={() => void start()}>
               <Phone />
             </button>
             <div className="call-label">{phase === "ended" ? "重新呼叫" : "开始通话"}</div>

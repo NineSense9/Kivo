@@ -168,6 +168,7 @@ export function CommandPalette({
     const pages: Array<{ path: string; label: string; kw: string; icon: ReactNode }> = [
       { path: "/", label: "工作室总览", kw: "overview home 总览 首页", icon: <LayoutDashboard style={{ width: 16, height: 16 }} /> },
       { path: "/pilot", label: "Kivo 调度", kw: "pilot", icon: <LayoutDashboard size={16}/> },
+      { path: "/sessions/local", label: "本机历史", kw: "local history 历史 全文 索引", icon: <LayoutDashboard size={16}/> },
       { path: "/sessions", label: "会话库", kw: "sessions", icon: <LayoutDashboard size={16}/> },
       { path: "/prompts", label: "提示词库", kw: "prompts", icon: <LayoutDashboard size={16}/> },
       { path: "/accounts", label: "账号与额度", kw: "accounts", icon: <LayoutDashboard size={16}/> },

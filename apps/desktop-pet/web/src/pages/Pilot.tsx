@@ -1,3 +1,5 @@
+import { fields } from "../lib/intents";
+import { Variables, type TextItem } from "../components/Template";
 import { useState } from "react";
 import { ArrowRight, Bookmark, ChevronRight, FolderOpen, Plus, Sparkles, Trash2 } from "lucide-react";
 import { Head } from "../components/Desk";
@@ -11,6 +13,9 @@ import { agentMeta } from "../lib/agents";
 export function Pilot({ groups, navigate }: StudioProps) {
   const { nodes, settings, isDemo, hives, pairedDevices } = useKivo();
   const origin = JSON.stringify([isDemo ? "demo" : "live", settings.cloudUrl, settings.localUrl]);
+  const notes = useLibrary<TextItem>("notes");
+  const [template, showTemplate] = useState<TextItem>();
+  const append = (text: string) => edit((prev) => (prev ? prev + "\n\n" + text : text));
   const projects = useLibrary<Project>("projects");
   const [id, setId] = useState(""),
     [agent, choose] = useState(""),
@@ -142,7 +147,32 @@ export function Pilot({ groups, navigate }: StudioProps) {
               </button>
             ))}
           </div>
-          <h3>任务内容</h3>
+          <div className="pilot-task-heading">
+            <h3>任务内容</h3>
+            {!!notes.items.length && (
+              <select
+                className="pilot-insert"
+                aria-label="插入提示词"
+                value=""
+                onChange={(e) => {
+                  const note = notes.items[Number(e.target.value)];
+                  if (note) {
+                    if (fields(note.body).length) showTemplate(note);
+                    else append(note.body);
+                  }
+                }}
+              >
+                <option disabled value="">
+                  插入提示词
+                </option>
+                {notes.items.map((n, i) => (
+                  <option key={i} value={i}>
+                    {n.title}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
           <textarea
             aria-label="调度任务"
             className="input"
@@ -202,13 +232,17 @@ export function Pilot({ groups, navigate }: StudioProps) {
                 <button onClick={() => pick(p)} aria-pressed={active === p}>
                   <b>{p.name}</b>
                   <small>
-                    {nodes.find((n) => n.nodeId === p.node)?.displayName || "不可用"} · {agentMeta(p.agent).name}
+                    {nodes.find((n) => n.nodeId === p.node)?.displayName || "不可用"} ·{" "}
+                    {agentMeta(p.agent).name}
                   </small>
                   <small className="truncate" title={p.dir}>
                     {p.dir}
                   </small>
                 </button>
-                <button title="移除快捷方式" onClick={() => projects.save(projects.items.filter((x) => x !== p))}>
+                <button
+                  title="移除快捷方式"
+                  onClick={() => projects.save(projects.items.filter((x) => x !== p))}
+                >
                   <Trash2 size={14} />
                 </button>
               </div>
@@ -243,6 +277,7 @@ export function Pilot({ groups, navigate }: StudioProps) {
           </section>
         </aside>
       </div>
+      {template && <Variables item={template} close={() => showTemplate(undefined)} insert={append} />}
       {node && browse && (
         <RemoteFolderModal
           key={id}

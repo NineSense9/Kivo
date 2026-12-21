@@ -127,7 +127,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
       content = <Pilot groups={groups} navigate={navigate} />;
       break;
     case "sessions":
-      content = <Sessions groups={groups} navigate={navigate} />;
+      content = <Sessions key={route.join("/")} groups={groups} navigate={navigate} />;
       break;
     case "prompts":
       content = <Prompts groups={groups} navigate={navigate} />;
@@ -211,6 +211,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
               "",
               "settings",
               "devices",
+              "chat",
               "sessions",
               "prompts",
               "accounts",
@@ -239,7 +240,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
       {calling && (
         <div className="call-overlay" onClick={() => setCalling(false)}>
           <div className="call-overlay-card" onClick={(e) => e.stopPropagation()}>
-            <CallView onClose={() => setCalling(false)} />
+            <CallView onNavigate={path=>{setCalling(false);navigate(path)}} onClose={() => setCalling(false)} />
           </div>
         </div>
       )}

@@ -233,6 +233,7 @@ export interface NotificationRecord {
 export type LlmApiProtocol = "openai-chat" | "openai-responses" | "anthropic-messages" | "gemini-generate" | "ollama-native";
 
 export interface DispatchTaskRequest {
+  requestId?: string;
   nodeId?: string;
   adapterType: string;
   sessionId?: string;
@@ -243,7 +244,15 @@ export interface DispatchTaskRequest {
   source?: string;
 }
 
+export interface Delivery {
+  requestId:string; taskId:string; targetNodeId:string; adapterType:string; workspacePath?:string;
+  status:"queued"|"sending"|"approval"|"accepted"|"cancelled"|"closed"|"unknown";
+  updatedAt:string; createdAt:string; approvalId?:string; sessionId?:string;
+}
 export interface DispatchTaskResult {
+  requestId?: string;
+  taskId?: string;
+  uncertain?: boolean;
   dispatched: boolean;
   queued?: boolean;
   requiresApproval?: boolean;

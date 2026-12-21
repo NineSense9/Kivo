@@ -60,6 +60,7 @@ export function Pilot({ groups, navigate }: StudioProps) {
   return (
     <div className="page-inner workdesk pilot">
       <Head title="Kivo 调度">
+        <button className="btn sm" onClick={() => navigate("/deliveries")}>派发记录</button>
         <button className="btn sm" onClick={() => navigate("/hive")}>
           蜂巢协作
           <ChevronRight />

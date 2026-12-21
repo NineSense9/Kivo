@@ -89,7 +89,8 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
   return <div className="page-inner studio fleet">
     <header className="studio-heading">
       <h1>设备中心</h1><span className="fleet-count">{onlineCount} / {devices.length} 在线</span>
-      <button className="btn" style={{marginLeft:"auto"}} onClick={manage}><SlidersHorizontal/>管理 Agent</button>
+      <button className="btn" style={{marginLeft:"auto"}} onClick={()=>navigate("/deliveries")}>派发记录与后台</button>
+      <button className="btn" onClick={manage}><SlidersHorizontal/>管理 Agent</button>
       <button className="btn primary" onClick={pair}><Plus/>添加设备</button>
     </header>
     <div className="fleet-layout">

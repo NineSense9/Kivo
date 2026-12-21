@@ -936,6 +936,7 @@ export class KivoLocalDaemon {
     if (oldWs) {
       try {
         oldWs.removeAllListeners();
+        oldWs.on("error", () => {});
         oldWs.close();
       } catch {
         /* ignore */
@@ -983,7 +984,9 @@ export class KivoLocalDaemon {
 
   private connectToCloud(backoffMs = 1500): void {
     if (this.stopped || !this.cloudUrl) return;
-    const ws = new WebSocket(this.cloudUrl);
+    const ws = new WebSocket(this.cloudUrl, { handshakeTimeout: 12000 });
+    let awaitingPong = false;
+    ws.on("pong", () => { awaitingPong = false; });
     this.cloudWs = ws;
 
     ws.on("open", () => {
@@ -1001,6 +1004,9 @@ export class KivoLocalDaemon {
 
       this.cloudHeartbeatTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
+          if (awaitingPong) { ws.terminate(); return; }
+          awaitingPong = true;
+          ws.ping();
           const snap = this.getNodeSnapshot();
           const hb: WireMessage = {
             type: "heartbeat",

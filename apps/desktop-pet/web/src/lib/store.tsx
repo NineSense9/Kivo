@@ -7,6 +7,7 @@ import type {
   AgentQuota,
   ChatStreamEvent,
   DirListResult,
+  Delivery,
   DispatchTaskRequest,
   DispatchTaskResult,
   HiveQueenConfig,
@@ -62,13 +63,15 @@ interface CloudSnapshot {
   policy?: PolicyConfig;
   llmProfile?: { protocol: LlmApiProtocol; baseUrl: string; model: string; hasKey: boolean; keyHint?: string };
   voiceProfile?: VoiceEngineProfile;
-  serverInfo?: { requiresNodeToken: boolean; requiresConsoleToken: boolean; uiHosted: boolean; lanUrls?: string[] };
+  serverInfo?: { localOnly?:boolean; requiresNodeToken: boolean; requiresConsoleToken: boolean; uiHosted: boolean; lanUrls?: string[] };
   authInfo?: CloudAuthInfo;
   pairedDevices?: PairedDeviceInfo[];
   preferences?: { hiddenAgents?: string[]; sessionMeta?: Record<string, SessionCustomMeta> };
   hives?: HiveSession[];
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
+  deliveryMode?:"disk"|"memory"|"error";
+  deliveries?:Delivery[];
 }
 
 interface LocalSnapshot {
@@ -112,6 +115,9 @@ export interface KivoContextValue {
   refresh: () => Promise<void>;
   fetchDetail: (nodeId: string, adapterType: string, sessionId: string) => Promise<SessionDetail | null>;
   fetchQuota: (nodeId: string, adapterType: string, refresh?: boolean) => Promise<AgentQuota | null>;
+  deliveries:Delivery[];
+  deliveryMode:CloudSnapshot["deliveryMode"];
+  deliveryAction:(id:string,action:"cancel"|"check")=>Promise<string>;
   dispatch: (req: DispatchTaskRequest) => Promise<DispatchTaskResult>;
   abortSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
   focusSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
@@ -360,7 +366,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   }, [localLink, settings.localUrl]);
 
   const anyOnline = localLink === "online" || cloudLink === "online";
-  const isDemo = hashQuery().get("demo") === "1" || settings.demoMode === "on" || (settings.demoMode === "auto" && !anyOnline && !bootGrace);
+  const isDemo = hashQuery().get("demo") === "1" || settings.demoMode === "on" || (settings.demoMode === "auto" && !desktop?.services && !anyOnline && !bootGrace);
 
   const nodes = useMemo<MachineNode[]>(() => {
     if (isDemo) return demoNodes();
@@ -1176,6 +1182,14 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     refresh,
     fetchDetail,
     fetchQuota,
+    deliveries:isDemo||cloudLink!=="online"?[]:cloud?.deliveries??[],
+    deliveryMode:isDemo||cloudLink!=="online"?undefined:cloud?.deliveryMode,
+    async deliveryAction(id,action){
+      if(isDemo||cloudLink!=="online"||!cloud?.deliveryMode)throw Error("主控未连接");
+      const r=await jsonFetch<{ok:boolean;status?:string}>(settings.cloudUrl+"/api/deliveries/"+encodeURIComponent(id)+"/"+action,{method:"POST",headers:cloudHeaders});
+      if(!r.ok)throw Error("记录已变化");
+      return r.status??"cancelled";
+    },
     dispatch,
     abortSession,
     focusSession,

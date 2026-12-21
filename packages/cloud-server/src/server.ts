@@ -242,6 +242,24 @@ export class KivoCloudServer {
   private readonly deliveries: Deliveries;
   private get offlineQueue() { return this.deliveries.queue; }
   private stopping = false;
+  private monitor?: NodeJS.Timeout;
+  private readonly silent = new WeakSet<WebSocket>();
+
+  private probeConnections() {
+    for (const server of [this.nodeWss, this.consoleWss]) {
+      for (const peer of server?.clients ?? []) {
+        if (peer.readyState !== WebSocket.OPEN) continue;
+        if (this.silent.has(peer)) {
+          peer.terminate();
+          continue;
+        }
+        this.silent.add(peer);
+        peer.once("pong", () => this.silent.delete(peer));
+        peer.ping();
+      }
+    }
+  }
+
   private readonly reconciling = new Set<string>();
   private readonly majorEvents: AgentEvent[] = [];
   private readonly notifications: NotificationRecord[] = [];
@@ -1141,8 +1159,9 @@ export class KivoCloudServer {
   private observeApprovals(nodeId:string){
     const n=this.nodes.get(nodeId);
     if(!n || this.deliveries.fault)return;
+    const device = deviceKey(n,this.pairedDevices.get(nodeId)?.tokenHash);
     for(const t of this.deliveries.forNode(nodeId)){
-      if(t.status!=="approval")continue;
+      if(t.status!=="approval" || t.device!==device)continue;
       const a=n.pendingApprovals.find(a=>a.approvalId===t.approvalId&&a.adapterType===t.adapterType&&a.nodeId===nodeId);
       try{
         if(a?.status==="denied"||a?.status==="expired")this.deliveries.change(t,"closed");
@@ -1213,6 +1232,7 @@ export class KivoCloudServer {
   }
 
   async start(): Promise<{ host: string; port: number }> {
+    this.stopping = false;
     this.server = http.createServer(async (req, res) => {
       if (this.managed && !this.lanProtected() && !isLoopbackAddress(req.socket.remoteAddress ?? "")) {
         sendJson(res, 403, { error: "LAN access disabled" });
@@ -1518,7 +1538,7 @@ export class KivoCloudServer {
           const result = await this.dispatchTask(body);
           sendJson(
             res,
-            result.dispatched || result.queued || result.requiresApproval ? 200 : 403,
+            result.dispatched || result.queued || result.requiresApproval ? 200 : result.uncertain ? 202 : 403,
             result
           );
           return;
@@ -2009,10 +2029,12 @@ export class KivoCloudServer {
     });
 
     this.consoleWss.on("connection", (ws) => {
+      ws.on("error", () => ws.terminate());
       ws.send(JSON.stringify({ type: "cluster_snapshot", ...this.getClusterSnapshot() }));
     });
 
     this.nodeWss.on("connection", (ws, req) => {
+      ws.on("error", () => ws.terminate());
       let boundNodeId: string | undefined;
       const remoteAddr = req.socket?.remoteAddress;
 
@@ -2140,12 +2162,15 @@ export class KivoCloudServer {
     await new Promise<void>((resolve) => {
       this.server!.listen(this.port, this.host, () => resolve());
     });
+    this.monitor = setInterval(() => this.probeConnections(), 15000);
+    this.monitor.unref();
     this.hiveManager.start();
     return this.getAddress();
   }
 
   async stop(): Promise<void> {
     this.stopping=true;
+    clearInterval(this.monitor);
     await this.hiveManager.stop();
     for(const ws of this.consoleWss?.clients??[])ws.terminate();
     for(const ws of this.nodeWss?.clients??[])ws.terminate();

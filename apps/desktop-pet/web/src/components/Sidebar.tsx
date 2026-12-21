@@ -7,6 +7,7 @@ import {
   ChevronsLeft,
   ChevronsRight,
   Folders,
+  ListChecks,
   History,
   KeyRound,
   Puzzle,
@@ -48,13 +49,14 @@ interface SidebarProps {
 }
 
 export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onManageAgents }: SidebarProps) {
-  const { settings, updateSettings, nodes, hives, source, link } = useKivo();
+  const { settings, updateSettings, nodes, hives, deliveries, source, link } = useKivo();
   const page = route[0] ?? "";
   const activeAgent = page === "agent" ? route[1] : undefined;
   const working = groups.filter((g) => g.active.length > 0).length;
   const online = nodes.filter((n) => n.online).length;
   const buzzingWorkers = hives.reduce((sum, h) => sum + h.workers.filter((w) => w.status === "running").length, 0);
 
+  const needsCheck = deliveries.filter(t=>t.status==="unknown").length;
   const item = (path: string, label: string, icon: ReactNode, badge?: ReactNode) => (
     <button
       title={label}
@@ -223,6 +225,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
             buzzingWorkers > 0 ? <span className="nav-badge soft">{buzzingWorkers}</span> : undefined,
           )}
           {item("dispatch", "派发任务", <Send />)}
+          {item("deliveries", "派发记录", <ListChecks />,needsCheck>0?<span className="nav-badge">{needsCheck}</span>:undefined)}
           {item(
             "approvals",
             "审批中心",

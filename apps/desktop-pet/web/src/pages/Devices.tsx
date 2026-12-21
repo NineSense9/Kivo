@@ -130,7 +130,7 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
       <div className="page-head">
         <div>
           <div className="page-title">添加设备与访问设置</div>
-          <div className="page-desc">在主控生成一次性配对码，再到另一台电脑输入。</div>
+          <div className="page-desc">{serverInfo?.localOnly ? "当前主控只监听本机。请先设置控制台密码、开启强制配对，再到「派发记录」重启后台。" : "在主控生成一次性配对码，再到另一台电脑输入。"}</div>
         </div>
         <div className="page-actions">
           {serverInfo?.lanUrls && serverInfo.lanUrls.length > 0 && (
@@ -200,7 +200,7 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
               </div>
             </div>
           ) : (
-            <button className="btn primary" disabled={genBusy || link.cloud !== "online"} onClick={() => void onGenerateCode()}>
+            <button className="btn primary" disabled={genBusy || serverInfo?.localOnly || link.cloud !== "online"} onClick={() => void onGenerateCode()}>
               <KeyRound />
               {genBusy ? "生成中…" : "生成 6 位配对码"}
             </button>

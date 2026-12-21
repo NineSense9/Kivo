@@ -296,6 +296,7 @@ export function SettingsPage({ section, navigate }: { section: string; navigate:
                   ["graphite", "石墨"],
                   ["midnight", "深空"],
                   ["slate", "雾蓝"],
+                  ["light", "浅色"],
                 ]}
                 change={(surface) => change({ surface })}
               />
@@ -351,6 +352,9 @@ export function SettingsPage({ section, navigate }: { section: string; navigate:
             <>
               <h2>桌面与窗口</h2>
               <div className="pref-list">
+                <Row name="本机后台" hint="管理常驻服务、启动状态和异常恢复">
+                  <button className="btn sm" onClick={()=>navigate("/deliveries")}>查看后台<ArrowRight/></button>
+                </Row>
                 {(["autoStart", "closeToTray"] as const).map((k) => {
                   const label = k === "autoStart" ? "开机自动启动" : "关闭时最小化至托盘";
                   return (

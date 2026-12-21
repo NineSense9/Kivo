@@ -14,7 +14,7 @@ export interface KivoSettings {
   quotaUsed: boolean;
   lowQuota: number;
   pollSeconds: number;
-  surface: "graphite" | "midnight" | "slate";
+  surface: "graphite" | "midnight" | "slate" | "light";
   accent: "blue" | "mint" | "violet";
   botStyle: "pixel" | "vector";
   agentIndicator: "bot" | "dot";

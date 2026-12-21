@@ -1,3 +1,4 @@
+import { Deliveries } from "../pages/Deliveries";
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Info } from "lucide-react";
 import { Sidebar, prefSections } from "../components/Sidebar";
@@ -40,6 +41,7 @@ const TITLES: Record<string, string> = {
   usage: "用量分析",
 
   hive: "蜂巢模式",
+  deliveries: "派发记录",
   dispatch: "派发任务",
   approvals: "审批中心",
   chat: "对话与呼叫",
@@ -144,6 +146,9 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
     case "hive":
       content = <HivePage groups={groups} navigate={navigate} />;
       break;
+    case "deliveries":
+      content = <Deliveries navigate={navigate} />;
+      break;
     case "dispatch":
       content = <Dispatch key={window.location.hash} groups={groups} navigate={navigate} />;
       break;
@@ -218,6 +223,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
               "extensions",
               "usage",
               "pilot",
+              "deliveries",
             ].includes(page) && (
               <div className="page-inner" style={{ animation: "none" }}>
                 <div className="banner info">

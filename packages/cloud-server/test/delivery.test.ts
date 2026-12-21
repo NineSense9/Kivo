@@ -175,11 +175,44 @@ test("a crash between send and ack recovers only from a matching journal receipt
 test("managed service stays on loopback until both access controls are present", () => {
   for (const consoleToken of ["", "console-test"]) {
     for (const authToken of ["", "node-test"]) {
-      const h = new KivoCloudServer({ managed: true, consoleToken, authToken, configFilePath:false });
+      const h = new KivoCloudServer({ managed: true, consoleToken, authToken, configFilePath: false });
       const local = !(consoleToken && authToken);
-      assert.equal(h.getClusterSnapshot().serverInfo.localOnly,local);
-      assert.equal(h["host"],local ? "127.0.0.1":"0.0.0.0");
-      if (local) assert.deepEqual(h.getClusterSnapshot().serverInfo.lanUrls,[]);
+      assert.equal(h.getClusterSnapshot().serverInfo.localOnly, local);
+      assert.equal(h["host"], local ? "127.0.0.1" : "0.0.0.0");
+      if (local) assert.deepEqual(h.getClusterSnapshot().serverInfo.lanUrls, []);
     }
   }
+});
+
+test("silent peers time out while healthy sockets can answer pings", async (t) => {
+  const { hub } = fixture(t);
+  const { WebSocket: Client } = await import("ws");
+  const { port } = await hub.start();
+  t.after(() => hub.stop());
+  const sockets = [true, false].map(
+    (autoPong) => new Client("ws://127.0.0.1:" + port + "/ws/node", { autoPong }),
+  );
+  t.after(() => sockets.forEach((socket) => socket.terminate()));
+  await Promise.all(sockets.map((ws) => new Promise((resolve) => ws.once("open", resolve))));
+  const pong = new Promise((resolve) => [...hub["nodeWss"]!.clients][0].once("pong", resolve));
+  const closed = new Promise((resolve) => sockets[1].once("close", resolve));
+  hub["probeConnections"]();
+  await pong;
+  hub["probeConnections"]();
+  await closed;
+  assert.equal(sockets[0].readyState, 1);
+});
+test("malformed positive acknowledgements stay uncertain", async (t) => {
+  const { hub, live } = fixture(t);
+  live(hub);
+  hub["sendDispatchOverSocket"] = async () => ({
+    nodeId: "B",
+    adapterType: "codex",
+    message: "broken",
+    dispatched: true,
+    sessionId: "   ",
+  });
+  const res = await hub.dispatchTask(req);
+  assert.equal(res.uncertain, true);
+  assert.equal(res.dispatched, false);
 });

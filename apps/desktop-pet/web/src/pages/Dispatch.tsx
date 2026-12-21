@@ -1,7 +1,7 @@
 import { fields } from "../lib/intents";
 import { Variables,type TextItem } from "../components/Template";
 import { clearDraft, getDraft, stored, directoryValid, type Addon, type Note } from "../lib/studio";
-import { useEffect, useMemo, useState, type DragEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -108,7 +108,7 @@ function rememberWorkspaceForNode(nodeKey: string, dir: string): Record<string, 
 }
 
 export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate: (p: string) => void }) {
-  const { dispatch, policy, localNodeId, settings, isDemo, pairedDevices } = useKivo();
+  const { dispatch, policy, localNodeId, settings, isDemo, pairedDevices, deliveryMode, link } = useKivo();
   const [draft] = useState(getDraft);
   const [template,showTemplate]=useState<TextItem>();
   const append=(body:string)=>setPrompt(v=>v?v+"\n\n"+body:body);
@@ -136,13 +136,13 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [remoteBrowserOpen, setRemoteBrowserOpen] = useState(false);
-  const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [result, setResult] = useState<{ ok: boolean; message: string; records?:boolean } | null>(null);
   const [toast, showToast] = useToast();
 
   const chosenHost = hosts.find((h) => h.node.nodeId === nodeId);
   const chosenNode = chosenHost?.node;
   const chosenNodeKey = chosenNode?.nodeId ?? "__default__";
-  const isTargetLocal = Boolean(chosenNode && localNodeId && chosenNode.nodeId === localNodeId);
+  const isTargetLocal = Boolean(link.local==="online" && chosenNode && localNodeId && chosenNode.nodeId === localNodeId);
 
   const invalid =
     expired ||
@@ -253,7 +253,15 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
     }
   };
 
+  const busyRef=useRef(false);
+  const fingerprint=JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl,nodeId,agent,selectedModel,workspace.trim(),prompt.trim()]);
+  const retry=useRef<{key:string;id:string}|null>(null);
+  const [submitted,setSubmitted]=useState("");
+  const duplicate=!!submitted&&submitted===fingerprint;
+  const unavailable=!isDemo&&!isTargetLocal&&(link.cloud!=="online"||deliveryMode==="error");
   const preview = useMemo(() => {
+    if(unavailable)return {tone:"err" as const,outcome:"暂不可派发",text:"请在派发记录中检查主控连接与存储状态。"};
+    if(duplicate)return {tone:"info" as const,outcome:"已提交",text:"请先核对派发记录或审批状态。"};
     if (!chosenNode) return { tone: "warn" as const, outcome: "尚未选择设备", text: "请选择支持派发的目标设备。" };
     if (!policy)
       return { tone: "info" as const, outcome: "节点默认策略", text: "未读取到权限配置，将使用节点默认策略。" };
@@ -282,15 +290,16 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
       return {
         tone: "warn" as const,
         outcome: "离线排队",
-        text: "目标设备离线，主控端将临时保留请求，重连后重新检查权限。重启主控端会丢失未派发的普通请求。",
+        text: deliveryMode==="disk"?"排队期间，主控会将任务正文以明文保存在本机，重连后复核设备和权限。":"仅在主控内存中排队，主控重启后会丢失。",
       };
     if (!isTargetLocal && policy.tier === "copilot")
       return { tone: "warn" as const, outcome: "可能需审批", text: "跨设备派发默认需要人工审批。" };
     return { tone: "ok" as const, outcome: "等待下发", text: "实际执行与审批以主控端和目标节点的检查结果为准。" };
-  }, [policy, workspace, chosenNode, isTargetLocal]);
+  }, [policy, workspace, chosenNode, isTargetLocal, deliveryMode, unavailable, duplicate]);
 
   const submit = async () => {
-    if (busy || invalid || !prompt.trim() || !group || !chosenNode) return;
+    if (busyRef.current || busy || invalid || duplicate || unavailable || !prompt.trim() || !group || !chosenNode) return;
+    busyRef.current=true;
     setBusy(true);
     setResult(null);
     if (workspace.trim()) setSavedWorkspacesMap(rememberWorkspaceForNode(chosenNodeKey, workspace));
@@ -299,7 +308,9 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         markSent(true);
         clearDraft();
       }
+      if(retry.current?.key!==fingerprint) retry.current={key:fingerprint,id:"ui-"+Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("")};
       const r = await dispatch({
+        requestId:retry.current.id,
         nodeId: chosenNode?.nodeId,
         adapterType: group.type,
         model: selectedModel || undefined,
@@ -307,14 +318,17 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         workspacePath: workspace.trim() || undefined,
         source: "pet",
       });
-      setResult({ ok: r.dispatched || Boolean(r.queued) || Boolean(r.requiresApproval), message: r.message });
+      if(r.queued||r.requiresApproval||r.uncertain)setSubmitted(fingerprint);
+      if(!r.uncertain)retry.current=null;
+      setResult({ ok: r.dispatched || Boolean(r.queued) || Boolean(r.requiresApproval), message: r.message,records:!!r.taskId&&!r.requiresApproval });
       if (r.dispatched) {
         showToast(`已派发给 ${group.meta.name} ✓`);
         setPrompt("");
       }
     } catch (e) {
-      setResult({ ok: false, message: "派发未确认，请先核实执行状态。" + (e instanceof Error ? e.message : "") });
+      setResult({ ok: false, records:!isTargetLocal, message: "派发未确认，请先核实执行状态。" + (e instanceof Error ? e.message : "") });
     } finally {
+      busyRef.current=false;
       setBusy(false);
     }
   };
@@ -330,6 +344,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
           <div className="page-desc">提交前请核对设备、目录和任务内容。留空目录时使用客户端默认位置。</div>
         </div>
         <div className="page-actions">
+          <button className="btn sm" onClick={() => navigate("/deliveries")}><History/>派发记录</button>
           <button className="btn sm" onClick={() => navigate("/policy")}>
             <ShieldCheck />
             策略 · {policy ? TIER_LABEL[policy.tier] : "默认"}
@@ -626,12 +641,12 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               <div className={`banner ${result.ok ? "info" : ""}`} style={{ marginBottom: 0 }}>
                 {result.ok ? <CheckCircle2 /> : <Info />}
                 <span className="grow">{result.message}</span>
-                {result.ok && (
+                {(result.ok||result.records) && (
                   <button
                     className="btn sm"
                     onClick={() =>
                       navigate(
-                        result.message.includes("审批") || result.message.includes("approval")
+                        result.records?"/deliveries":result.message.includes("审批") || result.message.includes("approval")
                           ? "/approvals"
                           : `/agent/${group?.type ?? agent}`,
                       )
@@ -657,11 +672,11 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               <button
                 type="button"
                 className="btn primary composer-send"
-                disabled={invalid || busy || !prompt.trim() || !chosenNode}
+                disabled={invalid || busy || duplicate || unavailable || !prompt.trim() || !chosenNode}
                 onClick={() => void submit()}
               >
                 <Send />
-                {busy ? "派发中…" : `派发给 ${group?.meta.short ?? "Agent"}`}
+                {busy ? "派发中…" : duplicate?"已提交": `派发给 ${group?.meta.short ?? "Agent"}`}
               </button>
             </div>
           </div>
@@ -710,7 +725,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   <div className="flight-step-sub">
                     {chosenNode?.online
                       ? `${chosenNode.displayName} 在线 · 本地拒绝优先`
-                      : "设备离线 · 暂存于主控端内存"}
+                      : deliveryMode==="disk"?"设备离线 · 排队正文将明文保存在主控": "设备离线 · 暂存于主控端内存"}
                   </div>
                 </div>
               </div>

@@ -198,8 +198,15 @@ export class Deliveries {
   resolve(t: Delivery, r: DispatchTaskResult) {
     if (r.nodeId !== t.targetNodeId || r.adapterType !== t.adapterType || r.uncertain)
       return this.change(t, "unknown");
-    if (r.dispatched && r.sessionId) return this.change(t, "accepted", r);
-    if (r.requiresApproval && r.approvalId) return this.change(t, "approval", r);
+    if (r.dispatched === true && !r.requiresApproval && typeof r.sessionId === "string" && r.sessionId.trim())
+      return this.change(t, "accepted", r);
+    if (
+      r.dispatched === false &&
+      r.requiresApproval === true &&
+      typeof r.approvalId === "string" &&
+      r.approvalId.trim()
+    )
+      return this.change(t, "approval", r);
     return this.change(
       t,
       r.dispatched || r.requiresApproval || r.dispatched !== false ? "unknown" : "closed",

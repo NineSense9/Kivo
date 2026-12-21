@@ -413,6 +413,27 @@ export class KivoCloudServer {
     return { host: this.host, port: this.port };
   }
 
+  private lanHints?: { port: number; at: number; urls: string[] };
+
+  // Interface discovery is synchronous and can dominate bursts of status updates.
+  // Never cache task, connection, approval or pairing state with the addresses.
+  private getLanUrls(refresh = false): string[] {
+    const { port } = this.getAddress();
+    const now = Date.now();
+    const cached = this.lanHints;
+    if (!refresh && cached?.port === port && now >= cached.at && now - cached.at < 2000) {
+      return [...cached.urls];
+    }
+    let urls: string[];
+    try {
+      urls = discoverLanUrls(port);
+    } catch {
+      urls = [];
+    }
+    this.lanHints = { port, at: now, urls };
+    return [...urls];
+  }
+
   getClusterSnapshot() {
     const nodes = [...this.nodes.values()].sort((a, b) => Number(b.online) - Number(a.online));
     return {
@@ -449,7 +470,7 @@ export class KivoCloudServer {
         requiresNodeToken: Boolean(this.authToken),
         requiresConsoleToken: Boolean(this.consoleToken),
         uiHosted: Boolean(this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)),
-        lanUrls: discoverLanUrls(this.getAddress().port),
+        lanUrls: this.getLanUrls(),
       },
       authInfo: {
         passwordEnabled: Boolean(this.adminPasswordHash),
@@ -569,7 +590,7 @@ export class KivoCloudServer {
   }
 
   private broadcastCluster(): void {
-    if (!this.consoleWss) return;
+    if (!this.consoleWss?.clients.size) return;
     const payload = JSON.stringify({ type: "cluster_snapshot", ...this.getClusterSnapshot() });
     for (const client of this.consoleWss.clients) {
       if (client.readyState === WebSocket.OPEN) {
@@ -1298,13 +1319,14 @@ export class KivoCloudServer {
           const expiresAtMs = Date.now() + 5 * 60 * 1000;
           this.pairingCodes.clear();
           this.pairingCodes.set(code, { code, expiresAtMs, used: false });
+          const lanUrls = this.getLanUrls(true);
           this.broadcastCluster();
           sendJson(res, 200, {
             ok: true,
             code,
             expiresAt: new Date(expiresAtMs).toISOString(),
             ttlSec: 300,
-            lanUrls: discoverLanUrls(this.getAddress().port),
+            lanUrls,
           });
           return;
         }

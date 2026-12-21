@@ -6,6 +6,14 @@ const { Transform } = require("node:stream");
 const path = require("node:path");
 const repo = "https://github.com/NineSense9/Kivo/releases";
 const stable = /^v?(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})$/;
+function assetName(version, portable) {
+  return (
+    "Kivo-" + (portable ? "Portable" : "Setup") + "-" + version + "-x64.exe"
+  );
+}
+function validSize(n) {
+  return Number.isSafeInteger(n) && n > 0 && n <= 600 * 1024 * 1024;
+}
 function select(info, current, portable) {
   if (
     !info ||
@@ -21,15 +29,10 @@ function select(info, current, portable) {
     [1, 2, 3].map((i) => Number(parts[i]) - Number(old[i])).find(Boolean) ?? 0;
   if (diff < 0 || (diff === 0 && !current.includes("-"))) return null;
   const version = parts.slice(1).join(".");
-  const name =
-    "Kivo-" + (portable ? "Portable" : "Setup") + "-" + version + "-x64.exe";
+  const name = assetName(version, portable);
   const item = info.assets?.find((a) => a.name === name);
   const asset =
-    item &&
-    /^sha256:[a-f0-9]{64}$/.test(item.digest) &&
-    Number.isSafeInteger(item.size) &&
-    item.size > 0 &&
-    item.size <= 600 * 1024 * 1024
+    item && /^sha256:[a-f0-9]{64}$/.test(item.digest) && validSize(item.size)
       ? { name, size: item.size, digest: item.digest }
       : null;
   const signed = info.assets?.some(
@@ -43,6 +46,117 @@ function select(info, current, portable) {
     asset,
   };
 }
+class UpdateCheckError extends Error {}
+
+async function checksums(response) {
+  if (!response.ok || !response.body) throw Error("missing manifest");
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of response.body) {
+    length += chunk.length;
+    if (length > 16384) throw Error("oversized manifest");
+    chunks.push(chunk);
+  }
+  const files = new Map();
+  for (const row of Buffer.concat(chunks).toString("utf8").split(/\r?\n/)) {
+    if (!row) continue;
+    const match = /^([a-f0-9]{64})  ([\w.-]+)$/.exec(row);
+    if (!match || files.has(match[2])) throw Error("invalid manifest");
+    files.set(match[2], "sha256:" + match[1]);
+  }
+  return files;
+}
+
+// Resolve latest once. Never follow a tag URL or a file path supplied by the manifest.
+async function lookupReleasePage(current, portable, request) {
+  const signal = AbortSignal.timeout(20000);
+  const r = await request(repo + "/latest", { redirect: "manual", signal });
+  await r.body?.cancel();
+  const url = r.headers.get("location") || "";
+  const prefix = repo + "/tag/";
+  const tag = url.slice(prefix.length);
+  if (
+    ![301, 302, 303, 307, 308].includes(r.status) ||
+    !url.startsWith(prefix) ||
+    !stable.test(tag)
+  )
+    throw Error("invalid release tag");
+  const update = select({ tag_name: tag, assets: [] }, current, portable);
+  if (!update) return null;
+  const base = repo + "/download/" + tag + "/";
+  const name = assetName(update.version, portable);
+  const files = await checksums(
+    await request(base + "SHA256SUMS.txt", { signal }),
+  );
+  const digest = files.get(name);
+  if (!digest || !files.has(name + ".sig")) throw Error("incomplete manifest");
+  const head = await request(base + name, { method: "HEAD", signal });
+  const rawSize = head.headers.get("content-length") || "";
+  const size = Number(rawSize);
+  if (!head.ok || !/^[1-9]\d*$/.test(rawSize) || !validSize(size))
+    throw Error("invalid package size");
+  // As with the API, signed denotes a listed signature. upgrade() still verifies
+  // its bytes with the embedded key before requesting any executable content.
+  return {
+    ...update,
+    signed: true,
+    asset: { name, size, digest },
+    notes:
+      "通过 GitHub 正式发布页发现更新。下载前将验证发布签名，下载后将核对文件大小和 SHA-256。",
+  };
+}
+
+function retryHint(headers) {
+  const now = Date.now();
+  const after = Number(headers.get("retry-after"));
+  const reset = Number(headers.get("x-ratelimit-reset")) * 1000;
+  const at = after > 0 ? now + after * 1000 : reset;
+  if (!(at > now && at <= now + 86400000)) return "请稍后重试";
+  return (
+    "请在本地时间 " +
+    new Date(at).toLocaleTimeString("zh-CN", { hour12: false }) +
+    " 后重试"
+  );
+}
+
+async function lookup(current, portable, request = fetch) {
+  let r;
+  try {
+    r = await request(
+      "https://api.github.com/repos/NineSense9/Kivo/releases/latest",
+      {
+        headers: {
+          Accept: "application/vnd.github+json",
+          "User-Agent": "Kivo-desktop",
+        },
+        signal: AbortSignal.timeout(12000),
+        redirect: "error",
+      },
+    );
+  } catch {
+    // A transport failure may be specific to api.github.com.
+  }
+  if (r?.ok) return select(await r.json(), current, portable);
+  await r?.body?.cancel();
+  const limited =
+    r?.status === 429 ||
+    (r?.status === 403 &&
+      (r.headers.get("x-ratelimit-remaining") === "0" ||
+        r.headers.has("retry-after")));
+  if (r?.status === 404) throw new UpdateCheckError("暂未找到公开正式版");
+  if (r && !limited && r.status < 500)
+    throw new UpdateCheckError("GitHub 版本检查失败（HTTP " + r.status + "）");
+  try {
+    return await lookupReleasePage(current, portable, request);
+  } catch {
+    throw new UpdateCheckError(
+      limited
+        ? "GitHub API 已限流，备用检查未成功。" + retryHint(r.headers)
+        : "GitHub 版本接口和发布页均检查失败，请稍后重试",
+    );
+  }
+}
+
 function offer(update, prefs, manual = false) {
   return (
     !!update &&
@@ -289,21 +403,7 @@ function register({
     if (!manual && prefs().enabled === false) return "";
     busy = true;
     try {
-      const r = await fetch(
-        "https://api.github.com/repos/NineSense9/Kivo/releases/latest",
-        {
-          headers: {
-            Accept: "application/vnd.github+json",
-            "User-Agent": "Kivo-desktop",
-          },
-          signal: AbortSignal.timeout(12000),
-          redirect: "error",
-        },
-      );
-      if (r.status === 404) return "暂未找到公开正式版";
-      if (!r.ok) throw Error("GitHub " + r.status);
-      const update = select(
-        await r.json(),
+      const update = await lookup(
         require("../package.json").version,
         !!process.env.PORTABLE_EXECUTABLE_DIR,
       );
@@ -354,8 +454,10 @@ function register({
       }
       void run(update);
       return "正在准备更新";
-    } catch {
-      return "无法连接 GitHub Releases，稍后可重试";
+    } catch (e) {
+      return e instanceof UpdateCheckError
+        ? e.message
+        : "检查更新失败，请稍后重试";
     } finally {
       busy = false;
     }
@@ -400,6 +502,7 @@ function register({
 module.exports = {
   installTarget: require("./update-runner.cjs").installTarget,
   select,
+  lookup,
   offer,
   download,
   register,

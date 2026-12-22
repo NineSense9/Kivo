@@ -1,4 +1,4 @@
-import {validateSandbox} from "@kivo/protocol";
+import {ArtifactPreflightError, validateSandbox} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -366,7 +366,7 @@ export class KivoLocalDaemon {
       if (oldest) this.dispatchReceipts.delete(oldest[0]);
       else return { dispatched: false, nodeId: this.nodeId, adapterType: request.adapterType, message: "Node busy" };
     }
-    const copy = {...request};
+    const copy = {...request,artifact:request.artifact && {...request.artifact}};
     const result = Promise.resolve().then(async () => {
       try {
         if (this.journal && !this.journal.claim(id,copy.adapterType,fp)) {
@@ -426,7 +426,7 @@ export class KivoLocalDaemon {
       };
     }
 
-    if (finalDecision === "require_approval" || request.codexSandbox==="workspace-write") {
+    if (finalDecision === "require_approval" || request.codexSandbox==="workspace-write" || request.artifact) {
       const approvalId = `apr-${crypto.randomUUID().slice(0, 8)}`;
       const now = Date.now();
       const approval: PendingApproval = {
@@ -435,7 +435,10 @@ export class KivoLocalDaemon {
         adapterType: request.adapterType,
         actionClass,
         title: request.title ?? `Dispatch to ${request.adapterType}`,
-        detail: request.codexSandbox==="workspace-write" ? "授权本次 Codex 工作区写入 · "+request.prompt : `${localEval.reason} — Prompt: ${request.prompt.slice(0, 140)}`,
+        detail: (request.artifact ? "核验文件 " + request.artifact.output +
+          (request.artifact.source ? " · 与 " + request.artifact.source + " 原文比对" : " · 新增或内容变化") + "\n" : "") +
+          (request.codexSandbox==="workspace-write" ? "授权本次 Codex 工作区写入 · " + request.prompt :
+            localEval.reason + " · " + request.prompt.slice(0,140)),
         targetPath: request.workspacePath,
         createdAt: new Date(now).toISOString(),
         expiresAt: new Date(now + this.policy.approvalTimeoutSec * 1000).toISOString(),
@@ -514,6 +517,8 @@ export class KivoLocalDaemon {
         message: res.message ?? "Task dispatched",
       };
     } catch (err) {
+      if (err instanceof ArtifactPreflightError) return {nodeId:this.nodeId,adapterType:request.adapterType,
+        dispatched:false,preflightFailed:true,message:err.message};
       if (request.requestId) return unknownDispatch(this.nodeId,request.adapterType);
       return {
         dispatched: false,
@@ -594,7 +599,7 @@ export class KivoLocalDaemon {
         try {
           if (id) this.journal?.advance(id,"launching",approvalId);
           const out = await this.executeDispatch(held.request,approvalId);
-          if (id && !out.dispatched && !out.uncertain) this.journal?.advance(id,"closed",approvalId);
+          if (id && !out.dispatched && !out.uncertain) this.journal?.advance(id,"closed",approvalId,undefined,out.preflightFailed);
           return out;
         } catch { return unknownDispatch(this.nodeId,held.request.adapterType); }
       });

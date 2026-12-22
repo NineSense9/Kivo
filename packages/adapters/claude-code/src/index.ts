@@ -384,6 +384,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         l1Watch: installed,
         l2Dispatch: Boolean(bin),
         workspaceDispatch: Boolean(bin),
+        artifactCheck: Boolean(bin),
         l2Approve: false,
         l2Abort: Boolean(bin),
         l2FocusWindow: false,

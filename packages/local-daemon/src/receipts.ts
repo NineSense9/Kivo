@@ -1,4 +1,4 @@
-import { cleanExecution, terminalSessions, type ExecutionProof, type AgentSessionSnapshot } from "@kivo/protocol";
+import { artifactKey, cleanExecution, terminalSessions, type ExecutionProof, type AgentSessionSnapshot } from "@kivo/protocol";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,6 +13,7 @@ interface Receipt {
   stage: Stage;
   execution?:ExecutionProof;
   ownerPid: number;
+  preflightFailed?: boolean;
   approvalId?: string;
   sessionId?: string;
 }
@@ -20,7 +21,8 @@ interface Receipt {
 const hash = (value: string) => crypto.createHash("sha256").update(value).digest("hex");
 export function fingerprint(req: DispatchTaskRequest, decision: PolicyDecision): string {
   return hash(JSON.stringify([req.nodeId, req.nodeTag, req.adapterType, req.sessionId, req.prompt,
-    req.title, req.workspacePath, req.model, req.source, decision, ...(req.codexSandbox===undefined?[]:[req.codexSandbox])]));
+    req.title, req.workspacePath, req.model, req.source, decision, ...(req.codexSandbox===undefined?[]:[req.codexSandbox]),
+    ...(req.artifact ? [artifactKey(req.artifact)] : [])]));
 }
 
 export function unknownDispatch(nodeId: string, adapterType: string): DispatchTaskResult {
@@ -71,7 +73,7 @@ export class DispatchJournal {
     return true;
   }
 
-  advance(id: string, stage: Exclude<Stage,"intent">, approvalId?: string, sessionId?: string): void {
+  advance(id: string, stage: Exclude<Stage,"intent">, approvalId?: string, sessionId?: string, preflightFailed?:boolean): void {
     const {file} = this.file(id);
     const current = this.read(id);
     const allowed = current.stage === "intent" ? ["pending","launching","closed"]
@@ -79,7 +81,7 @@ export class DispatchJournal {
       : current.stage === "launching" ? ["accepted","closed"] : [];
     if (!allowed.includes(stage) || current.ownerPid !== process.pid ||
         (current.approvalId && current.approvalId !== approvalId)) throw Error("Unexpected receipt state");
-    this.replace(file,{...current,stage,approvalId,sessionId});
+    this.replace(file,{...current,stage,approvalId,sessionId,preflightFailed});
   }
 
   private readonly recorded = new Set<string>();
@@ -126,7 +128,7 @@ export class DispatchJournal {
       }
       return {...base,message:"原审批随节点重启失效，未自动执行"};
     }
-    if (r.stage === "closed") return {...base,message:"该请求已关闭，未重新派发"};
+    if (r.stage === "closed") return {...base,preflightFailed:r.preflightFailed,message:"该请求已关闭，未重新派发"};
     return unknownDispatch(this.nodeId,adapterType);
   }
 }

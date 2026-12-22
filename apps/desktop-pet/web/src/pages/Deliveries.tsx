@@ -408,7 +408,8 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
                 <div className="delivery-detail">
                   <b>{review ? "设备已签收，未找到对应会话或结束回执。核实只查询记录，不会重发。" :
                     phase === "detecting" || phase === "retrying" ? "设备已上线，正在等待 Codex 检测结果。任务尚未下发。" :
-                    x.execution ? "已存执行回执 · " + taskLabels[x.execution.state] +
+                    phase==="preflight" ? "文件预检失败，未启动 Agent。请在任务中心核对。" :
+                    x.execution ? "已存执行回执 · " + taskLabels[phase] +
                       (x.execution.exitCode != null ? " · 退出码 " + x.execution.exitCode : "") :
                     hints[x.status]}</b>
                   <button className="delivery-jump" onClick={() => navigate("/tasks?id=" + encodeURIComponent(id))}>查看任务<ChevronRight size={13}/></button>

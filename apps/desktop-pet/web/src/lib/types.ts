@@ -13,6 +13,7 @@ export interface AdapterCapabilities {
   l2Dispatch: boolean;
   workspaceDispatch?: boolean;
   codexSandbox?: boolean;
+  artifactCheck?: boolean;
   l2Approve: boolean;
   l2Abort: boolean;
   l2FocusWindow: boolean;
@@ -236,7 +237,17 @@ export interface NotificationRecord {
 
 export type LlmApiProtocol = "openai-chat" | "openai-responses" | "anthropic-messages" | "gemini-generate" | "ollama-native";
 
+export type ArtifactRule = {output:string;source?:string};
+export interface ArtifactProof {
+  ruleHash:string;
+  status:"verified"|"missing"|"empty"|"unchanged"|"mismatch"|"source_changed"|"unreadable";
+  bytes?:number;
+  sha256?:string;
+}
 export interface ExecutionProof {
+  failure?:"exit"|"tools"|"turn"|"incomplete";
+  artifact?:ArtifactProof;
+  failedTools?:number;
   state: "done" | "error" | "stopped";
   endedAt: string;
   startedAt?: string;
@@ -246,6 +257,7 @@ export interface ExecutionProof {
 }
 
 export interface DispatchTaskRequest {
+  artifact?:ArtifactRule;
   codexSandbox?: "read-only" | "workspace-write";
   requestId?: string;
   nodeId?: string;
@@ -259,6 +271,8 @@ export interface DispatchTaskRequest {
 }
 
 export interface Delivery {
+  artifact?:ArtifactRule;
+  preflightFailed?:boolean;
   execution?: ExecutionProof;
   codexSandbox?: DispatchTaskRequest["codexSandbox"];
   requestId:string; taskId:string; targetNodeId:string; adapterType:string; workspacePath?:string;

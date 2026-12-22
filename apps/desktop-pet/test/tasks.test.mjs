@@ -162,6 +162,21 @@ test("task queue explains Codex detection and retry without changing the underly
   }
 });
 
+test("verified files, missing files, and plain exits remain distinguishable after session eviction",async()=>{
+  const {bucket}=await import("../web/src/lib/taskRows.ts");
+  const execution={state:"done",exitCode:0,endedAt:receipt.updatedAt};
+  const rule={output:"r.txt"};
+  for(const [status,phase] of [["verified","verified"],["missing","invalidFile"],["source_changed","invalidFile"],[undefined,"invalidFile"]]){
+    const artifact=status && {status,sha256:"f".repeat(64),bytes:10,ruleHash:"e".repeat(64)};
+    const [r]=taskRows([], [{...receipt,artifact:rule,execution:{...execution,artifact}}],[]);
+    assert.equal(r.phase,phase);
+    assert.equal(bucket(r.phase),status==="verified"?"ended":"attention");
+    assert.equal(r.updated,execution.endedAt);
+  }
+  assert.equal(taskRows([],[{...receipt,execution}],[])[0].phase,"done");
+  assert.equal(taskRows([],[{...receipt,artifact:rule,execution:{...execution,state:"error"}}],[])[0].phase,"error");
+});
+
 test("receipt query messages distinguish partial proof, full proof and older controllers", async () => {
   const { receiptMessage } = await import("../web/src/lib/taskRows.ts");
   assert.match(receiptMessage({status:"accepted",check:"acknowledged"}), /仅.*签收/);

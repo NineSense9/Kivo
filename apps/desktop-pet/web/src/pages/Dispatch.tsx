@@ -12,6 +12,7 @@ import {
   Cpu,
   FolderOpen,
   FolderSearch,
+  FileCheck2,
   History,
   Info,
   Laptop,
@@ -32,6 +33,11 @@ import { sessionDisplayTitle } from "../lib/settings";
 import { useKivo } from "../lib/store";
 
 const TIER_LABEL = { observer: "只读观察", copilot: "半托管", autopilot: "全托管" } as const;
+function validFilename(v:string) {
+  return v.length<=240 && v.split(/[\\/]/).every(part=>part && part===part.trim() &&
+    !/[. ]$/.test(part) && !/[\x00-\x1f<>:"|?*]/.test(part) &&
+    !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
+}
 const RECENT_WS_BY_NODE_KEY = "kivo:recent-workspaces-by-node";
 const LEGACY_RECENT_WS_KEY = "kivo:recent-workspaces";
 const DISPATCH_MODEL_KEY = "kivo:dispatch-model-by-agent";
@@ -110,7 +116,7 @@ function rememberWorkspaceForNode(nodeKey: string, dir: string): Record<string, 
 }
 
 export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate: (p: string) => void }) {
-  const { dispatch, policy, localNodeId, settings, isDemo, pairedDevices, deliveryMode, link } = useKivo();
+  const { dispatch, policy, localNodeId, settings, isDemo, pairedDevices, deliveryMode, controllerChecks, link } = useKivo();
   const [draft] = useState(getDraft);
   const [template,showTemplate]=useState<TextItem>();
   const append=(body:string)=>setPrompt(v=>v?v+"\n\n"+body:body);
@@ -133,6 +139,10 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const [savedModelMap, setSavedModelMap] = useState<Record<string, string>>(() => readSavedModelMap());
   const [workspace, setWorkspace] = useState("");
   const [access, setAccess] = useState<"default"|"read-only"|"workspace-write">("default");
+  const [check, setCheck] = useState<"off"|"file"|"copy">("off");
+  const [output,setOutput]=useState("");
+  const [source,setSource]=useState("");
+  function clearCheck() { setCheck("off");setOutput("");setSource(""); }
   const [prompt, setPrompt] = useState(draft?.body || "");
   const entries = [...notes, ...addons.filter((x) => x.agents.includes(agent)).flatMap((x) => x.actions)];
   const expired = hashQuery().has("draft") && !draft;
@@ -150,10 +160,20 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
 
   const supportsAccess=agent==="codex" && chosenHost?.adapter.capabilities.codexSandbox===true;
   const writing=access==="workspace-write";
+  const canCheck = (isTargetLocal || controllerChecks) && chosenHost?.adapter.capabilities.artifactCheck===true && (agent!=="codex" || writing);
+  const rule = check==="off" ? undefined : {output:output.trim(),source:check==="copy"?source.trim():undefined};
+  const ruleError = !rule ? "" : !canCheck ? "该执行端暂不支持核验" :
+    !workspace.trim() ? "请先选择工作目录" :
+    !validFilename(rule.output) || (rule.source!==undefined && !validFilename(rule.source))
+      ? "请填写工作区内的相对文件路径" :
+    rule.source?.replaceAll("\\","/").toLowerCase()===rule.output.replaceAll("\\","/").toLowerCase()
+      ? "原文件和输出文件不能相同" : "";
   const missingDir=writing && (!/^(?:[a-z]:[\\/]|\/)[^\\/]/i.test(workspace.trim()) ||
     workspace.split(/[\\/]/).some(x=>x==="."||x===".."));
   useEffect(()=>setAccess("default"),[nodeId,agent,settings.cloudUrl,settings.localUrl]);
+  useEffect(clearCheck,[nodeId,agent,settings.cloudUrl,settings.localUrl,access]);
   const invalid =
+    !!ruleError ||
     (access!=="default"&&!supportsAccess) || missingDir ||
     expired ||
     (!!workspace &&
@@ -264,7 +284,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   };
 
   const busyRef=useRef(false);
-  const fingerprint=JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl,nodeId,agent,selectedModel,access,workspace.trim(),prompt.trim()]);
+  const fingerprint=JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl,nodeId,agent,selectedModel,access,workspace.trim(),prompt.trim(),rule]);
   const retry=useRef<{key:string;id:string}|null>(null);
   const [submitted,setSubmitted]=useState("");
   const duplicate=!!submitted&&submitted===fingerprint;
@@ -275,6 +295,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
     if (!chosenNode && intended?.node.online) return { tone:"warn" as const, outcome:unavailableLabel(intended.adapter), text:targetStatus(undefined, false, intended) };
     if (!chosenNode) return { tone: "warn" as const, outcome: "尚未选择设备", text: "请选择支持派发的目标设备。" };
     if (missingDir) return {tone:"warn" as const,outcome:"请选择工作目录",text:"写入任务需要目标设备上的具体文件夹。"};
+    if (ruleError) return {tone:"warn" as const,outcome:"检查核验条件",text:ruleError};
     if (!policy)
       return { tone: "info" as const, outcome: "节点默认策略", text: "未读取到权限配置，将使用节点默认策略。" };
     if (policy.tier === "observer")
@@ -304,11 +325,11 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         outcome: "离线排队",
         text: deliveryMode==="disk"?"排队期间，主控会将任务正文以明文保存在本机，重连后复核设备和权限。":"仅在主控内存中排队，主控重启后会丢失。",
       };
-    if (writing) return {tone:"warn" as const,outcome:"需逐次审批",text:"请在审批中心核对设备、目录和指令。"};
+    if (writing || check!=="off") return {tone:"warn" as const,outcome:"需逐次审批",text:"请在审批中心核对设备、目录和指令。"};
     if (!isTargetLocal && policy.tier === "copilot")
       return { tone: "warn" as const, outcome: "可能需审批", text: "跨设备派发默认需要人工审批。" };
     return { tone: "ok" as const, outcome: "等待下发", text: "实际执行与审批以主控端和目标节点的检查结果为准。" };
-  }, [policy, workspace, chosenNode, intended, isTargetLocal, deliveryMode, unavailable, duplicate, missingDir, writing]);
+  }, [policy, workspace, chosenNode, intended, isTargetLocal, deliveryMode, unavailable, duplicate, missingDir, writing,ruleError,check]);
 
   const submit = async () => {
     if (busyRef.current || busy || invalid || duplicate || unavailable || !prompt.trim() || !group || !chosenNode) return;
@@ -327,16 +348,18 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         nodeId: chosenNode?.nodeId,
         adapterType: group.type,
         codexSandbox: access==="default"?undefined:access,
+        artifact: rule,
         model: selectedModel || undefined,
         prompt: prompt.trim(),
         workspacePath: workspace.trim() || undefined,
         source: "pet",
       });
       if(r.queued||r.requiresApproval||r.uncertain)setSubmitted(fingerprint);
-      if(writing && (r.queued||r.requiresApproval) && !r.uncertain){setPrompt("");setAccess("default");}
+      if((writing || rule) && (r.queued||r.requiresApproval) && !r.uncertain){setPrompt("");setAccess("default");clearCheck();}
       if(!r.uncertain)retry.current=null;
       setResult({ ok: r.dispatched || Boolean(r.queued) || Boolean(r.requiresApproval), message: r.message,task:r.taskId,records:!!r.taskId&&!r.requiresApproval });
       if (r.dispatched) {
+        clearCheck();
         showToast(`已派发给 ${group.meta.name} ✓`);
         setPrompt("");
         setAccess("default");
@@ -614,6 +637,26 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
             </div>
           )}
           {writing && workspace && !invalid && <div className="exec-target" title={workspace}><FolderOpen size={13}/><span>{chosenNode?.displayName}</span><code>{workspace}</code></div>}
+          {canCheck && (
+            <div className="exec-access file-check">
+              <span><FileCheck2 size={14}/> 文件核验</span>
+              <div role="group" aria-label="产物核验方式">
+                {([["off","关闭"],["file","新增或更新"],["copy","原文比对"]] as const).map(([value,label])=>
+                  <button key={value} type="button" disabled={busy} aria-pressed={check===value}
+                    onClick={()=>setCheck(value)}>{label}</button>)}
+              </div>
+              <small>{rule ? "需审批 · 单文件 ≤ 16 MiB" : "可选"}</small>
+              {rule && <div className="file-fields">
+                {check==="copy" && <label>原文件<input className="input mono" placeholder="input.txt" value={source}
+                  maxLength={240} disabled={busy} onChange={e=>setSource(e.target.value)} /></label>}
+                <label>输出文件<input className="input mono" placeholder={check==="copy"?"output.txt":"reports/result.md"} value={output}
+                  maxLength={240} disabled={busy} onChange={e=>setOutput(e.target.value)} /></label>
+                <p aria-live="polite" className={ruleError?"warn":""}>{ruleError || (check==="copy" ?
+                  "输出需与执行前的原文一致，且原文件内容保持不变。" :
+                  "输出需为非空的新文件，或已有文件的内容发生变化。")} 在任务中写明文件名。</p>
+              </div>}
+            </div>
+          )}
           <div className="composer-body">
             <textarea
               className="composer-textarea"
@@ -760,7 +803,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 </span>
                 <div>
                   <div className="flight-step-name">3. {preview.outcome}</div>
-                  <div className="flight-step-sub">{writing?"工作区写入需经本次审批，拒绝策略优先":"是否触发审批取决于生效的权限规则"}</div>
+                  <div className="flight-step-sub">{rule ? "批准后记录文件基线，执行结束后核验" : writing?"工作区写入需经本次审批，拒绝策略优先":"是否触发审批取决于生效的权限规则"}</div>
                 </div>
               </div>
             </div>

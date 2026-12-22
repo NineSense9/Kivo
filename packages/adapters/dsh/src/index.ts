@@ -97,6 +97,7 @@ export class DshAdapter implements AgentAdapter {
         l1Watch: installed,
         l2Dispatch: Boolean(bin),
         workspaceDispatch: Boolean(bin),
+        artifactCheck: Boolean(bin),
         l2Approve: false,
         l2Abort: true,
         l2FocusWindow: false,

@@ -15,6 +15,8 @@ import {
   Clock3,
   Activity,
   CircleCheck,
+  FileCheck2,
+  FileWarning,
 } from "lucide-react";
 import { Head, Find, Filter, Dialog } from "../components/Desk";
 import { AgentIcon, useToast } from "../components/ui";
@@ -27,6 +29,21 @@ import { taskRows, labels, bucket, receiptMessage, type TaskRow } from "../lib/t
 import { unavailableLabel } from "../lib/dispatchHosts";
 import { samples } from "./Deliveries";
 import "../styles/tasks.css";
+import type { ArtifactProof } from "../lib/types";
+
+const fileHint = {
+  missing:"目标目录中没有找到输出文件，请核对任务中的输出路径。",
+  empty:"输出文件为空，请检查 Agent 的执行记录。",
+  unchanged:"文件内容与执行前相同，无法确认本次产生了新结果。",
+  mismatch:"输出与执行前的原文不一致，请检查复制方式和编码。",
+  source_changed:"原文件已变化或被移除，无法确认复制结果。",
+  unreadable:"无法稳定读取文件，请检查链接、读写权限和 16 MiB 限制。",
+  preflight:"核验预检失败，未启动 Agent。请检查原文件存在且非空，文件路径不含链接，单文件不超过 16 MiB。",
+};
+function rowProof(t:TaskRow) {
+  const p=t.delivery?.execution;
+  return p && (p.state===t.phase || (p.state==="done" && ["verified","invalidFile"].includes(t.phase))) ? p : undefined;
+}
 
 const tabs = [
   ["all", "全部"],
@@ -50,7 +67,7 @@ const stamp = (s: string) =>
 function ExecutionTrace({ t }: { t: TaskRow }) {
   const d = t.delivery;
   if (!d || t.worker) return null;
-  const proof = d.execution?.state === t.phase ? d.execution : undefined;
+  const proof = rowProof(t);
   const accepted = d.status === "accepted",
     closed = ["closed", "cancelled"].includes(d.status);
   const second = accepted
@@ -63,7 +80,7 @@ function ExecutionTrace({ t }: { t: TaskRow }) {
           ? "待核实"
           : t.phase === "detecting" || t.phase === "retrying" ? labels[t.phase] : "待签收";
   const last = proof
-    ? labels[proof.state]
+    ? labels[t.phase]
     : t.phase === "accepted"
       ? "待回执"
       : accepted
@@ -78,7 +95,7 @@ function ExecutionTrace({ t }: { t: TaskRow }) {
           <li
             key={i}
             className={
-              i === 0 || (i === 1 && accepted) || (i === 2 && proof?.state === "done")
+              i === 0 || (i === 1 && accepted) || (i === 2 && proof?.state === "done" && t.phase!=="invalidFile")
                 ? "ok"
                 : (i === 1 && closed) || (i === 2 && proof)
                   ? "closed"
@@ -100,7 +117,7 @@ function ExecutionTrace({ t }: { t: TaskRow }) {
           {proof?.startedAt && (
             <span>{((Date.parse(proof.endedAt) - Date.parse(proof.startedAt)) / 1000).toFixed(1)} 秒</span>
           )}
-          {proof?.toolCalls != null && <span>{proof.toolCalls} 次工具调用</span>}
+          {proof?.toolCalls != null && <span>{proof.toolCalls} 次工具调用{proof.failedTools ? " · 失败 "+proof.failedTools+" 次" : ""}</span>}
           {proof?.outputTokens != null && <span>输出 {proof.outputTokens.toLocaleString()} tokens</span>}
         </div>
       )}
@@ -108,12 +125,19 @@ function ExecutionTrace({ t }: { t: TaskRow }) {
   );
 }
 function summary(t: TaskRow, online: boolean) {
+  if (t.phase==="error" && t.delivery?.execution?.failure==="incomplete") return "未收到 Codex 本轮结束事件。请在原设备核实结果，避免重复执行。";
+  if (t.phase==="error" && t.delivery?.execution?.failure==="turn") return "Agent 报告本轮失败，请查看会话中的最后一步。";
+  if (t.phase==="preflight") return fileHint.preflight;
+  if (t.phase==="error" && t.delivery?.execution?.failedTools && t.delivery.execution.failedTools===t.delivery.execution.toolCalls)
+    return "工具调用全部失败，请在执行设备检查 Agent 运行环境和工具权限。";
   if (t.phase === "unverified")
     return online
       ? "设备已签收超过 2 分钟，尚无匹配的执行会话或结束回执。可核实回执，或在目标电脑检查文件。核实不会重新执行任务。"
       : "设备已签收，当前离线。重连后请核实执行结果，避免重复派发。";
   if (t.phase === "detecting") return "设备已上线，正在检测 Codex。检测结束后将重新核对设备和权限，可随时撤销排队。";
   if (t.phase === "retrying") return "暂未确认 Codex 可用，等待设备重新检测。任务仍在队列里，可撤销排队。";
+  if (t.phase==="verified" && !t.session) return "已从执行回执恢复文件核验结果。";
+  if (t.phase==="invalidFile" && !t.session) return "文件未通过核验。请先确认目标目录中的实际内容。";
   if (
     t.delivery?.execution &&
     t.phase === t.delivery.execution.state &&
@@ -220,6 +244,8 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
         name(t.nodeId),
         t.nodeId,
         t.path,
+        t.delivery?.artifact?.source,
+        t.delivery?.artifact?.output,
         t.delivery?.taskId,
         t.delivery?.requestId,
         t.hive?.title,
@@ -232,7 +258,8 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
     s = t?.session,
     d = t?.delivery,
     m = s?.metadata;
-  const proof = d?.execution && t?.phase === d.execution.state ? d.execution : undefined;
+  const proof = t && rowProof(t);
+  const file = proof?.artifact ?? (!d ? m?.artifact as ArtifactProof | undefined : undefined);
   const startedAt =
     proof?.startedAt ?? (typeof m?.turnStartedAt === "string" ? m.turnStartedAt : s?.startedAt);
   const endedAt = proof?.endedAt ?? (typeof m?.endedAt === "string" ? m.endedAt : undefined);
@@ -365,7 +392,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
       )}
       <div className="desk-tools tk-tools">
         <Find
-          label={caps ? "搜索设备或 Agent" : "搜索任务、目录或请求号"}
+          label={caps ? "搜索设备或 Agent" : "搜索任务、文件、目录或请求号"}
           value={query}
           set={(v) => {
             search(v);
@@ -530,7 +557,19 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                     {name(t.nodeId)}
                   </div>
                   <ExecutionTrace t={t} />
-                  <section className={"tk-summary" + (t.phase === "unverified" ? " review" : "")}>
+                  {(t.phase==="verified" || t.phase==="invalidFile") && (
+                    <section className={"tk-file "+t.phase} aria-label="文件核验结果">
+                      <strong>{t.phase==="verified" ? <FileCheck2/> : <FileWarning/>}
+                        {d?.artifact?.output || "输出文件"}
+                      </strong>
+                      {file?.status==="verified" ? <>
+                        <p>{d?.artifact?.source ? "与 "+d.artifact.source+" 原文一致，源文件内容未变" : "非空文件已新增或内容已更新"} · {file.bytes?.toLocaleString()} 字节</p>
+                        {file.sha256 && <div title={file.sha256}><span>SHA-256</span><code>{short(file.sha256)}</code>
+                          <button className="tk-copy" aria-label="复制文件摘要" onClick={()=>void copy(file.sha256!)}><Copy size={13}/></button></div>}
+                      </> : <p>{file ? fileHint[file.status] : "缺少与本次规则匹配的核验记录，请在执行设备核对文件。"}</p>}
+                    </section>
+                  )}
+                  <section className={"tk-summary" + (["unverified","error","preflight"].includes(t.phase) ? " review" : "")}>
                     <strong>
                       {t.phase === "approval" ? (
                         <ShieldCheck />
@@ -541,7 +580,9 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                       ) : (
                         <Activity />
                       )}
-                      {t.phase === "approval" ? "审批内容" : t.phase === "unverified" ? "缺少执行结果" : s ? "最近动态" : "当前进度"}
+                      {t.phase === "approval" ? "审批内容" : t.phase === "unverified" ? "缺少执行结果" :
+                        t.phase==="invalidFile" && s ? "Agent 回复 · 以文件核验为准" :
+                        t.phase==="error" || t.phase==="preflight" ? "需要处理" : s ? "最近动态" : "当前进度"}
                     </strong>
                     <p>{summary(t, !!n?.online)}</p>
                     {s?.progress && s.progress.total > 0 && (

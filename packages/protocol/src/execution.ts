@@ -1,4 +1,4 @@
-import type { AgentSessionSnapshot, ExecutionProof } from "./types.js";
+import type { AgentSessionSnapshot, ExecutionProof, ArtifactProof } from "./types.js";
 
 function instant(x: unknown) {
   if (typeof x !== "string" || !Number.isFinite(Date.parse(x))) return;
@@ -6,11 +6,22 @@ function instant(x: unknown) {
   return iso === x ? iso : undefined;
 }
 const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+const hex = (v:unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+function cleanArtifact(a?:ArtifactProof):ArtifactProof|undefined {
+  if (!a || !hex(a.ruleHash)) return;
+  const {ruleHash,status,bytes,sha256}=a;
+  if (status==="verified" && hex(sha256) && count(bytes) && bytes!>0 && bytes!<=16*1024*1024)
+    return {ruleHash,status,bytes,sha256};
+  if (["missing","empty","unchanged","mismatch","source_changed","unreadable"].includes(status))
+    return {ruleHash,status};
+}
 
 // Project untrusted wire data onto a small, immutable set of facts. No command, prompt or answer.
 export function cleanExecution(value: unknown): ExecutionProof | undefined {
   if (!value || typeof value !== "object") return;
-  const { state, endedAt, startedAt, exitCode, toolCalls, outputTokens } = value as ExecutionProof;
+  const { state, endedAt, startedAt, exitCode, toolCalls, outputTokens, failedTools } = value as ExecutionProof;
+  const artifact = state==="done" ? cleanArtifact((value as ExecutionProof).artifact) : undefined;
+  const {failure}=value as ExecutionProof;
   if (
     !["done", "error", "stopped"].includes(state) ||
     !instant(endedAt) ||
@@ -25,6 +36,9 @@ export function cleanExecution(value: unknown): ExecutionProof | undefined {
     ...(startedAt ? { startedAt } : {}),
     ...(exitCode != null ? { exitCode } : {}),
     ...(count(toolCalls) ? { toolCalls } : {}),
+    ...(count(failedTools) && count(toolCalls) && failedTools! <= toolCalls! ? {failedTools} : {}),
+    ...(artifact ? {artifact} : {}),
+    ...(state==="error" && failure && ["exit","incomplete","turn","tools"].includes(failure) ? {failure} : {}),
     ...(count(outputTokens) ? { outputTokens } : {}),
   };
 }
@@ -48,6 +62,9 @@ export function terminalSessions(nodeId: string, sessions: AgentSessionSnapshot[
       endedAt: m.endedAt,
       exitCode: m.exitCode,
       toolCalls: m.toolCalls,
+      failedTools: m.failedTools,
+      failure: m.failure,
+      artifact: m.artifact,
       outputTokens: agy ? m.turnOutputTokens : s.outputTokens,
     });
     if (execution)

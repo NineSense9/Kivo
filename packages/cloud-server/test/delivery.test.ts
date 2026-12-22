@@ -172,6 +172,48 @@ test("a crash between send and ack recovers only from a matching journal receipt
   assert.equal(load().getClusterSnapshot().deliveries[0].sessionId, "s");
 });
 
+test("lost ack on a healthy socket is reconciled without resending, with per-device limits", async t => {
+  const {hub,live,load}=fixture(t);
+  live(hub);
+  let sends=0;
+  hub["sendDispatchOverSocket"]=async()=>{
+    sends++;
+    return {nodeId:"B",adapterType:"codex",uncertain:true,dispatched:false,message:"timeout"};
+  };
+  for(let i=0;i<9;i++) await hub.dispatchTask({...req,requestId:"gap-"+i});
+  const reads:string[]=[];
+  hub["requestNodeRpc"]=async(id,method,p)=>{
+    assert.equal(method,"dispatch_receipt");
+    reads.push(p.attemptId!);
+    return {result:{attemptId:p.attemptId,receipt:{nodeId:id,adapterType:"codex",dispatched:true,sessionId:"s-"+p.attemptId,
+      execution:{state:"done",exitCode:0,endedAt:new Date().toISOString()}}}};
+  };
+  const now=Date.now()+40_000;
+  await Promise.all([hub["recoverReceipts"]("B",now),hub["recoverReceipts"]("B",now)]);
+  assert.equal(reads.length,4);
+  for(const n of [1,2])await hub["recoverReceipts"]("B",now+n*15000);
+  assert.equal(new Set(reads).size,9);
+  assert.equal(sends,9);
+  assert.equal(load().getClusterSnapshot().deliveries.filter(x=>x.execution?.exitCode===0).length,9);
+});
+
+test("a missing receipt is backed off and a swapped device is never queried",async t=>{
+  const {hub,live}=fixture(t);
+  live(hub);
+  hub["sendDispatchOverSocket"]=async()=>({nodeId:"B",adapterType:"codex",dispatched:true,sessionId:"s",message:"ok"});
+  await hub.dispatchTask(req);
+  let calls=0;
+  hub["requestNodeRpc"]=async()=>{calls++;return {error:"unavailable"}};
+  const now=Date.now()+60_000;
+  await hub["recoverReceipts"]("B",now);
+  await hub["recoverReceipts"]("B",now+15000);
+  assert.equal(calls,1);
+  hub["nodes"].get("B")!.hostname="other";
+  await hub["recoverReceipts"]("B",now+100000);
+  assert.equal(calls,1);
+  assert.equal(hub.getClusterSnapshot().deliveries[0].status,"accepted");
+});
+
 test("managed service stays on loopback until both access controls are present", () => {
   for (const consoleToken of ["", "console-test"]) {
     for (const authToken of ["", "node-test"]) {

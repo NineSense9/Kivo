@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { validateArtifact } from "./artifact.js";
 
 /** Called on the target device immediately before starting a new CLI process. */
 export function dispatchCwd(dir?: string): string {
@@ -19,6 +20,7 @@ import type { DispatchTaskRequest } from "./types.js";
 
 // The controller need not share the target's filesystem or operating system.
 export function validateSandbox(req: DispatchTaskRequest, onTarget = false): void {
+  if (req.artifact !== undefined) validateArtifact(req);
   if (req.codexSandbox === undefined) return;
   if (req.adapterType !== "codex" || req.sessionId !== undefined ||
       !["read-only", "workspace-write"].includes(req.codexSandbox))

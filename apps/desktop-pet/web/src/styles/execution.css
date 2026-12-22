@@ -57,6 +57,19 @@
 .exec-access small.caution {
   color: var(--warn);
 }
+.file-fields {
+  display:flex;
+  flex:1 0 100%;
+  flex-wrap:wrap;
+  gap:8px 14px;
+}
+.file-fields label { display:grid; gap:6px; flex:1 1 150px; min-width:0; color:var(--text-1); }
+.file-fields .input { min-width:0; width:100%; font-size:12px; }
+.file-fields p { flex-basis:100%; margin:0; line-height:1.55; }
+.file-fields p.warn { color:var(--warn); }
+.file-check:has(.file-fields) ~ .composer-body .composer-textarea { min-height:96px; }
+.delivery-state.verified { color:var(--ok); }
+.delivery-state.invalidFile,.delivery-state.preflight { color:var(--warn); }
 .exec-proof {
   margin: 16px 0;
   font-size: 11px;

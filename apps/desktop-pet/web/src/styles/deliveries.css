@@ -245,7 +245,7 @@
 .delivery-state.sending {
   color: var(--sel);
 }
-.delivery-state.done {
+.delivery-state.verified {
   color: var(--ok);
 }
 .delivery-state.error {

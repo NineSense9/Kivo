@@ -21,6 +21,9 @@ export const labels = {
   running: "执行中",
   observed: "会话活跃",
   done: "已结束",
+  verified: "文件已核验",
+  invalidFile: "核验未通过",
+  preflight: "预检失败",
   error: "执行异常",
   stopped: "已停止",
   paused: "已暂停",
@@ -57,7 +60,7 @@ const workerPhase: Record<HiveWorkerTask["status"], Phase> = {
   queued: "queued",
 };
 export const bucket = (p: Phase) =>
-  ["approval", "unknown", "unverified", "error"].includes(p)
+  ["approval", "unknown", "unverified", "error","invalidFile","preflight"].includes(p)
     ? "attention"
     : ["running", "observed", "stopping"].includes(p)
       ? "live"
@@ -159,6 +162,10 @@ export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: Hi
     const proof = !w && d?.status === "accepted" ? d.execution : undefined;
     if (proof && (!s || !node?.online || !["running", "thinking", "waiting_approval"].includes(s.state)))
       phase = proof.state;
+    const file = proof?.artifact ?? (!d && managed ? m?.artifact as NonNullable<Delivery["execution"]>["artifact"] : undefined);
+    if (!w && phase==="done" && (file || d?.artifact))
+      phase=file?.status==="verified" ? "verified" : "invalidFile";
+    if (phase==="closed" && d?.preflightFailed) phase="preflight";
     if (!w && d && !proof && !s && phase === "accepted" && now - Date.parse(d.updatedAt) >= followUpAfterMs)
       phase = "unverified";
     if (!w && phase === "queued" && node?.online && agent === "codex") {
@@ -189,12 +196,13 @@ export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: Hi
       title:
         w?.title ||
         a?.title ||
+        (d?.artifact && "核验 " + d.artifact.output) ||
         s?.title ||
         d?.workspacePath?.split(/[\\/]/).filter(Boolean).at(-1) ||
         "派发请求",
       path: w?.workspacePath || d?.workspacePath || s?.workspacePath || a?.targetPath,
       updated:
-        (proof?.state === phase ? proof?.endedAt : undefined) ||
+        (proof?.state === phase || phase==="verified" || phase==="invalidFile" ? proof?.endedAt : undefined) ||
         s?.updatedAt ||
         a?.createdAt ||
         w?.finishedAt ||

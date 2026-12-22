@@ -1,4 +1,4 @@
-import { cliCommand, dispatchCwd } from "@kivo/protocol";
+import { cliCommand, dispatchCwd, prepareArtifact, type ArtifactProof } from "@kivo/protocol";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -56,6 +56,7 @@ interface QuickCacheEntry {
 interface ManagedAgyCliSession {
   deliverySessionId?: string;
   turnStartedAt?: string;
+  artifact?: ArtifactProof;
   endedAt?: string;
   exitCode?: number|null;
   turnOutputTokens?: number;
@@ -293,6 +294,7 @@ export class AntigravityAdapter implements AgentAdapter {
         l1Watch: installed,
         l2Dispatch: lsReachable || Boolean(cliPath),
         workspaceDispatch: Boolean(cliPath),
+        artifactCheck: Boolean(cliPath),
         l2Approve: false,
         l2Abort: Boolean(cliPath),
         l2FocusWindow: false,
@@ -348,6 +350,7 @@ export class AntigravityAdapter implements AgentAdapter {
           exitCode:cli.exitCode,
           turnOutputTokens:cli.turnOutputTokens,
           toolCalls:cli.turnTools,
+          artifact:cli.artifact,
           resumable: true,
           numTurns: cli.numTurns,
         },
@@ -569,6 +572,7 @@ export class AntigravityAdapter implements AgentAdapter {
     if (req.model?.trim()) args.push("--model", req.model.trim());
     args.push("--output-format", "stream-json", "--print", req.prompt);
     const cmd = cliCommand(cliPath,args);
+    const check = prepareArtifact(req,cwd);
 
     const nowIso = new Date().toISOString();
     let activeKey = resumeId || `agy-pending-${crypto.randomUUID().slice(0, 8)}`;
@@ -603,6 +607,7 @@ export class AntigravityAdapter implements AgentAdapter {
         };
 
     session.requestId = req.requestId;
+    session.artifact = undefined;
     session.deliverySessionId = undefined;
     session.turnStartedAt = nowIso;
     session.endedAt = undefined;
@@ -846,6 +851,7 @@ export class AntigravityAdapter implements AgentAdapter {
         } else if (session.state === "running") {
           session.state = "done";
         }
+        if (check && session.state === "done" && code === 0) session.artifact = check();
         session.updatedAt = new Date().toISOString();
         this.persistCliSessions();
         finishResolve(session.sessionId);

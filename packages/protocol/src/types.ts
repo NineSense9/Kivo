@@ -23,6 +23,7 @@ export interface AdapterCapabilities {
   l2Dispatch: boolean;
   workspaceDispatch?: boolean;
   codexSandbox?: boolean;
+  artifactCheck?: boolean;
   l2Approve: boolean;
   l2Abort: boolean;
   l2FocusWindow: boolean;
@@ -188,7 +189,18 @@ export interface MachineNode {
   pendingApprovals: PendingApproval[];
 }
 
+export type ArtifactRule = { output: string; source?: string };
+export interface ArtifactProof {
+  ruleHash: string;
+  status: "verified" | "missing" | "empty" | "unchanged" | "mismatch" | "source_changed" | "unreadable";
+  bytes?: number;
+  sha256?: string;
+}
+
 export interface ExecutionProof {
+  failure?: "incomplete" | "turn" | "tools" | "exit";
+  artifact?: ArtifactProof;
+  failedTools?: number;
   state: "done" | "error" | "stopped";
   endedAt: string;
   startedAt?: string;
@@ -198,6 +210,7 @@ export interface ExecutionProof {
 }
 
 export interface DispatchTaskRequest {
+  artifact?: ArtifactRule;
   codexSandbox?: "read-only" | "workspace-write";
   requestId?: string;
   nodeId?: string;
@@ -213,6 +226,7 @@ export interface DispatchTaskRequest {
 }
 
 export interface DispatchTaskResult {
+  preflightFailed?: boolean;
   execution?: ExecutionProof;
   requestId?: string;
   taskId?: string;

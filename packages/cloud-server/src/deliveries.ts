@@ -1,4 +1,4 @@
-import { terminalSessions, cleanExecution, type ExecutionProof } from "@kivo/protocol";
+import { artifactKey, terminalSessions, cleanExecution, type ExecutionProof } from "@kivo/protocol";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,6 +12,7 @@ export interface Delivery {
   device: string;
   adapterType: string;
   workspacePath?: string;
+  artifact?: DispatchTaskRequest["artifact"];
   signature: string;
   codexSandbox?: DispatchTaskRequest["codexSandbox"];
   execution?: ExecutionProof;
@@ -20,6 +21,7 @@ export interface Delivery {
   status: State;
   request?: DispatchTaskRequest;
   approvalId?: string;
+  preflightFailed?: boolean;
   sessionId?: string;
 }
 const done = (t: Delivery) => ["accepted", "closed", "cancelled"].includes(t.status);
@@ -36,6 +38,7 @@ export const signature = (r: DispatchTaskRequest) =>
     r.source,
     r.model,
     ...(r.codexSandbox === undefined ? [] : [r.codexSandbox]),
+    ...(r.artifact ? [artifactKey(r.artifact)] : []),
   ]);
 export const deviceKey = (n: MachineNode, pairing?: string) =>
   hash([n.nodeId, n.hostname, n.osPlatform, pairing || ""]);
@@ -45,9 +48,16 @@ export const supports = (n: MachineNode, r: DispatchTaskRequest) =>
       a.type === r.adapterType &&
       a.installed &&
       (r.codexSandbox === undefined || a.capabilities.codexSandbox === true) &&
+      (r.artifact === undefined || a.capabilities.artifactCheck === true) &&
       a.capabilities.l2Dispatch &&
       (r.workspacePath === undefined || a.capabilities.workspaceDispatch !== false),
   );
+
+function boundProof(t: Delivery, value:unknown) {
+  const proof=cleanExecution(value);
+  if (proof?.artifact && (!t.artifact || proof.artifact.ruleHash !== artifactKey(t.artifact))) delete proof.artifact;
+  return proof;
+}
 
 export function reply(t: Delivery): DispatchTaskResult {
   const message = {
@@ -102,7 +112,7 @@ export class Deliveries {
               item.signature !== signature(item.request)))
         )
           throw Error("bad entry");
-        if (item.execution) item.execution = cleanExecution(item.execution);
+        if (item.execution) item.execution = boundProof(item,item.execution);
         keys.add(item.requestId);
         if (item.status === "sending") item.status = "unknown";
       }
@@ -164,13 +174,14 @@ export class Deliveries {
       targetNodeId: r.nodeId!,
       adapterType: r.adapterType,
       workspacePath: r.workspacePath,
+      artifact: r.artifact && {...r.artifact},
       device,
       signature: signature(r),
       codexSandbox: r.codexSandbox,
       createdAt: now,
       updatedAt: now,
       status: online ? "sending" : "queued",
-      request: online ? undefined : { ...r },
+      request: online ? undefined : { ...r, artifact:r.artifact && {...r.artifact} },
     };
     this.commit([...this.items, item]);
     return item;
@@ -183,8 +194,9 @@ export class Deliveries {
       request: undefined,
       updatedAt: new Date().toISOString(),
       approvalId: proof?.approvalId ?? t.approvalId,
+      preflightFailed: status==="closed" && proof?.preflightFailed===true ? true : undefined,
       sessionId: proof?.sessionId,
-      execution: status === "accepted" ? cleanExecution(proof?.execution) : undefined,
+      execution: status === "accepted" ? boundProof(t,proof?.execution) : undefined,
     };
     this.commit([...this.items.filter((row) => row !== t), next]);
     return next;
@@ -219,7 +231,7 @@ export class Deliveries {
       const proof = byId.get(t.requestId);
       if (!proof || proof.adapterType !== t.adapterType || proof.sessionId !== t.sessionId) return t;
       changed = true;
-      return { ...t, execution: proof.execution };
+      return { ...t, execution: boundProof(t, proof.execution) };
     });
     if (changed) this.commit(next);
   }
@@ -228,9 +240,14 @@ export class Deliveries {
       .filter((t) => t.targetNodeId === id && t.status === "accepted" && !t.execution)
       .slice(-16);
   }
+  gaps(id:string, now:number) {
+    return this.items.filter(t=> t.targetNodeId===id && !t.execution &&
+      (t.status==="unknown" || t.status==="approval" || t.status==="accepted") &&
+      now-Date.parse(t.updatedAt)>=30_000);
+  }
   resolve(t: Delivery, r: DispatchTaskResult) {
     if (t.status === "accepted") {
-      const execution = cleanExecution(r.execution);
+      const execution = boundProof(t,r.execution);
       if (
         !this.items.includes(t) ||
         t.execution ||
@@ -261,6 +278,7 @@ export class Deliveries {
     return this.change(
       t,
       r.dispatched || r.requiresApproval || r.dispatched !== false ? "unknown" : "closed",
+      r.preflightFailed===true ? {...r, sessionId:undefined, approvalId:undefined} : undefined,
     );
   }
 }

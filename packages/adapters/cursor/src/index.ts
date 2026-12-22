@@ -122,6 +122,7 @@ export class CursorAdapter implements AgentAdapter {
         l1Watch: installed,
         l2Dispatch: Boolean(agentBin),
         workspaceDispatch: Boolean(agentBin),
+        artifactCheck: Boolean(agentBin),
         l2Approve: false,
         l2Abort: Boolean(agentBin),
         l2FocusWindow: Boolean(bin),

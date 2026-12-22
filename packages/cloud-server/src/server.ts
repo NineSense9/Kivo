@@ -266,6 +266,32 @@ export class KivoCloudServer {
         peer.ping();
       }
     }
+    for (const id of this.nodeSockets.keys()) void this.recoverReceipts(id);
+  }
+
+  private readonly recovering = new Set<string>();
+  private readonly checkedAt = new Map<string,number>();
+  // A socket may stay healthy after an acknowledgement is dropped. Rotate a small
+  // read-only batch, skipping live sessions and approvals. Never replay a dispatch.
+  private async recoverReceipts(id:string, now=Date.now()) {
+    if (this.recovering.has(id) || this.updateHeld || this.stopping || this.deliveries.fault) return;
+    const node=this.nodes.get(id);
+    if (!node?.online) return;
+    const last=(t:Delivery)=>this.checkedAt.get(t.taskId)??0;
+    const batch=this.deliveries.gaps(id,now).filter(t=>
+      now-last(t)>=60_000 && !this.reconciling.has(t.taskId) &&
+      !(t.status==="approval" && node.pendingApprovals.some(a=>a.approvalId===t.approvalId && a.status==="pending")) &&
+      !(t.status==="accepted" && node.sessions.some(s=>s.metadata?.requestId===t.requestId &&
+        s.adapterType===t.adapterType && s.sessionId===t.sessionId && ["running","thinking","waiting_approval"].includes(s.state))))
+      .sort((a,b)=>last(a)-last(b)).slice(0,4);
+    if (!batch.length) return;
+    this.recovering.add(id);
+    try {
+      for(const t of batch) this.checkedAt.set(t.taskId,now);
+      if(this.checkedAt.size>1024)
+        for(const [key,at] of this.checkedAt) if(now-at>=60_000)this.checkedAt.delete(key);
+      await Promise.all(batch.map(t=>this.reconcile(t)));
+    } finally { this.recovering.delete(id); }
   }
 
   private readonly reconciling = new Set<string>();
@@ -491,6 +517,7 @@ export class KivoCloudServer {
       visual: buildAvatarVisualState(nodes),
       offlineQueue: this.deliveries.list().filter(t=>t.status==="queued"),
       deliveryMode: this.deliveries.mode,
+      artifactCheck: true,
       deliveries: this.deliveries.list(),
       majorEvents: this.majorEvents.slice(-30),
       notifications: this.notifications.slice(-20),
@@ -1038,7 +1065,7 @@ export class KivoCloudServer {
           const v=request[key as keyof DispatchTaskRequest];
           return v!==undefined && (typeof v!=="string" || (["nodeId","requestId","workspacePath"].includes(key)&&!v.trim()));
         }) || (request.requestId?.length??0)>256) return refuse("请求无效或主控正在停止");
-    try{validateSandbox(request)}catch{return refuse("请检查 Codex 工作区和执行权限")}
+    try{validateSandbox(request)}catch{return refuse("请检查工作区、文件核验规则和执行权限")}
     if(allowOfflineQueue && request.requestId){
       const prior=this.deliveries.find(request.requestId);
       if(prior){
@@ -1083,7 +1110,7 @@ export class KivoCloudServer {
     }
     const paired=this.pairedDevices.get(nodeId);
     if(paired?.status==="revoked"|| !supports(target,request))return refuse("目标设备或 Agent 不支持此次派发");
-    const bound={...request,nodeId,requestId:request.requestId??crypto.randomUUID()};
+    const bound={...request,nodeId,requestId:request.requestId??crypto.randomUUID(),artifact:request.artifact && {...request.artifact}};
     let entry:Delivery;
     try{
       entry=this.deliveries.add(bound,deviceKey(target,paired?.tokenHash),online);
@@ -1140,7 +1167,12 @@ export class KivoCloudServer {
         resolve(result);
       }});
 
-      sock.send(JSON.stringify(wire));
+      try { sock.send(JSON.stringify(wire)); }
+      catch {
+        this.pendingDispatchResolvers.delete(taskId);
+        clearTimeout(timer);
+        resolve({dispatched:false,nodeId,adapterType:request.adapterType,uncertain:true,message:"连接中断，等待核实"});
+      }
     });
   }
 
@@ -1240,7 +1272,12 @@ export class KivoCloudServer {
         method,
         params,
       };
-      sock.send(JSON.stringify(wire));
+      try { sock.send(JSON.stringify(wire)); }
+      catch {
+        this.pendingRpc.delete(requestId);
+        clearTimeout(timer);
+        resolve({error:"请求未确认"});
+      }
     });
   }
 

@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import {prepareArtifact} from "./artifact.js";
+import type {ArtifactProof} from "./types.js";
 import type { AgentSessionSnapshot, DispatchTaskRequest, SessionDetail, AgentState, TimelineStep } from "./types.js";
 
 export interface ManagedRun {
@@ -25,7 +27,10 @@ export interface ManagedRun {
   stepCount?: number;
   toolCalls?: number;
   failedTools?: number;
+  artifact?: ArtifactProof;
   failedTurn?: boolean;
+  completedTurn?: boolean;
+  failure?: import("./types.js").ExecutionProof["failure"];
   codexSandbox?: DispatchTaskRequest["codexSandbox"];
 }
 
@@ -84,6 +89,7 @@ export class ManagedRuns {
     if (this.get(id)?.child || [...this.runs.values()].some((r) => r.child && r.threadId === id))
       throw Error("此会话仍在执行，请等待上一轮结束。");
     const cmd = cliCommand(bin, args);
+    const check = prepareArtifact(req,cwd);
     const child = spawn(cmd.bin, cmd.args, {
       cwd,
       env: opts.env,
@@ -141,11 +147,15 @@ export class ManagedRuns {
       r.endedAt = r.updatedAt = now();
       r.child = undefined;
       const allToolsFailed = !!r.toolCalls && r.failedTools === r.toolCalls;
-      r.state = r.stopRequested ? "paused" : code === 0 && !r.failedTurn && !allToolsFailed ? "done" : "error";
+      if (!r.stopRequested) r.failure = r.failedTurn ? "turn" : code !== 0 ? "exit" :
+        allToolsFailed ? "tools" : opts.structured && this.type==="codex" && !r.completedTurn ? "incomplete" : undefined;
+      r.state = r.stopRequested ? "paused" : r.failure ? "error" : "done";
+      if (check && r.state === "done") r.artifact = check();
       if (r.stopRequested) r.summary = "停止请求后，CLI 进程已退出";
       else if (r.failedTurn) r.summary = "Agent 报告本轮执行失败";
       else if (code !== 0 && opts.structured) r.summary = "CLI 异常退出，请检查本机 Agent 日志";
       else if (allToolsFailed) r.summary = "工具调用全部失败，请在执行时间线中核对原因和产物";
+      else if (r.failure==="incomplete") r.summary = "未收到 Codex 本轮结束事件，请检查执行记录";
       else if (!r.summary || r.summary === opts.initial || r.summary === "等待 Agent 输出")
         r.summary = code === 0 ? "CLI 正常退出" : "CLI 异常退出";
       this.prune();
@@ -224,6 +234,9 @@ export class ManagedRuns {
           managedByKivo: true,
           codexSandbox:r.codexSandbox,
           toolCalls:r.toolCalls,
+          failedTools:r.failedTools,
+          failure:r.failure,
+          artifact:r.artifact,
           requestId: r.requestId,
           runId: r.runId,
           exitCode: r.exitCode,

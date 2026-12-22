@@ -26,6 +26,7 @@ export function codexEvent(run: ManagedRun, raw: string) {
     return;
   }
   const u = ev.usage;
+  if (ev.type === "turn.completed") run.completedTurn = true;
   if (ev.type === "turn.completed" && count(u?.input_tokens) && count(u?.output_tokens)) {
     run.usage = {
       inputTokens: u.input_tokens,

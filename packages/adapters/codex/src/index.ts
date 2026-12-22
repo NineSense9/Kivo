@@ -202,6 +202,7 @@ export class CodexAdapter implements AgentAdapter {
         l1Watch: installed,
         l2Dispatch: Boolean(cli),
         workspaceDispatch: Boolean(cli),
+        artifactCheck: Boolean(cli),
         codexSandbox: Boolean(cli),
         l2Approve: false,
         l2Abort: true,

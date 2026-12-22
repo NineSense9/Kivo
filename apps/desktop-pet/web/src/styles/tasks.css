@@ -202,9 +202,26 @@
 .tk-status.error {
   color: var(--err);
 }
-.tk-status.done {
+.tk-status.verified {
   color: var(--ok);
 }
+.tk-file {
+  --file-color: var(--ok);
+  padding: 13px 15px;
+  border: 1px solid color-mix(in srgb, var(--file-color) 24%, var(--line-1));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--file-color) 6%, var(--bg-2));
+  margin: 16px 0;
+  font-size: 12px;
+}
+.tk-file.invalidFile { --file-color:var(--warn); }
+.tk-file strong, .tk-file > div { display:flex; align-items:center; gap:8px; }
+.tk-file strong { color: var(--file-color); font-size:13px; }
+.tk-file strong svg { width:16px; height:16px; flex:none; }
+.tk-file p { color:var(--text-1); margin:7px 0 0; line-height:1.6; }
+.tk-file > div { color:var(--text-2); margin-top:7px; font-size:11px; flex-wrap:wrap; }
+.tk-file code { font-variant-numeric:tabular-nums; }
+.tk-file + .tk-summary { margin-top:12px; }
 .tk-summary.review {
   background: color-mix(in srgb, var(--warn) 6%, var(--bg-2));
   border-color: color-mix(in srgb, var(--warn) 26%, var(--line-1));

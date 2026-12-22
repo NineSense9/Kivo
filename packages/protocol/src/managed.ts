@@ -24,6 +24,7 @@ export interface ManagedRun {
   usage?: {outputTokens:number; inputTokens:number; cacheReadTokens?:number};
   stepCount?: number;
   toolCalls?: number;
+  failedTools?: number;
   failedTurn?: boolean;
   codexSandbox?: DispatchTaskRequest["codexSandbox"];
 }
@@ -77,6 +78,7 @@ export class ManagedRuns {
       onLine?: (r: ManagedRun, line: string) => void;
       hideOutput?: boolean;
       structured?: boolean;
+      env?: NodeJS.ProcessEnv;
     } = {},
   ) {
     if (this.get(id)?.child || [...this.runs.values()].some((r) => r.child && r.threadId === id))
@@ -84,6 +86,7 @@ export class ManagedRuns {
     const cmd = cliCommand(bin, args);
     const child = spawn(cmd.bin, cmd.args, {
       cwd,
+      env: opts.env,
       stdio: [opts.stdin ? "pipe" : "ignore", "pipe", "pipe"],
       windowsHide: true,
       windowsVerbatimArguments: cmd.wrapper,
@@ -137,10 +140,12 @@ export class ManagedRuns {
       r.signal = signal;
       r.endedAt = r.updatedAt = now();
       r.child = undefined;
-      r.state = r.stopRequested ? "paused" : code === 0 && !r.failedTurn ? "done" : "error";
+      const allToolsFailed = !!r.toolCalls && r.failedTools === r.toolCalls;
+      r.state = r.stopRequested ? "paused" : code === 0 && !r.failedTurn && !allToolsFailed ? "done" : "error";
       if (r.stopRequested) r.summary = "停止请求后，CLI 进程已退出";
       else if (r.failedTurn) r.summary = "Agent 报告本轮执行失败";
       else if (code !== 0 && opts.structured) r.summary = "CLI 异常退出，请检查本机 Agent 日志";
+      else if (allToolsFailed) r.summary = "工具调用全部失败，请在执行时间线中核对原因和产物";
       else if (!r.summary || r.summary === opts.initial || r.summary === "等待 Agent 输出")
         r.summary = code === 0 ? "CLI 正常退出" : "CLI 异常退出";
       this.prune();

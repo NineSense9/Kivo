@@ -73,5 +73,11 @@ export function codexEvent(run: ManagedRun, raw: string) {
     steps.push(step);
     if (steps.length > 60) steps.shift();
   }
+  // The timeline is capped. Keep the outcome count across the whole run,
+  // accounting for a terminal event repeated or corrected for the same item.
+  if (!message && old?.status !== step.status) {
+    if (step.status === "error") run.failedTools = (run.failedTools ?? 0) + 1;
+    else if (old?.status === "error") run.failedTools = (run.failedTools ?? 1) - 1;
+  }
   run.summary = message ? item.text.slice(0, 240) : title + (error ? " · 失败" : "");
 }

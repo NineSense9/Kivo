@@ -1,5 +1,6 @@
 import { storeLookup } from "./storeLookup.js";
 import { codexEvent } from "./events.js";
+import { codexProcessEnv } from "./env.js";
 import { validateSandbox } from "@kivo/protocol";
 import { dispatchCwd, ManagedRuns } from "@kivo/protocol";
 import { execFile } from "node:child_process";
@@ -535,7 +536,7 @@ export class CodexAdapter implements AgentAdapter {
 
     await this.managedRuns.launch(req,sessionId,cli,args,cwd,{
       threadId: resumeTarget, stdin:true, initial:resumeTarget ? "正在原 Codex 会话中继续执行追问" : "由 Kivo 启动的 Codex 任务",
-      structured:true, onLine:codexEvent,
+      structured:true, onLine:codexEvent, env:codexProcessEnv(),
     });
 
     return {

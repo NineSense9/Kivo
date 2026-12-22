@@ -48,6 +48,7 @@ export const supports = (n: MachineNode, r: DispatchTaskRequest) =>
       a.type === r.adapterType &&
       a.installed &&
       (r.codexSandbox === undefined || a.capabilities.codexSandbox === true) &&
+      (!r.artifact?.collect || a.capabilities.artifactCollect === true) &&
       (r.artifact === undefined || a.capabilities.artifactCheck === true) &&
       a.capabilities.l2Dispatch &&
       (r.workspacePath === undefined || a.capabilities.workspaceDispatch !== false),

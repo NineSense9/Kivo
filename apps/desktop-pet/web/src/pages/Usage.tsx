@@ -1,3 +1,6 @@
+import { RefreshCw, SlidersHorizontal, Check } from "lucide-react";
+import { UsageMeter } from "../components/UsageMeter";
+import "../styles/meter.css";
 import { useEffect, useState } from "react";
 import { ArrowDownUp, ArrowDownToLine, ChevronRight } from "lucide-react";
 import { Find, Filter, Head } from "../components/Desk";
@@ -88,7 +91,15 @@ function RatePlot({
   );
 }
 export function Usage({ groups, navigate }: StudioProps) {
-  const { tick, nodes, settings, isDemo, source } = useKivo();
+  const { tick, nodes, settings, isDemo, source, refresh } = useKivo();
+  const [live,showLive]=useState(false), [prices,showPrices]=useState(false),[busy,setBusy]=useState(false);
+  const [sync,showSync]=useState("");
+  async function reload() {
+    setBusy(true);
+    try { await refresh(); showSync(clock(Date.now())); }
+    catch { showSync("刷新失败"); }
+    finally { setBusy(false); }
+  }
   const [node, setNode] = useState(""),
     [agent, setAgent] = useState(""),
     [q, search] = useState("");
@@ -217,6 +228,16 @@ export function Usage({ groups, navigate }: StudioProps) {
   return (
     <div className="page-inner workdesk usage">
       <Head title="用量分析">
+        <div className="fleet-filter meter-mode">
+          <button aria-pressed={!live} onClick={()=>showLive(false)}>用量统计</button>
+          <button aria-pressed={live} onClick={()=>showLive(true)}>实时速度</button>
+        </div>
+        {sync && <small aria-live="polite">{sync}</small>}
+        {!live && <button className="btn sm" onClick={()=>showPrices(!prices)} aria-pressed={prices}>
+          {prices ? <Check/> : <SlidersHorizontal/>} {prices?"收起单价":"模型单价"}
+        </button>}
+        <button className="btn sm" onClick={()=>void reload()} disabled={busy}><RefreshCw/>{busy?"刷新中":"刷新"}</button>
+        {live && <>
         <button
           className="btn sm"
           disabled={!rows.length}
@@ -226,6 +247,7 @@ export function Usage({ groups, navigate }: StudioProps) {
           <ArrowDownToLine />
           导出 CSV
         </button>
+        </>}
       </Head>
       <div className="desk-tools usage-tools">
         <Filter
@@ -235,13 +257,12 @@ export function Usage({ groups, navigate }: StudioProps) {
           value={node}
           set={setNode}
         />
-        <Filter
-          label="用量 Agent"
-          all="全部 Agent"
-          options={groups.map((g) => [g.type, g.meta.name])}
-          value={agent}
-          set={setAgent}
-        />
+        <div className="meter-agents" aria-label="筛选 Agent">
+          <button aria-pressed={!agent} onClick={()=>setAgent("")}>全部</button>
+          {groups.filter(g=>g.installed||g.sessions.length).map(g=>
+            <button key={g.type} aria-label={"筛选 "+g.meta.name} title={g.meta.name} aria-pressed={agent===g.type}
+              onClick={()=>setAgent(agent===g.type?"":g.type)}><AgentIcon type={g.type} size={17}/></button>)}
+        </div>
         <Find label="用量搜索" set={search} value={q} />
         {(q || agent || node) && (
           <button className="text-link" onClick={reset}>
@@ -249,6 +270,7 @@ export function Usage({ groups, navigate }: StudioProps) {
           </button>
         )}
       </div>
+      {!live ? <UsageMeter rows={rows} navigate={navigate} edit={prices} /> : <>
       <div className="usage-metrics desk-pane">
         {[
           ["已上报输出", reported.length ? fmtNum(total) : "—", "tokens"],
@@ -343,6 +365,7 @@ export function Usage({ groups, navigate }: StudioProps) {
         ))}
         {!rows.length && <div className="desk-empty">当前筛选下没有会话</div>}
       </div>
+      </>}
     </div>
   );
 }

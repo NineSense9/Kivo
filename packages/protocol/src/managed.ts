@@ -28,6 +28,9 @@ export interface ManagedRun {
   toolCalls?: number;
   failedTools?: number;
   artifact?: ArtifactProof;
+  pendingTools?: Set<string>;
+  failedPatch?: boolean;
+  changedFiles?: string[];
   failedTurn?: boolean;
   completedTurn?: boolean;
   failure?: import("./types.js").ExecutionProof["failure"];
@@ -105,7 +108,7 @@ export class ManagedRuns {
       codexSandbox: req.codexSandbox,
       runId: randomUUID(),
       threadId: opts.threadId,
-      title: req.title?.trim() || this.type + " 任务",
+      title: req.title?.trim() || (req.artifact ? "交付 " + req.artifact.output.split(/[\\/]/).at(-1) : this.type + " 任务"),
       workspacePath: cwd,
       model: req.model,
       state: "running",
@@ -148,14 +151,16 @@ export class ManagedRuns {
       r.child = undefined;
       const allToolsFailed = !!r.toolCalls && r.failedTools === r.toolCalls;
       if (!r.stopRequested) r.failure = r.failedTurn ? "turn" : code !== 0 ? "exit" :
-        allToolsFailed ? "tools" : opts.structured && this.type==="codex" && !r.completedTurn ? "incomplete" : undefined;
+        allToolsFailed || r.failedPatch ? "tools" :
+        opts.structured && (!r.completedTurn || r.pendingTools?.size) ? "incomplete" : undefined;
       r.state = r.stopRequested ? "paused" : r.failure ? "error" : "done";
       if (check && r.state === "done") r.artifact = check();
       if (r.stopRequested) r.summary = "停止请求后，CLI 进程已退出";
       else if (r.failedTurn) r.summary = "Agent 报告本轮执行失败";
       else if (code !== 0 && opts.structured) r.summary = "CLI 异常退出，请检查本机 Agent 日志";
       else if (allToolsFailed) r.summary = "工具调用全部失败，请在执行时间线中核对原因和产物";
-      else if (r.failure==="incomplete") r.summary = "未收到 Codex 本轮结束事件，请检查执行记录";
+      else if (r.failedPatch) r.summary = "有文件修改失败，请检查目标文件及后续操作";
+      else if (r.failure==="incomplete") r.summary = "执行记录不完整，请检查本轮及工具的结束事件";
       else if (!r.summary || r.summary === opts.initial || r.summary === "等待 Agent 输出")
         r.summary = code === 0 ? "CLI 正常退出" : "CLI 异常退出";
       this.prune();
@@ -228,6 +233,12 @@ export class ManagedRuns {
         summary: r.summary,
         pid: r.child?.pid,
         outputTokens: r.usage?.outputTokens,
+        usage: r.usage && r.endedAt ? [{
+          at: Date.parse(r.endedAt), model:r.model, output:r.usage.outputTokens, cache:r.usage.cacheReadTokens,
+          input: this.type==="codex" ? (r.usage.cacheReadTokens!==undefined &&
+            r.usage.inputTokens>=r.usage.cacheReadTokens ? r.usage.inputTokens-r.usage.cacheReadTokens : undefined)
+            : r.usage.inputTokens,
+        }] : undefined,
         startedAt: r.startedAt,
         updatedAt: r.updatedAt,
         metadata: {
@@ -237,6 +248,7 @@ export class ManagedRuns {
           failedTools:r.failedTools,
           failure:r.failure,
           artifact:r.artifact,
+          changedFiles:r.changedFiles,
           requestId: r.requestId,
           runId: r.runId,
           exitCode: r.exitCode,

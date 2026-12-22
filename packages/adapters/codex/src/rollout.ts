@@ -5,7 +5,7 @@ import {
   parsePlanItems,
   round1,
   snippet,
-  type AgentState,
+  type AgentState, type UsageEvent,
   type PlanItem,
   type SessionMetrics,
   type SubagentSnapshot,
@@ -13,6 +13,7 @@ import {
 } from "@kivo/protocol";
 
 export interface ParsedRollout {
+  usage:UsageEvent[];
   steps: TimelineStep[];
   plan: PlanItem[];
   subagents: SubagentSnapshot[];
@@ -64,6 +65,9 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
   const steps: TimelineStep[] = [];
   const byCall = new Map<string, TimelineStep>();
   const metrics = emptyMetrics();
+  const usage:UsageEvent[]=[];
+  let previousTotal:string|undefined;
+  const valid=(n:unknown):n is number=>typeof n==="number" && Number.isSafeInteger(n) && n>=0;
   let plan: PlanItem[] = [];
   const subagents: SubagentSnapshot[] = [];
   const subByCall = new Map<string, SubagentSnapshot>();
@@ -152,6 +156,20 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
         }
         const out = last?.output_tokens ?? 0;
         const gap = ts - boundaryMs;
+        // Some token_count events only refresh the quota and repeat the last usage.
+        const key = valid(total?.input_tokens) && valid(total?.output_tokens) ?
+          [total.input_tokens,total.output_tokens].join("/") : undefined;
+        if (last && Number.isFinite(ts) && (key===undefined || key!==previousTotal) &&
+            (valid(last.input_tokens) || valid(last.output_tokens))) {
+          const cache = valid(last.cached_input_tokens) ? last.cached_input_tokens : undefined;
+          const input = valid(last.input_tokens) && cache!==undefined && last.input_tokens>=cache ?
+            last.input_tokens-cache : undefined;
+          const event:UsageEvent = {at:ts, input,cache,output:valid(last.output_tokens)?last.output_tokens:undefined,
+            model:metrics.model?.slice(0,96)};
+          if(out>=20 && gap>=1000 && gap<=600000 && out*1000/gap<=500) event.speed=round1(out*1000/gap);
+          usage.push(event);
+          previousTotal=key;
+        }
         if (out >= 20 && Number.isFinite(gap) && gap >= 1000 && gap <= 10 * 60_000) {
           const rate = round1(out / (gap / 1000));
           if (rate <= 500) {
@@ -280,6 +298,7 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
         : [...trimmed].reverse().find((s) => s.kind === "tool" || s.kind === "thinking")?.tool;
 
   return {
+    usage:usage.slice(-64),
     steps: trimmed,
     plan,
     subagents: subagents.slice(-12),

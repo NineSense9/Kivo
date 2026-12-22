@@ -14,6 +14,7 @@ export interface AdapterCapabilities {
   workspaceDispatch?: boolean;
   codexSandbox?: boolean;
   artifactCheck?: boolean;
+  artifactCollect?:boolean;
   l2Approve: boolean;
   l2Abort: boolean;
   l2FocusWindow: boolean;
@@ -38,7 +39,18 @@ export interface AgentDiscoveryResult {
   notes?: string;
 }
 
+// Narrow telemetry only. No request body, path, response or session identifiers.
+export interface UsageEvent {
+  at:number;
+  model?:string;
+  input?:number;
+  cache?:number;
+  output?:number;
+  speed?:number;
+}
+
 export interface AgentSessionSnapshot {
+  usage?: UsageEvent[];
   sessionId: string;
   nodeId: string;
   adapterType: string;
@@ -237,7 +249,7 @@ export interface NotificationRecord {
 
 export type LlmApiProtocol = "openai-chat" | "openai-responses" | "anthropic-messages" | "gemini-generate" | "ollama-native";
 
-export type ArtifactRule = {output:string;source?:string};
+export type ArtifactRule = {output:string;source?:string;collect?:true};
 export interface ArtifactProof {
   ruleHash:string;
   status:"verified"|"missing"|"empty"|"unchanged"|"mismatch"|"source_changed"|"unreadable";

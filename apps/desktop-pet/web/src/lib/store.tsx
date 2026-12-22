@@ -74,6 +74,7 @@ interface CloudSnapshot {
   offlineQueue?: unknown[];
   deliveryMode?:"disk"|"memory"|"error";
   artifactCheck?:boolean;
+  artifactCollect?:boolean;
   deliveries?:Delivery[];
 }
 
@@ -121,6 +122,7 @@ export interface KivoContextValue {
   deliveries:Delivery[];
   deliveryMode:CloudSnapshot["deliveryMode"];
   controllerChecks:boolean;
+  controllerCollect:boolean;
   deliveryAction:(id:string,action:"cancel"|"check")=>Promise<ReceiptResult>;
   dispatch: (req: DispatchTaskRequest) => Promise<DispatchTaskResult>;
   abortSession: (nodeId: string, adapterType: string, sessionId: string, runId?:string) => Promise<boolean>;
@@ -1179,6 +1181,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     fetchQuota,
     deliveries:isDemo||cloudLink!=="online"?[]:cloud?.deliveries??[],
     deliveryMode:isDemo||cloudLink!=="online"?undefined:cloud?.deliveryMode,
+    controllerCollect:!isDemo && cloudLink==="online" && cloud?.artifactCollect===true &&
+      !!settings.cloudToken?.trim() && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(settings.cloudUrl),
     controllerChecks:cloudLink==="online" && cloud?.artifactCheck===true,
     async deliveryAction(id,action){
       if(isDemo||cloudLink!=="online"||!cloud?.deliveryMode)throw Error("主控未连接");

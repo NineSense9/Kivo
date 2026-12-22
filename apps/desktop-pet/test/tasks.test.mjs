@@ -185,3 +185,8 @@ test("receipt query messages distinguish partial proof, full proof and older con
   assert.match(receiptMessage({status:"accepted",check:"unavailable"}), /核实/);
   assert.doesNotMatch(receiptMessage({status:"accepted"}), /完成|已结束|查询成功/);
 });
+
+test("file tasks describe the output even after a restart",()=>{
+ const [task]=taskRows([],[{...receipt,artifact:{output:"reports/weekly.md",collect:true}}],[]);
+ assert.equal(task.title,"交付 weekly.md");
+});

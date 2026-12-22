@@ -1,4 +1,4 @@
-import {validateSandbox} from "@kivo/protocol";
+import {validateSandbox, artifactKey, collectionLimit, collectionWindow, FileReceiver} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
 import { Deliveries, deviceKey, reply, signature, supports, type Delivery } from "./deliveries.js";
 import crypto from "node:crypto";
@@ -518,6 +518,7 @@ export class KivoCloudServer {
       offlineQueue: this.deliveries.list().filter(t=>t.status==="queued"),
       deliveryMode: this.deliveries.mode,
       artifactCheck: true,
+      artifactCollect: this.lanProtected(),
       deliveries: this.deliveries.list(),
       majorEvents: this.majorEvents.slice(-30),
       notifications: this.notifications.slice(-20),
@@ -1104,6 +1105,9 @@ export class KivoCloudServer {
     const nodeId=target.nodeId;
     const sock=this.nodeSockets.get(nodeId);
     const online=!!(target.online && sock && sock.readyState===WebSocket.OPEN);
+    if (request.artifact?.collect && (!allowOfflineQueue || !online || !this.lanProtected() ||
+        !this.pairedDevices.get(nodeId)?.tokenHash || this.pairedDevices.get(nodeId)?.status!=="allowed"))
+      return refuse("取回文件需要启用密码保护，并选择已配对的在线设备");
     if(!allowOfflineQueue){
       if(!online)return {...refuse("等待目标设备上线"),nodeId,queued:true};
       return this.sendDispatchOverSocket(sock!,"task-"+crypto.randomUUID(),nodeId,request,cloudEval.decision);
@@ -1146,6 +1150,7 @@ export class KivoCloudServer {
     const wire: WireMessage = {
       type: "dispatch_task",
       taskId,
+      receiver: request.artifact?.collect ? this.receiver.address : undefined,
       request: { ...request, nodeId },
       cloudDecision,
     };
@@ -1247,9 +1252,34 @@ export class KivoCloudServer {
     }catch{return "unavailable"}finally{this.reconciling.delete(item.taskId);this.broadcastCluster()}
   }
 
+  private readonly receiver = new FileReceiver();
+  private fetchingFile = false;
+  private async collectFile(taskId:string) {
+    const row=this.deliveries.list().find(t=>t.taskId===taskId);
+    if (!row || this.fetchingFile || !row.artifact?.collect || row.execution?.state!=="done") return;
+    const proof=row.execution.artifact, id=row.targetNodeId, sock=this.nodeSockets.get(id);
+    if (!sock || !proof || proof.status!=="verified" || !proof.bytes || proof.bytes>collectionLimit ||
+        proof.ruleHash!==artifactKey(row.artifact)) return;
+    const valid=()=>{
+      const paired=this.pairedDevices.get(id), node=this.nodes.get(id), t=this.deliveries.find(row.requestId);
+      return this.lanProtected() && !this.stopping && !this.deliveries.fault &&
+        this.nodeSockets.get(id)===sock && node?.online && paired?.status==="allowed" && paired.tokenHash &&
+        t?.device===deviceKey(node,paired.tokenHash) && t.status==="accepted" && t.taskId===taskId &&
+        t.execution?.state==="done" && t.execution.artifact?.sha256===proof.sha256 && Date.now()-Date.parse(t.execution.endedAt)<=collectionWindow;
+    };
+    if (!valid()) return;
+    this.fetchingFile=true;
+    try {
+      const {result}=await this.requestNodeRpc(id,"collect_file",{attemptId:row.requestId});
+      const data=await this.receiver.open(result,proof);
+      if (valid()) return data;
+    } catch { /* No raw node errors or file bytes in response diagnostics. */ }
+    finally { this.fetchingFile=false; }
+  }
+
   private requestNodeRpc(
     nodeId: string,
-    method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt",
+    method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt" | "collect_file",
     params: { adapterType?: string; sessionId?: string; dirPath?: string; approvalId?: string; attemptId?: string }
   ): Promise<{ result?: unknown; error?: string }> {
     const sock = this.nodeSockets.get(nodeId);
@@ -1261,7 +1291,7 @@ export class KivoCloudServer {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(requestId);
         resolve({ error: "Timed out waiting for node response" });
-      }, 8000);
+      }, method==="collect_file"?20000:8000);
       this.pendingRpc.set(requestId, { socket: sock, resolve: (msg) => {
         clearTimeout(timer);
         resolve(msg);
@@ -1627,6 +1657,22 @@ export class KivoCloudServer {
           return;
         }
 
+        const file=url.pathname.match(/^\/api\/deliveries\/(task-[a-f0-9-]+)\/file$/);
+        if (req.method==="POST" && file) {
+          const origin=req.headers.origin;
+          const token=req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+          if (!isLoopbackAddress(req.socket.remoteAddress) || !token ||
+              (token!==this.consoleToken && !this.verifySessionToken(token)) ||
+              (origin && origin!=="null" && origin!=="http://"+req.headers.host)) {
+            sendJson(res,403,{error:"请在主控电脑解锁 Kivo 后取回文件"});return;
+          }
+          const data=await this.collectFile(file[1]);
+          if (!data) {sendJson(res,409,{error:"取回失败，请确认设备在线、文件未改变且授权仍有效"});return;}
+          res.writeHead(200,{"Content-Type":"application/octet-stream","Cache-Control":"no-store",
+            "X-Content-Type-Options":"nosniff","Access-Control-Allow-Origin":origin || "null",
+            "Content-Length":data.byteLength});
+          res.end(data);return;
+        }
         const action=url.pathname.match(/^\/api\/deliveries\/(task-[a-f0-9-]+)\/(cancel|check)$/);
         if(req.method==="POST"&&action){
           const item=this.deliveries.list().find(t=>t.taskId===action[1]);

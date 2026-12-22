@@ -7,3 +7,4 @@ export * from "./managed.js";
 export * from "./updates.js";
 export * from "./execution.js";
 export * from "./artifact.js";
+export * from "./collection.js";

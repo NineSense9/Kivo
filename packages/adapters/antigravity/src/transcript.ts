@@ -5,7 +5,7 @@ import {
   round1,
   snippet,
   unwrapString,
-  type PlanItem,
+  type PlanItem, type UsageEvent,
   type SessionMetrics,
   type SubagentSnapshot,
   type TimelineStep,
@@ -32,6 +32,7 @@ interface TranscriptRecord {
 }
 
 export interface ParsedTranscript {
+  usage:UsageEvent[];
   steps: TimelineStep[];
   plan: PlanItem[];
   subagents: SubagentSnapshot[];
@@ -122,6 +123,8 @@ export function parseAntigravityTranscript(
   opts: { running: boolean; maxSteps?: number }
 ): ParsedTranscript {
   const records: TranscriptRecord[] = [];
+  const usage:UsageEvent[]=[];
+  const count=(n?:number)=>Number.isSafeInteger(n) && n!>=0 ? n : undefined;
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue;
     try {
@@ -194,6 +197,9 @@ export function parseAntigravityTranscript(
         }
       }
 
+      if (Number.isFinite(t) && (count(r.input_tokens)!==undefined || count(r.output_tokens)!==undefined))
+        usage.push({at:t,model:typeof r.model==="string"?r.model.slice(0,96):undefined,
+          input:count(r.input_tokens),cache:count(r.cache_read_tokens),output:count(r.output_tokens),speed:rate});
       const calls = r.tool_calls ?? [];
       if (calls.length === 0) {
         steps.push({
@@ -386,6 +392,7 @@ export function parseAntigravityTranscript(
     : (lastMeaningful?.title ?? focus);
 
   return {
+    usage:usage.slice(-64),
     steps: trimmed,
     plan,
     subagents: subagents.slice(-12),

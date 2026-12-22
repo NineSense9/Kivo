@@ -1,4 +1,4 @@
-import {ArtifactPreflightError, validateSandbox} from "@kivo/protocol";
+import {ArtifactPreflightError, validateSandbox, fileRecipient, collectionWindow, readDeliveryFile, type ArtifactRule} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -56,7 +56,9 @@ interface PersistedNodeConfig {
   displayName?: string;
 }
 
+type Receiver = {seal: ReturnType<typeof fileRecipient>; generation:number};
 interface HeldTask {
+  receiver?: Receiver;
   fp: string;
   approval: PendingApproval;
   request: DispatchTaskRequest;
@@ -105,6 +107,28 @@ export class KivoLocalDaemon {
   private readonly dispatchReceipts = new Map<string, {
     fingerprint: string; result: Promise<DispatchTaskResult>; settled: boolean;
   }>();
+  private generation = 0;
+  private collecting = false;
+  private readonly grants = new Map<string, Receiver & {
+    cwd:string; rule:ArtifactRule; session:string; adapter:string; fingerprint:string;
+  }>();
+
+  private async collectFile(id?:string) {
+    const grant = id && this.grants.get(id);
+    if (!id || !grant || grant.generation!==this.generation || this.collecting ||
+        this.updateHeld || !this.cloudToken) throw Error("unavailable");
+    const result = this.lookupDispatch(id, grant.adapter, grant.fingerprint);
+    const proof = result?.execution;
+    if (result?.sessionId!==grant.session || proof?.state!=="done" || !proof.artifact ||
+        Date.now()-Date.parse(proof.endedAt)>collectionWindow) throw Error("unavailable");
+    this.collecting = true;
+    try {
+      const bytes = readDeliveryFile(grant.cwd,grant.rule,proof.artifact);
+      return await grant.seal(bytes,proof.artifact.ruleHash);
+    } catch { throw Error("unavailable"); }
+    finally { this.collecting=false; }
+  }
+
   private readonly heldTasks = new Map<string, HeldTask>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly eventLog: AgentEvent[] = [];
@@ -218,7 +242,8 @@ export class KivoLocalDaemon {
       online: true,
       lastHeartbeatAt: new Date().toISOString(),
       tags: this.tags,
-      adapters: this.discoveredAdapters,
+      adapters: this.discoveredAdapters.map(a=>a.capabilities.artifactCheck && this.cloudToken && this.journal
+        ? {...a,capabilities:{...a.capabilities,artifactCollect:true}} : a),
       sessions,
       pendingApprovals: [...this.pendingApprovals.values()],
     };
@@ -335,16 +360,19 @@ export class KivoLocalDaemon {
 
   async dispatchTask(
     request: DispatchTaskRequest,
-    cloudDecision: PolicyDecision = "allow"
+    cloudDecision: PolicyDecision = "allow",
+    receiver?: Receiver
   ): Promise<DispatchTaskResult> {
+    if (request.artifact?.collect && (!receiver || !this.cloudToken || !this.journal))
+      return {dispatched:false,nodeId:this.nodeId,adapterType:request.adapterType,message:"取回文件需要已配对的主控与执行节点"};
     if (this.updateHeld) return {dispatched:false,nodeId:this.nodeId,adapterType:request.adapterType,message:"Kivo 正在更新，请稍后派发"};
     this.launching++;
-    try { return await this.dispatchChecked(request,cloudDecision); }
+    try { return await this.dispatchChecked(request,cloudDecision,receiver); }
     finally { this.launching--; }
   }
 
   private launching = 0;
-  private async dispatchChecked(request: DispatchTaskRequest, cloudDecision: PolicyDecision): Promise<DispatchTaskResult> {
+  private async dispatchChecked(request: DispatchTaskRequest, cloudDecision: PolicyDecision, receiver?:Receiver): Promise<DispatchTaskResult> {
     if (request.nodeId !== undefined && request.nodeId !== this.nodeId)
       return {dispatched:false,nodeId:this.nodeId,adapterType:request.adapterType,message:"Target node mismatch"};
     try { validateSandbox(request,true); }
@@ -372,7 +400,7 @@ export class KivoLocalDaemon {
         if (this.journal && !this.journal.claim(id,copy.adapterType,fp)) {
           return this.lookupDispatch(id,copy.adapterType,fp) ?? unknownDispatch(this.nodeId,copy.adapterType);
         }
-        const reply = await this.dispatchOnce(copy,cloudDecision);
+        const reply = await this.dispatchOnce(copy,cloudDecision,receiver);
         if (!reply.requiresApproval && !reply.dispatched && !reply.uncertain) this.journal?.advance(id,"closed");
         return reply;
       } catch {
@@ -404,7 +432,7 @@ export class KivoLocalDaemon {
     this.heldTasks.delete(approvalId);
   }
 
-  private async dispatchOnce(request: DispatchTaskRequest, cloudDecision: PolicyDecision): Promise<DispatchTaskResult> {
+  private async dispatchOnce(request: DispatchTaskRequest, cloudDecision: PolicyDecision, receiver?:Receiver): Promise<DispatchTaskResult> {
     const actionClass: ActionClass =
       request.nodeId && request.nodeId !== this.nodeId ? "cross_machine" : "dispatch_task";
 
@@ -435,7 +463,8 @@ export class KivoLocalDaemon {
         adapterType: request.adapterType,
         actionClass,
         title: request.title ?? `Dispatch to ${request.adapterType}`,
-        detail: (request.artifact ? "核验文件 " + request.artifact.output +
+        detail: (request.artifact?.collect ? "允许主控取回 " + request.artifact.output + " · 完成后 30 分钟内 · ≤ 4 MiB\n" : "") +
+          (request.artifact ? "核验文件 " + request.artifact.output +
           (request.artifact.source ? " · 与 " + request.artifact.source + " 原文比对" : " · 新增或内容变化") + "\n" : "") +
           (request.codexSandbox==="workspace-write" ? "授权本次 Codex 工作区写入 · " + request.prompt :
             localEval.reason + " · " + request.prompt.slice(0,140)),
@@ -446,7 +475,7 @@ export class KivoLocalDaemon {
       };
       if (request.requestId) this.journal?.advance(request.requestId,"pending",approvalId);
       this.pendingApprovals.set(approvalId, approval);
-      this.heldTasks.set(approvalId, { approval, request, fp:fingerprint(request,cloudDecision) });
+      this.heldTasks.set(approvalId, { approval, request, receiver, fp:fingerprint(request,cloudDecision) });
 
       this.emitEvent({
         adapterType: request.adapterType,
@@ -574,7 +603,8 @@ export class KivoLocalDaemon {
     if (allow && held) {
       const evaluation = evaluatePolicy(this.policy, {nodeId:this.nodeId,adapterType:approval.adapterType,
         actionClass:approval.actionClass, workspacePath:held.request.workspacePath,command:held.request.prompt});
-      if (evaluation.decision === "deny") allow = false;
+      if (evaluation.decision === "deny" || (held.request.artifact?.collect &&
+          held.receiver?.generation!==this.generation)) allow = false;
     }
     approval.status = allow ? "approved" : "denied";
     approval.resolvedBy = resolvedBy;
@@ -599,6 +629,12 @@ export class KivoLocalDaemon {
         try {
           if (id) this.journal?.advance(id,"launching",approvalId);
           const out = await this.executeDispatch(held.request,approvalId);
+          if (id && out.dispatched && out.sessionId && held.request.artifact?.collect &&
+              held.receiver?.generation===this.generation) {
+            if (this.grants.size>=128) this.grants.delete(this.grants.keys().next().value!);
+            this.grants.set(id,{...held.receiver, session:out.sessionId, rule:{...held.request.artifact},
+              adapter:held.request.adapterType, cwd:held.request.workspacePath!, fingerprint:held.fp});
+          }
           if (id && !out.dispatched && !out.uncertain) this.journal?.advance(id,"closed",approvalId,undefined,out.preflightFailed);
           return out;
         } catch { return unknownDispatch(this.nodeId,held.request.adapterType); }
@@ -914,6 +950,10 @@ export class KivoLocalDaemon {
   }
 
   async updateUplink(patch: { cloudUrl?: string; cloudToken?: string; displayName?: string; clearToken?: boolean }) {
+    if (patch.cloudUrl!==undefined || patch.clearToken || patch.cloudToken!==undefined) {
+      this.generation++;
+      this.grants.clear();
+    }
     if (patch.displayName !== undefined && patch.displayName.trim()) {
       this.displayName = patch.displayName.trim();
     }
@@ -1051,8 +1091,14 @@ export class KivoLocalDaemon {
     ws.on("message", async (raw) => {
       try {
         const msg = JSON.parse(raw.toString("utf8")) as WireMessage;
+        if (this.cloudWs!==ws) return;
         if (msg.type === "dispatch_task") {
-          const result = await this.dispatchTask(msg.request, msg.cloudDecision);
+          let receiver:Receiver|undefined;
+          if (msg.request.artifact?.collect && msg.receiver) {
+            try { receiver = {seal:fileRecipient(msg.receiver), generation:this.generation}; }
+            catch { /* A malformed recipient must not create a grant. */ }
+          }
+          const result = await this.dispatchTask(msg.request, msg.cloudDecision, receiver);
           const reply: WireMessage = { type: "dispatch_result", taskId: msg.taskId, result };
           if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(reply));
         } else if (msg.type === "approval_response") {
@@ -1065,7 +1111,8 @@ export class KivoLocalDaemon {
           let reply: WireMessage;
           try {
             const result =
-              msg.method === "dispatch_receipt" && msg.params.attemptId && msg.params.adapterType
+              msg.method === "collect_file" ? await this.collectFile(msg.params.attemptId)
+              : msg.method === "dispatch_receipt" && msg.params.attemptId && msg.params.adapterType
                 ? { attemptId:msg.params.attemptId, receipt:this.lookupDispatch(msg.params.attemptId,msg.params.adapterType) }
               : msg.method === "stop_worker"
                 ? await this.stopWorker(msg.params)
@@ -1112,6 +1159,7 @@ export class KivoLocalDaemon {
     if (this.mutations) return "等待正在处理的请求结束";
     if (this.cloudUrl && (!this.cloudConnected || this.cloudWs?.readyState !== WebSocket.OPEN))
       return "主控连接中断，等待恢复";
+    if (this.collecting) return "等待文件取回结束";
     if (this.launching || [...this.dispatchReceipts.values()].some(r => !r.settled)) return "正在启动任务";
     if (this.heldTasks.size) return "等待本机审批";
     for (const adapter of this.adapters.values()) if (adapter.hasActiveWork?.()) return "本机 Agent 正在执行任务";

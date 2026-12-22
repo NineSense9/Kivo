@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   ArrowUpRight,
+  Download,
   Check,
   ChevronRight,
   Copy,
@@ -27,6 +28,7 @@ import { hashQuery } from "../lib/router";
 import { sessionRoute, transfer, directoryValid, type StudioProps } from "../lib/studio";
 import { taskRows, labels, bucket, receiptMessage, type TaskRow } from "../lib/taskRows";
 import { unavailableLabel } from "../lib/dispatchHosts";
+import { downloadDelivery } from "../lib/collect";
 import { samples } from "./Deliveries";
 import "../styles/tasks.css";
 import type { ArtifactProof } from "../lib/types";
@@ -125,11 +127,13 @@ function ExecutionTrace({ t }: { t: TaskRow }) {
   );
 }
 function summary(t: TaskRow, online: boolean) {
-  if (t.phase==="error" && t.delivery?.execution?.failure==="incomplete") return "未收到 Codex 本轮结束事件。请在原设备核实结果，避免重复执行。";
+  if (t.phase==="error" && t.delivery?.execution?.failure==="incomplete") return "本轮或工具的结束记录不完整。请在原设备核实结果，避免重复执行。";
   if (t.phase==="error" && t.delivery?.execution?.failure==="turn") return "Agent 报告本轮失败，请查看会话中的最后一步。";
   if (t.phase==="preflight") return fileHint.preflight;
   if (t.phase==="error" && t.delivery?.execution?.failedTools && t.delivery.execution.failedTools===t.delivery.execution.toolCalls)
     return "工具调用全部失败，请在执行设备检查 Agent 运行环境和工具权限。";
+  if (t.phase==="error" && t.delivery?.execution?.failure==="tools")
+    return "有文件修改失败，请核对执行时间线与目标文件。";
   if (t.phase === "unverified")
     return online
       ? "设备已签收超过 2 分钟，尚无匹配的执行会话或结束回执。可核实回执，或在目标电脑检查文件。核实不会重新执行任务。"
@@ -188,6 +192,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
     deliveries,
     deliveryMode,
     deliveryAction,
+    controllerCollect,
     hives,
     isDemo,
     refresh,
@@ -260,6 +265,21 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
     m = s?.metadata;
   const proof = t && rowProof(t);
   const file = proof?.artifact ?? (!d ? m?.artifact as ArtifactProof | undefined : undefined);
+  const changes = m?.managedByKivo && Array.isArray(m.changedFiles) ?
+    m.changedFiles.filter((x):x is string=>typeof x==="string").slice(0,12) : [];
+  const [fetching,setFetching]=useState("");
+  const expires = proof ? Date.parse(proof.endedAt)+1800000 : 0;
+  const disabledReason = !controllerCollect ? "请在主控电脑解锁后取回" :
+    !n?.online ? "等待设备上线" : (file?.bytes ?? 0)>4194304 ? "文件超过 4 MiB，请在原设备查看" :
+    !pairedDevices.some(p=>p.nodeId===t?.nodeId && p.status==="allowed") ? "设备授权不可用" :
+    Date.now()>=expires ? "取回授权已过期，文件仍在原设备" : "";
+  const download=async()=>{
+    if(!d || fetching || disabledReason) return;
+    setFetching(d.taskId);
+    try { say(await downloadDelivery(settings.cloudUrl,settings.cloudToken!,d)); }
+    catch { say("未能完成取回，请检查网络后重试。无需重新派发"); }
+    finally { setFetching(""); }
+  };
   const startedAt =
     proof?.startedAt ?? (typeof m?.turnStartedAt === "string" ? m.turnStartedAt : s?.startedAt);
   const endedAt = proof?.endedAt ?? (typeof m?.endedAt === "string" ? m.endedAt : undefined);
@@ -564,6 +584,12 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                       </strong>
                       {file?.status==="verified" ? <>
                         <p>{d?.artifact?.source ? "与 "+d.artifact.source+" 原文一致，源文件内容未变" : "非空文件已新增或内容已更新"} · {file.bytes?.toLocaleString()} 字节</p>
+                        {d?.artifact?.collect && <div className="tk-retrieve">
+                          <button type="button" className="btn primary sm" disabled={!!fetching || !!disabledReason} onClick={()=>void download()}>
+                            <Download size={14}/>{fetching===d.taskId ? "正在取回…" : "取回文件"}
+                          </button>
+                          <span>{disabledReason || new Date(expires).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",hour12:false})+" 前可取回 · 重启后台后失效"}</span>
+                        </div>}
                         {file.sha256 && <div title={file.sha256}><span>SHA-256</span><code>{short(file.sha256)}</code>
                           <button className="tk-copy" aria-label="复制文件摘要" onClick={()=>void copy(file.sha256!)}><Copy size={13}/></button></div>}
                       </> : <p>{file ? fileHint[file.status] : "缺少与本次规则匹配的核验记录，请在执行设备核对文件。"}</p>}
@@ -582,9 +608,13 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                       )}
                       {t.phase === "approval" ? "审批内容" : t.phase === "unverified" ? "缺少执行结果" :
                         t.phase==="invalidFile" && s ? "Agent 回复 · 以文件核验为准" :
-                        t.phase==="error" || t.phase==="preflight" ? "需要处理" : s ? "最近动态" : "当前进度"}
+                        t.phase==="error" || t.phase==="preflight" ? "需要处理" : s && ["verified","done"].includes(t.phase) ? "执行摘要" : s ? "最近动态" : "当前进度"}
                     </strong>
                     <p>{summary(t, !!n?.online)}</p>
+                    {changes.length>0 && <details className="tk-changes" open={changes.length<4}>
+                      <summary>Agent 报告的文件改动 · 未独立核验</summary>
+                      {changes.map((path,i)=><button type="button" key={i} title="复制相对路径" onClick={()=>void copy(path)}><code>{path}</code><Copy size={13}/></button>)}
+                    </details>}
                     {s?.progress && s.progress.total > 0 && (
                       <div className="tk-progress">
                         <progress value={s.progress.done} max={s.progress.total} />

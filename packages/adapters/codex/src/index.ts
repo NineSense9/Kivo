@@ -399,6 +399,7 @@ export class CodexAdapter implements AgentAdapter {
         const prevKnown = this.lastKnown.get(s.sessionId);
         const parsed = await this.loadRollout(s.sessionId, 1024 * 1024);
         if (!parsed) return;
+        s.usage = parsed.usage;
         s.state = parsed.inferredState;
         s.currentStep = parsed.currentStep;
         s.currentTool = parsed.currentTool;

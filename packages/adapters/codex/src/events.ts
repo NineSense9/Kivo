@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { ManagedRun, TimelineStep } from "@kivo/protocol";
 
 const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
@@ -79,6 +80,25 @@ export function codexEvent(run: ManagedRun, raw: string) {
   if (!message && old?.status !== step.status) {
     if (step.status === "error") run.failedTools = (run.failedTools ?? 0) + 1;
     else if (old?.status === "error") run.failedTools = (run.failedTools ?? 1) - 1;
+  }
+  if (!message) {
+    const pending = (run.pendingTools ??= new Set());
+    if (step.status === "running") pending.add(id);
+    else pending.delete(id);
+    if (item.type === "file_change") {
+      if (error) run.failedPatch = true;
+      if (step.status === "done" && Array.isArray(item.changes) && run.workspacePath) {
+        const files = new Set(run.changedFiles);
+        for (const change of item.changes.slice(0, 64)) {
+          if (files.size >= 12) break;
+          if (typeof change?.path !== "string" || change.path.length > 1024) continue;
+          const name = path.relative(run.workspacePath, path.resolve(run.workspacePath, change.path)).replaceAll("\\", "/");
+          if (name && name.length <= 240 && !/(?:^|\/)\.|[\x00-\x1f:\u202A-\u202E\u2066-\u2069]/.test(name) && !path.isAbsolute(name))
+            files.add(name);
+        }
+        run.changedFiles = [...files];
+      }
+    }
   }
   run.summary = message ? item.text.slice(0, 240) : title + (error ? " · 失败" : "");
 }

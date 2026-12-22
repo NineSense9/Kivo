@@ -75,6 +75,7 @@ interface ManagedAgyCliSession {
   outputTokens: number;
   inputTokens: number;
   cacheReadTokens: number;
+  usage?: import("@kivo/protocol").UsageEvent[];
   lastTokPerSec?: number;
   tokPerSecHistory: number[];
   steps: TimelineStep[];
@@ -338,6 +339,7 @@ export class AntigravityAdapter implements AgentAdapter {
         currentTool: cli.currentTool,
         model: cli.model,
         outputTokens: cli.outputTokens || undefined,
+        usage: cli.usage,
         tokPerSec: cli.state === "running" || cli.state === "thinking" ? cli.lastTokPerSec : undefined,
         startedAt: cli.startedAt,
         updatedAt: cli.updatedAt,
@@ -395,6 +397,7 @@ export class AntigravityAdapter implements AgentAdapter {
       [...targets].map(async (s) => {
         const parsed = await this.loadParsed(s.sessionId, s.state === "running", 768 * 1024);
         if (!parsed) return;
+        s.usage = parsed.usage;
         s.currentStep = parsed.currentStep;
         s.currentTool = parsed.currentTool;
         s.model = parsed.metrics.model;
@@ -767,6 +770,10 @@ export class AntigravityAdapter implements AgentAdapter {
             session.outputTokens = turnPrevOut + outTok;
             session.inputTokens = turnPrevIn + (r.usage.input_tokens ?? 0);
             session.cacheReadTokens = turnPrevCache + (r.usage.cache_read_tokens ?? 0);
+            if (Number.isSafeInteger(r.usage.output_tokens)) {
+              session.usage = [...(session.usage ?? []),{at:Date.now(),model:session.model,
+                input:r.usage.input_tokens,cache:r.usage.cache_read_tokens,output:outTok}].slice(-64);
+            }
             turnPrevOut = session.outputTokens;
             turnPrevIn = session.inputTokens;
             turnPrevCache = session.cacheReadTokens;

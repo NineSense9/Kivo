@@ -498,3 +498,14 @@
 .pair-checklist button {
   justify-self: start;
 }
+
+.tk-file .tk-retrieve { margin:12px 0 10px; gap:10px; }
+.tk-retrieve .btn { flex:none; }
+.tk-changes { border-top:1px solid var(--line-2); margin-top:12px; padding-top:10px; color:var(--text-2); font-size:12px; }
+.tk-changes summary { cursor:pointer; padding-bottom:4px; }
+.tk-changes button {
+  display:flex; justify-content:space-between; gap:8px; align-items:center; padding:6px 0;
+  width:100%; background:none; color:var(--text-1); border:0; cursor:pointer; text-align:left;
+}
+.tk-changes button:hover { color:var(--sel); }
+.tk-changes button svg { flex:none; }

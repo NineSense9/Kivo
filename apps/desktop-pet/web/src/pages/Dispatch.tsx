@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   Clock3,
   Cpu,
+  ChevronRight,
   FolderOpen,
   FolderSearch,
   FileCheck2,
@@ -116,7 +117,7 @@ function rememberWorkspaceForNode(nodeKey: string, dir: string): Record<string, 
 }
 
 export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate: (p: string) => void }) {
-  const { dispatch, policy, localNodeId, settings, isDemo, pairedDevices, deliveryMode, controllerChecks, link } = useKivo();
+  const { dispatch, policy, localNodeId, settings, isDemo, pairedDevices, deliveryMode, controllerChecks, controllerCollect, link } = useKivo();
   const [draft] = useState(getDraft);
   const [template,showTemplate]=useState<TextItem>();
   const append=(body:string)=>setPrompt(v=>v?v+"\n\n"+body:body);
@@ -142,7 +143,8 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const [check, setCheck] = useState<"off"|"file"|"copy">("off");
   const [output,setOutput]=useState("");
   const [source,setSource]=useState("");
-  function clearCheck() { setCheck("off");setOutput("");setSource(""); }
+  const [collect,setCollect]=useState(false);
+  function clearCheck() { setCollect(false);setCheck("off");setOutput("");setSource(""); }
   const [prompt, setPrompt] = useState(draft?.body || "");
   const entries = [...notes, ...addons.filter((x) => x.agents.includes(agent)).flatMap((x) => x.actions)];
   const expired = hashQuery().has("draft") && !draft;
@@ -161,9 +163,14 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const supportsAccess=agent==="codex" && chosenHost?.adapter.capabilities.codexSandbox===true;
   const writing=access==="workspace-write";
   const canCheck = (isTargetLocal || controllerChecks) && chosenHost?.adapter.capabilities.artifactCheck===true && (agent!=="codex" || writing);
-  const rule = check==="off" ? undefined : {output:output.trim(),source:check==="copy"?source.trim():undefined};
+  const canCollect = !isTargetLocal && controllerCollect && chosenNode?.online &&
+    chosenHost?.adapter.capabilities.artifactCollect && pairedDevices.some(p=>p.nodeId===nodeId && p.status==="allowed");
+  const rule = check==="off" ? undefined : {collect:collect ? true as const : undefined,output:output.trim(),source:check==="copy"?source.trim():undefined};
   const ruleError = !rule ? "" : !canCheck ? "该执行端暂不支持核验" :
     !workspace.trim() ? "请先选择工作目录" :
+    collect && !canCollect ? "请确认主控已解锁、设备在线并已配对" :
+    collect && rule.output && (!/\.(txt|md|csv|json|pdf|png|jpe?g|webp|docx|xlsx|pptx)$/i.test(rule.output) ||
+      /(^|[\\/])\.|[\u202a-\u202e\u2066-\u2069]/.test(rule.output)) ? "仅支持普通文档、数据和图片，请更换文件名" :
     !validFilename(rule.output) || (rule.source!==undefined && !validFilename(rule.source))
       ? "请填写工作区内的相对文件路径" :
     rule.source?.replaceAll("\\","/").toLowerCase()===rule.output.replaceAll("\\","/").toLowerCase()
@@ -638,12 +645,17 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
           )}
           {writing && workspace && !invalid && <div className="exec-target" title={workspace}><FolderOpen size={13}/><span>{chosenNode?.displayName}</span><code>{workspace}</code></div>}
           {canCheck && (
-            <div className="exec-access file-check">
-              <span><FileCheck2 size={14}/> 文件核验</span>
+            <details className="file-check" key={chosenNodeKey+agent+access}>
+              <summary>
+                <FileCheck2 size={15}/> 交付文件
+                <span>{rule ? (collect ? "核验并取回" : "仅核验") + " · " + (rule.output || "待填写") : "可选 · 指定希望收到的成果"}</span>
+                <ChevronRight size={14}/>
+              </summary>
+              <div className="exec-access">
               <div role="group" aria-label="产物核验方式">
                 {([["off","关闭"],["file","新增或更新"],["copy","原文比对"]] as const).map(([value,label])=>
                   <button key={value} type="button" disabled={busy} aria-pressed={check===value}
-                    onClick={()=>setCheck(value)}>{label}</button>)}
+                    onClick={()=>{setCheck(value);if(value==="off")setCollect(false)}}>{label}</button>)}
               </div>
               <small>{rule ? "需审批 · 单文件 ≤ 16 MiB" : "可选"}</small>
               {rule && <div className="file-fields">
@@ -653,9 +665,21 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   maxLength={240} disabled={busy} onChange={e=>setOutput(e.target.value)} /></label>
                 <p aria-live="polite" className={ruleError?"warn":""}>{ruleError || (check==="copy" ?
                   "输出需与执行前的原文一致，且原文件内容保持不变。" :
-                  "输出需为非空的新文件，或已有文件的内容发生变化。")} 在任务中写明文件名。</p>
+                  "任务结束后检查文件是否新建或内容已更新。")}</p>
+                {rule.output && !ruleError && !prompt.includes(rule.output) &&
+                  <button type="button" className="insert-file" disabled={busy} onClick={()=>append(check==="copy" ?
+                    "将「"+rule.source+"」原样复制到「"+rule.output+"」，保留原文件不变。" :
+                    "请将最终成果保存为工作目录中的「"+rule.output+"」。")}>将文件要求加入任务描述</button>}
+                {(canCollect || collect) && <label className="collect-choice">
+                  <input type="checkbox" checked={collect} disabled={busy} onChange={e=>setCollect(e.target.checked)}/>
+                  允许主控取回文件
+                  <span>完成后 30 分钟内 · ≤ 4 MiB</span>
+                </label>}
+                {collect && <p>支持 TXT、Markdown、CSV、JSON、PDF、Office 文档和常用图片。请在任务中心手动取回，重启后台后授权失效。</p>}
+                {!isTargetLocal && !canCollect && !collect && <p>取回文件需在主控电脑解锁，双方升级至 0.5.5 后选择已配对的在线设备。</p>}
               </div>}
-            </div>
+              </div>
+            </details>
           )}
           <div className="composer-body">
             <textarea
@@ -756,7 +780,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               <div className="hstack" style={{ gap: 10 }}>
                 {group && <AgentIcon type={group.type} size={28} />}
                 <div>
-                  <div className="flight-title">调度链路预演</div>
+                  <div className="flight-title">派发确认</div>
                   <div className="dim" style={{ fontSize: 11.5 }}>
                   {group?.meta.name} @ {intended?.node.displayName ?? "未选设备"}
                     {selectedModelLabel ? ` · ${selectedModelLabel}` : ""}
@@ -776,7 +800,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   {preview.tone === "err" ? <ShieldAlert /> : <ShieldCheck />}
                 </span>
                 <div>
-                  <div className="flight-step-name">1. 云端策略校验</div>
+                  <div className="flight-step-name">主控权限</div>
                   <div className="flight-step-sub">
                     {policy?.tier === "observer" ? "只读模式将拦截所有写入与派活" : "校验权限档位与目录白名单"}
                   </div>
@@ -788,7 +812,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   {chosenNode?.online ? <Terminal /> : <Clock3 />}
                 </span>
                 <div>
-                  <div className="flight-step-name">2. 本机节点复核</div>
+                  <div className="flight-step-name">执行设备</div>
                   <div className="flight-step-sub">
                     {targetStatus(chosenNode, deliveryMode === "disk", intended)}
                   </div>
@@ -802,8 +826,8 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   {preview.tone === "ok" ? <Send /> : preview.tone === "err" ? <XCircle /> : <AlertTriangle />}
                 </span>
                 <div>
-                  <div className="flight-step-name">3. {preview.outcome}</div>
-                  <div className="flight-step-sub">{rule ? "批准后记录文件基线，执行结束后核验" : writing?"工作区写入需经本次审批，拒绝策略优先":"是否触发审批取决于生效的权限规则"}</div>
+                  <div className="flight-step-name">{preview.outcome}</div>
+                  <div className="flight-step-sub">{rule ? (collect ? "核验通过后，在主控的任务中心取回文件" : "任务结束后自动核验指定文件") : writing?"工作区写入需经本次审批，拒绝策略优先":"是否触发审批取决于生效的权限规则"}</div>
                 </div>
               </div>
             </div>

@@ -196,7 +196,9 @@ export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: Hi
       title:
         w?.title ||
         a?.title ||
-        (d?.artifact && "核验 " + d.artifact.output) ||
+        (d?.artifact && "交付 " + d.artifact.output.split(/[\\/]/).at(-1)) ||
+        (s && m?.managedByKivo===true && s.title === agent + " 任务" && s.workspacePath &&
+          s.workspacePath.split(/[\\/]/).filter(Boolean).at(-1) + " · " + agent) ||
         s?.title ||
         d?.workspacePath?.split(/[\\/]/).filter(Boolean).at(-1) ||
         "派发请求",

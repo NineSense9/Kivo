@@ -1,3 +1,4 @@
+import {claudeEvent} from "./events.js";
 import { randomUUID } from "node:crypto";
 import { dispatchCwd, ManagedRuns } from "@kivo/protocol";
 import { execFile } from "node:child_process";
@@ -519,7 +520,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const args = resumeId
       ? ["--resume", resumeId, ...modelArgs, "-p", req.prompt, "--output-format", "stream-json", "--verbose"]
       : ["--session-id", sessionId, ...modelArgs, "-p", req.prompt, "--output-format", "stream-json", "--verbose"];
-    await this.managedRuns.launch(req, sessionId, bin, args, cwd, {hideOutput:true});
+    await this.managedRuns.launch(req, sessionId, bin, args, cwd, {structured:true, onLine:claudeEvent});
     return {
       sessionId,
       message: resumeId ? "已向原 Claude Code 会话发送追问" : `已在 ${cwd} 启动 Claude Code 任务`,

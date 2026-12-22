@@ -162,3 +162,19 @@
 .exec-target svg {
   align-self: center;
 }
+
+.file-check { border-bottom:1px solid var(--line-2); min-width:0; }
+.file-check summary {
+  display:flex; align-items:center; gap:7px; padding:11px 16px;
+  font-size:12px; color:var(--text-1); cursor:pointer; list-style:none;
+}
+.file-check summary span { min-width:0; flex:1; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.file-check summary svg:last-child { margin-left:auto; transition:transform .15s; }
+.file-check[open] summary svg:last-child { transform:rotate(90deg); }
+.file-check[open], .file-check summary:hover { background:color-mix(in srgb,var(--sel) 5%,transparent); }
+.file-check .exec-access { border:0; padding-top:0; padding-bottom:14px; }
+.file-check .file-fields label.collect-choice { display:flex; align-items:center; flex-wrap:wrap; gap:7px; flex-basis:100%; cursor:pointer; }
+.collect-choice input { accent-color:var(--sel); margin:0; }
+.collect-choice span { color:var(--text-2); font-size:11px; }
+.file-check button.insert-file { color:var(--sel); background:color-mix(in srgb,var(--sel) 9%,transparent); }
+.file-check button.insert-file:hover { background:color-mix(in srgb,var(--sel) 16%,transparent); }

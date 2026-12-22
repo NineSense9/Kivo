@@ -24,6 +24,7 @@ export interface AdapterCapabilities {
   workspaceDispatch?: boolean;
   codexSandbox?: boolean;
   artifactCheck?: boolean;
+  artifactCollect?: boolean;
   l2Approve: boolean;
   l2Abort: boolean;
   l2FocusWindow: boolean;
@@ -53,7 +54,18 @@ export interface SessionProgress {
   total: number;
 }
 
+// Narrow telemetry only. No request body, path, response or session identifiers.
+export interface UsageEvent {
+  at:number;
+  model?:string;
+  input?:number;
+  cache?:number;
+  output?:number;
+  speed?:number;
+}
+
 export interface AgentSessionSnapshot {
+  usage?: UsageEvent[];
   sessionId: string;
   nodeId: string;
   adapterType: AgentAdapterType;
@@ -189,7 +201,7 @@ export interface MachineNode {
   pendingApprovals: PendingApproval[];
 }
 
-export type ArtifactRule = { output: string; source?: string };
+export type ArtifactRule = { output: string; source?: string; collect?: true };
 export interface ArtifactProof {
   ruleHash: string;
   status: "verified" | "missing" | "empty" | "unchanged" | "mismatch" | "source_changed" | "unreadable";
@@ -580,6 +592,7 @@ export type WireMessage =
     }
   | {
       type: "dispatch_task";
+      receiver?: string;
       taskId: string;
       request: DispatchTaskRequest;
       cloudDecision: PolicyDecision;
@@ -604,7 +617,7 @@ export type WireMessage =
   | {
       type: "rpc_request";
       requestId: string;
-      method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt";
+      method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt" | "collect_file";
       params: { adapterType?: AgentAdapterType; sessionId?: string; dirPath?: string; approvalId?: string; attemptId?: string };
     }
   | {

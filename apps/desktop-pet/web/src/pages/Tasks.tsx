@@ -603,8 +603,14 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                     </strong>
                     <p>{summary(t, !!n?.online)}</p>
                     {t.phase === "finishing" && <>
-                      {timing?.replyAt && s?.summary && <p>{s.summary}</p>}
-                      <small>{d?.artifact ? "退出后才能确认执行结果和文件核验状态。" : "退出后才能确认执行结果。"}</small>
+                      {timing?.replyAt && s?.summary && <div className="tk-reply">
+                        <button type="button" className="btn ghost sm" onClick={()=>void copy(s.summary!)}>
+                          <Copy size={13}/>复制回复摘要
+                        </button>
+                        <p>{s.summary}</p>
+                      </div>}
+                      <small>{timing&&timing.waitMs>=10000?"可以切换页面，无需重复派发。":""}
+                        {d?.artifact ? "收尾后自动核验文件，请以核验结果为准。" : "收尾后确认执行结果。"}</small>
                     </>}
                     {changes.length>0 && <details className="tk-changes" open={changes.length<4}>
                       <summary>Agent 报告的文件改动 · 未独立核验</summary>
@@ -633,7 +639,8 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                     {startedAt && info("启动时间", stamp(startedAt))}
                     {timing?.replyAt && info("最后回复", stamp(timing.replyAt))}
                     {timing && info("结束信号", stamp(timing.turnEndedAt))}
-                    {endedAt && info("退出时间", stamp(endedAt))}
+                    {timing?.processExitedAt && info("进程退出", stamp(timing.processExitedAt))}
+                    {endedAt && info(timing?.processExitedAt?"收尾完成":"退出时间", stamp(endedAt))}
                     {timing && !timing.live && info("收尾用时", turnDuration(timing))}
                     {!proof && typeof m?.exitCode === "number" && info("退出码", String(m.exitCode))}
                     {info(

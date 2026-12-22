@@ -101,3 +101,39 @@ test("cancellation while verifying prevents late save, fresh retry can preview",
   }),{name:"AbortError"});
   assert.equal((await files.downloadDelivery(url,"key",delivery(),{preview:true})).text,data.toString());
 });
+
+test("bundle verifies each file before making one ZIP and disambiguates equal names",async t=>{
+ const spy=fake(t);
+ const ds=[delivery(),{...delivery(data,"other/weekly.md"),taskId:"task-002"}];
+ const progress=[];
+ const blob=await files.collectBundle(url,"key",ds,{progress:n=>progress.push(n)});
+ assert.equal(spy.mock.callCount(),2);assert.equal(progress.at(-1),data.length*2);
+ const archive=Buffer.from(await blob.arrayBuffer());
+ assert.equal(archive.readUInt32LE(),0x04034b50);
+ assert.equal(archive.readUInt32LE(archive.length-22),0x06054b50);
+ assert.equal(archive.readUInt16LE(archive.length-12),2);
+ assert.equal(archive.includes(Buffer.from("01-weekly.md")),true);
+ assert.equal(archive.includes(Buffer.from("02-weekly.md")),true);
+ assert.equal(archive.includes(Buffer.from("reports/")),false);
+});
+test("bundle rejects invalid selection before network, aborts on mismatch and cancellation",async t=>{
+ const spy=fake(t);
+ const d=delivery(),other={...delivery(),taskId:"two"};
+ for(const items of [[d,d],[d,{...other,artifact:{...other.artifact,collect:false}}],Array(9).fill(d),[]])
+   await assert.rejects(files.collectBundle(url,"key",items));
+ assert.equal(spy.mock.callCount(),0);
+ const controller=new AbortController();
+ await assert.rejects(files.collectBundle(url,"key",[d,other],{signal:controller.signal,progress:()=>controller.abort()}),{name:"AbortError"});
+ assert.equal(spy.mock.callCount(),1);
+ spy.mock.mockImplementation(async()=>new Response(Buffer.alloc(data.length),{headers:{"Content-Length":data.length}}));
+ await assert.rejects(files.collectBundle(url,"key",[d,other]),/不一致/);
+ assert.equal(spy.mock.callCount(),2);
+});
+
+test("receipts remain visible after an authorization reset, but cannot be downloaded",async t=>{
+ const d={...delivery(),collectionReset:true};
+ assert.equal(files.isCollectedFile({phase:"verified",delivery:d}),true);
+ assert.equal(files.collectionState(d,ctx).status,"expired");
+ const spy=fake(t);await assert.rejects(files.collectBundle(url,"key",[d]),/授权/);
+ assert.equal(spy.mock.callCount(),0);
+});

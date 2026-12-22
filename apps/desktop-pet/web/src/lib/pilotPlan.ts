@@ -9,6 +9,7 @@ type Context = {
   hiddenAgents: string[];
   origin: string;
   projects: Project[];
+  controllerCollect?:boolean;
 };
 
 // A suggestion is never a grant of write or download access.
@@ -47,6 +48,11 @@ function deliveryIntent(text: string): DeliverySuggestion {
   const name = files.length === 1 ? files[0][1] : "";
   const safe = !/\.[a-z0-9]{1,12}(?:和|与|或)/i.test(name) && validFilename(name) && !/(?:^|[\\/])\.|[\u202a-\u202e\u2066-\u2069]/.test(name);
   return { output: safe ? name : "", wantsCollect };
+}
+
+export function agentBusy(node:MachineNode,type:string){
+  return node.sessions?.some(s=>s.adapterType===type&&["running","thinking","waiting_approval"].includes(s.state)) ||
+    node.pendingApprovals?.some(p=>p.adapterType===type&&p.status==="pending") || false;
 }
 
 export function planTask(body: string, ctx: Context) {
@@ -97,10 +103,22 @@ export function planTask(body: string, ctx: Context) {
   if (mentions(text, "Claude Code")) types.add("claude-code");
   if (mentions(text, "DeepSeek Harness")) types.add("dsh");
   const agentHint = /(?:用|使用|调用)\s*[a-z0-9_.-]+/i.test(text);
-  const requested = types.size ? (types.size === 1 ? [...types][0] : "") : agentHint ? "" : project?.agent;
-  const adapter = target?.adapters.find(a => a.type === requested && a.installed &&
+  const negative=/(?:不|别|禁止|无需)(?:要|再)?(?:使用|调用|用|让)\s*[a-z0-9_.-]+/i.test(text);
+  const requested = negative?"":types.size ? (types.size === 1 ? [...types][0] : "") : agentHint ? "" : project?.agent;
+  const intent=deliveryIntent(body);
+  const infer=!!target&&!negative&&!agentHint&&!types.size&&!project?.agent;
+  const idle=infer?target.adapters.filter(a=>a.installed&&!ctx.hiddenAgents.includes(a.type)&&
+    a.capabilities.l2Dispatch&&a.capabilities.workspaceDispatch!==false&&!agentBusy(target,a.type)&&
+    (!(intent.output||intent.wantsCollect)||(a.capabilities.artifactCheck&&
+      (a.type!=="codex"||a.capabilities.codexSandbox)))&&
+    (!intent.wantsCollect||(ctx.controllerCollect!==false&&target.nodeId!==localNodeId&&a.capabilities.artifactCollect&&
+      ctx.pairedDevices.some(p=>p.nodeId===target.nodeId&&p.status==="allowed")))):[];
+  const suggested=idle.length===1?idle[0]:undefined;
+  const adapter = suggested??target?.adapters.find(a => a.type === requested && a.installed &&
     !ctx.hiddenAgents.includes(a.type) && a.capabilities.l2Dispatch && a.capabilities.workspaceDispatch !== false);
-  if (target) reasons.push(adapter ? adapter.displayName + " 支持目录派发" :
+  if (suggested) reasons.push(suggested.displayName+" 是唯一空闲且支持"+(intent.wantsCollect?"文件取回":intent.output?"交付核验":"目录派发")+"的 Agent");
+  else if (infer) reasons.push(idle.length?"有多个可用的 Agent，请手动选择":"没有符合要求的空闲 Agent，请核对执行能力");
+  else if (target) reasons.push(adapter ? adapter.displayName + (agentBusy(target,adapter.type)?" 有进行中任务，请核对负载":" 支持目录派发") :
     requested ? requested + " 不可用，请手动选择" : "请指定一个 Agent");
 
   const matchesProject = !project || paths.length === 0 || paths[0] === project.dir;
@@ -108,7 +126,7 @@ export function planTask(body: string, ctx: Context) {
   const dir = target && candidate ? suggestedDirectory(candidate, target.osPlatform) : "";
   if (target) reasons.push(dir ? (paths.length ? "目录来自原文，需核对" : "使用项目目录") :
     !matchesProject || paths.length > 1 ? "存在多个目录，请指定一个" : "请填写绝对目录，含空格时用引号括起");
-  return { node: target?.nodeId || "", agent: adapter?.type || "", dir, ...deliveryIntent(body), reason: reasons.join(" · ") };
+  return { node: target?.nodeId || "", agent: adapter?.type || "", dir, ...intent, reason: reasons.join(" · ") };
 }
 
 type Review = {

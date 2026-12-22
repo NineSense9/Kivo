@@ -509,3 +509,7 @@
 }
 .tk-changes button:hover { color:var(--sel); }
 .tk-changes button svg { flex:none; }
+
+.tk-reply { margin:10px 0; padding:10px 12px; background:var(--bg-1); border:1px solid var(--line-1); border-radius:8px; }
+.tk-reply p { white-space:pre-wrap; user-select:text; overflow-wrap:anywhere; }
+.tk-reply .btn { color:var(--sel); padding:0; }

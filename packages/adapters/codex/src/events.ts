@@ -34,6 +34,8 @@ export function codexEvent(run: ManagedRun, raw: string) {
     run.summary = "Agent 报告本轮执行失败";
     return;
   }
+  if ((ev.type==="turn.started"||ev.type==="turn.completed") && typeof ev.model==="string" &&
+      /^[\w][\w./()-]{0,95}$/.test(ev.model)) run.model=ev.model;
   const u = ev.usage;
   if (ev.type === "turn.completed") run.completedTurn = true;
   if (ev.type === "turn.completed" && count(u?.input_tokens) && count(u?.output_tokens)) {

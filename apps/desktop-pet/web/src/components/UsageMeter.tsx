@@ -2,7 +2,7 @@ import {useState,useEffect,useMemo} from "react";
 import {Pause,Play,ArrowDownToLine, ArrowDownUp, ChevronRight} from "lucide-react";
 import {agentMeta} from "../lib/agents";
 import {useKivo} from "../lib/store";
-import {mergeUsage,usageCsv,readingKey,type Reading,type Turn,aggregateUsage, bucketUsage, priceKey, type Prices, type Sample} from "../lib/meter";
+import {byUsageTime,mergeUsage,usageCsv,readingKey,type Reading,type Turn,aggregateUsage, bucketUsage, priceKey, type Prices, type Sample} from "../lib/meter";
 import type {AgentSessionSnapshot} from "../lib/types";
 import type {AgentGroup} from "../lib/aggregate";
 import {fmtNum, fmtTps} from "../lib/format";
@@ -113,7 +113,9 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
   const chosen=models.includes(model)?model:"";
   const now=frozen?.now??Date.now();
   const buckets=bucketUsage(events.filter(e=>!chosen||e.model===chosen),days,now);
-  const selected=buckets.flat().sort((a,b)=>b.at-a.at);
+  const selected=buckets.flat().sort(byUsageTime);
+  const span=(e:Entry)=>(days===1?"":dateLabel(e.at)+" ")+clock(e.at);
+  const coverage=selected.length?span(selected[selected.length-1])+" – "+span(selected[0]):"";
   const summary=aggregateUsage(selected,prices);
   const points=buckets.map(b=>metric(aggregateUsage(b,prices),series));
   const max=Math.max(series===3?1:0,...points.map(n=>n||0));
@@ -159,7 +161,11 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
       <div className="meter-source" data-frozen={!!frozen}>
         <span>{frozen?"已固定 "+clock(now):"实时"} · {history.mode==="sqlite"?"主控历史 + 会话":"仅会话快照"}</span>
         <span>{covered} 台设备有记录</span>
-        {missing>0&&<span title="仍计入完整的 Token 统计，费用暂不计入">{missing} 条模型未上报</span>}
+        {coverage&&<span title="当前筛选内最早与最新记录，期间可能有缺口">记录时段 {coverage}</span>}
+        {missing>0&&<button className="meter-missing" aria-pressed={chosen==="未上报"}
+          title="查看缺少模型名的记录，完整用量仍计入 Tokens"
+          onClick={()=>{filter(chosen==="未上报"?"":"未上报");more(60);view(0);hint(undefined);}}>
+          {missing} 条模型未上报 · {chosen==="未上报"?"显示全部":"查看"}</button>}
         {history.truncated&&<b>历史仅显示最新 50,000 条，请缩小日期范围</b>}
       </div>
       <div className="meter-summary">{metricNames.map((label,i)=><button key={label} aria-pressed={series===i} onClick={()=>select(i)}>
@@ -202,6 +208,6 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
         </table></div>}
       {count>limit && <button className="btn sm" onClick={()=>more(limit+60)}>显示更多</button>}
     </section>
-    <small className="meter-foot">主控保留近 30 天收到的用量。离线、升级前或未上报的记录可能缺失。固定快照后可按当前筛选导出。汇总只计输入、缓存和输出齐全的记录，速度按相邻日志时间估算。费用按本机单价估算，未接入账单或首字延迟。</small>
+    <small className="meter-foot">主控保留近 30 天收到的用量。Codex 分批补录近期未压缩日志。离线、压缩或未上报的记录可能缺失。固定快照后可按当前筛选导出。汇总只计输入、缓存和输出齐全的记录，速度按相邻日志时间估算。费用按本机单价估算，未接入账单或首字延迟。</small>
   </div>;
 }

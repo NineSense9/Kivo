@@ -385,7 +385,7 @@ export function AgentDetail({ group, navigate }: Props) {
               {live ? <AgentBot type={group.type} state={current?.state ?? "running"} size={32} shadow={false} tool={current?.currentTool} step={currentStep} seed="now" /> : <AgentBot type={group.type} state={current?.state ?? "idle"} size={32} shadow={false} />}
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div className="now-step-label">
-                  {timing?.live ? "等待退出" : live ? "正在进行" : current?.state === "waiting_approval" ? "等待你的确认" : "最后一步"}
+                  {timing?.live ? (timing.processExitedAt?"正在收尾":"等待退出") : live ? "正在进行" : current?.state === "waiting_approval" ? "等待你的确认" : "最后一步"}
                   {timing && " · " + turnDuration(timing)}
                 </div>
                 <div className="now-step-title truncate" title={currentStep}>{currentStep ?? currentDisplayTitle ?? "—"}</div>

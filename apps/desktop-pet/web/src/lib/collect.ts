@@ -1,3 +1,4 @@
+import { zipSync } from "fflate";
 import type { Delivery } from "./types";
 import type { TaskRow } from "./taskRows";
 import type { KivoContextValue } from "./store";
@@ -21,6 +22,7 @@ export function isCollectedFile(t: TaskRow): t is TaskRow & {delivery: Delivery}
 }
 
 function fileIssue(d: Delivery) {
+  if(d.collectionReset)return "后台已重启或连接设置已变更，取回授权已失效。请在原设备查看";
   const file = d.execution?.artifact;
   const path = d.artifact?.output;
   if (!verified(d) || !d.taskId || !path || !file?.bytes || !Number.isSafeInteger(file.bytes) ||
@@ -40,6 +42,7 @@ function expiry(d: Delivery) {
 
 export function collectionState(d: Delivery, access: Access, now = Date.now()): Collection {
   const expires = expiry(d);
+  if(d.collectionReset)return {status:"expired",expires,reason:fileIssue(d)};
   if (now >= expires) return {status:"expired", expires, reason:"取回授权已过期，文件仍在原设备"};
   const issue = fileIssue(d);
   const paired = access.pairedDevices.find(p => p.nodeId === d.targetNodeId);
@@ -63,7 +66,7 @@ type Options = {
 };
 
 // Only the task ID goes to the local controller. Never visit an agent-provided URL.
-export async function downloadDelivery(url: string, token: string, d: Delivery, options: Options = {}) {
+async function readVerified(url: string, token: string, d: Delivery, options: Options) {
   const issue = fileIssue(d);
   if (issue) throw new CollectionError(issue);
   if (!token.trim() || !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(url))
@@ -114,6 +117,20 @@ export async function downloadDelivery(url: string, token: string, d: Delivery, 
     b => b.toString(16).padStart(2, "0")).join("");
   check();
   if (hash !== file.sha256) throw new CollectionError("文件内容与回执不一致，已停止取回");
+  return bytes;
+}
+
+function saveBlob(blob:Blob,name:string){
+  const a=document.createElement("a"),src=URL.createObjectURL(blob);
+  a.href=src;
+  a.download=name;
+  document.body.appendChild(a);
+  try { a.click(); } finally { a.remove(); setTimeout(() => URL.revokeObjectURL(src),60000); }
+}
+
+export async function downloadDelivery(url: string, token: string, d: Delivery, options: Options = {}) {
+  const bytes=await readVerified(url,token,d,options);
+  options.signal?.throwIfAborted();
   if (options.preview) {
     const invalid = new CollectionError("文件不是有效的 UTF-8 纯文本，无法预览");
     let text: string;
@@ -122,11 +139,37 @@ export async function downloadDelivery(url: string, token: string, d: Delivery, 
     if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) throw invalid;
     return {text, message:"已核对 SHA-256 · 仅预览"};
   }
-  const a = document.createElement("a");
-  const src = URL.createObjectURL(new Blob([bytes], {type: "application/octet-stream"}));
-  a.href = src;
-  a.download = d.artifact!.output.split(/[\\/]/).at(-1)!;
-  document.body.appendChild(a);
-  try { a.click(); } finally { a.remove(); setTimeout(() => URL.revokeObjectURL(src), 60000); }
+  saveBlob(new Blob([bytes],{type:"application/octet-stream"}),d.artifact!.output.split(/[\\/]/).at(-1)!);
   return {message: "文件校验通过，已发起保存。请在下载记录或目标目录确认结果"};
+}
+
+export const maxBatch=8;
+export async function collectBundle(url:string,token:string,items:Delivery[],options:Options={}){
+  if(!items.length||items.length>maxBatch||new Set(items.map(d=>d.taskId)).size!==items.length)
+    throw new CollectionError("请选择 1 至 8 个不同的交付文件");
+  const check=()=>{
+    options.signal?.throwIfAborted();
+    for(const d of items){
+      const issue=fileIssue(d);
+      if(issue||Date.now()>=expiry(d))throw new CollectionError(issue||"部分文件授权已过期，请重新选择");
+    }
+  };
+  check();
+  let completed=0;
+  const entries:Record<string,Uint8Array>={};
+  for(const [i,d] of items.entries()){
+    check();
+    const bytes=await readVerified(url,token,d,{signal:options.signal,progress:n=>options.progress?.(completed+n)});
+    const name=d.artifact!.output.split(/[\\/]/).at(-1)!;
+    entries[String(i+1).padStart(2,"0")+"-"+name]=bytes;
+    completed+=bytes.length;
+  }
+  check();
+  // Store only. No directory paths, manifests or unverified partial downloads.
+  return new Blob([zipSync(entries,{level:0}).buffer as ArrayBuffer],{type:"application/zip"});
+}
+export async function saveBundle(url:string,token:string,items:Delivery[],options:Options){
+  const blob=await collectBundle(url,token,items,options);
+  options.signal?.throwIfAborted();
+  saveBlob(blob,"Kivo-"+new Date().toISOString().slice(0,10)+".zip");
 }

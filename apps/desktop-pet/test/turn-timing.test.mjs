@@ -100,3 +100,37 @@ test("new work invalidates an earlier terminal event even if the process later e
   assert.equal(claude.frames.at(-1).phase,"running");
   assert.equal(claude.proof.failure,"incomplete");
 });
+
+test("the CLI may exit before inherited output closes, without releasing the update lock or verifying early", async t=>{
+  const runs=new ManagedRuns("codex");
+  const script=`const child=require("node:child_process").spawn(process.execPath,["-e","setTimeout(()=>{},380)"],{windowsHide:true,stdio:["ignore",1,2]});
+    child.unref();console.log(JSON.stringify(${JSON.stringify(reply)}));console.log(JSON.stringify(${JSON.stringify(done)}));
+    setTimeout(()=>process.exit(0),80)`;
+  const run=await runs.launch({adapterType:"codex",requestId:"r",prompt:"test"},"s",process.execPath,
+    ["-e",script],process.cwd(),{structured:true,onLine:codexEvent});
+  const closed=once(run.child,"close");
+  const s=await new Promise(resolve=>run.child.once("exit",()=>resolve(runs.snapshots("A")[0])));
+  await closed;
+  const [final]=runs.snapshots("A");
+  assert.ok(s.metadata.processExitedAt);
+  assert.equal(s.metadata.canStop,false);
+  assert.equal(s.metadata.endedAt,undefined);
+  assert.ok(sessionBlocker(node(s)));
+  assert.equal(terminalSessions("A",[s]).size,0);
+  assert.match(s.currentStep,/输出流/);
+  const timing=tasks.turnTiming(final);
+  assert.ok(timing.drainMs>=0);
+  assert.equal(timing.processWaitMs+timing.drainMs,timing.waitMs);
+  // Windows may close inherited handles immediately. Inject a delayed close on the host clock too.
+  const later={...final,metadata:{...final.metadata,endedAt:new Date(Date.parse(s.metadata.processExitedAt)+754).toISOString()}};
+  assert.equal(tasks.turnTiming(later).drainMs,754);
+  assert.match(tasks.turnDuration(tasks.turnTiming(later)),/输出流/);
+  assert.equal(final.state,"done");assert.equal(sessionBlocker(node(final)),null);
+  t.diagnostic(JSON.stringify(timing));
+});
+test("only a validated structured model identifier labels the executed turn",()=>{
+ const run={};
+ const send=model=>codexEvent(run,JSON.stringify({type:"turn.completed",model}));
+ send("bad\nPRIVATE");assert.equal(run.model,undefined);
+ send("gpt-6.3-astra");assert.equal(run.model,"gpt-6.3-astra");
+});

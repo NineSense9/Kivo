@@ -36,12 +36,14 @@ export interface ManagedRun {
   // Candidate message time is published only when the provider ends the turn.
   replyAt?: string;
   turnEndedAt?: string;
+  processExitedAt?: string;
   failure?: import("./types.js").ExecutionProof["failure"];
   codexSandbox?: DispatchTaskRequest["codexSandbox"];
 }
 
 function currentStep(run: ManagedRun) {
   if (!run.child) return run.summary;
+  if (run.processExitedAt) return "CLI 进程已退出，正在等待输出流关闭";
   if (run.stopRequested) return "已请求停止，等待 CLI 退出";
   if (!run.turnEndedAt) return run.summary;
   if (run.failedTurn) return "Agent 报告本轮失败，等待 CLI 退出";
@@ -153,6 +155,10 @@ export class ManagedRuns {
     });
     child.stdin?.on("error", () => {
       r.summary = "CLI 提前关闭了输入流";
+    });
+    // A descendant can keep inherited pipes open after exit. Only close finalizes the receipt.
+    child.once("exit", () => {
+      r.processExitedAt = r.updatedAt = now();
     });
     child.once("close", (code, signal) => {
       if (!started) return;
@@ -267,11 +273,12 @@ export class ManagedRuns {
           exitCode: r.exitCode,
           signal: r.signal,
           turnEndedAt: r.turnEndedAt,
+          processExitedAt:r.processExitedAt,
           replyAt: r.turnEndedAt && !r.failedTurn ? r.replyAt : undefined,
           endedAt: r.endedAt,
           wrapper: r.wrapper,
           stopRequested: r.stopRequested,
-          canStop: !!r.child && !r.wrapper && !r.stopRequested,
+          canStop: !!r.child && !r.processExitedAt && !r.wrapper && !r.stopRequested,
         },
       }));
   }

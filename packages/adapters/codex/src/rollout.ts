@@ -1,3 +1,4 @@
+import { countUsage } from "./history.js";
 import {
   emptyMetrics,
   finalizeMetrics,
@@ -66,12 +67,11 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
   const byCall = new Map<string, TimelineStep>();
   const metrics = emptyMetrics();
   const usage:UsageEvent[]=[];
-  let previousTotal:string|undefined;
+  const counters={};
   // Only anchor a truncated tail at an exact overlapping reading. A newer turn cannot label older events.
   const keyOf=(e:UsageEvent)=>[e.at,e.input,e.cache,e.output].join("/");
   const previous=new Map(opts.previous?.filter(e=>e.model).map(e=>[keyOf(e),e.model]));
   let turnModel:string|undefined;
-  const valid=(n:unknown):n is number=>typeof n==="number" && Number.isSafeInteger(n) && n>=0;
   let plan: PlanItem[] = [];
   const subagents: SubagentSnapshot[] = [];
   const subByCall = new Map<string, SubagentSnapshot>();
@@ -163,20 +163,12 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
         const out = last?.output_tokens ?? 0;
         const gap = ts - boundaryMs;
         // Some token_count events only refresh the quota and repeat the last usage.
-        const key = valid(total?.input_tokens) && valid(total?.output_tokens) ?
-          [total.input_tokens,total.output_tokens].join("/") : undefined;
-        if (last && Number.isFinite(ts) && (key===undefined || key!==previousTotal) &&
-            (valid(last.input_tokens) || valid(last.output_tokens))) {
-          const cache = valid(last.cached_input_tokens) ? last.cached_input_tokens : undefined;
-          const input = valid(last.input_tokens) && cache!==undefined && last.input_tokens>=cache ?
-            last.input_tokens-cache : undefined;
-          const event:UsageEvent = {at:ts, input,cache,output:valid(last.output_tokens)?last.output_tokens:undefined,
-            model:turnModel};
+        const event=countUsage(counters,ts,info);
+        if (event) {
           turnModel??=previous.get(keyOf(event));
           event.model=turnModel;
           if(out>=20 && gap>=1000 && gap<=600000 && out*1000/gap<=500) event.speed=round1(out*1000/gap);
           usage.push(event);
-          previousTotal=key;
         }
         if (out >= 20 && Number.isFinite(gap) && gap >= 1000 && gap <= 10 * 60_000) {
           const rate = round1(out / (gap / 1000));

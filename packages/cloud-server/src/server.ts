@@ -522,7 +522,13 @@ export class KivoCloudServer {
       deliveryMode: this.deliveries.mode,
       artifactCheck: true,
       artifactCollect: this.lanProtected(),
-      deliveries: this.deliveries.list(),
+      deliveries: this.deliveries.list().map(row=>{
+        if(!row.artifact?.collect)return row;
+        const sock=this.nodeSockets.get(row.targetNodeId);
+        const epoch=sock&&this.collectionEpochs.get(sock);
+        const reset=!this.issued.has(row.taskId)||(epoch&&this.issued.get(row.taskId)!==epoch);
+        return reset?{...row,collectionReset:true}:row;
+      }),
       majorEvents: this.majorEvents.slice(-30),
       notifications: this.notifications.slice(-20),
       policy: this.policy,
@@ -1133,6 +1139,13 @@ export class KivoCloudServer {
   private async deliver(sock:WebSocket,item:Delivery,request:DispatchTaskRequest,decision:"allow"|"require_approval"){
     let saved:Delivery|undefined;
     try{
+      if(request.artifact?.collect){
+        if(this.issued.size>=768){
+          const kept=new Set(this.deliveries.list().map(t=>t.taskId));
+          for(const id of this.issued.keys())if(!kept.has(id))this.issued.delete(id);
+        }
+        this.issued.set(item.taskId,this.collectionEpochs.get(sock));
+      }
       const result=await this.sendDispatchOverSocket(sock,item.taskId,item.targetNodeId,request,decision);
       saved=this.deliveries.resolve(item,result);
       this.observeApprovals(item.targetNodeId);
@@ -1255,6 +1268,9 @@ export class KivoCloudServer {
     }catch{return "unavailable"}finally{this.reconciling.delete(item.taskId);this.broadcastCluster()}
   }
 
+  // Hints only. Neither the receiver key nor the node grants survive a service restart.
+  private readonly collectionEpochs=new WeakMap<WebSocket,string>();
+  private readonly issued=new Map<string,string|undefined>();
   private readonly receiver = new FileReceiver();
   private fetchingFile = false;
   private async collectFile(taskId:string) {
@@ -2209,6 +2225,7 @@ export class KivoCloudServer {
     this.nodeWss.on("connection", (ws, req) => {
       ws.on("error", () => ws.terminate());
       let boundNodeId: string | undefined;
+      let usageEnabled=false;
       const remoteAddr = req.socket?.remoteAddress;
 
       ws.on("message", async (raw) => {
@@ -2246,6 +2263,8 @@ export class KivoCloudServer {
               return;
             }
             boundNodeId = msg.node.nodeId;
+            if(typeof msg.collectionEpoch==="string"&&/^[a-f0-9-]{36}$/.test(msg.collectionEpoch))
+              this.collectionEpochs.set(ws,msg.collectionEpoch);
             if (devRec) {
               devRec.lastSeenAt = new Date().toISOString();
               devRec.displayName = msg.node.displayName || devRec.displayName;
@@ -2256,6 +2275,8 @@ export class KivoCloudServer {
             old?.close(4002,"Connection replaced");
             this.nodes.set(boundNodeId, { ...msg.node, online: true });
             this.usage.capture(boundNodeId,msg.node.sessions);
+            usageEnabled=!!(this.configFilePath&&msg.usageProtocol===1&&(isLoopbackAddress(remoteAddr)||tokenMatchesDevice||tokenMatchesShared));
+            if(usageEnabled)ws.send(JSON.stringify({type:"usage_ready"} satisfies WireMessage));
             this.observeApprovals(boundNodeId);
             this.broadcastCluster();
             const recover=this.deliveries.forNode(boundNodeId).filter(t=>["approval","unknown"].includes(t.status));
@@ -2266,6 +2287,9 @@ export class KivoCloudServer {
               await Promise.all(this.deliveries.pendingEvidence(boundNodeId).map(t=>this.reconcile(t)));
           } else if (!boundNodeId || this.nodeSockets.get(boundNodeId) !== ws) {
             return; // Discard delayed updates from a replaced connection.
+          } else if (msg.type==="usage_history" && usageEnabled && Number.isSafeInteger(msg.seq)){
+            if(this.usage.captureHistory(boundNodeId,msg.rows))
+              ws.send(JSON.stringify({type:"usage_ack",seq:msg.seq} satisfies WireMessage));
           } else if (msg.type === "heartbeat" && boundNodeId) {
             const node = this.nodes.get(boundNodeId);
             if (node) {

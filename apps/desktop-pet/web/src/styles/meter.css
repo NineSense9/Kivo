@@ -73,3 +73,7 @@
 .meter-board td button:disabled { cursor:default; color:var(--text-2); }
 .meter-line button[disabled] { opacity:.5; cursor:default; }
 .meter-summary small { overflow-wrap:anywhere; }
+
+.meter-source .meter-missing { color:var(--sel); font:inherit; line-height:1.7; background:none; border:0; padding:0; cursor:pointer; }
+.meter-source .meter-missing:is(:hover,:focus-visible,[aria-pressed=true]) { text-decoration:underline; text-underline-offset:3px; }
+.meter-source span { font-variant-numeric:tabular-nums; }

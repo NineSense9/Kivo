@@ -19,7 +19,7 @@ export const labels = {
   cancelled: "已撤销",
   closed: "已关闭",
   running: "执行中",
-  finishing: "等待退出",
+  finishing: "正在收尾",
   observed: "会话活跃",
   done: "已结束",
   verified: "文件已核验",
@@ -81,18 +81,26 @@ export function turnTiming(session?: Session, now = Date.now()) {
   const end = live ? now : Date.parse(String(m.endedAt));
   if (!Number.isFinite(end) || (!live && end < terminal)) return;
   const reply = typeof m.replyAt === "string" ? Date.parse(m.replyAt) : NaN;
+  const exit=typeof m.processExitedAt==="string"?Date.parse(m.processExitedAt):NaN;
+  const exited=exit>=terminal&&exit<=end;
   const replyAt = reply >= started && reply <= terminal ? String(m.replyAt) : undefined;
   return {
     live,
     replyAt,
     turnEndedAt: m.turnEndedAt,
     waitMs: Math.max(0, end - terminal),
+    processExitedAt:exited?String(m.processExitedAt):undefined,
+    processWaitMs:exited?exit-terminal:undefined,
+    drainMs:exited?end-exit:undefined,
     replyToExitMs: !live && replyAt ? end - reply : undefined,
   };
 }
 
 export function turnDuration(timing: NonNullable<ReturnType<typeof turnTiming>>) {
   const seconds = (ms: number) => ms < 1000 ? ms + " 毫秒" : (ms / 1000).toFixed(1) + " 秒";
+  if (timing.drainMs!=null && timing.processWaitMs!=null && (timing.live||timing.drainMs>=50))
+    return timing.live ? "等待输出流关闭 " + seconds(timing.drainMs) :
+      "进程退出 " + seconds(timing.processWaitMs) + " · 输出流关闭 " + seconds(timing.drainMs);
   if (timing.live) return "已等待 " + Math.floor(timing.waitMs / 1000) + " 秒";
   return timing.replyToExitMs != null
     ? "回复至退出 " + seconds(timing.replyToExitMs)

@@ -1,3 +1,4 @@
+import { usageReader } from "./history.js";
 import { storeLookup } from "./storeLookup.js";
 import { codexEvent } from "./events.js";
 import { codexProcessEnv } from "./env.js";
@@ -247,6 +248,10 @@ export class CodexAdapter implements AgentAdapter {
       }
     }
     return todayIds;
+  }
+
+  openUsageReader() {
+    return usageReader(async()=>{await this.buildRolloutIndex();return this.rolloutIndex;});
   }
 
   private async buildRolloutIndex(force = false): Promise<void> {

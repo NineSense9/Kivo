@@ -33,7 +33,14 @@ export function bucketUsage<T extends {at:number}>(events:T[],days:number,now:nu
 }
 
 export type Reading=UsageEvent & {nodeId:string;agent:string;sessionId:string};
-export type Turn=Pick<Reading,"nodeId"|"agent"|"sessionId">&{start:number;stop:number};
+export type Turn=Pick<Reading,"nodeId"|"agent"|"sessionId">&{start:number;stop:number;keepStop?:number};
+export function byUsageTime(a:Reading,b:Reading){
+  const diff=b.at-a.at;
+  if(diff)return diff;
+  const key=(r:Reading)=>JSON.stringify([r.nodeId,r.agent,r.model,r.input,r.cache,r.output,r.sessionId]);
+  const x=key(a),y=key(b);
+  return x===y?0:x<y?-1:1;
+}
 export const readingKey=(r:Pick<Reading,"nodeId"|"agent"|"sessionId">)=>JSON.stringify([r.nodeId,r.agent,r.sessionId]);
 export function mergeUsage(history:Reading[],live:Reading[],turns:Turn[]=[]){
   const intervals=new Map<string,Turn[]>();
@@ -45,7 +52,7 @@ export function mergeUsage(history:Reading[],live:Reading[],turns:Turn[]=[]){
   for(const source of [history,live])for(const e of source){
     if(!e||!Number.isSafeInteger(e.at)||![e.nodeId,e.agent,e.sessionId].every(s=>typeof s==="string"&&s)||
        ![e.input,e.cache,e.output].every(n=>n==null||count(n))||(!count(e.input)&&!count(e.output)))continue;
-    if(intervals.get(readingKey(e))?.some(t=>e.at>=t.start&&e.at<=t.stop))continue;
+    if(intervals.get(readingKey(e))?.some(t=>e.at>=t.start&&(e.at<t.stop||(!t.keepStop&&e.at===t.stop))))continue;
     const key=JSON.stringify([e.nodeId,e.agent,e.sessionId,e.at,e.input,e.cache,e.output]);
     const prev=result.get(key);
     result.set(key,{at:e.at,nodeId:e.nodeId,agent:e.agent,sessionId:e.sessionId,

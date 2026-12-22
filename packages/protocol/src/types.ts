@@ -64,6 +64,8 @@ export interface UsageEvent {
   speed?:number;
 }
 
+export type UsageReading = UsageEvent & {sessionId:string};
+
 export interface AgentSessionSnapshot {
   usage?: UsageEvent[];
   sessionId: string;
@@ -313,6 +315,7 @@ export interface AgentAdapter {
   readonly type: AgentAdapterType;
   readonly displayName: string;
   hasActiveWork?(): boolean;
+  openUsageReader?(): () => Promise<UsageReading[]>;
   discover(): Promise<AgentDiscoveryResult>;
   listSessions(nodeId: string): Promise<AgentSessionSnapshot[]>;
   subscribe?(nodeId: string, onEvent: (event: Omit<AgentEvent, "seq">) => void): () => void;
@@ -565,8 +568,13 @@ export interface HiveSession {
 // --- Cloud <-> Daemon Wire Protocol ---
 
 export type WireMessage =
+  | { type:"usage_ready" }
+  | { type:"usage_history"; seq:number; rows:UsageReading[] }
+  | { type:"usage_ack"; seq:number }
   | {
       type: "hello";
+      usageProtocol?: 1;
+      collectionEpoch?:string;
       token: string;
       node: Omit<MachineNode, "online">;
       lastSeq: number;

@@ -49,3 +49,14 @@
   .tk-nav { flex-wrap: wrap; }
   .tk-nav small { display: none; }
 }
+
+.fc-entry { display:flex; align-items:stretch; }
+.fc-entry + .fc-entry { border-top:1px solid var(--line-1); }
+.fc-entry label { display:grid; place-items:center; padding-inline:14px 4px; cursor:pointer; }
+.fc-entry .tk-row { min-width:0; flex:1; }
+.fc-entry input { accent-color:var(--sel); width:16px; height:16px; }
+.fc-batch { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:13px 16px; margin-bottom:12px;
+  background:var(--bg-2); border:1px solid var(--line-1); border-radius:10px; font-size:13px; }
+.fc-batch small { display:block; color:var(--text-2); margin-top:3px; }
+.fc-batch .fc-result { width:100%; }
+.fc-batch progress { accent-color:var(--sel); max-width:100%; }

@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { ArrowUpRight, Download, Eye, FileCheck2, FileText, FolderOpen, ShieldCheck, X } from "lucide-react";
 import { Find, Filter } from "./Desk";
 import { agentMeta } from "../lib/agents";
-import { canPreview, CollectionError, collectionState, downloadDelivery, isCollectedFile } from "../lib/collect";
+import { canPreview, CollectionError, collectionState, downloadDelivery, maxBatch, saveBundle, isCollectedFile } from "../lib/collect";
 import { basename, relTime } from "../lib/format";
 import { useKivo } from "../lib/store";
 import type { TaskRow } from "../lib/taskRows";
@@ -118,6 +118,10 @@ export function FileCenter({ rows, openTask }: Props) {
   const [node, pick] = useState("");
   const [status, filter] = useState("all");
   const [selection, select] = useState<string>();
+  const [batch, chooseBatch]=useState<string[]|null>(null);
+  const [transfer,setTransfer]=useState<TransferState>({});
+  const active=useRef<AbortController|null>(null);
+  const {cloudUrl,cloudToken}=context.settings;
   const now = Date.now();
   const files = rows.filter(isCollectedFile).map(row => ({
     row, d:row.delivery, name:basename(row.delivery.artifact!.output),
@@ -132,6 +136,44 @@ export function FileCenter({ rows, openTask }: Props) {
   const current = shown.find(f => f.row.key === selection) ?? shown[0];
   const d = current?.d;
   const proof = d?.execution?.artifact;
+  const ready=shown.filter(f=>f.state.status==="ready");
+  const identity=(item:typeof files[number])=>JSON.stringify([item.d.targetNodeId,item.d.taskId,
+    item.d.requestId,item.d.artifact,item.d.execution?.artifact,item.state.expires,
+    context.pairedDevices.find(p=>p.nodeId===item.d.targetNodeId)?.pairedAt]);
+  const selected=ready.filter(f=>batch?.includes(identity(f))).sort((a,b)=>batch!.indexOf(identity(a))-batch!.indexOf(identity(b)));
+  const total=selected.reduce((sum,f)=>sum+f.d.execution!.artifact!.bytes!,0);
+  const selectedKey=JSON.stringify(selected.map(identity));
+  // Never silently substitute a file. Abort on a changed receipt, lost pairing or controller switch.
+  useLayoutEffect(()=>{
+    chooseBatch(null);setTransfer({});
+  },[cloudUrl,cloudToken,context.authLocked,node,status,query]);
+  useLayoutEffect(()=>{
+    if(batch&&selected.length!==batch.length){
+      chooseBatch(selected.map(identity));setTransfer({message:"文件状态已变更，请重新核对选择。",retry:"save"});
+    }
+    return ()=>{active.current?.abort();active.current=null;};
+  },[selectedKey,cloudUrl,cloudToken,context.authLocked,node,status,query]);
+  function changeBatch(next:string[]|null){
+    if(active.current)return;
+    chooseBatch(next);setTransfer({});
+  }
+  async function retrieve(){
+    if(active.current||!selected.length||batch?.length!==selected.length)return;
+    const controller=new AbortController();
+    active.current=controller;
+    setTransfer({pending:true,received:0});
+    try{
+      await saveBundle(cloudUrl,cloudToken??"",selected.map(f=>f.d),{
+        signal:controller.signal,progress:received=>{
+          if(active.current===controller)setTransfer({pending:true,received});
+        },
+      });
+      if(active.current===controller)setTransfer({message:selected.length+" 个文件已校验，已发起 ZIP 保存"});
+    }catch(e){
+      if(active.current===controller)setTransfer({retry:"save",message:controller.signal.aborted?"已取消，未保存 ZIP":
+        e instanceof CollectionError?e.message:"取回中断，未保存 ZIP。请检查连接后重试"});
+    }finally{if(active.current===controller)active.current=null;}
+  }
   const reset = () => { search(""); pick(""); filter("all"); select(undefined); };
 
   if (!files.length) return (
@@ -154,7 +196,25 @@ export function FileCenter({ rows, openTask }: Props) {
             {label}<span>{key === "all" ? matched.length : matched.filter(f => f.state.status === key).length}</span>
           </button>
         ))}
+        <div className="spacer"/>
+        <button type="button" disabled={transfer.pending||(!batch&&!ready.length)}
+          onClick={()=>changeBatch(batch?null:[])}>{batch?"退出多选":"批量取回"}</button>
       </div>
+      {batch&&<section className="fc-batch" aria-label="批量取回文件">
+        <div>
+          <b>已选 {selected.length} / {maxBatch} · {total?formatSize(total):"0 B"}</b>
+          <small>仅限已授权的交付文件，全部核验后保存一个 ZIP</small>
+        </div>
+        <div className="spacer"/>
+        {transfer.pending?<><progress aria-label="批量取回进度" max={total||1} value={transfer.received}/>
+          <button className="btn sm" onClick={()=>active.current?.abort()}>取消取回</button></>:<>
+          <button className="btn sm" disabled={!ready.length} onClick={()=>changeBatch(selected.length?[]:ready.slice(0,maxBatch).map(identity))}>
+            {selected.length?"清空选择":ready.length>maxBatch?"选择前 8 个":"选择全部可取回"}</button>
+          <button className="btn primary sm" disabled={!selected.length} onClick={()=>void retrieve()}>
+            <Download size={14}/>{transfer.retry?"重试取回":"打包取回"}</button>
+        </>}
+        {transfer.message&&<span role="status" className="fc-result" data-error={!!transfer.retry}>{transfer.message}</span>}
+      </section>}
       {!d ? (
         <div className="tk-blank">
           <b>没有匹配的文件</b>
@@ -164,7 +224,14 @@ export function FileCenter({ rows, openTask }: Props) {
         <div className="tk-split">
           <section className="tk-list fc-list" aria-label="交付文件">
             {shown.map(f => (
-              <button key={f.row.key} className="tk-row" aria-pressed={current.row.key === f.row.key}
+              <div key={f.row.key} className="fc-entry">
+              {batch&&<label>
+                <input type="checkbox" checked={batch.includes(identity(f))}
+                  aria-label={"选择 "+f.name+" · "+f.device}
+                  disabled={transfer.pending||f.state.status!=="ready"||(batch.length>=maxBatch&&!batch.includes(identity(f)))}
+                  onChange={e=>changeBatch(e.target.checked?[...batch,identity(f)]:batch.filter(k=>k!==identity(f)))}/>
+              </label>}
+              <button className="tk-row" aria-pressed={current.row.key === f.row.key}
                 onClick={() => select(f.row.key)}>
                 {canPreview(f.d) ? <FileText size={22}/> : <FileCheck2 size={22}/>}
                 <div>
@@ -176,6 +243,7 @@ export function FileCenter({ rows, openTask }: Props) {
                   <small>{relTime(f.d.execution?.endedAt, now)}</small>
                 </div>
               </button>
+              </div>
             ))}
           </section>
           <aside key={current.row.key} className="tk-detail fc-detail" aria-label="文件详情">
@@ -185,7 +253,7 @@ export function FileCenter({ rows, openTask }: Props) {
             </div>
             <h2>{current.name}</h2>
             <div className="tk-owner">{current.device} · {agentMeta(current.row.agent).name} · {formatSize(proof?.bytes)}</div>
-            <FileTransfer d={d}/>
+            {!batch?<FileTransfer d={d}/>:current.state.reason&&<p className="fc-help">{current.state.reason}</p>}
             <dl>
               <div className="tk-pair"><dt>输出文件</dt><dd>{d.artifact?.output}</dd></div>
               {d.artifact?.source && <div className="tk-pair"><dt>比对原文</dt><dd>{d.artifact.source}</dd></div>}

@@ -283,6 +283,7 @@ export interface DispatchTaskRequest {
 }
 
 export interface Delivery {
+  collectionReset?:boolean;
   artifact?:ArtifactRule;
   preflightFailed?:boolean;
   execution?: ExecutionProof;

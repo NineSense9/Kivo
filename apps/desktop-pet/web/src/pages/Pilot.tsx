@@ -1,5 +1,5 @@
 import "../styles/pilotPlan.css";
-import { planTask, validFilename, type DeliverySuggestion } from "../lib/pilotPlan";
+import { agentBusy, planTask, validFilename, type DeliverySuggestion } from "../lib/pilotPlan";
 import { fields } from "../lib/intents";
 import { Variables, type TextItem } from "../components/Template";
 import { useState } from "react";
@@ -20,7 +20,7 @@ export function Pilot({ groups, navigate }: StudioProps) {
 }
 
 function Planner({ origin, groups, navigate }: StudioProps & { origin: string }) {
-  const { nodes, settings, isDemo, hives, pairedDevices, localNodeId, link } = useKivo();
+  const { nodes, settings, isDemo, controllerCollect, hives, pairedDevices, localNodeId, link } = useKivo();
   const notes = useLibrary<TextItem>("notes");
   const [template, showTemplate] = useState<TextItem>();
   const append = (text: string) => updateBody(body ? body + "\n\n" + text : text);
@@ -51,7 +51,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
   const invalidFile = delivery && !validFilename(delivery.output);
   function generate() {
     const plan = planTask(body, {
-      origin, projects: list, nodes, pairedDevices, hiddenAgents: settings.hiddenAgents,
+      origin, projects: list, nodes, pairedDevices, controllerCollect, hiddenAgents: settings.hiddenAgents,
       localNodeId: isDemo || link.local === "online" ? localNodeId : undefined,
     });
     setId(plan.node);
@@ -154,7 +154,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
           <textarea
             aria-label="调度任务"
             className="input"
-            placeholder={String.raw`让另一台电脑上的 Codex 在 E:\Kivo-Test\R45 根据 sales.csv 写一份报告 report.md 并取回本机`}
+            placeholder={String.raw`让另一台电脑在 D:\月报 根据 sales.csv 生成 report.md 并取回本机`}
             value={body}
             onChange={(e) => updateBody(e.target.value)}
           />
@@ -201,6 +201,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
                 >
                   <AgentIcon type={a.type} size={18} />
                   {agentMeta(a.type).name}
+                  {can&&node&&<small>{agentBusy(node,a.type)?"忙碌":controllerCollect&&a.capabilities.artifactCollect&&node.nodeId!==localNodeId&&pairedDevices.some(p=>p.nodeId===node.nodeId&&p.status==="allowed")?"空闲 · 可取回":"空闲"}</small>}
                   {!can && <small>{a.capabilities.l2Dispatch ? "不支持目录" : unavailableLabel(a)}</small>}
                 </button>
               );

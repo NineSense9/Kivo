@@ -105,3 +105,24 @@ test("unquoted Chinese continuations and ambiguous remote devices stay unresolve
     nodes: [home, target], pairedDevices: [{ nodeId: "third", status: "allowed" }]
   }).node, "");
 });
+
+test("recommend one idle agent on the requested host, with a reason and no inferred permissions",()=>{
+ const alt={...codex,type:"dsh",displayName:"DeepSeek Harness"};
+ const host={...target,adapters:[alt,codex],sessions:[{adapterType:"dsh",state:"running"}]};
+ const p=plan("让 Lab-PC 在 "+dir+" 执行单元测试",{nodes:[home,host]});
+ assert.equal(p.agent,"codex");assert.match(p.reason,/空闲/);
+ assert.equal(plan("在 Lab-PC 检查项目",{nodes:[home,{...host,sessions:[]}]}).agent,"");
+ assert.equal(plan("在 Lab-PC 用 DSH 检查项目",{nodes:[home,host]}).agent,"dsh");
+ assert.equal(plan("在 Lab-PC 用 NoSuchAgent 检查项目",{nodes:[home,host]}).agent,"");
+ assert.equal(plan("在 Lab-PC 检查项目",{nodes:[home,host],hiddenAgents:["codex"]}).agent,"");
+});
+test("verified collection requires compatible capabilities, never moves a task to another device",()=>{
+ const worker={...target,adapters:[codex,{...codex,type:"dsh",displayName:"DSH",capabilities:{l2Dispatch:true,artifactCheck:true,artifactCollect:true}}]};
+ const opts={nodes:[home,worker],pairedDevices:[{nodeId:"worker",status:"allowed"}]};
+ const p=plan("在 Lab-PC 生成 report.md 并取回",opts);
+ assert.equal(plan("在 Lab-PC 生成 report.md 并取回",{...opts,controllerCollect:false}).agent,"");
+ assert.equal(p.agent,"dsh");assert.equal(p.node,"worker");assert.match(p.reason,/取回/);
+ const no=plan("在 Lab-PC 生成 report.md 并取回");
+ assert.equal(no.agent,"");assert.equal(no.node,"worker");
+ assert.equal(plan("在 Lab-PC 不要用 Codex 检查项目").agent,"");
+});

@@ -30,7 +30,7 @@ import {
   type PolicyDecision,
   type SessionDetail,
   type TimelineStep,
-  type WireMessage,
+  type WireMessage, type UsageReading,
 } from "@kivo/protocol";
 import { DispatchJournal, fingerprint, unknownDispatch } from "./receipts.js";
 import { extractAgentIcons, ICON_DIR } from "./icons.js";
@@ -108,6 +108,7 @@ export class KivoLocalDaemon {
     fingerprint: string; result: Promise<DispatchTaskResult>; settled: boolean;
   }>();
   private generation = 0;
+  private collectionEpoch = crypto.randomUUID();
   private collecting = false;
   private readonly grants = new Map<string, Receiver & {
     cwd:string; rule:ArtifactRule; session:string; adapter:string; fingerprint:string;
@@ -952,6 +953,7 @@ export class KivoLocalDaemon {
   async updateUplink(patch: { cloudUrl?: string; cloudToken?: string; displayName?: string; clearToken?: boolean }) {
     if (patch.cloudUrl!==undefined || patch.clearToken || patch.cloudToken!==undefined) {
       this.generation++;
+      this.collectionEpoch=crypto.randomUUID();
       this.grants.clear();
     }
     if (patch.displayName !== undefined && patch.displayName.trim()) {
@@ -1053,6 +1055,27 @@ export class KivoLocalDaemon {
     if (this.stopped || !this.cloudUrl) return;
     const ws = new WebSocket(this.cloudUrl, { handshakeTimeout: 12000 });
     let awaitingPong = false;
+    // History is independent of task polling. Only a negotiated, current connection can receive it.
+    const trustedHistory=!!this.cloudToken?.trim()||["localhost","127.0.0.1","[::1]"].includes(new URL(this.cloudUrl).hostname);
+    const codex=trustedHistory?this.adapters.get("codex"):undefined;
+    let readUsage:(()=>Promise<UsageReading[]>)|undefined;
+    let seq=0,busy=false,retryAt=0,unconfirmed:UsageReading[]|undefined;
+    let meter:ReturnType<typeof setInterval>|undefined;
+    const pump=async()=>{
+      if(!readUsage||busy||Date.now()<retryAt||ws.bufferedAmount>128*1024||ws!==this.cloudWs||ws.readyState!==WebSocket.OPEN)return;
+      busy=true;
+      try{
+        if(!unconfirmed){
+          const rows=await readUsage();
+          if(!rows.length)return;
+          unconfirmed=rows;seq++;
+        }
+        if(ws!==this.cloudWs||ws.readyState!==WebSocket.OPEN)return;
+        retryAt=Date.now()+30000;
+        ws.send(JSON.stringify({type:"usage_history",seq,rows:unconfirmed} satisfies WireMessage));
+      }catch{/* Telemetry is optional and never affects dispatch. */}
+      finally{busy=false;}
+    };
     ws.on("pong", () => { awaitingPong = false; });
     this.cloudWs = ws;
 
@@ -1062,6 +1085,8 @@ export class KivoLocalDaemon {
       const { online: _omit, ...rest } = node;
       const hello: WireMessage = {
         type: "hello",
+        usageProtocol: codex?.openUsageReader ? 1 : undefined,
+        collectionEpoch:this.collectionEpoch,
         token: this.cloudToken ?? "",
         node: rest,
         lastSeq: this.seq,
@@ -1092,7 +1117,13 @@ export class KivoLocalDaemon {
       try {
         const msg = JSON.parse(raw.toString("utf8")) as WireMessage;
         if (this.cloudWs!==ws) return;
-        if (msg.type === "dispatch_task") {
+        if(msg.type==="usage_ready"&&!readUsage&&codex?.openUsageReader){
+          readUsage=codex.openUsageReader();
+          meter=setInterval(()=>void pump(),1000);
+          void pump();
+        }else if(msg.type==="usage_ack"&&unconfirmed&&msg.seq===seq){
+          unconfirmed=undefined;retryAt=0;
+        }else if (msg.type === "dispatch_task") {
           let receiver:Receiver|undefined;
           if (msg.request.artifact?.collect && msg.receiver) {
             try { receiver = {seal:fileRecipient(msg.receiver), generation:this.generation}; }
@@ -1137,6 +1168,7 @@ export class KivoLocalDaemon {
     });
 
     ws.on("close", (code) => {
+      clearInterval(meter);
       if (this.cloudWs !== ws) return;
       this.cloudConnected = false;
       if (this.cloudHeartbeatTimer) clearInterval(this.cloudHeartbeatTimer);

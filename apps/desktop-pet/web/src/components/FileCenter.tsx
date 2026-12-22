@@ -1,10 +1,10 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useMemo, useLayoutEffect, useRef, useState } from "react";
 import { ArrowUpRight, Download, Eye, FileCheck2, FileText, FolderOpen, ShieldCheck, X } from "lucide-react";
 import {desktop} from "../lib/desktop";
 import {hashQuery} from "../lib/router";
 import { Find, Filter } from "./Desk";
 import { agentMeta } from "../lib/agents";
-import { transferLimit, bundleName, canPreview, CollectionError, collectionState, downloadDelivery, maxBatch, saveBundle, isCollectedFile } from "../lib/collect";
+import { presentFile, savedEntry, readingBlocks, transferLimit, bundleName, canPreview, CollectionError, collectionState, downloadDelivery, maxBatch, saveBundle, isCollectedFile } from "../lib/collect";
 import { basename, relTime } from "../lib/format";
 import { useKivo } from "../lib/store";
 import type { TaskRow } from "../lib/taskRows";
@@ -16,7 +16,7 @@ function remaining(expires:number, now=Date.now()){
   return Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
 }
 
-const filters = { all:"全部文件", ready:"可取回", blocked:"暂不可用", expired:"已过期" };
+const filters = { all:"全部文件", saved:"已自动保存", ready:"可取回", blocked:"暂不可用", expired:"授权已过期" };
 const formatSize = (n?: number) => n == null ? "大小未知" : n < 1024 ? n + " B" :
   n < 1024 * 1024 ? (n / 1024).toFixed(1) + " KiB" : (n / 1048576).toFixed(2) + " MiB";
 
@@ -32,6 +32,25 @@ type TransferState = {
   message?: string;
   text?: string;
 };
+
+function Preview({name,text,close}:{name:string;text:string;close:()=>void}) {
+  const [raw,toggle]=useState(false);
+  const blocks=useMemo(()=>readingBlocks(name,text),[name,text]);
+  const formatted=blocks.some(x=>x.kind!=="text");
+  return <section className="fc-preview" aria-label="文件预览">
+    <header><span>{formatted && !raw ? "阅读预览" : "纯文本"} · UTF-8</span>
+      {formatted && <button className="btn sm ghost" onClick={()=>toggle(!raw)}>{raw?"阅读视图":"查看原文"}</button>}
+      <button className="tk-copy" aria-label="关闭预览" onClick={close}><X size={15}/></button>
+    </header>
+    {raw || !formatted ? <pre>{text}</pre> :
+      <div className="fc-reader" tabIndex={0}>{blocks.map((b,i)=>b.kind==="table" ?
+        <div className="fc-table" key={i}><table>
+          <thead><tr>{b.rows[0].map((cell,j)=><th key={j} scope="col">{cell}</th>)}</tr></thead>
+          <tbody>{b.rows.slice(1).map((row,n)=><tr key={n}>{row.map((cell,j)=><td key={j}>{cell}</td>)}</tr>)}</tbody>
+        </table></div> : b.kind==="heading" ? <h3 key={i}>{b.text}</h3> : <p key={i}>{b.text}</p>
+      )}</div>}
+  </section>;
+}
 
 function TransferActions({ d, expires }: { d: Delivery; expires: number }) {
   const { settings: {cloudUrl, cloudToken} } = useKivo();
@@ -83,29 +102,22 @@ function TransferActions({ d, expires }: { d: Delivery; expires: number }) {
         </div>
         <button type="button" className="btn sm" onClick={() => active.current?.abort()}>取消取回</button>
       </> : <>
-        <button type="button" className="btn primary sm" onClick={() => void start("save")}>
-          <Download size={14}/>取回文件
+        <button type="button" className={d.autoSave==="saved"?"btn sm":"btn primary sm"} onClick={() => void start("save")}>
+          <Download size={14}/>{d.autoSave==="saved"?(desktop?.savedFile?"重新取回":"另存一份"):"取回文件"}
         </button>
         {canPreview(d) && (
           <button type="button" className="btn sm" onClick={() => void start("preview")}>
-            <Eye size={14}/>预览文本
+            <Eye size={14}/>预览
           </button>
         )}
         {state.retry && <button type="button" className="btn sm" onClick={() => void start(state.retry!)}>重试</button>}
-        <div className="fc-deadline" data-urgent={expires-Date.now()<=300000}>
+        <div className="fc-deadline" data-urgent={d.autoSave!=="saved" && expires-Date.now()<=300000}>
           <span>{d.collectionUntil?"已重新授权":"授权剩余"} <b>{remaining(expires)}</b></span>
           <span>{new Date(expires).toLocaleTimeString("zh-CN", {hour12:false})} 到期 · 后台重启后需重新授权</span>
           <progress aria-label="剩余取回时间" max={1800000} value={Math.max(0,expires-Date.now())}/>
         </div>
         {state.message && <span className="fc-result" role="status" data-error={!!state.retry}>{state.message}</span>}
-        {state.text !== undefined && (
-          <section className="fc-preview" aria-label="纯文本预览">
-            <header>纯文本预览 · UTF-8
-              <button type="button" className="tk-copy" aria-label="关闭预览" onClick={() => set({})}><X size={15}/></button>
-            </header>
-            <pre>{state.text}</pre>
-          </section>
-        )}
+        {state.text !== undefined && <Preview name={d.artifact!.output} text={state.text} close={()=>set({})}/>}
       </>}
     </div>
   );
@@ -149,16 +161,65 @@ function FileAccess({ d }: {d:Delivery}){
   return <TransferActions key={identity} d={d} expires={expires}/>;
 }
 
+function SavedCopy({d,entry}:{d:Delivery;entry:NonNullable<ReturnType<typeof savedEntry>>}) {
+  const [state,set]=useState<TransferState>({});
+  const [problem,show]=useState("");
+  const alive=useRef(true);
+  useLayoutEffect(()=>{alive.current=true;return ()=>{alive.current=false}},[]);
+  async function useCopy(action:"open"|"folder"|Operation){
+    if(state.pending)return;
+    set({pending:true});show("");
+    try {
+      if(action==="folder"){
+        if(!await desktop?.openSavedFolder?.(entry.taskId)) throw Error();
+      } else {
+        const value=await desktop?.savedFile?.(action==="open"?"open":"read",entry);
+        if(!alive.current)return;
+        if(value instanceof Uint8Array && action!=="open"){
+          set(presentFile(d,new Uint8Array(value),action==="preview"));return;
+        }
+        if(value!==true || action!=="open")throw Error();
+      }
+      if(alive.current)set({});
+    }catch(err){
+      if(!alive.current)return;
+      set({});show(err instanceof CollectionError ? err.message :
+        "无法使用本地副本。请确认文件仍在原位置且未修改，或重新从设备取回。");
+    }
+  }
+  return <section className="fc-local" aria-label="已自动保存的文件">
+    <div className="fc-location"><FileCheck2 size={17}/><div><b>已自动保存到主控</b>
+      <small title={"下载 / Kivo / "+d.taskId}>下载 / Kivo / {d.taskId}</small></div></div>
+    <div className="fc-local-actions">
+      <button className="btn primary sm" disabled={state.pending} onClick={()=>void useCopy("open")}><ArrowUpRight size={14}/>打开文件</button>
+      <button className="btn sm" disabled={state.pending} onClick={()=>void useCopy("folder")}><FolderOpen size={14}/>打开文件夹</button>
+      {canPreview(d) && <button className="btn sm" disabled={state.pending} onClick={()=>void useCopy("preview")}><Eye size={14}/>预览</button>}
+      <button className="btn sm" disabled={state.pending} onClick={()=>void useCopy("save")}><Download size={14}/>另存一份</button>
+    </div>
+    {(state.message || problem) && <div role="status" className="fc-result" data-error={!!problem}>{problem || state.message}</div>}
+    {state.text!==undefined && <Preview name={entry.name} text={state.text} close={()=>set({})}/>}
+    <details className="fc-remote">
+      <summary>从原设备重新取回</summary>
+      <FileAccess d={d}/>
+    </details>
+  </section>;
+}
+
 export function FileTransfer({d}:{d:Delivery}){
+  const context=useKivo();
+  const {controllerCollect,authLocked,settings}=context;
+  const entry=savedEntry(d);
   const [missing,show]=useState(false);
-  const {controllerCollect}=useKivo();
+  const local=controllerCollect && !authLocked;
+  if (entry && local && desktop?.savedFile && desktop.openSavedFolder)
+    return <SavedCopy key={JSON.stringify([entry,settings.cloudUrl,settings.cloudToken])} d={d} entry={entry}/>;
   return <>
     {d.autoCollect && <div className="fc-saved" role="status" data-ok={d.autoSave==="saved"}>
       <span>{d.autoSave==="saved"?"已自动保存到主控 · 下载 / Kivo":d.autoSaving?"正在自动取回并核验…":
         d.autoSave==="failed"?"自动保存失败，请手动取回":d.collectionReset||d.collectionUntil?"自动保存中断，请手动取回":"等待自动取回"}</span>
-      {d.autoSave==="saved" && controllerCollect && desktop?.openSavedFolder &&
+      {entry && local && desktop?.openSavedFolder &&
         <button className="btn sm" onClick={async()=>show(!await desktop?.openSavedFolder?.(d.taskId))}><FolderOpen size={14}/>打开文件夹</button>}
-      {d.autoSave==="saved" && (!desktop?.openSavedFolder || missing) && <small>下载 / Kivo / {d.taskId}</small>}
+      {entry && (!local || !desktop?.openSavedFolder || missing) && <small>下载 / Kivo / {d.taskId}</small>}
     </div>}
     {!d.autoSaving && <FileAccess key={d.taskId} d={d}/>}
   </>;
@@ -185,7 +246,8 @@ export function FileCenter({ rows, openTask }: Props) {
   const matched = files.filter(({row,d,device}) => (!node || row.nodeId === node) &&
     [d.artifact?.output, d.artifact?.source, row.path, d.taskId, d.requestId, device, row.nodeId]
       .join(" ").toLowerCase().includes(query.trim().toLowerCase()));
-  const shown = matched.filter(f => status === "all" || f.state.status === status);
+  const matches=(key:string,f:typeof files[number])=>key==="all" || (key==="saved" ? f.d.autoSave==="saved" : f.state.status===key);
+  const shown = matched.filter(f=>matches(status,f));
   const current = shown.find(f => selection ? f.row.key === selection : f.d.taskId===hashQuery().get("file")) ?? shown[0];
   const d = current?.d;
   const proof = d?.execution?.artifact;
@@ -252,7 +314,7 @@ export function FileCenter({ rows, openTask }: Props) {
       <div className="tk-filters">
         {Object.entries(filters).map(([key,label]) => (
           <button key={key} aria-pressed={status === key} onClick={() => { filter(key); select(undefined); }}>
-            {label}<span>{key === "all" ? matched.length : matched.filter(f => f.state.status === key).length}</span>
+            {label}<span>{matched.filter(f=>matches(key,f)).length}</span>
           </button>
         ))}
         <div className="spacer"/>
@@ -305,12 +367,12 @@ export function FileCenter({ rows, openTask }: Props) {
                 {canPreview(f.d) ? <FileText size={22}/> : <FileCheck2 size={22}/>}
                 <div>
                   <b title={f.d.artifact?.output}>{f.name}</b>
-                  <small title={f.row.path}>{f.device} <span>·</span> <bdi>{basename(f.row.path||"")||"默认目录"}</bdi> <span>·</span> {fileSize(f.d.execution?.artifact?.bytes)}</small>
+                  <small title={f.row.path}><bdi>{basename(f.row.path||"")||"默认目录"}</bdi> <span>·</span> {f.device} <span>·</span> {fileSize(f.d.execution?.artifact?.bytes)}</small>
                 </div>
                 <div>
-                  <span className={"tk-status fc-" + f.state.status} data-urgent={f.d.autoSave!=="saved" && f.state.status==="ready" && f.state.expires-now<=300000}>
-                    <i/>{f.d.renewalId?"待审批":f.d.autoSaving?"取回中":filters[f.state.status]}</span>
-                  <small className="fc-time">{f.d.autoSave==="saved"?"已自动保存":f.d.autoSave==="failed"?"自动保存失败":f.state.status==="ready" ? "剩余 "+remaining(f.state.expires,now) : relTime(f.d.execution?.endedAt, now)}</small>
+                  <span className={"tk-status fc-" + (f.d.autoSave==="saved"?"ready":f.state.status)} data-urgent={f.d.autoSave!=="saved" && f.state.status==="ready" && f.state.expires-now<=300000}>
+                    <i/>{f.d.renewalId?"待审批":f.d.autoSaving?"取回中":f.d.autoSave==="saved"?"已自动保存":filters[f.state.status]}</span>
+                  <small className="fc-time">{f.d.autoSave==="saved"?relTime(f.d.execution?.endedAt,now):f.d.autoSave==="failed"?"自动保存失败":f.state.status==="ready" ? "剩余 "+remaining(f.state.expires,now) : relTime(f.d.execution?.endedAt, now)}</small>
                 </div>
               </button>
               </div>
@@ -322,7 +384,9 @@ export function FileCenter({ rows, openTask }: Props) {
               <button className="btn ghost sm" onClick={() => openTask(d.taskId)}>查看关联任务<ArrowUpRight/></button>
             </div>
             <h2>{current.name}</h2>
-            <div className="tk-owner" title={proof?.bytes ? proof.bytes.toLocaleString()+" 字节" : undefined}>{current.device} · {agentMeta(current.row.agent).name} · {fileSize(proof?.bytes)}</div>
+            <div className="tk-owner" title={current.row.path}>
+              <bdi>{basename(current.row.path||"")||"默认目录"}</bdi> · {current.device} · {agentMeta(current.row.agent).name} · {fileSize(proof?.bytes)}
+            </div>
             {!batch?<FileTransfer d={d}/>:current.state.reason&&<p className="fc-help">{current.state.reason}</p>}
             <dl>
               <div className="tk-pair"><dt>输出文件</dt><dd>{d.artifact?.output}</dd></div>

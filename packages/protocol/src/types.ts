@@ -327,7 +327,7 @@ export interface AgentAdapter {
   subscribe?(nodeId: string, onEvent: (event: Omit<AgentEvent, "seq">) => void): () => void;
   getSessionDetail?(nodeId: string, sessionId: string): Promise<SessionDetail | null>;
   getQuota?(): Promise<AgentQuota | null>;
-  dispatchTask?(req: DispatchTaskRequest, onSettled?: (session:AgentSessionSnapshot)=>void): Promise<{ sessionId: string; message?: string }>;
+  dispatchTask?(req: DispatchTaskRequest, onSettled?: (session:AgentSessionSnapshot)=>void, onProgress?: (session:AgentSessionSnapshot)=>void): Promise<{ sessionId: string; message?: string }>;
   respondApproval?(approvalId: string, allow: boolean, reason?: string): Promise<void>;
   abortSession?(sessionId: string, runId?: string): Promise<void>;
   focusSession?(sessionId: string): Promise<void>;

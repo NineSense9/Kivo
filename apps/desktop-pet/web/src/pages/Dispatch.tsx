@@ -1,5 +1,5 @@
 import "../styles/pilotPlan.css";
-import { deliveryBlock, validFilename } from "../lib/pilotPlan";
+import { deliveryBlock, validFilename, collectionHint, windowsAdvice } from "../lib/pilotPlan";
 import "../styles/execution.css";
 import { dispatchSummary, targetStatus, unavailableLabel } from "../lib/dispatchHosts";
 import { fields } from "../lib/intents";
@@ -171,12 +171,12 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
     !workspace.trim() ? "请先选择工作目录" :
     auto && !canAuto ? "自动保存需要两端都升级到 0.5.9" :
     collect && !canCollect ? "请确认主控已解锁、设备在线并已配对" :
-    collect && rule.output && (!/\.(txt|md|csv|json|pdf|png|jpe?g|webp|docx|xlsx|pptx)$/i.test(rule.output) ||
-      /(^|[\\/])\.|[\u202a-\u202e\u2066-\u2069]/.test(rule.output)) ? "仅支持普通文档、数据和图片，请更换文件名" :
+    collect && collectionHint(rule.output) ? collectionHint(rule.output) :
     !validFilename(rule.output) || (rule.source!==undefined && !validFilename(rule.source))
       ? "请填写工作区内的相对文件路径" :
     rule.source?.replaceAll("\\","/").toLowerCase()===rule.output.replaceAll("\\","/").toLowerCase()
       ? "原文件和输出文件不能相同" : "";
+  const advice = windowsAdvice(chosenNode?.osPlatform,agent,workspace,output,prompt);
   const missingDir=writing && (!/^(?:[a-z]:[\\/]|\/)[^\\/]/i.test(workspace.trim()) ||
     workspace.split(/[\\/]/).some(x=>x==="."||x===".."));
   useEffect(()=>setAccess("default"),[nodeId,agent,settings.cloudUrl,settings.localUrl]);
@@ -694,11 +694,15 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   <button type="button" className="insert-file" disabled={busy} onClick={()=>append(check==="copy" ?
                     "将「"+rule.source+"」原样复制到「"+rule.output+"」，保留原文件不变。" :
                     "请将最终成果保存为工作目录中的「"+rule.output+"」。")}>将文件要求加入任务描述</button>}
+                {canCollect && !collect && !ruleError && collectionHint(rule.output) && <p className="warn">{collectionHint(rule.output)}</p>}
                 {(canCollect || collect) && <label className="collect-choice">
-                  <input type="checkbox" checked={collect} disabled={busy} onChange={e=>setCollect(e.target.checked)}/>
+                  <input type="checkbox" checked={collect} disabled={busy || (!collect && !!collectionHint(rule.output))} onChange={e=>setCollect(e.target.checked)}/>
                   允许主控取回文件
                   <span>完成后 30 分钟内 · ≤ 4 MiB</span>
                 </label>}
+                {delivery?.suggestAuto && collect && !auto && <p className="auto-intent" role="status">
+                  {canAuto ? "指令中提到了自动取回。请勾选下方选项，或保留手动取回。" : "本次只能手动取回，请在完成后到文件中心保存。"}
+                </p>}
                 {collect && (canAuto||auto) && <label className="collect-choice fc-opt-in">
                   <input type="checkbox" checked={auto} disabled={busy} onChange={e=>setAuto(e.target.checked)}/>
                   核验后自动取回
@@ -722,6 +726,10 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               }}
             />
 
+            {advice && <div className="exec-encoding">
+              <span>Windows 中文任务 · PowerShell 5.1 管道可能丢失中文</span>
+              <button type="button" className="btn ghost sm" disabled={busy} title={advice} onClick={()=>append(advice)}>加入 UTF-8 提示</button>
+            </div>}
             {entries.length > 0 && (
               <div className="composer-starters">
                 <span className="composer-starters-tag">我的指令</span>

@@ -84,3 +84,37 @@
 .fc-deadline progress::-webkit-progress-value {background:var(--bar)}
 .fc-deadline[data-urgent=true],.tk-status[data-urgent=true],.tk-status[data-urgent=true]+small.fc-time {--bar:var(--warn);color:var(--warn)}
 .fc-opt-in {background:color-mix(in srgb,var(--sel) 8%,transparent);border-radius:6px;padding:7px 10px}
+
+.fc-local {
+  margin:14px 0 10px; padding:13px; border-radius:10px; border:1px solid var(--line-2);
+  background:var(--bg-1); display:grid; grid-template-columns:minmax(0,1fr); gap:12px; color:var(--text-1);
+}
+.fc-location, .fc-local-actions { display:flex; align-items:center; gap:8px; }
+.fc-location {color:var(--ok); font-size:13px}
+.fc-location svg {flex:none}
+.fc-location small {display:block;color:var(--text-2);font-size:11.5px;line-height:1.5;overflow-wrap:anywhere;user-select:text;margin-top:3px}
+.fc-local-actions {flex-wrap:wrap; gap:7px}
+.fc-local-actions .btn {font-size:12px;padding:6px 9px}
+.fc-remote {border-top:1px solid var(--line-2);padding-top:9px;font-size:12px;color:var(--text-2)}
+.fc-remote summary {cursor:pointer;line-height:1.65}
+.fc-preview header {gap:8px; color:var(--text-2);font-size:12px}
+.fc-preview header span {margin-right:auto}
+.fc-reader {line-height:1.7;margin-top:8px;max-height:350px;overflow:auto;user-select:text;color:var(--text-1);font-size:13px;overflow-wrap:anywhere}
+.fc-reader h3 {margin:16px 0 6px;font-weight:600;font-size:14px;color:var(--text-0)}
+.fc-reader h3:first-child {margin-top:0}
+.fc-reader p {margin:4px 0;white-space:pre-wrap}
+.fc-table {overflow:auto;margin:8px 0}
+.fc-table table {border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums;width:100%;text-align:left}
+.fc-table th,.fc-table td {white-space:pre-wrap;min-width:4em;max-width:20em;padding:6px;border-bottom:1px solid var(--line-1)}
+.fc-table th {color:var(--text-1);font-weight:600;background:var(--bg-2)}
+.fc-table tbody tr:hover {background:color-mix(in srgb,var(--sel) 6%,transparent)}
+
+/* Keep the source and a legible report visible together on desktop. */
+@media (min-width:956px) {
+  .fc-center .tk-split {grid-template-columns:minmax(288px, 0.8fr) minmax(0,1.2fr)}
+  .fc-center .fc-detail .fc-reader {max-height:none;overflow:visible}
+}
+.fc-detail .tk-owner {flex-wrap:wrap;gap:4px}
+.fc-detail .tk-owner bdi {color:var(--text-1);font-weight:550;overflow-wrap:anywhere;min-width:0}
+.fc-reader tbody td {vertical-align:top}
+.fc-reader tbody tr:last-child td {border-bottom:0}

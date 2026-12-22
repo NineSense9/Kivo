@@ -520,3 +520,8 @@
 .tk-startup header { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:13px; }
 .tk-startup time { margin-left:auto; font:12px var(--font-mono); }
 .tk-startup small { display:block; color:var(--text-1); margin-top:6px; line-height:1.65; font-size:12px; }
+
+.run-tool-note { display:block; margin-top:8px; font-size:12px; line-height:1.6; color:var(--text-2); }
+.tk-detail .run-tool-note { padding:7px 10px; border-left:2px solid var(--warn); background:color-mix(in srgb,var(--warn) 6%,transparent); }
+.run-finishing { flex:none; color:var(--sel); font-size:12px; padding:4px 9px; border-radius:16px; background:color-mix(in srgb,var(--sel) 12%,transparent); }
+.run-pending-file { display:flex; align-items:center; gap:6px; color:var(--text-2); font-size:12px; overflow-wrap:anywhere; }

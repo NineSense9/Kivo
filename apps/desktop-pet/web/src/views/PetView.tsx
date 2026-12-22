@@ -1,3 +1,4 @@
+import { turnTiming } from "../lib/taskRows";
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { type BotMood } from "../components/KivoBot";
 import { KivoAvatar } from "../components/ui";
@@ -91,12 +92,13 @@ export function PetView() {
     prevMood.current = mood;
   }, [mood]);
 
+  const finishing = working.length === 1 && turnTiming(working[0].lead)?.live;
   const headline = !connected
     ? { title: "还没连上 Kivo 节点", sub: "右键可以打开控制中心" }
     : approvals > 0
       ? { title: `${approvals} 项操作等你确认`, sub: "点我查看" }
       : working.length > 0
-        ? { title: working.map((g) => g.meta.name).join("、") + " 正在干活", sub: working[0].lead?.currentStep ?? (totalTps ? `${fmtTps(totalTps)} tok/s` : "") }
+        ? { title: working.map((g) => g.meta.name).join("、") + (finishing ? " 正在收尾" : " 正在干活"), sub: working[0].lead?.currentStep ?? (totalTps ? `${fmtTps(totalTps)} tok/s` : "") }
         : mood === "sleeping"
           ? { title: "Zzz…", sub: "有活叫我" }
           : { title: "随时待命", sub: "单击打开，右键更多" };

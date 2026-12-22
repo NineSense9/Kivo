@@ -23,6 +23,10 @@ export function isCollectedFile(t: TaskRow): t is TaskRow & {delivery: Delivery}
 
 function fileIssue(d: Delivery) {
   if(d.collectionReset)return "后台已重启或连接已变更，原授权已失效";
+  return proofIssue(d);
+}
+
+function proofIssue(d: Delivery) {
   const file = d.execution?.artifact;
   const path = d.artifact?.output;
   if (!verified(d) || !d.taskId || !path || !file?.bytes || !Number.isSafeInteger(file.bytes) ||
@@ -57,6 +61,12 @@ export function collectionState(d: Delivery, access: Access, now = Date.now()): 
     paired?.status !== "allowed" ? "设备授权不可用" :
     !access.nodes.some(n => n.nodeId === d.targetNodeId && n.online) ? "等待设备上线" : "");
   return {status: reason ? "blocked" : "ready", expires, reason};
+}
+
+export function savedEntry(d: Delivery) {
+  if (!d.autoCollect || d.autoSave !== "saved" || proofIssue(d)) return;
+  const file = d.execution!.artifact!;
+  return { taskId:d.taskId, name:d.artifact!.output.split(/[\\/]/).at(-1)!, bytes:file.bytes!, sha256:file.sha256! };
 }
 
 export function canPreview(d: Delivery) {
@@ -139,7 +149,12 @@ function saveBlob(blob:Blob,name:string){
 export async function downloadDelivery(url: string, token: string, d: Delivery, options: Options = {}) {
   const bytes=await readVerified(url,token,d,options);
   options.signal?.throwIfAborted();
-  if (options.preview) {
+  return presentFile(d, bytes, options.preview);
+}
+
+export function presentFile(d:Delivery, bytes:Uint8Array<ArrayBuffer>, preview = false) {
+  if (preview) {
+    if (!canPreview(d)) throw new CollectionError("仅支持预览 64 KiB 以内的 UTF-8 文本");
     const invalid = new CollectionError("文件不是有效的 UTF-8 纯文本，无法预览");
     let text: string;
     try { text = new TextDecoder("utf-8", {fatal:true}).decode(bytes); }
@@ -193,4 +208,70 @@ export async function saveBundle(url:string,token:string,items:Delivery[],option
   const blob=await collectBundle(url,token,items,options);
   options.signal?.throwIfAborted();
   saveBlob(blob,"Kivo-"+new Date().toISOString().slice(0,10)+".zip");
+}
+
+type ReadingBlock = {kind:"heading"|"text"; text:string} | {kind:"table"; rows:string[][]};
+
+// Keep previews inert. Unknown syntax and oversized tables fall back to the original text.
+function csvTable(text:string):string[][] | undefined {
+  const rows:string[][] = [];
+  let row:string[] = [], field="", quoted=false, closed=false;
+  for(let i=0;i<=text.length;i++){
+    const ch=text[i];
+    if(quoted) {
+      if(ch===undefined)return;
+      if(ch!=='"')field+=ch;
+      else if(text[i+1]==='"'){field+='"';i++}
+      else { quoted=false; closed=true; }
+    } else if(ch===',' || ch==='\n' || ch==='\r' || ch===undefined) {
+      if(ch===undefined && !field && !row.length && !closed)break;
+      row.push(field);
+      if(row.length>24)return;
+      field=""; closed=false;
+      if(ch!==','){
+        if(rows.length>=200 || (rows.length && row.length!==rows[0].length))return;
+        rows.push(row); row=[];
+        if(ch==='\r' && text[i+1]==='\n')i++;
+      }
+    } else if(closed)return;
+    else if(ch==='"' && !field)quoted=true;
+    else if(ch==='"')return;
+    else field+=ch;
+  }
+  return rows.length>1 ? rows : undefined;
+}
+
+export function readingBlocks(name:string,text:string): ReadingBlock[] {
+  const plain:ReadingBlock[]=[{kind:"text",text}];
+  if(text.length>65536)return plain;
+  if(/\.csv$/i.test(name)){
+    const rows=csvTable(text);
+    return rows?[{kind:"table",rows}]:plain;
+  }
+  if(!/\.md$/i.test(name) || /^\s*(?:```|~~~)/m.test(text))return plain;
+  const lines=text.split(/\r?\n/);
+  const out:ReadingBlock[]=[];
+  const cells=(line:string)=>line.trim().slice(1,-1).split("|").map(x=>x.trim());
+  const tableRow=(line?:string)=>line && /^\s*\|.*\|\s*$/.test(line) && !line.includes("\\|");
+  for(let i=0;i<lines.length;i++){
+    if(out.length>=160)return plain;
+    const line=lines[i];
+    if(!line.trim())continue;
+    const heading=/^#{1,6}\s+(.+)$/.exec(line);
+    if(heading){out.push({kind:"heading",text:heading[1]});continue}
+    if(tableRow(line) && tableRow(lines[i+1])){
+      const header=cells(line), divider=cells(lines[i+1]);
+      if(header.length<=24 && divider.length===header.length && divider.every(x=>/^:?-{3,}:?$/.test(x))){
+        const rows=[header];i++;
+        while(tableRow(lines[i+1])){
+          const row=cells(lines[++i]);
+          if(row.length!==header.length || rows.length>=200)return plain;
+          rows.push(row);
+        }
+        out.push({kind:"table",rows});continue;
+      }
+    }
+    out.push({kind:"text",text:line});
+  }
+  return out.some(b=>b.kind!=="text")?out:plain;
 }

@@ -316,3 +316,22 @@ export function runProgress(session?:Session, now=Date.now()) {
   const elapsed=seconds<60?seconds+" 秒":Math.floor(seconds/60)+" 分 "+String(seconds%60).padStart(2,"0")+" 秒";
   return {label,elapsed,slow:!tool && seconds>=60,tool};
 }
+
+// A successful exit does not prove the failed operation was retried.
+export function toolNote(session?: Session, receipt?: Delivery["execution"]) {
+  const m = session?.metadata;
+  if (!receipt && m?.managedByKivo !== true) return "";
+  const failed = receipt ? receipt.failedTools : m?.failedTools;
+  const total = receipt ? receipt.toolCalls : m?.toolCalls;
+  if (typeof failed !== "number" || typeof total !== "number" || !Number.isSafeInteger(failed) ||
+      failed <= 0 || !Number.isSafeInteger(total) || total < failed) return "";
+  const state = receipt?.state ?? session?.state;
+  const text = failed + " 次工具调用未成功";
+  if (state === "running" || state === "thinking") {
+    if (m?.stopRequested) return "";
+    return text + (m?.turnEndedAt ? "，正在等待最终结果" : "，任务仍在执行");
+  }
+  if (state !== "done") return "";
+  const file = receipt ? receipt.artifact : m?.artifact as {status?:string} | undefined;
+  return text + (file?.status === "verified" ? "，交付文件已核验通过" : "，请在时间线核对执行细节");
+}

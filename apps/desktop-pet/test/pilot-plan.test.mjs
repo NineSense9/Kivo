@@ -147,3 +147,43 @@ test("negated devices and excluded agents do not create executable suggestions",
   assert.equal(plan("不要在另一台电脑上生成 report.md").node,"");
   assert.equal(plan("在 Lab-PC 不要 用 Codex 检查").agent,"");
 });
+
+test("R71 collection eligibility matches protocol at draft, including verify-only HTML",async()=>{
+  const planner=await import("../web/src/lib/pilotPlan.ts");
+  const {canCollect}=await import("../../../packages/protocol/dist/src/artifact.js");
+  assert.equal(typeof planner.collectionHint,"function");
+  for(const output of ["","销售 简报.md","x.pdf","assets/首页.PNG","data.XLSX","ok.docx","report.html","NUL.txt",".hidden/result.csv","a/\u202es.md","demo.exe"]){
+    assert.equal(!planner.collectionHint(output),canCollect(output),output);
+  }
+  assert.equal(planner.draftIssue({output:"report.html",wantsCollect:false}),"");
+  assert.match(planner.draftIssue({output:"report.html",wantsCollect:true}),/HTML.*取回/);
+  assert.match(planner.draftIssue({output:"",wantsCollect:true}),/文件名/);
+});
+test("R71 explicit auto-return intent is not permission, do not infer it for negations",()=>{
+  for(const phrase of ["自动取回","自动发到我这台电脑上","自动传回本机","自动保存到主控"]){
+    const q=plan("让另一台电脑上的 Codex 生成「销售简报.md」，完成后"+phrase);
+    assert.equal(q.wantsCollect,true,phrase);
+    assert.equal(q.suggestAuto,true,phrase);
+    assert.equal("autoCollect" in q,false);
+    assert.equal(q.node,"worker");
+    assert.equal(plan("生成 a.md，不要"+phrase).wantsCollect,false);
+  }
+  assert.equal(plan("生成 report.md，发给张三").wantsCollect,false);
+  assert.ok(!plan("生成 report.md，手动取回").suggestAuto);
+});
+test("R71 visible Windows instructions work with the PowerShell 5.1 pipeline",async t=>{
+  const planner=await import("../web/src/lib/pilotPlan.ts");
+  assert.equal(typeof planner.windowsAdvice,"function");
+  const hint=planner.windowsAdvice("win32","codex","D:\\数据","result.md","");
+  assert.match(hint,/\$OutputEncoding/);
+  assert.equal(planner.windowsAdvice("linux","codex","/目录","销售.md",""),"");
+  assert.equal(planner.windowsAdvice("win32","codex","D:\\docs","a.md",""),"");
+  assert.equal(planner.windowsAdvice("win32","codex","D:\\数据","a.md",hint),"");
+  if(process.platform!=="win32")return;
+  const {spawnSync}=await import("node:child_process");
+  const command=hint.match(/\$OutputEncoding = \[System\.Text\.UTF8Encoding\]::new\(\$false\)/)?.[0];
+  assert.ok(command);
+  const result=spawnSync("powershell.exe",["-NoProfile","-NonInteractive","-Command",
+    command+"\n'销售简报.md' | & '"+process.execPath.replaceAll("'","''")+"' -e \"process.stdin.pipe(process.stdout)\""],{encoding:"utf8",windowsHide:true});
+  assert.equal(result.stdout.trim(),"销售简报.md");
+});

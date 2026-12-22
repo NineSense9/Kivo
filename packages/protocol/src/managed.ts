@@ -27,6 +27,7 @@ export interface ManagedRun {
   stepCount?: number;
   toolCalls?: number;
   failedTools?: number;
+  lastToolFailed?: boolean;
   artifact?: ArtifactProof;
   pendingTools?: Set<string>;
   failedPatch?: boolean;
@@ -104,6 +105,7 @@ export class ManagedRuns {
       onLine?: (r: ManagedRun, line: string) => void;
       hideOutput?: boolean;
       structured?: boolean;
+      onProgress?: (session:AgentSessionSnapshot)=>void;
       onSettled?: (session:AgentSessionSnapshot)=>void;
       env?: NodeJS.ProcessEnv;
     } = {},
@@ -141,11 +143,20 @@ export class ManagedRuns {
     this.runs.set(id, r);
     let tail = "",
       started = false;
+    // Push significant transitions without sending one snapshot per stream chunk.
+    const notify = (handler: typeof opts.onProgress) => {
+      if (!handler || this.get(id) !== r) return;
+      const snapshot = this.snapshots(req.nodeId ?? "").find(s => s.sessionId === id);
+      if (snapshot) try { handler(snapshot); } catch { /* polling remains the fallback */ }
+    };
     const line = (s: string) => {
       if (!s.trim() || opts.hideOutput) return;
+      const terminal = r.turnEndedAt, failures = r.failedTools, last = r.steps?.at(-1)?.status;
       if (opts.onLine) opts.onLine(r, s);
       else r.summary = s.trim().slice(-240);
       r.updatedAt = now();
+      if (r.turnEndedAt !== terminal || failures !== r.failedTools ||
+          (last === "error" && r.steps?.at(-1)?.status !== last)) notify(opts.onProgress);
     };
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
       const lines = (tail + chunk).split(/\r?\n/);
@@ -184,12 +195,11 @@ export class ManagedRuns {
       else if (allToolsFailed) r.summary = "工具调用全部失败，请在执行时间线中核对原因和产物";
       else if (r.failedPatch) r.summary = "有文件修改失败，请检查目标文件及后续操作";
       else if (r.failure==="incomplete") r.summary = "执行记录不完整，请检查本轮及工具的结束事件";
+      else if (r.lastToolFailed)
+        r.summary = "进程已退出，最后一个工具步骤未成功，请核对结果";
       else if (!r.summary || r.summary === opts.initial || r.summary === "等待 Agent 输出")
         r.summary = code === 0 ? "CLI 正常退出" : "CLI 异常退出";
-      if(opts.onSettled) {
-        const snapshot=this.snapshots(req.nodeId??"").find(s=>s.sessionId===id);
-        if(snapshot)try{opts.onSettled(snapshot)}catch{ /* Normal polling remains the fallback. */ }
-      }
+      notify(opts.onSettled);
       this.prune();
     });
     await new Promise<void>((resolve, reject) => {

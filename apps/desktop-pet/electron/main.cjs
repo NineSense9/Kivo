@@ -72,10 +72,13 @@ async function ensureBackendServices() {
   await services.start().catch(() => {});
 }
 
+function isConsole(e) {
+  return !!consoleWin && !consoleWin.isDestroyed() && e.sender === consoleWin.webContents &&
+    e.senderFrame === e.sender.mainFrame && e.sender.getURL().split("#")[0] === pathToFileURL(UI_FILE).href;
+}
+
 async function serviceControl(e, action, keep) {
-  if (!consoleWin || consoleWin.isDestroyed() || e.sender !== consoleWin.webContents ||
-      e.senderFrame !== e.sender.mainFrame || e.sender.getURL().split("#")[0] !== pathToFileURL(UI_FILE).href)
-    throw Error("仅本机控制台可管理后台");
+  if (!isConsole(e)) throw Error("仅本机控制台可管理后台");
   if (!services) return { supported: false };
   if (!["start","status","stop","keep","restart"].includes(action)) throw Error("无效操作");
   if (action !== "status") {
@@ -358,13 +361,18 @@ if (!app.requestSingleInstanceLock()) {
       const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
       return res.canceled ? null : (res.filePaths[0] ?? null);
     });
-    ipcMain.handle("kivo:saved-folder", async (_e, taskId) => {
-      if (typeof taskId!=="string" || !/^task-[a-f0-9-]{36}$/.test(taskId)) return false;
-      const dir=path.join(require("node:os").homedir(),"Downloads","Kivo",taskId);
-      const fs=require("node:fs");
+    const {savedFile,savedFolder} = require("./saved-file.cjs");
+    const savedRoot = path.join(require("node:os").homedir(),"Downloads","Kivo");
+    ipcMain.handle("kivo:saved-folder", async (e, taskId) => {
+      if (!isConsole(e)) return false;
+      try { return !(await shell.openPath(savedFolder(savedRoot, taskId))); }
+      catch { return false; }
+    });
+    ipcMain.handle("kivo:saved-file", async (e, action, entry) => {
+      if (!isConsole(e) || !["open","read"].includes(action)) return false;
       try {
-        if (!fs.lstatSync(dir).isDirectory() || path.relative(dir,fs.realpathSync(dir))) return false;
-        return !(await shell.openPath(dir));
+        const file = savedFile(savedRoot,entry);
+        return action === "read" ? file.data : !(await shell.openPath(file.path));
       } catch { return false; }
     });
     ipcMain.handle("kivo:open-path", async (_e, targetPath) => {

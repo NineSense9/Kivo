@@ -29,6 +29,7 @@ export function codexEvent(run: ManagedRun, raw: string) {
       (run.turnEndedAt && ["item.started", "item.completed"].includes(ev.type) && ev.item?.type)) {
     run.completedTurn = false;
     run.turnEndedAt = run.replyAt = undefined;
+    run.lastToolFailed = false;
     run.summary = "等待 Agent 输出";
   }
   if (ev.type === "turn.completed" || ev.type === "turn.failed")
@@ -119,5 +120,9 @@ export function codexEvent(run: ManagedRun, raw: string) {
   }
   // A progress message can precede more work. Only the last uninterrupted reply qualifies.
   run.replyAt = message && !error && item.text.trim() ? now : undefined;
-  run.summary = message ? item.text.slice(0, 240) : title + (error ? " · 失败" : "");
+  run.lastToolFailed = !message && error;
+  run.summary = message ? item.text.slice(0, 240)
+    : error ? title + "未成功，任务仍在执行"
+    : run.failedTools && step.status === "done" ? "后续步骤已成功 · " + title
+    : title;
 }

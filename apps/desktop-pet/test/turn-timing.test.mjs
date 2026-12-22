@@ -177,3 +177,45 @@ test("invalid timestamps do not invalidate an existing good receipt",async()=>{
   assert.equal(proof.firstMessageAt,stamp);
   assert.equal(proof.firstToolAt,undefined);assert.equal(proof.turnEndedAt,undefined);assert.equal(proof.processExitedAt,undefined);
 });
+
+test("R71 pushes turn completion before CLI exit without unlocking updates or publishing a receipt",async()=>{
+  const runs=new ManagedRuns("codex"), seen=[], closed=[];
+  const script="for(const e of "+JSON.stringify([reply,done])+")console.log(JSON.stringify(e));setTimeout(()=>process.exit(7),350)";
+  const run=await runs.launch({adapterType:"codex",nodeId:"A",requestId:"r",prompt:"private"},"s",process.execPath,
+    ["-e",script],process.cwd(),{structured:true,onLine:codexEvent,
+      onProgress:s=>seen.push({s,active:runs.active}),onSettled:s=>closed.push(s)});
+  await once(run.child,"close");
+  const frame=seen.find(x=>x.s.metadata.turnEndedAt);
+  assert.ok(frame?.active,"must publish the turn while still running");
+  assert.equal(row(frame.s).phase,"finishing");
+  assert.ok(sessionBlocker(node(frame.s)));
+  assert.equal(terminalSessions("A",[frame.s]).size,0);
+  assert.equal(closed.length,1);
+  assert.equal(closed[0].state,"error");
+  assert.equal(closed[0].metadata.exitCode,7);
+});
+test("R71 live tool failures stay visible on the timeline while the job continues",async()=>{
+  const cmd=(id,exit_code)=>({type:"item.completed",item:{id,type:"command_execution",exit_code}});
+  const {frames,s,proof}=await replay("codex",[cmd("x",1),cmd("y",0),reply,done]);
+  assert.match(frames[0].step,/未成功.*仍在执行/);
+  assert.equal(frames[0].s.state,"running");
+  assert.match(frames[1].step,/后续.*成功/);
+  assert.equal(s.summary,"样例回复");
+  assert.equal(proof.failedTools,1);
+  assert.equal(proof.state,"done");
+});
+test("R71 failed step count is contextual and never marks later work as recovered without proof",()=>{
+  const note=tasks.toolNote;
+  assert.equal(typeof note,"function");
+  assert.match(note({state:"running",metadata:{managedByKivo:true,failedTools:1,toolCalls:3}}),/仍在执行/);
+  assert.match(note(undefined,{state:"done",failedTools:1,toolCalls:4,artifact:{status:"verified"}}),/1.*核验通过/);
+  assert.doesNotMatch(note(undefined,{state:"done",failedTools:1,toolCalls:4}),/恢复|核验通过/);
+  assert.equal(note(undefined,{state:"error",failedTools:1,toolCalls:1}),"");
+  assert.equal(note({state:"running",metadata:{failedTools:1,toolCalls:2}}),"");
+});
+
+test("a final Codex reply ending in the progress hint stays verbatim",async()=>{
+  const text="最后的说明未成功，任务仍在执行";
+  const {s}=await replay("codex",[{...reply,item:{...reply.item,text}},done]);
+  assert.equal(s.summary,text);
+});

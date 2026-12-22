@@ -13,12 +13,34 @@ type Context = {
 };
 
 // A suggestion is never a grant of write or download access.
-export type DeliverySuggestion = { output: string; wantsCollect: boolean };
+export type DeliverySuggestion = { output: string; wantsCollect: boolean; suggestAuto?: boolean };
 
 export function validFilename(v: string) {
   return v.length <= 240 && v.split(/[\\/]/).every(part => part && part === part.trim() &&
     !/[. ]$/.test(part) && !/[\x00-\x1f<>:"|?*]/.test(part) &&
     !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
+}
+
+export function collectionHint(output: string) {
+  if (!validFilename(output) || /(^|[\\/])\.|[\u202a-\u202e\u2066-\u2069]/.test(output))
+    return "请填写工作区内的普通文件名，例如 reports/销售简报.md。";
+  if (!/\.(txt|md|csv|json|pdf|png|jpe?g|webp|docx|xlsx|pptx)$/i.test(output))
+    return (/\.html?$/i.test(output) ? "HTML 暂不支持跨设备取回。" : "此格式暂不支持跨设备取回。") +
+      "可改用 Markdown 或 PDF，也可以取消取回，仅在原设备核验。";
+  return "";
+}
+
+export function draftIssue(d?: DeliverySuggestion) {
+  if (!d) return "";
+  if (d.wantsCollect) return collectionHint(d.output);
+  return validFilename(d.output) ? "" : "请填写工作区内的相对文件名，例如 report.md。";
+}
+
+// Make the compatibility note visible to both the sender and the approver.
+export function windowsAdvice(os: string | undefined, agent: string, dir: string, output: string, prompt: string) {
+  if (os !== "win32" || agent !== "codex" || !/[^\x00-\x7F]/.test(dir + output + prompt) ||
+      /\$OutputEncoding\b/i.test(prompt)) return "";
+  return "如使用 Windows PowerShell 将含中文的脚本或文件名通过管道传给 Python，请在同一命令中先设置 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)，再用 python -X utf8 - 读取。";
 }
 
 function suggestedDirectory(path: string, platform: string) {
@@ -38,14 +60,16 @@ function mentions(text: string, name: string) {
 
 function deliveryIntent(text: string): DeliverySuggestion {
   const compact=text.replace(/\s+/g,"");
-  const wantsCollect = /取回|传回|带回|拿回|下载到本机|传到本机/.test(compact) &&
-    !/(?:不|无需|别|禁止|取消)(?:用|要|必|需|需要)?(?:再|自动|帮我|把它|将它|直接)*(?:取回|传回|带回|拿回|下载|传到本机)/.test(compact);
+  const transfer = /取回|传回|带回|拿回|(?:下载|传|发|保存)到(?:我?这台电脑|本机|主控)/;
+  const wantsCollect = transfer.test(compact) &&
+    !/(?:不|无需|别|禁止|取消)(?:用|要|必|需|需要)?(?:再|自动|帮我|把它|将它|直接)*(?:取回|传回|带回|拿回|下载|(?:传|发|保存)到(?:我?这台电脑|本机|主控))/.test(compact);
+  const suggestAuto = wantsCollect && /自动(?:帮我)?(?:取回|传回|拿回|带回|(?:下载|传|发|保存)到(?:我?这台电脑|本机|主控))/.test(compact);
   const cue = /(?:保存为|输出到?|写入|写一份|写成|生成|导出|创建|交付|另存为|存为|制作|产出|撰写)/.exec(text);
   if (!cue || /(?:不|无需|别|禁止|取消)(?:用|要|必|需|需要)?(?:再|自动|帮我)?\s*$/.test(text.slice(0,cue.index).trimEnd()))
-    return { output: "", wantsCollect };
+    return { output: "", wantsCollect, suggestAuto };
   // Start after the creation verb so preceding inputs (e.g. sales.csv) cannot become outputs.
   const tail = text.slice(cue.index + cue[0].length);
-  if (/(?:参照|读取|参考|根据|使用|输入|分析)\s*\S*\.[a-z0-9]+/i.test(tail)) return { output: "", wantsCollect };
+  if (/(?:参照|读取|参考|根据|使用|输入|分析)\s*\S*\.[a-z0-9]+/i.test(tail)) return { output: "", wantsCollect, suggestAuto };
   // Mask quoted paths before scanning bare names. Never reduce a quoted
   // filename containing spaces to its final word.
   const files:string[]=[];
@@ -55,12 +79,12 @@ function deliveryIntent(text: string): DeliverySuggestion {
       if (/\.[a-z0-9]{1,12}$/i.test(part)) files.push(part);
       return " ";
     });
-  if (/[「」“”"']/.test(rest)) return {output:"",wantsCollect};
+  if (/[「」“”"']/.test(rest)) return {output:"",wantsCollect,suggestAuto};
   for(const m of rest.matchAll(/(?:^|[\s，。；、,：])([^\s，。；、,<>|?*]+\.[a-z0-9]{1,12})(?![\w.-])/gi))
     files.push(m[1]);
   const name = files.length === 1 ? files[0] : "";
   const safe = !/\.[a-z0-9]{1,12}(?:和|与|或)/i.test(name) && validFilename(name) && !/(?:^|[\\/])\.|[\u202a-\u202e\u2066-\u2069]/.test(name);
-  return { output: safe ? name : "", wantsCollect };
+  return { output: safe ? name : "", wantsCollect, suggestAuto };
 }
 
 export function agentBusy(node:MachineNode,type:string){
@@ -80,12 +104,14 @@ export function planTask(body: string, ctx: Context) {
       paths.push(ambiguous ? "" : quoted || raw);
       return " ";
     });
-  const projects = ctx.projects.filter(p => p.origin === ctx.origin && mentions(text, p.name));
+  // A return destination must not compete with the device that will run the task.
+  const executionText = text.replace(/(?:下载|传|发|保存)到(?:我?这台电脑|本机|主控)/g, " ");
+  const projects = ctx.projects.filter(p => p.origin === ctx.origin && mentions(executionText, p.name));
   const project = projects.length === 1 ? projects[0] : undefined;
   const remote = /另(?:外)?一台(?:电脑|设备|机器)?|远程(?:电脑|设备|机器)/.test(text);
-  const local = /(?:^|在|让|用|由)(?:本机|这台电脑)/.test(text);
+  const local = /(?:^|在|让|用|由)(?:本机|这台电脑)/.test(executionText);
   const { nodes, localNodeId } = ctx;
-  const named = nodes.filter(n => [n.displayName, n.hostname].some(name => mentions(text, name)));
+  const named = nodes.filter(n => [n.displayName, n.hostname].some(name => mentions(executionText, name)));
   const hostHint = /(?:让|在|由|给)\s*([a-z0-9_.-]+)\s*上/i.exec(text)?.[1];
   const unknownHost = hostHint && !named.some(n => [n.displayName, n.hostname]
     .some(name => name?.toLowerCase() === hostHint.toLowerCase()));
@@ -155,11 +181,13 @@ type Review = {
 
 export function deliveryBlock(delivery: DeliverySuggestion | undefined, state: Review) {
   if (!delivery) return "";
+  const issue = draftIssue(delivery);
+  if (issue) return issue;
   if (state.codex && !state.supportsAccess) return "目标设备不支持 Codex 工作区写入。";
   if (state.codex && !state.writing) return "请手动选择「工作区写入」，再核对交付文件。";
   if (!state.canCheck) return "当前连接或设备不支持交付核验。";
   if (state.check === "off") return "请选择文件核验方式。";
   if (delivery.wantsCollect && !state.canCollect) return "当前无法取回，请检查主控解锁、设备配对和取回能力。";
-  if (delivery.wantsCollect && !state.collect) return "请勾选「允许主控取回文件」，任务完成后在任务中心手动取回。";
+  if (delivery.wantsCollect && !state.collect) return "请勾选「允许主控取回文件」，再选择手动或自动取回。";
   return "";
 }

@@ -316,7 +316,7 @@ export class KivoLocalDaemon {
     );
     this.discoveredAdapters = discoveries;
 
-    const beforeClose=this.closeSerial;
+    const beforeUpdate=this.snapshotSerial;
     const allSessions: AgentSessionSnapshot[] = [];
     for (const adapter of adapters) {
       try {
@@ -326,10 +326,11 @@ export class KivoLocalDaemon {
         // Ignore single-adapter listing errors
       }
     }
-    // Never let a scan started before close replace new terminal data with a running snapshot.
-    if(beforeClose!==this.closeSerial)return this.getNodeSnapshot();
-    this.polledSessions = allSessions;
-    this.journal?.observe(allSessions);
+    // A scan started before a progress or close event must not overwrite that event.
+    if (beforeUpdate === this.snapshotSerial) {
+      this.polledSessions = allSessions;
+      this.journal?.observe(allSessions);
+    }
 
     // Expire overdue pending approvals
     const nowMs = Date.now();
@@ -549,13 +550,13 @@ export class KivoLocalDaemon {
     return this.executeDispatch(request);
   }
 
-  private closeSerial=0;
-  private publishClose(session:AgentSessionSnapshot){
+  private snapshotSerial=0;
+  private publishRun(session:AgentSessionSnapshot, settled:boolean){
     const snapshot={...session,nodeId:this.nodeId};
-    this.closeSerial++;
+    this.snapshotSerial++;
     this.polledSessions=[snapshot,...this.polledSessions.filter(s=>
       s.adapterType!==snapshot.adapterType || s.sessionId!==snapshot.sessionId)];
-    this.journal?.observe([snapshot]);
+    if (settled) this.journal?.observe([snapshot]);
     this.broadcastSnapshot();
     this.syncToCloud();
   }
@@ -580,7 +581,7 @@ export class KivoLocalDaemon {
     }
 
     try {
-      const res = await adapter.dispatchTask(request, s=>this.publishClose(s));
+      const res = await adapter.dispatchTask(request, s=>this.publishRun(s,true), s=>this.publishRun(s,false));
       if (request.requestId) {
         if (!res.sessionId) return unknownDispatch(this.nodeId,request.adapterType);
         this.journal?.advance(request.requestId,"accepted",approvalId,res.sessionId);

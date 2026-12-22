@@ -45,7 +45,7 @@ import { STATE_META } from "../lib/agents";
 import { desktop } from "../lib/desktop";
 import { basename, fmtDuration, fmtNum, fmtTps, relTime } from "../lib/format";
 import { hashQuery } from "../lib/router";
-import { runProgress, turnTiming, turnDuration } from "../lib/taskRows";
+import { toolNote, runProgress, turnTiming, turnDuration } from "../lib/taskRows";
 import { isSessionPinned, sessionDisplayTitle, sessionMetaKey } from "../lib/settings";
 import { useKivo } from "../lib/store";
 import type { PlanItem, SessionDetail, TimelineStep } from "../lib/types";
@@ -130,7 +130,8 @@ export function AgentDetail({ group, navigate }: Props) {
   const live = current?.state === "running" || current?.state === "thinking";
   const timing = turnTiming(current);
   const startup = current && connectedNodes.some(n=>n.nodeId===current.nodeId&&n.online) ? runProgress(current) : undefined;
-  const currentStep = timing ? current?.currentStep : detail?.currentStep ?? current?.currentStep;
+  const stepNote = toolNote(current);
+  const currentStep = timing || current?.metadata?.managedByKivo ? current?.currentStep : detail?.currentStep ?? current?.currentStep;
   const isHidden = Boolean(group && (settings.hiddenAgents ?? []).includes(group.type));
 
   useEffect(() => {
@@ -386,10 +387,11 @@ export function AgentDetail({ group, navigate }: Props) {
               {live ? <AgentBot type={group.type} state={current?.state ?? "running"} size={32} shadow={false} tool={current?.currentTool} step={currentStep} seed="now" /> : <AgentBot type={group.type} state={current?.state ?? "idle"} size={32} shadow={false} />}
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div className="now-step-label">
-                  {startup ? startup.label+" · "+startup.elapsed : timing?.live ? (timing.processExitedAt?"正在收尾":"等待退出") : live ? "正在进行" : current?.state === "waiting_approval" ? "等待你的确认" : "最后一步"}
+                  {timing?.live ? "本轮结束" : stepNote && live ? "任务进行中" : startup ? startup.label+" · "+startup.elapsed : live ? "正在进行" : current?.state === "waiting_approval" ? "等待你的确认" : "最后一步"}
                   {timing && " · " + turnDuration(timing)}
                 </div>
                 <div className="now-step-title truncate" title={currentStep}>{currentStep ?? currentDisplayTitle ?? "—"}</div>
+                {stepNote && !currentStep?.includes("未成功") && <small className="run-tool-note" role="status">{stepNote}</small>}
                 {timing?.live && timing.replyAt && current?.summary && (
                   <div className="truncate" title={current.summary}>{current.summary}</div>
                 )}
@@ -409,7 +411,7 @@ export function AgentDetail({ group, navigate }: Props) {
                   )}
                 </div>
               </div>
-              {current && <StatePill state={current.state} />}
+              {timing?.live ? <span className="run-finishing">正在收尾</span> : current && <StatePill state={current.state} />}
             </div>
 
             {current && (

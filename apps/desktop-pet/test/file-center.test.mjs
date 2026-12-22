@@ -172,3 +172,23 @@ test("renewal deadline replaces original, five-minute alerts deduplicate by gran
   d.collectionUntil=new Date(now+200000).toISOString();
   assert.notEqual(files.deadlineAlert(d,now),key);
 });
+
+test("R71 saved receipt maps the basename only after auto-save with intact proof",()=>{
+  const d=delivery(data,"reports/销售 简报.md");
+  assert.equal(typeof files.savedEntry,"function");
+  assert.equal(files.savedEntry(d),undefined);
+  d.autoCollect=true;d.autoSave="saved";d.collectionReset=true;
+  assert.equal(files.savedEntry(d).name,"销售 简报.md");
+  assert.equal(files.savedEntry({...d,autoSave:"failed"}),undefined);
+  assert.equal(files.savedEntry({...d,artifact:{collect:true,output:"../report.md"}}),undefined);
+});
+test("preview renders bounded GFM tables and quoted CSV without interpreting HTML or formulas",()=>{
+  assert.equal(typeof files.readingBlocks,"function");
+  const md=files.readingBlocks("report.md","# 标题\n\n| 商品 | 金额 |\n|:---|---:|\n| <b>键盘</b> | 10 |\n\n## 异常\n文本");
+  assert.deepEqual(md.map(x=>x.kind),["heading","table","heading","text"]);
+  assert.deepEqual(md[1].rows,[["商品","金额"],["<b>键盘</b>","10"]]);
+  const csv=files.readingBlocks("a.CSV",'名称,值\r\n"纸,笔","a""b"\r\n"折\n行",=1+2\r\n');
+  assert.deepEqual(csv[0].rows,[["名称","值"],["纸,笔",'a"b'],["折\n行","=1+2"]]);
+  for(const x of ['a,b\n"bad', 'a,b\nc', "a,b\n"+"c,d\n".repeat(250)])assert.equal(files.readingBlocks("a.csv",x)[0].kind,"text");
+  assert.equal(files.readingBlocks("a.txt","<script>bad</script>")[0].kind,"text");
+});

@@ -1,5 +1,5 @@
 import "../styles/pilotPlan.css";
-import { agentBusy, planTask, validFilename, type DeliverySuggestion } from "../lib/pilotPlan";
+import { agentBusy, planTask, draftIssue, type DeliverySuggestion } from "../lib/pilotPlan";
 import { fields } from "../lib/intents";
 import { Variables, type TextItem } from "../components/Template";
 import { useState } from "react";
@@ -47,8 +47,8 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
   const [proposal, setProposal] = useState<DeliverySuggestion & { reason: string }>();
   const [adjusted, setAdjusted] = useState(false);
   const delivery = proposal?.output || proposal?.wantsCollect
-    ? { output: proposal.output, wantsCollect: proposal.wantsCollect } : undefined;
-  const invalidFile = delivery && !validFilename(delivery.output);
+    ? { output: proposal.output, wantsCollect: proposal.wantsCollect, suggestAuto: proposal.wantsCollect && proposal.suggestAuto } : undefined;
+  const invalidFile = draftIssue(delivery);
   function generate() {
     const plan = planTask(body, {
       origin, projects: list, nodes, pairedDevices, controllerCollect, hiddenAgents: settings.hiddenAgents,
@@ -242,7 +242,8 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
                   onChange={e => setProposal({ ...proposal, wantsCollect: e.target.checked })} />
                 需要取回本机
               </label>
-              {invalidFile && <p role="alert">请填写工作区内的相对文件名，例如 report.md。</p>}
+              {invalidFile ? <p role="alert">{invalidFile}</p> : delivery?.wantsCollect &&
+                <small className="pilot-format">{delivery.suggestAuto ? "已识别自动取回意图，下一步需亲自勾选。" : "下一步确认取回授权。"}单文件最多 4 MiB。</small>}
             </div>
           )}
           {((id && !node) ||

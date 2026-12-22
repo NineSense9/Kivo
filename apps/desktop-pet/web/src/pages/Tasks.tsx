@@ -25,7 +25,7 @@ import { agentMeta } from "../lib/agents";
 import { relTime, basename } from "../lib/format";
 import { hashQuery } from "../lib/router";
 import { sessionRoute, transfer, directoryValid, type StudioProps } from "../lib/studio";
-import { taskRows, labels, bucket, receiptMessage, runProgress, turnTiming, turnDuration, type TaskRow } from "../lib/taskRows";
+import { toolNote, taskRows, labels, bucket, receiptMessage, runProgress, turnTiming, turnDuration, type TaskRow } from "../lib/taskRows";
 import { unavailableLabel } from "../lib/dispatchHosts";
 import { FileCenter, FileTransfer } from "../components/FileCenter";
 import { samples } from "./Deliveries";
@@ -118,7 +118,7 @@ function ExecutionTrace({ t }: { t: TaskRow }) {
           {proof?.startedAt && (
             <span>{((Date.parse(proof.endedAt) - Date.parse(proof.startedAt)) / 1000).toFixed(1)} 秒</span>
           )}
-          {proof?.toolCalls != null && <span>{proof.toolCalls} 次工具调用{proof.failedTools ? " · 失败 "+proof.failedTools+" 次" : ""}</span>}
+          {proof?.toolCalls != null && <span>{proof.toolCalls} 次工具调用{proof.failedTools && proof.state!=="done" ? " · 失败 "+proof.failedTools+" 次" : ""}</span>}
           {proof?.outputTokens != null && <span>输出 {proof.outputTokens.toLocaleString()} tokens</span>}
         </div>
       )}
@@ -270,6 +270,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
   const proof = t && rowProof(t);
   const timing = t && (t.phase === "finishing" || (s?.metadata?.endedAt && t.phase !== "unknown"))
     ? turnTiming(s) : undefined;
+  const stepNote=t && ["verified","running","done","finishing"].includes(t.phase) ? toolNote(s,proof) : "";
   const progress=t?.phase==="running" && n?.online ? runProgress(s) : undefined;
   const file = proof?.artifact ?? (!d ? m?.artifact as ArtifactProof | undefined : undefined);
   const changes = m?.managedByKivo && Array.isArray(m.changedFiles) ?
@@ -581,6 +582,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                     {name(t.nodeId)}
                   </div>
                   <ExecutionTrace t={t} />
+                  {stepNote && <div className="run-tool-note" role="status">{stepNote}</div>}
                   {progress&&<section className="tk-startup" data-slow={progress.slow} aria-label="执行进度">
                     <header><Activity size={15}/><strong>{progress.label}</strong><time>{progress.elapsed}</time></header>
                     <small>{progress.slow?"设备仍在线，暂未收到文字或工具事件。可切换页面查看其他任务，无需重复派发。":
@@ -616,6 +618,9 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                         t.phase==="error" || t.phase==="preflight" ? "需要处理" : s && ["verified","done"].includes(t.phase) ? "执行摘要" : s ? "最近动态" : "当前进度"}
                     </strong>
                     <p>{summary(t, !!n?.online)}</p>
+                    {t.phase==="finishing" && t.delivery?.artifact?.output && (
+                      <div className="run-pending-file"><Clock3 size={14}/>待核验 · <bdi>{t.delivery.artifact.output}</bdi></div>
+                    )}
                     {t.phase === "finishing" && <>
                       {timing?.replyAt && s?.summary && <div className="tk-reply">
                         <button type="button" className="btn ghost sm" onClick={()=>void copy(s.summary!)}>

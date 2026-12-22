@@ -80,3 +80,11 @@ test("mismatch leaves no file", async (t) => {
     );
   assert.deepEqual(readdirSync(dir), []);
 });
+
+test("release notes are plain text in the native prompt, with bounded length",()=>{
+ const body="## 改进\n\n- **任务**：等待提示\n- [文件中心](https://example.invalid/foo)\n- `report.md`\n\n"+("a".repeat(1300));
+ const notes=pick({...release,body}).notes;
+ assert.ok(notes.startsWith("改进\n\n• 任务：等待提示\n• 文件中心\n• report.md"));
+ assert.ok(notes.length<=900);
+ assert.doesNotMatch(notes,/https|##|\*\*|`/);
+});

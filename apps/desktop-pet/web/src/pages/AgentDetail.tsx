@@ -45,7 +45,7 @@ import { STATE_META } from "../lib/agents";
 import { desktop } from "../lib/desktop";
 import { basename, fmtDuration, fmtNum, fmtTps, relTime } from "../lib/format";
 import { hashQuery } from "../lib/router";
-import { turnTiming, turnDuration } from "../lib/taskRows";
+import { runProgress, turnTiming, turnDuration } from "../lib/taskRows";
 import { isSessionPinned, sessionDisplayTitle, sessionMetaKey } from "../lib/settings";
 import { useKivo } from "../lib/store";
 import type { PlanItem, SessionDetail, TimelineStep } from "../lib/types";
@@ -84,7 +84,7 @@ function PlanIcon({ status }: { status: PlanItem["status"] }) {
 }
 
 export function AgentDetail({ group, navigate }: Props) {
-  const { fetchDetail, refresh, dispatch, abortSession, focusSession, settings, setAgentVisible, updateSessionMeta, isDemo, tick } = useKivo();
+  const { nodes:connectedNodes, fetchDetail, refresh, dispatch, abortSession, focusSession, settings, setAgentVisible, updateSessionMeta, isDemo, tick } = useKivo();
   const [selected, setSelected] = useState<string | undefined>(() => hashQuery().get("session") ?? undefined);
   const [sessionQuery, setSessionQuery] = useState("");
   const [detail, setDetail] = useState<SessionDetail | null>(null);
@@ -129,6 +129,7 @@ export function AgentDetail({ group, navigate }: Props) {
   const key = current ? `${current.nodeId}:${current.adapterType}:${current.sessionId}` : "";
   const live = current?.state === "running" || current?.state === "thinking";
   const timing = turnTiming(current);
+  const startup = current && connectedNodes.some(n=>n.nodeId===current.nodeId&&n.online) ? runProgress(current) : undefined;
   const currentStep = timing ? current?.currentStep : detail?.currentStep ?? current?.currentStep;
   const isHidden = Boolean(group && (settings.hiddenAgents ?? []).includes(group.type));
 
@@ -385,7 +386,7 @@ export function AgentDetail({ group, navigate }: Props) {
               {live ? <AgentBot type={group.type} state={current?.state ?? "running"} size={32} shadow={false} tool={current?.currentTool} step={currentStep} seed="now" /> : <AgentBot type={group.type} state={current?.state ?? "idle"} size={32} shadow={false} />}
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div className="now-step-label">
-                  {timing?.live ? (timing.processExitedAt?"正在收尾":"等待退出") : live ? "正在进行" : current?.state === "waiting_approval" ? "等待你的确认" : "最后一步"}
+                  {startup ? startup.label+" · "+startup.elapsed : timing?.live ? (timing.processExitedAt?"正在收尾":"等待退出") : live ? "正在进行" : current?.state === "waiting_approval" ? "等待你的确认" : "最后一步"}
                   {timing && " · " + turnDuration(timing)}
                 </div>
                 <div className="now-step-title truncate" title={currentStep}>{currentStep ?? currentDisplayTitle ?? "—"}</div>

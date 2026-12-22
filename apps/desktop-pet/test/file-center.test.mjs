@@ -137,3 +137,22 @@ test("receipts remain visible after an authorization reset, but cannot be downlo
  const spy=fake(t);await assert.rejects(files.collectBundle(url,"key",[d]),/授权/);
  assert.equal(spy.mock.callCount(),0);
 });
+
+test("ZIP preview mirrors selection order without exporting device or directory names",async t=>{
+  fake(t);
+  const ds=["B","A"].map(s=>({...delivery(),taskId:s,workspacePath:"D:\\private\\run"+s}));
+  const names=ds.map(files.bundleName);
+  assert.deepEqual(names,["01-weekly.md","02-weekly.md"]);
+  const steps=[];
+  const bytes=Buffer.from(await (await files.collectBundle(url,"key",ds,{onFile:(i,phase)=>steps.push([i,phase])})).arrayBuffer());
+  assert.ok(names.every(n=>bytes.includes(n)));assert.ok(!bytes.includes("private"));
+  assert.deepEqual(steps,[[0,"reading"],[0,"verified"],[1,"reading"],[1,"verified"]]);
+});
+test("batch identifies failed file and never requests remaining entries",async t=>{
+ const spy=fake(t);
+ spy.mock.mockImplementationOnce(async()=>new Response(data,{headers:{"Content-Length":data.length}}));
+ spy.mock.mockImplementation(async()=>new Response(null,{status:409}));
+ const ds=[delivery(),{...delivery(),taskId:"two"},{...delivery(),taskId:"three"}];
+ await assert.rejects(files.collectBundle(url,"key",ds),/02-weekly.md/);
+ assert.equal(spy.mock.callCount(),2);
+});

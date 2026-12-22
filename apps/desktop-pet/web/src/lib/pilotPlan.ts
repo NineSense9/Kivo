@@ -37,15 +37,28 @@ function mentions(text: string, name: string) {
 }
 
 function deliveryIntent(text: string): DeliverySuggestion {
-  const wantsCollect = /取回|传回|带回|下载到本机/.test(text) &&
-    !/(?:不|无需|别|禁止|取消)(?:用|要|必|需|需要)?(?:再|自动)?(?:取回|传回|带回|下载)/.test(text);
+  const compact=text.replace(/\s+/g,"");
+  const wantsCollect = /取回|传回|带回|拿回|下载到本机|传到本机/.test(compact) &&
+    !/(?:不|无需|别|禁止|取消)(?:用|要|必|需|需要)?(?:再|自动|帮我|把它|将它|直接)*(?:取回|传回|带回|拿回|下载|传到本机)/.test(compact);
   const cue = /(?:保存为|输出到?|写入|写一份|写成|生成|导出|创建|交付|另存为|存为|制作|产出|撰写)/.exec(text);
-  if (!cue) return { output: "", wantsCollect };
+  if (!cue || /(?:不|无需|别|禁止|取消)(?:用|要|必|需|需要)?(?:再|自动|帮我)?\s*$/.test(text.slice(0,cue.index).trimEnd()))
+    return { output: "", wantsCollect };
   // Start after the creation verb so preceding inputs (e.g. sales.csv) cannot become outputs.
   const tail = text.slice(cue.index + cue[0].length);
   if (/(?:参照|读取|参考|根据|使用|输入|分析)\s*\S*\.[a-z0-9]+/i.test(tail)) return { output: "", wantsCollect };
-  const files = [...tail.matchAll(/(?:^|[\s，。；、,「“"'：])([^\s，。；、,「」“”"'<>|?*]+\.[a-z0-9]{1,12})(?![\w.-])/gi)];
-  const name = files.length === 1 ? files[0][1] : "";
+  // Mask quoted paths before scanning bare names. Never reduce a quoted
+  // filename containing spaces to its final word.
+  const files:string[]=[];
+  const rest=tail.replace(/“([^”\n]+)”|「([^」\n]+)」|"([^"\n]+)"|'([^'\n]+)'/g,
+    (_,a,b,c,d)=>{
+      const part=a??b??c??d;
+      if (/\.[a-z0-9]{1,12}$/i.test(part)) files.push(part);
+      return " ";
+    });
+  if (/[「」“”"']/.test(rest)) return {output:"",wantsCollect};
+  for(const m of rest.matchAll(/(?:^|[\s，。；、,：])([^\s，。；、,<>|?*]+\.[a-z0-9]{1,12})(?![\w.-])/gi))
+    files.push(m[1]);
+  const name = files.length === 1 ? files[0] : "";
   const safe = !/\.[a-z0-9]{1,12}(?:和|与|或)/i.test(name) && validFilename(name) && !/(?:^|[\\/])\.|[\u202a-\u202e\u2066-\u2069]/.test(name);
   return { output: safe ? name : "", wantsCollect };
 }
@@ -87,7 +100,8 @@ export function planTask(body: string, ctx: Context) {
     }
   }
   const selected = nodes.find(n => hints.has(n.nodeId));
-  const conflict = unknownHost || projects.length > 1 || hints.size > 1 || ((remote || local) && !knownLocal) ||
+  const excludedHost=/(?:不|别|禁止|无需)(?:要|再|用|需要)?\s*(?:在|让|派给|发到|交给)/.test(text);
+  const conflict = excludedHost || unknownHost || projects.length > 1 || hints.size > 1 || ((remote || local) && !knownLocal) ||
     (remote && selected?.nodeId === localNodeId);
   const unavailable = !selected?.online || ctx.pairedDevices.some(p => p.nodeId === selected.nodeId && p.status === "revoked");
   const target = !conflict && !unavailable ? selected : undefined;
@@ -103,7 +117,7 @@ export function planTask(body: string, ctx: Context) {
   if (mentions(text, "Claude Code")) types.add("claude-code");
   if (mentions(text, "DeepSeek Harness")) types.add("dsh");
   const agentHint = /(?:用|使用|调用)\s*[a-z0-9_.-]+/i.test(text);
-  const negative=/(?:不|别|禁止|无需)(?:要|再)?(?:使用|调用|用|让)\s*[a-z0-9_.-]+/i.test(text);
+  const negative=/(?:不|别|禁止|无需)(?:要|再|需要)?\s*(?:使用|调用|用|让)\s*[a-z0-9_.-]+/i.test(text);
   const requested = negative?"":types.size ? (types.size === 1 ? [...types][0] : "") : agentHint ? "" : project?.agent;
   const intent=deliveryIntent(body);
   const infer=!!target&&!negative&&!agentHint&&!types.size&&!project?.agent;

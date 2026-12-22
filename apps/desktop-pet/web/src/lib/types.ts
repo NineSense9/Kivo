@@ -257,6 +257,10 @@ export interface ArtifactProof {
   sha256?:string;
 }
 export interface ExecutionProof {
+  firstMessageAt?: string;
+  firstToolAt?: string;
+  turnEndedAt?: string;
+  processExitedAt?: string;
   failure?:"exit"|"tools"|"turn"|"incomplete";
   artifact?:ArtifactProof;
   failedTools?:number;

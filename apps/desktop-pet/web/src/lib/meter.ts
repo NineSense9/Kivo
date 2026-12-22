@@ -1,4 +1,4 @@
-import type { UsageEvent } from "./types";
+import type { UsageEvent, Delivery } from "./types";
 export type Sample = UsageEvent & {agent:string; model:string};
 export type Prices = Record<string,[number,number,number]>;
 export const priceKey = (r:Pick<Sample,"agent"|"model">)=>JSON.stringify([r.agent,r.model]);
@@ -32,7 +32,7 @@ export function bucketUsage<T extends {at:number}>(events:T[],days:number,now:nu
   return result;
 }
 
-export type Reading=UsageEvent & {nodeId:string;agent:string;sessionId:string};
+export type Reading=UsageEvent & {nodeId:string;agent:string;sessionId:string;linked?:boolean|number;reconciliation?:"merged"|"review"};
 export type Turn=Pick<Reading,"nodeId"|"agent"|"sessionId">&{start:number;stop:number;keepStop?:number};
 export function byUsageTime(a:Reading,b:Reading){
   const diff=b.at-a.at;
@@ -57,6 +57,7 @@ export function mergeUsage(history:Reading[],live:Reading[],turns:Turn[]=[]){
     const prev=result.get(key);
     result.set(key,{at:e.at,nodeId:e.nodeId,agent:e.agent,sessionId:e.sessionId,
       input:e.input??undefined,cache:e.cache??undefined,output:e.output??undefined,
+      ...(e.linked||prev?.linked?{linked:true}:{}),
       speed:e.speed??prev?.speed,model:typeof e.model==="string"&&e.model?e.model.slice(0,96):prev?.model??"未上报"});
   }
   return [...result.values()];
@@ -71,4 +72,77 @@ export function usageCsv(selected:(Reading&Sample)[],prices:Prices){
       e.model==="未上报"?"unreported":safe(e.model),e.input,e.cache,e.output,aggregateUsage([e],prices).cost].join(",");
   });
   return ["time_utc,node,agent,model,new_input,cached,output,estimate_usd",...lines].join("\r\n");
+}
+
+// Old Codex summaries have no usageThread. Reconcile a complete snapshot only,
+// before filtering or pricing. Late history may invalidate a previous match.
+type MeterRow = Reading & Sample;
+const nativeId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const managedId = /^kivo-codex-[a-f0-9]{8}$/;
+const complete = (r: MeterRow) => count(r.input) && count(r.cache) && count(r.output);
+export function reconcileUsage<T extends MeterRow>(all: T[], deliveries: Delivery[], truncated = false, from = 0) {
+  const windows = deliveries.flatMap(d => {
+    const proof = d.execution;
+    if (d.status !== "accepted" || d.adapterType !== "codex" || !proof?.startedAt || !d.sessionId) return [];
+    const start = Date.parse(proof.startedAt), end = Date.parse(proof.endedAt);
+    return start < end ? [{ node:d.targetNodeId, id:d.sessionId, start, end, proof }] : [];
+  });
+  const candidates = all.filter(r => r.agent === "codex" && !r.linked && managedId.test(r.sessionId) &&
+    r.model === "未上报" && complete(r) && r.output! > 0);
+  if (!candidates.length) return { rows:all, merged:0, review:0 };
+  const hidden = new Set<MeterRow>(), marked = new Map<MeterRow,"review"|"merged">();
+  const models = new Map<MeterRow,string>();
+  const byDevice = new Map<string, MeterRow[]>();
+  for (const r of all) {
+    if (r.agent !== "codex") continue;
+    const rows = byDevice.get(r.nodeId);
+    if (rows) rows.push(r);
+    else byDevice.set(r.nodeId, [r]);
+  }
+  // A large history can contain hundreds of turns. Scan only the device's receipt interval.
+  for (const rows of byDevice.values()) rows.sort((a,b) => a.at-b.at);
+  for (const summary of candidates) {
+    if (!windows.length) break;
+    const receipt = windows.find(w => w.node === summary.nodeId && w.id === summary.sessionId && w.end === summary.at);
+    if (!receipt) continue;
+    const { start, end, proof } = receipt;
+    marked.set(summary, "review");
+    if (truncated || start < from || proof.state !== "done" || proof.exitCode !== 0 || proof.outputTokens !== summary.output ||
+        end-start > 86400000 || windows.some(w => w !== receipt && w.node === receipt.node && w.start <= end && w.end >= start))
+      continue;
+    const threads = new Map<string,MeterRow[]>();
+    let conflict = false;
+    const timeline = byDevice.get(receipt.node)!;
+    let lo = 0, hi = timeline.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (timeline[mid].at < start) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < timeline.length && timeline[i].at <= end; i++) {
+      const r = timeline[i];
+      if (r === summary) continue;
+      if (managedId.test(r.sessionId) || r.linked) { conflict = true; break; }
+      if (!nativeId.test(r.sessionId)) continue;
+      const rows = threads.get(r.sessionId) ?? [];
+      rows.push(r);
+      threads.set(r.sessionId,rows);
+    }
+    if (conflict) continue;
+    const matches = [...threads.values()].filter(rows => {
+      const totals = aggregateUsage(rows, {});
+      return totals.complete === rows.length && totals.input === summary.input &&
+        totals.cache === summary.cache && totals.output === summary.output;
+    });
+    const [events] = matches;
+    if (matches.length !== 1 || events.length < 2 || events[0].model === "未上报" ||
+        events.some(e => e.model !== events[0].model) || new Set(events.map(e=>e.at)).size < 2) continue;
+    for (const e of events) hidden.add(e);
+    marked.set(summary,"merged");
+    models.set(summary,events[0].model);
+  }
+  if (!marked.size) return { rows:all, merged:0, review:0 };
+  const rows = all.filter(r => !hidden.has(r)).map(r => marked.has(r) ?
+    {...r,model:models.get(r) ?? r.model,reconciliation:marked.get(r)} : r);
+  return { rows, merged:models.size, review:marked.size-models.size };
 }

@@ -2,7 +2,7 @@ import {useState,useEffect,useMemo} from "react";
 import {Pause,Play,ArrowDownToLine, ArrowDownUp, ChevronRight} from "lucide-react";
 import {agentMeta} from "../lib/agents";
 import {useKivo} from "../lib/store";
-import {byUsageTime,mergeUsage,usageCsv,readingKey,type Reading,type Turn,aggregateUsage, bucketUsage, priceKey, type Prices, type Sample} from "../lib/meter";
+import {byUsageTime,mergeUsage,reconcileUsage,usageCsv,readingKey,type Reading,type Turn,aggregateUsage, bucketUsage, priceKey, type Prices, type Sample} from "../lib/meter";
 import type {AgentSessionSnapshot} from "../lib/types";
 import type {AgentGroup} from "../lib/aggregate";
 import {fmtNum, fmtTps} from "../lib/format";
@@ -12,7 +12,7 @@ import {Filter} from "./Desk";
 
 type Row={s:AgentSessionSnapshot;g:AgentGroup;title:string;host:string};
 type Entry=Sample & Reading & {row?:Row;host:string};
-type History={rows:Reading[];turns:Turn[];truncated:boolean;mode:string};
+type History={from?:number;rows:Reading[];turns:Turn[];truncated:boolean;mode:string};
 const fallback:History={rows:[],turns:[],truncated:false,mode:"snapshot"};
 function useHistory(scope:string,days:number,refresh:string,frozen:boolean){
   const {source,settings,authLocked}=useKivo();
@@ -31,7 +31,7 @@ function useHistory(scope:string,days:number,refresh:string,frozen:boolean){
           signal:request.signal,cache:"no-store",redirect:"error"});
         if(!res.ok)throw Error();
         const body=await res.json();
-        if(active)set({scope,history:body?.mode==="sqlite"&&Array.isArray(body.rows)&&Array.isArray(body.turns)?body:fallback});
+        if(active)set({scope,history:body?.mode==="sqlite"&&Array.isArray(body.rows)&&Array.isArray(body.turns)?{...body,from:start.getTime()}:fallback});
       }catch{if(active)set({scope,history:fallback});}
       finally{window.clearTimeout(timeout);if(active)timer=window.setTimeout(load,15000);}
     }
@@ -89,22 +89,28 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
   const [days,setDays]=useState(1),[series,select]=useState(2),[tab,view]=useState(0),
     [prices,save]=useState(readPrices),[model,filter]=useState(""),[sort,order]=useState("time"),
     [limit,more]=useState(60),[hover,hint]=useState<number>();
-  const {source,settings,nodes,authLocked}=useKivo();
+  const {source,settings,nodes,authLocked,deliveries}=useKivo();
   const scope=JSON.stringify([source,authLocked,settings.cloudUrl,settings.localUrl,settings.cloudToken,settings.hiddenAgents,days]);
-  const [saved,freeze]=useState<{scope:string;events:Entry[];now:number;history:History}>();
+  const [preferRaw,setRaw]=useState(false);
+  const [saved,freeze]=useState<{scope:string;data:{original:Entry[]; adjusted:Entry[]; merged:number; review:number};now:number;history:History}>();
   const frozen=saved?.scope===scope?saved:undefined;
-  useEffect(()=>freeze(undefined),[scope]);
+  useEffect(()=>{freeze(undefined);setRaw(false);},[scope]);
   const current=useHistory(scope,days,refresh,!!frozen);
   const history=frozen?.history??current;
-  const all=useMemo(()=>{
-    if(frozen)return frozen.events;
+  const snapshot=useMemo((): {original:Entry[]; adjusted:Entry[]; merged:number; review:number}=>{
+    if(frozen)return frozen.data;
     const lookup=new Map(rows.map(r=>[readingKey({...r.s,agent:r.g.type}),r]));
     const live=rows.flatMap(r=>Array.isArray(r.s.usage)?r.s.usage.map(e=>({...e,nodeId:r.s.nodeId,
       sessionId:r.s.sessionId,agent:r.g.type})):[]);
     const names=new Map(nodes.map(n=>[n.nodeId,n.displayName]));
-    return mergeUsage(history.rows,live,history.turns).filter(e=>!settings.hiddenAgents?.includes(e.agent))
-      .map(e=>({...e,row:lookup.get(readingKey(e)),host:names.get(e.nodeId)||e.nodeId}));
-  },[history,rows,nodes,settings.hiddenAgents,frozen]);
+    const original=mergeUsage(history.rows,live,history.turns).filter(e=>!settings.hiddenAgents?.includes(e.agent));
+    const decorate=(e:Reading & Sample)=>({...e,row:lookup.get(readingKey(e)),host:names.get(e.nodeId)||e.nodeId});
+    const entries=original.map(decorate);
+    const view=reconcileUsage(entries,deliveries,history.truncated||history.mode!=="sqlite",history.from);
+    return {original:entries,adjusted:view.rows,merged:view.merged,review:view.review};
+  },[history,rows,nodes,deliveries,settings.hiddenAgents,frozen]);
+  const raw=preferRaw && snapshot.merged>0;
+  const all=raw?snapshot.original:snapshot.adjusted;
   const {node,agent,q}=filters;
   const query=q.trim().toLowerCase();
   const events=useMemo(()=>all.filter(e=>(!node||node===e.nodeId)&&(!agent||agent===e.agent)&&
@@ -142,7 +148,7 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
   const sorted=tab?groups[tab].sort((a,b)=>sort==="time"?b.counts.count-a.counts.count:
     direction*((a.counts.tokens??0)-(b.counts.tokens??0))):
     selected.slice(0,limit).map((e,i)=>({key:String(i),first:e,counts:aggregateUsage([e],prices)}));
-  const exportData=()=>saveFile("Kivo-usage.csv",usageCsv(selected,prices),"text/csv");
+  const exportData=()=>saveFile(raw&&snapshot.merged?"Kivo-usage-original.csv":"Kivo-usage.csv",usageCsv(selected,prices),"text/csv");
   const covered=groups[3].length;
   const missing=groups[2].find(e=>e.key==="未上报")?.counts.count??0;
   return <div className="meter">
@@ -152,11 +158,20 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
       <div className="desk-tools"><Filter value={chosen} set={filter} options={models.map(n=>[n,n])} label="筛选模型" all="全部模型"/></div>
       <div className="spacer"/>
       <button className="btn sm" aria-pressed={!!frozen} disabled={!all.length&&!frozen}
-        onClick={()=>freeze(frozen?undefined:{scope,events:all,now,history})}>
+        onClick={()=>freeze(frozen?undefined:{scope,data:snapshot,now,history})}>
         {frozen?<><Play/>恢复实时</>:<><Pause/>固定快照</>}
       </button>
       <button className="btn sm" disabled={!selected.length} onClick={exportData} title="导出当前范围，省略目录、会话名、设备名和正文"><ArrowDownToLine/>导出 CSV</button>
     </div>
+    {(snapshot.merged>0||snapshot.review>0)&&<div className="meter-reconcile">
+      <div><b>{raw?"原始记录":"历史对账"}</b>
+        {snapshot.merged>0&&<span>{raw?"含疑似重复":"按回执合并"} {snapshot.merged} 组</span>}
+        {snapshot.review>0&&<span className="meter-review">{snapshot.review} 组待核对，已保留原数</span>}
+        <small>按所选时段全部设备核对。旧任务依据执行时段与三项用量推断，图表和导出使用当前视图。</small>
+      </div>
+      {snapshot.merged>0&&<button type="button" className="btn sm" aria-pressed={raw}
+        onClick={()=>{setRaw(!raw);filter("");more(60);hint(undefined);}}>{raw?"返回对账结果":"对照原始记录"}</button>}
+    </div>}
     <section className="desk-pane meter-chart">
       <div className="meter-source" data-frozen={!!frozen}>
         <span>{frozen?"已固定 "+clock(now):"实时"} · {history.mode==="sqlite"?"主控历史 + 会话":"仅会话快照"}</span>
@@ -199,7 +214,8 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
           <tbody>{sorted.slice(0,limit).map(({key,first:e,counts:a})=><tr key={key}>
             {tab?<><td title={key}>{tab===1?agentMeta(e.agent).name:tab===3?e.host:key}</td><td>{a.count}</td></>:
             <><td><button disabled={!e.row} title={e.row?"打开会话 · "+e.row.title:"历史记录 · 会话不在当前设备列表中"} onClick={()=>e.row&&navigate(sessionRoute(e.row.s))}>{days>1?dateLabel(e.at)+" ":""}{clock(e.at)} {e.row&&<ChevronRight size={12}/>}</button></td>
-              <td title={agentMeta(e.agent).name}><AgentIcon type={e.agent} size={16}/> {agentMeta(e.agent).name}</td><td title={e.host}>{e.host}</td><td title={e.model}>{e.model}</td></>}
+              <td title={agentMeta(e.agent).name}><AgentIcon type={e.agent} size={16}/> {agentMeta(e.agent).name}</td><td title={e.host}>{e.host}</td><td title={e.reconciliation==="merged"?"按回执推断模型 · 原始用量未改写":e.model}>{e.model}
+              {e.reconciliation&&<small className="meter-match">{e.reconciliation==="merged"?"合并":"待核对"}</small>}</td></>}
             <td>{dollars(a.cost)}</td><td>{fmtNum(tab?a.complete?a.input:undefined:e.input)}</td>
             <td>{fmtNum(tab?a.complete?a.output:undefined:e.output)}</td><td>{fmtNum(tab?a.complete?a.cache:undefined:e.cache)}</td>
             <td title={String(a.tokens??"未上报")}>{fmtNum(a.tokens)}</td><td>{percent(a.cacheRate)}</td>

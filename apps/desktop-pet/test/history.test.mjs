@@ -67,3 +67,80 @@ test("CSV order is reproducible across equal timestamps and reordered sources",(
  const rows=[1,2,3].map(input=>({...event(0),nodeId:"A",sessionId:id,agent:"codex",input}));
  assert.equal(meter.usageCsv([...rows].sort(meter.byUsageTime),{}),meter.usageCsv([...rows].reverse().sort(meter.byUsageTime),{}));
 });
+
+const legacyId="kivo-codex-1234abcd";
+const oldReceipt={adapterType:"codex",status:"accepted",targetNodeId:"N",sessionId:legacyId,
+  execution:{state:"done",exitCode:0,startedAt:new Date(at).toISOString(),endedAt:new Date(at+100).toISOString(),outputTokens:10}};
+const managed={...event(100),sessionId:legacyId,model:undefined,input:20,cache:80,output:10};
+const legacyRows=(more=[],events=[event(1),event(2)])=>meter.mergeUsage(
+  [managed,...batch(events),...more].map(e=>({nodeId:"N",agent:"codex",...e})),[]);
+test("legacy receipt overlaps only one complete native thread, preserving replay and raw counters",t=>{
+  const {db}=fixture(t);
+  db.capture("N",[{sessionId:legacyId,adapterType:"codex",usage:[managed]}]);
+  const raw=batch([event(1),event(2)]);
+  db.captureHistory("N",raw);
+  for(const pass of [1,2]){
+    const h=db.read(0);
+    const all=meter.mergeUsage(h.rows,raw.map(e=>({...e,nodeId:"N",agent:"codex"})),h.turns);
+    const view=meter.reconcileUsage(all,[oldReceipt]);
+    assert.equal(view.rows.length,1);
+    assert.equal(view.rows[0].model,"alpha");
+    assert.equal(view.merged,1);assert.equal(view.review,0);
+    assert.equal(meter.aggregateUsage(view.rows,{}).tokens,110);
+    assert.equal(meter.aggregateUsage(all,{}).tokens,220);
+    assert.equal(all.find(r=>r.sessionId===legacyId).model,"未上报");
+    db.close();db.captureHistory("N",raw.slice().reverse());
+  }
+  db.captureHistory("N",batch([event(1),event(2)]).map(e=>({...e,sessionId:id.replace(/^2/,"1")})));
+  const changed=meter.reconcileUsage(meter.mergeUsage(db.read(0).rows,[]),[oldReceipt]);
+  assert.equal(changed.rows.length,5);assert.equal(changed.review,1);
+});
+test("ambiguous, partial, cross-model and concurrent evidence never removes readings",()=>{
+  const alt=id.replace(/^2/,"3");
+  for(const [rows,receipts] of [
+    [legacyRows(),[]],[legacyRows(),[oldReceipt,oldReceipt]],
+    [legacyRows(),[{...oldReceipt,targetNodeId:"X"}]],
+    [legacyRows(),[{...oldReceipt,execution:{...oldReceipt.execution,outputTokens:5}}]],
+    [legacyRows(),[{...oldReceipt,execution:{...oldReceipt.execution,startedAt:new Date(at+2).toISOString()}}]],
+    [legacyRows([],[event(1),{...event(2),model:"beta"}]),[oldReceipt]],
+    [legacyRows([],[event(1),{...event(2),cache:undefined}]),[oldReceipt]],
+    [legacyRows([],[event(1),{...event(2),cache:41,input:9}]),[oldReceipt]],
+    [legacyRows([],[{...event(1),cache:80,input:20,output:10}]),[oldReceipt]],
+    [legacyRows([{...managed,sessionId:"kivo-codex-88880000"}]),[oldReceipt]],
+    [legacyRows(batch([event(3),event(4)]).map(e=>({...e,sessionId:alt}))),[oldReceipt]],
+    [legacyRows(),[oldReceipt,{...oldReceipt,sessionId:"kivo-codex-12345678"}]],
+    [legacyRows([],[{...event(1),model:undefined},event(2)]),[oldReceipt]],
+  ]){
+    const view=meter.reconcileUsage(rows,receipts);
+    assert.equal(view.merged,0);
+    assert.deepEqual(view.rows.map(({reconciliation,...r})=>r),rows);
+    assert.equal(view.rows.filter(r=>r.reconciliation==="review").length,view.review);
+  }
+});
+test("keep other devices, unrelated traffic and other turns on the same thread",()=>{
+  const before={...event(-1),sessionId:id};
+  const rows=legacyRows([before,{...before,at:at+101},{...event(2),nodeId:"other",sessionId:id},
+    {...event(3),agent:"antigravity",sessionId:id}]);
+  const x=meter.reconcileUsage(rows,[oldReceipt]);
+  assert.equal(x.rows.length,5);
+  assert.equal(x.rows.filter(r=>r.sessionId===id).length,4);
+  const truncated=meter.reconcileUsage(rows,[oldReceipt],true);
+  assert.equal(truncated.review,1);assert.equal(truncated.merged,0);
+  assert.deepEqual(truncated.rows.map(({reconciliation,...r})=>r),rows);
+});
+test("explicit linkage is authoritative even with missing model and an unrelated identical thread",t=>{
+  const {db}=fixture(t);
+  db.capture("N",[{sessionId:legacyId,adapterType:"codex",startedAt:oldReceipt.execution.startedAt,
+    metadata:{managedByKivo:true,usageThread:"real"},usage:[managed]}]);
+  db.captureHistory("N",batch([event(1),event(2)]));
+  const h=db.read(0);
+  const rows=meter.mergeUsage(h.rows,[{...managed,nodeId:"N",agent:"codex"}],h.turns);
+  assert.equal(rows.find(r=>r.sessionId===legacyId).linked,true);
+  assert.equal(meter.reconcileUsage(rows,[oldReceipt]).rows.length,3);
+});
+
+test("a query starting inside a turn keeps the original rows even if visible counters match",()=>{
+  const rows=legacyRows();
+  assert.equal(meter.reconcileUsage(rows,[oldReceipt],false,at+1).merged,0);
+  assert.equal(meter.reconcileUsage(rows,[oldReceipt],false,at).merged,1);
+});

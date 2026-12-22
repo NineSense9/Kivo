@@ -138,7 +138,8 @@ export class UsageLedger {
           HAVING count(*)=count(x.model) AND count(DISTINCT x.model)=1
             AND min(x.input)>=0 AND min(x.cache)>=0 AND min(x.output)>=0
             AND total(x.input)=e.input AND total(x.cache)=e.cache AND total(x.output)=e.output)) model,
-        speed FROM events e
+        speed, EXISTS(SELECT 1 FROM managed_usage m WHERE m.nodeId=e.nodeId AND m.agent=e.agent
+          AND m.sessionId=e.sessionId AND m.at=e.at) linked FROM events e
         WHERE at>=? AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.nodeId=e.nodeId AND
           t.agent=e.agent AND t.sessionId=e.sessionId AND e.at BETWEEN t.start AND t.stop
           AND NOT (e.at=t.stop AND EXISTS(SELECT 1 FROM managed_usage m WHERE m.nodeId=e.nodeId

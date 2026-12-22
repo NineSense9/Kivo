@@ -298,3 +298,20 @@ export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: Hi
       );
   return result.sort((a, b) => b.updated.localeCompare(a.updated));
 }
+
+// A delayed first message is not a timeout. Never infer a provider retry or
+// trigger a new dispatch from this timer. Older clients lack progressVersion.
+export function runProgress(session?:Session, now=Date.now()) {
+  const m=session?.metadata;
+  if (!session?.pid || session.adapterType!=="codex" || m?.managedByKivo!==true ||
+      m.progressVersion!==1 || !["running","thinking"].includes(session.state) ||
+      m.turnEndedAt || m.endedAt || m.processExitedAt || m.stopRequested || m.firstMessageAt) return;
+  const start=Date.parse(session.startedAt??"");
+  if (!Number.isFinite(start) || now<start) return;
+  const observed=(stamp:unknown)=>typeof stamp==="string" && Date.parse(stamp)>=start && Date.parse(stamp)<=now;
+  const tool=observed(m.firstToolAt), turn=observed(m.responseStartedAt);
+  const label=tool?"已收到工具事件":turn?"等待首条消息":observed(m.threadReadyAt)?"已建立会话，等待本轮开始":"进程已启动，等待会话";
+  const seconds=Math.floor((now-start)/1000);
+  const elapsed=seconds<60?seconds+" 秒":Math.floor(seconds/60)+" 分 "+String(seconds%60).padStart(2,"0")+" 秒";
+  return {label,elapsed,slow:!tool && seconds>=60,tool};
+}

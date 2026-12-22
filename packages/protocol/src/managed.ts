@@ -35,6 +35,10 @@ export interface ManagedRun {
   completedTurn?: boolean;
   // Candidate message time is published only when the provider ends the turn.
   replyAt?: string;
+  threadReadyAt?: string;
+  responseStartedAt?: string;
+  firstMessageAt?: string;
+  firstToolAt?: string;
   turnEndedAt?: string;
   processExitedAt?: string;
   failure?: import("./types.js").ExecutionProof["failure"];
@@ -262,6 +266,13 @@ export class ManagedRuns {
         metadata: {
           managedByKivo: true,
           usageThread: r.threadId,
+          ...(this.type === "codex" ? {
+            progressVersion: 1,
+            threadReadyAt: r.threadReadyAt,
+            responseStartedAt: r.responseStartedAt,
+            firstMessageAt: r.firstMessageAt,
+            firstToolAt: r.firstToolAt,
+          } : {}),
           codexSandbox:r.codexSandbox,
           toolCalls:r.toolCalls,
           failedTools:r.failedTools,

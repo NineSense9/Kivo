@@ -134,3 +134,46 @@ test("only a validated structured model identifier labels the executed turn",()=
  send("bad\nPRIVATE");assert.equal(run.model,undefined);
  send("gpt-6.3-astra");assert.equal(run.model,"gpt-6.3-astra");
 });
+
+test("Codex first message survives subsequent tool calls and receipt compaction",async()=>{
+  const {frames,s,proof}=await replay("codex",[
+    {type:"thread.started",thread_id:"demo"},{type:"turn.started"},
+    {type:"item.completed",item:{type:"reasoning",text:"private"}},
+    {type:"item.completed",item:{type:"agent_message",id:"zero",text:"  "}},
+    {type:"item.completed",item:{type:"command_execution",id:"t",exit_code:0}},
+    reply,{...reply,item:{...reply.item,id:"again"}},done]);
+  assert.ok(frames[0].s.metadata.threadReadyAt);
+  assert.ok(frames[1].s.metadata.responseStartedAt);
+  assert.equal(frames[3].s.metadata.firstMessageAt,undefined);
+  assert.ok(frames[4].s.metadata.firstToolAt);
+  assert.equal(frames[4].s.metadata.firstMessageAt,undefined);
+  assert.ok(frames[5].s.metadata.firstMessageAt);
+  assert.equal(s.metadata.firstMessageAt,frames[5].s.metadata.firstMessageAt);
+  assert.equal(proof.firstMessageAt,s.metadata.firstMessageAt);
+  assert.equal(proof.firstToolAt,s.metadata.firstToolAt);
+  assert.equal(proof.turnEndedAt,s.metadata.turnEndedAt);
+  assert.equal(proof.processExitedAt,s.metadata.processExitedAt);
+  assert.doesNotMatch(JSON.stringify(proof),/private|样例|demo/);
+});
+test("Codex wait hints are evidence based, not shown for offline, stopped, finished or old sessions",()=>{
+  const start=Date.now()-300000,startedAt=new Date(start).toISOString();
+  const s={state:"running",adapterType:"codex",pid:1,startedAt,metadata:{managedByKivo:true,progressVersion:1}};
+  const hint=(patch={},dt=300000)=>tasks.runProgress({...s,metadata:{...s.metadata,...patch}},start+dt);
+  assert.equal(hint().slow,true);assert.equal(hint({},5000).slow,false);
+  assert.match(hint().label,/会话/);
+  assert.match(hint({responseStartedAt:startedAt}).label,/首条/);
+  assert.match(hint({firstToolAt:startedAt}).label,/工具/);
+  for(const patch of [{turnEndedAt:startedAt},{processExitedAt:startedAt},{stopRequested:true},{progressVersion:undefined},{firstMessageAt:startedAt}])
+    assert.equal(hint(patch),undefined);
+  for(const state of ["offline","done","error"])assert.equal(tasks.runProgress({...s,state}),undefined);
+  assert.equal(hint({},-1),undefined);
+  assert.equal(tasks.runProgress({...s,pid:undefined}),undefined);
+});
+test("invalid timestamps do not invalidate an existing good receipt",async()=>{
+  const {cleanExecution}=await import("@kivo/protocol");
+  const stamp=new Date().toISOString();
+  const proof=cleanExecution({state:"done",startedAt:stamp,endedAt:stamp,exitCode:0,firstMessageAt:stamp,
+    firstToolAt:"private",turnEndedAt:new Date(Date.now()+5000).toISOString(),processExitedAt:new Date(0).toISOString()});
+  assert.equal(proof.firstMessageAt,stamp);
+  assert.equal(proof.firstToolAt,undefined);assert.equal(proof.turnEndedAt,undefined);assert.equal(proof.processExitedAt,undefined);
+});

@@ -20,7 +20,11 @@ export function codexEvent(run: ManagedRun, raw: string) {
   }
   if (!ev || typeof ev.type !== "string") return;
   if (ev.type === "thread.started" && typeof ev.thread_id === "string" && /^[\w-]{1,128}$/.test(ev.thread_id))
+  {
     run.threadId = ev.thread_id;
+    run.threadReadyAt ??= new Date().toISOString();
+  }
+  if (ev.type === "turn.started") run.responseStartedAt ??= new Date().toISOString();
   if (ev.type === "turn.started" ||
       (run.turnEndedAt && ["item.started", "item.completed"].includes(ev.type) && ev.item?.type)) {
     run.completedTurn = false;
@@ -60,6 +64,9 @@ export function codexEvent(run: ManagedRun, raw: string) {
   const error =
     ["failed", "error", "declined"].includes(item.status) ||
     (Number.isInteger(item.exit_code) && item.exit_code !== 0);
+  // Receipt times refer to visible events, not private reasoning or provider token latency.
+  if (message && !error && item.text.trim()) run.firstMessageAt ??= now;
+  if (!message) run.firstToolAt ??= now;
   const step: TimelineStep = {
     id,
     kind: message ? "message" : "tool",

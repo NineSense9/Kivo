@@ -3,7 +3,7 @@ import type { Delivery } from "./types";
 import type { TaskRow } from "./taskRows";
 import type { KivoContextValue } from "./store";
 
-const limit = 4 * 1024 * 1024;
+export const transferLimit = 4 * 1024 * 1024;
 const windowMs = 30 * 60 * 1000;
 type Access = Pick<KivoContextValue, "controllerCollect" | "authLocked" | "nodes" | "pairedDevices">;
 type Collection = {
@@ -28,7 +28,7 @@ function fileIssue(d: Delivery) {
   if (!verified(d) || !d.taskId || !path || !file?.bytes || !Number.isSafeInteger(file.bytes) ||
       file.bytes < 1 || !file.sha256 || !/^[a-f0-9]{64}$/.test(file.sha256) ||
       !Number.isFinite(Date.parse(d.execution!.endedAt))) return "文件回执不完整";
-  if (file.bytes > limit) return "文件超过 4 MiB，请在原设备查看";
+  if (file.bytes > transferLimit) return "文件超过 4 MiB，请在原设备查看";
   if (path.length > 240 || !/\.(txt|md|csv|json|pdf|png|jpe?g|webp|docx|xlsx|pptx)$/i.test(path) ||
       path.split(/[\\/]/).some(p => !p || p !== p.trim() || /^\./.test(p) || /\.$/.test(p) ||
         /[\x00-\x1f<>:"|?*\u202a-\u202e\u2066-\u2069]/.test(p) ||
@@ -63,6 +63,7 @@ type Options = {
   signal?: AbortSignal;
   preview?: boolean;
   progress?: (received: number) => void;
+  onFile?: (index:number,phase:"reading"|"verified")=>void;
 };
 
 // Only the task ID goes to the local controller. Never visit an agent-provided URL.
@@ -144,6 +145,11 @@ export async function downloadDelivery(url: string, token: string, d: Delivery, 
 }
 
 export const maxBatch=8;
+// Keep ZIP entries flat and independent of workspace names. The local manifest
+// uses these exact names so the selection order can be verified before saving.
+export function bundleName(d:Delivery,index:number){
+  return String(index+1).padStart(2,"0")+"-"+d.artifact!.output.split(/[\\/]/).at(-1)!;
+}
 export async function collectBundle(url:string,token:string,items:Delivery[],options:Options={}){
   if(!items.length||items.length>maxBatch||new Set(items.map(d=>d.taskId)).size!==items.length)
     throw new CollectionError("请选择 1 至 8 个不同的交付文件");
@@ -159,10 +165,18 @@ export async function collectBundle(url:string,token:string,items:Delivery[],opt
   const entries:Record<string,Uint8Array>={};
   for(const [i,d] of items.entries()){
     check();
-    const bytes=await readVerified(url,token,d,{signal:options.signal,progress:n=>options.progress?.(completed+n)});
-    const name=d.artifact!.output.split(/[\\/]/).at(-1)!;
-    entries[String(i+1).padStart(2,"0")+"-"+name]=bytes;
-    completed+=bytes.length;
+    const name=bundleName(d,i);
+    options.onFile?.(i,"reading");
+    try {
+      const bytes=await readVerified(url,token,d,{signal:options.signal,progress:n=>options.progress?.(completed+n)});
+      entries[name]=bytes;
+      completed+=bytes.length;
+      options.onFile?.(i,"verified");
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      const reason=error instanceof CollectionError?error.message:"连接中断，请检查设备后重试";
+      throw new CollectionError(name+" · "+reason+"。未保存 ZIP");
+    }
   }
   check();
   // Store only. No directory paths, manifests or unverified partial downloads.

@@ -513,3 +513,10 @@
 .tk-reply { margin:10px 0; padding:10px 12px; background:var(--bg-1); border:1px solid var(--line-1); border-radius:8px; }
 .tk-reply p { white-space:pre-wrap; user-select:text; overflow-wrap:anywhere; }
 .tk-reply .btn { color:var(--sel); padding:0; }
+
+.tk-startup { color:var(--sel); background:var(--brand-soft); margin:14px 0;
+  padding:12px 14px; border-radius:9px; border:1px solid color-mix(in srgb,currentColor 20%,transparent); }
+.tk-startup[data-slow=true] { color:var(--warn); background:color-mix(in srgb,var(--warn) 7%,var(--bg-2)); }
+.tk-startup header { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:13px; }
+.tk-startup time { margin-left:auto; font:12px var(--font-mono); }
+.tk-startup small { display:block; color:var(--text-1); margin-top:6px; line-height:1.65; font-size:12px; }

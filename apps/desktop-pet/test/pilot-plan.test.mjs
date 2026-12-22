@@ -126,3 +126,24 @@ test("verified collection requires compatible capabilities, never moves a task t
  assert.equal(no.agent,"");assert.equal(no.node,"worker");
  assert.equal(plan("在 Lab-PC 不要用 Codex 检查项目").agent,"");
 });
+
+test("quoted report names and natural transfer phrases keep the output separate from the source",()=>{
+  for(const text of ['帮我在 Lab-PC 用 Codex 根据 sales.csv 导出“销售 汇总.md”并拿回来',
+    '在 Lab-PC 上生成报告，文件名为「销售 汇总.md」，把它传到本机',
+    '在 Lab-PC 将结果保存为 "销售 汇总.md" 并带回来']){
+    const p=plan(text);
+    assert.equal(p.output,"销售 汇总.md");assert.equal(p.wantsCollect,true);
+  }
+  assert.equal(plan("生成 report.md，不需要 帮我取回").wantsCollect,false);
+  assert.equal(plan("不要生成 report.md").output,"");
+  assert.equal(plan("生成 report.md 和 “销售 汇总.md”").output,"");
+  assert.equal(plan("生成 “../秘密.md”").output,"");
+  assert.equal(plan("生成 report.md，不用拿回来").wantsCollect,false);
+});
+test("negated devices and excluded agents do not create executable suggestions",()=>{
+  assert.equal(plan("别在 Lab-PC 上运行 Codex").node,"");
+  assert.equal(plan("在 Lab-PC 不要使用 Codex 检查").agent,"");
+  assert.equal(plan("在 Lab-PC 不要让 Codex 动手").agent,"");
+  assert.equal(plan("不要在另一台电脑上生成 report.md").node,"");
+  assert.equal(plan("在 Lab-PC 不要 用 Codex 检查").agent,"");
+});

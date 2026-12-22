@@ -14,6 +14,16 @@ function assetName(version, portable) {
 function validSize(n) {
   return Number.isSafeInteger(n) && n > 0 && n <= 600 * 1024 * 1024;
 }
+// The native dialog is plain text. Preserve release content, not link targets.
+function releaseSummary(body) {
+  return String(body || "").slice(0, 4096)
+    .replace(/\r\n?/g, "\n")
+    .replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, "")
+    .replace(/^[ \t]*[-*+][ \t]+/gm, "• ")
+    .replace(/\[([^\]\n]{1,200})\]\(https?:\/\/[^)\n]+\)/gi, "$1")
+    .replace(/\*\*([^\n*]+)\*\*|`([^`\n]+)`/g, "$1$2")
+    .replace(/\n{3,}/g, "\n\n").trim().slice(0, 900);
+}
 function select(info, current, portable) {
   if (
     !info ||
@@ -42,7 +52,7 @@ function select(info, current, portable) {
     version,
     signed,
     tag: info.tag_name,
-    notes: String(info.body || "").slice(0, 900),
+    notes: releaseSummary(info.body),
     asset,
   };
 }

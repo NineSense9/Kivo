@@ -25,7 +25,7 @@ import { agentMeta } from "../lib/agents";
 import { relTime, basename } from "../lib/format";
 import { hashQuery } from "../lib/router";
 import { sessionRoute, transfer, directoryValid, type StudioProps } from "../lib/studio";
-import { taskRows, labels, bucket, receiptMessage, turnTiming, turnDuration, type TaskRow } from "../lib/taskRows";
+import { taskRows, labels, bucket, receiptMessage, runProgress, turnTiming, turnDuration, type TaskRow } from "../lib/taskRows";
 import { unavailableLabel } from "../lib/dispatchHosts";
 import { FileCenter, FileTransfer } from "../components/FileCenter";
 import { samples } from "./Deliveries";
@@ -270,12 +270,21 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
   const proof = t && rowProof(t);
   const timing = t && (t.phase === "finishing" || (s?.metadata?.endedAt && t.phase !== "unknown"))
     ? turnTiming(s) : undefined;
+  const progress=t?.phase==="running" && n?.online ? runProgress(s) : undefined;
   const file = proof?.artifact ?? (!d ? m?.artifact as ArtifactProof | undefined : undefined);
   const changes = m?.managedByKivo && Array.isArray(m.changedFiles) ?
     m.changedFiles.filter((x):x is string=>typeof x==="string").slice(0,12) : [];
   const startedAt =
     proof?.startedAt ?? (typeof m?.turnStartedAt === "string" ? m.turnStartedAt : s?.startedAt);
   const endedAt = proof?.endedAt ?? (typeof m?.endedAt === "string" ? m.endedAt : undefined);
+  const marker=(value:unknown)=>{
+    if (!startedAt || typeof value!=="string") return;
+    const delta=Date.parse(value)-Date.parse(startedAt);
+    if (!Number.isFinite(delta)||delta<0||Date.parse(value)>Date.parse(endedAt??new Date().toISOString())) return;
+    return stamp(value)+" · +"+(delta/1000).toFixed(1)+" 秒";
+  };
+  const firstTool=marker(proof?.firstToolAt??m?.firstToolAt);
+  const firstMessage=marker(proof?.firstMessageAt??m?.firstMessageAt);
   const options = devices.flatMap((n) =>
     n.adapters.filter((a) => a.installed && visible(a.type)).map((a) => ({ n, a })),
   );
@@ -572,6 +581,11 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                     {name(t.nodeId)}
                   </div>
                   <ExecutionTrace t={t} />
+                  {progress&&<section className="tk-startup" data-slow={progress.slow} aria-label="执行进度">
+                    <header><Activity size={15}/><strong>{progress.label}</strong><time>{progress.elapsed}</time></header>
+                    <small>{progress.slow?"设备仍在线，暂未收到文字或工具事件。可切换页面查看其他任务，无需重复派发。":
+                      progress.tool?"工具已开始工作，尚未收到文字回复。":"从进程启动开始计时，收到消息后将显示执行摘要。"}</small>
+                  </section>}
                   {(t.phase==="verified" || t.phase==="invalidFile") && (
                     <section className={"tk-file "+t.phase} aria-label="文件核验结果">
                       <strong>{t.phase==="verified" ? <FileCheck2/> : <FileWarning/>}
@@ -585,7 +599,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                       </> : <p>{file ? fileHint[file.status] : "缺少与本次规则匹配的核验记录，请在执行设备核对文件。"}</p>}
                     </section>
                   )}
-                  <section className={"tk-summary" + (["unverified","error","preflight"].includes(t.phase) ? " review" : "")}>
+                  {(!progress || progress.tool || changes.length>0 || s?.progress) && <section className={"tk-summary" + (["unverified","error","preflight"].includes(t.phase) ? " review" : "")}>
                     <strong>
                       {t.phase === "approval" ? (
                         <ShieldCheck />
@@ -622,7 +636,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                         {s.progress.done} / {s.progress.total}
                       </div>
                     )}
-                  </section>
+                  </section>}
                   {t.path && (
                     <div className="tk-path">
                       <Folder />
@@ -637,10 +651,12 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                       info("提交时间", stamp(d?.createdAt || t.approval?.createdAt || ""))}
                     {!startedAt && !endedAt && info("最近更新", stamp(t.updated))}
                     {startedAt && info("启动时间", stamp(startedAt))}
+                    {firstTool && info("首次工具事件",firstTool)}
+                    {firstMessage && info("首条消息",firstMessage)}
                     {timing?.replyAt && info("最后回复", stamp(timing.replyAt))}
-                    {timing && info("结束信号", stamp(timing.turnEndedAt))}
-                    {timing?.processExitedAt && info("进程退出", stamp(timing.processExitedAt))}
-                    {endedAt && info(timing?.processExitedAt?"收尾完成":"退出时间", stamp(endedAt))}
+                    {(timing?.turnEndedAt||proof?.turnEndedAt) && info("结束信号", stamp((timing?.turnEndedAt||proof?.turnEndedAt)!))}
+                    {(timing?.processExitedAt||proof?.processExitedAt) && info("进程退出", stamp((timing?.processExitedAt||proof?.processExitedAt)!))}
+                    {endedAt && info((timing?.processExitedAt||proof?.processExitedAt)?"收尾完成":"退出时间", stamp(endedAt))}
                     {timing && !timing.live && info("收尾用时", turnDuration(timing))}
                     {!proof && typeof m?.exitCode === "number" && info("退出码", String(m.exitCode))}
                     {info(

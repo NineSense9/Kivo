@@ -212,6 +212,10 @@ export interface ArtifactProof {
 }
 
 export interface ExecutionProof {
+  firstMessageAt?: string;
+  firstToolAt?: string;
+  turnEndedAt?: string;
+  processExitedAt?: string;
   failure?: "incomplete" | "turn" | "tools" | "exit";
   artifact?: ArtifactProof;
   failedTools?: number;

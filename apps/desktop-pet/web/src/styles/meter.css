@@ -77,3 +77,11 @@
 .meter-source .meter-missing { color:var(--sel); font:inherit; line-height:1.7; background:none; border:0; padding:0; cursor:pointer; }
 .meter-source .meter-missing:is(:hover,:focus-visible,[aria-pressed=true]) { text-decoration:underline; text-underline-offset:3px; }
 .meter-source span { font-variant-numeric:tabular-nums; }
+
+.meter-reconcile { display:flex; gap:10px; align-items:center; flex-wrap:wrap; border:1px solid var(--line-2);
+  background:var(--bg-2); border-radius:10px; padding:11px 16px; margin:0 0 12px; font-size:12px; }
+.meter-reconcile>div { display:flex; flex-wrap:wrap; flex:1 1 280px; gap:5px 12px; }
+.meter-reconcile b,.meter-match { color:var(--sel); }
+.meter-match { margin-left:5px; font-size:10px; }
+.meter-reconcile small { width:100%; color:var(--text-2); font-size:11px; line-height:1.5; }
+.meter-review { color:var(--warn); }

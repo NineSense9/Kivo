@@ -3,7 +3,7 @@
 > **平时安静极简、用时统管全局的多机多 Agent 调度台与轻量桌宠。**  
 > 跨设备统一管理 **Antigravity**、**DeepSeek Harness (DSH)**、**Codex**、**Claude Code**、**Cursor**、**WorkBuddy** —— 支持像素工位、子代理坐排敲键盘办公区、实时额度与 `tok/s`、流式自然语言派活、低延迟免提语音通话、自定义双端权限矩阵，且 100% 脱离大厂 IM 绑定。
 
-[English](./README.md) · [0.5.8 历史对账、执行进度与 ZIP 清单](./docs/usage-058.md) · [0.5.7 用量补录、调度推荐和批量取回](./docs/usage-057.md) · [0.5.6 调度、文件中心与用量对账](./docs/usage-056.md) · [交付文件与用量统计](./docs/delivery-055.md) · [核心架构文档](./docs/ARCHITECTURE.md) · [Docker 一键云端部署](./deploy/docker-compose.yml)
+[English](./README.md) · [0.5.9 文件重新授权、自动取回与执行回执](./docs/usage-059.md) · [0.5.8 历史对账、执行进度与 ZIP 清单](./docs/usage-058.md) · [0.5.7 用量补录、调度推荐和批量取回](./docs/usage-057.md) · [0.5.6 调度、文件中心与用量对账](./docs/usage-056.md) · [交付文件与用量统计](./docs/delivery-055.md) · [核心架构文档](./docs/ARCHITECTURE.md) · [Docker 一键云端部署](./deploy/docker-compose.yml)
 
 ![Kivo Agent 工作室](./docs/screenshots/overview.png)
 

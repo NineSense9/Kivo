@@ -20,6 +20,8 @@ import type { DispatchTaskRequest } from "./types.js";
 
 // The controller need not share the target's filesystem or operating system.
 export function validateSandbox(req: DispatchTaskRequest, onTarget = false): void {
+  if (req.autoCollect !== undefined && (req.autoCollect !== true || req.artifact?.collect !== true))
+    throw Error("自动保存需要明确允许主控取回文件。");
   if (req.artifact !== undefined) validateArtifact(req);
   if (req.codexSandbox === undefined) return;
   if (req.adapterType !== "codex" || req.sessionId !== undefined ||

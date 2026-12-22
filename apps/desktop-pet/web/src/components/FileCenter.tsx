@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ArrowUpRight, Download, Eye, FileCheck2, FileText, FolderOpen, ShieldCheck, X } from "lucide-react";
+import {desktop} from "../lib/desktop";
+import {hashQuery} from "../lib/router";
 import { Find, Filter } from "./Desk";
 import { agentMeta } from "../lib/agents";
 import { transferLimit, bundleName, canPreview, CollectionError, collectionState, downloadDelivery, maxBatch, saveBundle, isCollectedFile } from "../lib/collect";
@@ -8,6 +10,11 @@ import { useKivo } from "../lib/store";
 import type { TaskRow } from "../lib/taskRows";
 import type { Delivery } from "../lib/types";
 import "../styles/file-center.css";
+
+function remaining(expires:number, now=Date.now()){
+  const seconds=Math.max(0,Math.ceil((expires-now)/1000));
+  return Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
+}
 
 const filters = { all:"全部文件", ready:"可取回", blocked:"暂不可用", expired:"已过期" };
 const formatSize = (n?: number) => n == null ? "大小未知" : n < 1024 ? n + " B" :
@@ -85,7 +92,11 @@ function TransferActions({ d, expires }: { d: Delivery; expires: number }) {
           </button>
         )}
         {state.retry && <button type="button" className="btn sm" onClick={() => void start(state.retry!)}>重试</button>}
-        <span className="fc-help">{new Date(expires).toLocaleTimeString("zh-CN", {hour12:false})} 前可取回 · 后台重启后授权失效</span>
+        <div className="fc-deadline" data-urgent={expires-Date.now()<=300000}>
+          <span>{d.collectionUntil?"已重新授权":"授权剩余"} <b>{remaining(expires)}</b></span>
+          <span>{new Date(expires).toLocaleTimeString("zh-CN", {hour12:false})} 到期 · 后台重启后需重新授权</span>
+          <progress aria-label="剩余取回时间" max={1800000} value={Math.max(0,expires-Date.now())}/>
+        </div>
         {state.message && <span className="fc-result" role="status" data-error={!!state.retry}>{state.message}</span>}
         {state.text !== undefined && (
           <section className="fc-preview" aria-label="纯文本预览">
@@ -100,19 +111,57 @@ function TransferActions({ d, expires }: { d: Delivery; expires: number }) {
   );
 }
 
-export function FileTransfer({ d }: { d: Delivery }) {
-  const context = useKivo();
-  const { reason, expires } = collectionState(d, context);
+function FileAccess({ d }: {d:Delivery}){
+  const [busy,setBusy]=useState(false), [error,show]=useState(false);
+  const context=useKivo();
+  const {reason,expires,status}=collectionState(d,context);
+  const online=context.nodes.some(n=>n.nodeId===d.targetNodeId && n.online);
+  const eligible=status==="expired" && context.controllerCollect && !context.authLocked &&
+    context.pairedDevices.some(p=>p.nodeId===d.targetNodeId && p.status==="allowed") &&
+    (d.execution?.artifact?.bytes??Infinity)<=transferLimit;
+  async function renew(){
+    if(busy)return;
+    setBusy(true);show(false);
+    try{
+      const key=d.renewalId || (await context.deliveryAction(d.taskId,"renew")).approvalId;
+      if(!key)throw Error();
+      window.location.hash="/approvals?"+new URLSearchParams({node:d.targetNodeId,approval:key,file:d.taskId});
+    }catch{show(true)}
+    finally{setBusy(false)}
+  }
   if (reason) return (
     <div className="tk-retrieve">
-      <button type="button" className="btn primary sm" disabled><Download size={14}/>取回文件</button>
-      <span>{reason}</span>
+      {eligible && d.collectionRenewable && online ?
+        <button type="button" className="btn primary sm" disabled={busy} onClick={()=>void renew()}>
+          <ShieldCheck size={14}/>{busy?"正在核对原件…":d.renewalId?"查看审批":"重新授权取回"}
+        </button> : <button type="button" className="btn sm" disabled><Download size={14}/>取回文件</button>}
+      <span>{d.renewalId?"等待批准 · 通过后可取回 30 分钟":reason}</span>
+      {eligible && !d.renewalId && <span className="fc-help">{!online?"请等待原设备上线":!d.collectionRenewable?"请确认两端均已升级到 0.5.9":
+        "仅取回这份文件，批准后有效 30 分钟。无需重新运行 Agent。"}</span>}
+      {(error || d.renewalStatus==="denied") && <span className="fc-result" role="status" data-error="true">
+        {error?"申请未成功，请检查原件是否被修改、设备是否在线及回执是否仍在。":"授权未通过，请核对原文件和设备权限。"}</span>}
     </div>
   );
+
   const paired = context.pairedDevices.find(p => p.nodeId === d.targetNodeId);
   const identity = JSON.stringify([d.taskId, d.requestId, d.targetNodeId, paired?.pairedAt,
     d.artifact, d.execution?.artifact, expires]);
   return <TransferActions key={identity} d={d} expires={expires}/>;
+}
+
+export function FileTransfer({d}:{d:Delivery}){
+  const [missing,show]=useState(false);
+  const {controllerCollect}=useKivo();
+  return <>
+    {d.autoCollect && <div className="fc-saved" role="status" data-ok={d.autoSave==="saved"}>
+      <span>{d.autoSave==="saved"?"已自动保存到主控 · 下载 / Kivo":d.autoSaving?"正在自动取回并核验…":
+        d.autoSave==="failed"?"自动保存失败，请手动取回":d.collectionReset||d.collectionUntil?"自动保存中断，请手动取回":"等待自动取回"}</span>
+      {d.autoSave==="saved" && controllerCollect && desktop?.openSavedFolder &&
+        <button className="btn sm" onClick={async()=>show(!await desktop?.openSavedFolder?.(d.taskId))}><FolderOpen size={14}/>打开文件夹</button>}
+      {d.autoSave==="saved" && (!desktop?.openSavedFolder || missing) && <small>下载 / Kivo / {d.taskId}</small>}
+    </div>}
+    {!d.autoSaving && <FileAccess key={d.taskId} d={d}/>}
+  </>;
 }
 
 type Props = {rows: TaskRow[]; openTask: (id: string) => void};
@@ -137,10 +186,10 @@ export function FileCenter({ rows, openTask }: Props) {
     [d.artifact?.output, d.artifact?.source, row.path, d.taskId, d.requestId, device, row.nodeId]
       .join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const shown = matched.filter(f => status === "all" || f.state.status === status);
-  const current = shown.find(f => f.row.key === selection) ?? shown[0];
+  const current = shown.find(f => selection ? f.row.key === selection : f.d.taskId===hashQuery().get("file")) ?? shown[0];
   const d = current?.d;
   const proof = d?.execution?.artifact;
-  const ready=shown.filter(f=>f.state.status==="ready");
+  const ready=shown.filter(f=>f.state.status==="ready" && !f.d.autoSaving);
   const identity=(item:typeof files[number])=>JSON.stringify([item.d.targetNodeId,item.d.taskId,
     item.d.requestId,item.d.artifact,item.d.execution?.artifact,item.state.expires,
     context.pairedDevices.find(p=>p.nodeId===item.d.targetNodeId)?.pairedAt]);
@@ -214,7 +263,7 @@ export function FileCenter({ rows, openTask }: Props) {
         <div>
           <b>已选 {selected.length} / {maxBatch} · {total?formatSize(total):"0 B"}</b>
           <small>{transfer.pending?"正在取回第 "+((transfer.current??0)+1)+" 项 · "+formatSize(transfer.received||0)+" / "+formatSize(total):
-            "只打包已授权文件，全部核验后再保存"}</small>
+            selected.length ? "最早到期还剩 "+remaining(Math.min(...selected.map(f=>f.state.expires)),now)+" · 按勾选顺序打包" : "只打包已授权文件，全部核验后再保存"}</small>
         </div>
         <div className="spacer"/>
         {transfer.pending?<><progress aria-label="批量取回进度" max={total||1} value={transfer.received}/>
@@ -248,7 +297,7 @@ export function FileCenter({ rows, openTask }: Props) {
               {batch&&<label>
                 <input type="checkbox" checked={batch.includes(identity(f))}
                   aria-label={"选择 "+f.name+" · "+f.device+" · "+basename(f.row.path||"")}
-                  disabled={transfer.pending||f.state.status!=="ready"||(batch.length>=maxBatch&&!batch.includes(identity(f)))}
+                  disabled={transfer.pending||f.d.autoSaving||f.state.status!=="ready"||(batch.length>=maxBatch&&!batch.includes(identity(f)))}
                   onChange={e=>changeBatch(e.target.checked?[...batch,identity(f)]:batch.filter(k=>k!==identity(f)))}/>
               </label>}
               <button className="tk-row" aria-pressed={current.row.key === f.row.key}
@@ -259,8 +308,9 @@ export function FileCenter({ rows, openTask }: Props) {
                   <small title={f.row.path}>{f.device} <span>·</span> <bdi>{basename(f.row.path||"")||"默认目录"}</bdi> <span>·</span> {fileSize(f.d.execution?.artifact?.bytes)}</small>
                 </div>
                 <div>
-                  <span className={"tk-status fc-" + f.state.status}><i/>{filters[f.state.status]}</span>
-                  <small>{relTime(f.d.execution?.endedAt, now)}</small>
+                  <span className={"tk-status fc-" + f.state.status} data-urgent={f.d.autoSave!=="saved" && f.state.status==="ready" && f.state.expires-now<=300000}>
+                    <i/>{f.d.renewalId?"待审批":f.d.autoSaving?"取回中":filters[f.state.status]}</span>
+                  <small className="fc-time">{f.d.autoSave==="saved"?"已自动保存":f.d.autoSave==="failed"?"自动保存失败":f.state.status==="ready" ? "剩余 "+remaining(f.state.expires,now) : relTime(f.d.execution?.endedAt, now)}</small>
                 </div>
               </button>
               </div>

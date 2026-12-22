@@ -198,7 +198,7 @@ export class CursorAdapter implements AgentAdapter {
     };
   }
 
-  async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {
+  async dispatchTask(req: DispatchTaskRequest, onSettled?: (session:AgentSessionSnapshot)=>void): Promise<{ sessionId: string; message?: string }> {
     const agentBin = await this.getCursorAgentBin();
     if (!agentBin) {
       throw new Error("未检测到 cursor-agent CLI（请先安装 Cursor CLI 后即可远程派活）");
@@ -206,7 +206,7 @@ export class CursorAdapter implements AgentAdapter {
     const cwd = dispatchCwd(req.workspacePath);
     if (req.sessionId?.trim()) throw Error("Cursor 当前仅支持新建任务。");
     const sessionId = "cursor-dispatch-"+randomUUID();
-    await this.managedRuns.launch(req, sessionId, agentBin, ["-p",req.prompt],cwd,{hideOutput:true});
+    await this.managedRuns.launch(req, sessionId, agentBin, ["-p",req.prompt],cwd,{onSettled,hideOutput:true});
     return { sessionId, message: `Dispatched task to cursor-agent in ${cwd}` };
   }
 

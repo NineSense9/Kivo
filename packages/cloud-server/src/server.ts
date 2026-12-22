@@ -117,6 +117,7 @@ interface PersistedCloudConfig {
 }
 
 export interface KivoCloudOptions {
+  downloadDir?:string;
   port?: number;
   host?: string;
   authToken?: string;
@@ -320,6 +321,7 @@ export class KivoCloudServer {
   private consoleWss?: WebSocketServer;
 
   constructor(options: KivoCloudOptions = {}) {
+    this.downloadDir=options.downloadDir ?? path.join(os.homedir(),"Downloads","Kivo");
     this.managed = !!options.managed;
     this.port = options.port ?? Number(process.env.KIVO_CLOUD_PORT ?? 4730);
     this.authToken = options.authToken ?? process.env.KIVO_CLOUD_TOKEN ?? "";
@@ -522,12 +524,10 @@ export class KivoCloudServer {
       deliveryMode: this.deliveries.mode,
       artifactCheck: true,
       artifactCollect: this.lanProtected(),
+      autoCollectNodes: nodes.filter(n=>this.renewable.has(this.nodeSockets.get(n.nodeId)!)).map(n=>n.nodeId),
       deliveries: this.deliveries.list().map(row=>{
         if(!row.artifact?.collect)return row;
-        const sock=this.nodeSockets.get(row.targetNodeId);
-        const epoch=sock&&this.collectionEpochs.get(sock);
-        const reset=!this.issued.has(row.taskId)||(epoch&&this.issued.get(row.taskId)!==epoch);
-        return reset?{...row,collectionReset:true}:row;
+        return {...row,...this.access(row),autoSaving:this.saving===row.taskId};
       }),
       majorEvents: this.majorEvents.slice(-30),
       notifications: this.notifications.slice(-20),
@@ -680,6 +680,7 @@ export class KivoCloudServer {
   }
 
   private broadcastCluster(): void {
+    this.pumpAuto();
     if (!this.consoleWss?.clients.size) return;
     const payload = JSON.stringify({ type: "cluster_snapshot", ...this.getClusterSnapshot() });
     for (const client of this.consoleWss.clients) {
@@ -893,7 +894,7 @@ export class KivoCloudServer {
         });
       } else if (parsed.type === "resolve_approval") {
         const approvalId = String(parsed.approvalId ?? "").trim();
-        if (!approvalId) continue;
+        if (!approvalId || approvalId.startsWith("renew-")) continue;
         if (typeof parsed.allow !== "boolean") continue;
         const allow = parsed.allow;
         let nodeId = typeof parsed.nodeId === "string" ? parsed.nodeId.trim() : "";
@@ -1114,6 +1115,7 @@ export class KivoCloudServer {
     const nodeId=target.nodeId;
     const sock=this.nodeSockets.get(nodeId);
     const online=!!(target.online && sock && sock.readyState===WebSocket.OPEN);
+    if(request.autoCollect && (!sock || !this.renewable.has(sock)))return refuse("自动保存需要两端都升级到 0.5.9 或更高版本");
     if (request.artifact?.collect && (!allowOfflineQueue || !online || !this.lanProtected() ||
         !this.pairedDevices.get(nodeId)?.tokenHash || this.pairedDevices.get(nodeId)?.status!=="allowed"))
       return refuse("取回文件需要启用密码保护，并选择已配对的在线设备");
@@ -1273,6 +1275,101 @@ export class KivoCloudServer {
   private readonly issued=new Map<string,string|undefined>();
   private readonly receiver = new FileReceiver();
   private fetchingFile = false;
+  private readonly renewable=new WeakSet<WebSocket>();
+  private readonly renewalIds=new Map<string,{epoch:string;id:string}>();
+  private readonly requesting=new Set<string>();
+  private readonly downloadDir:string;
+  private saving?:string;
+
+  private access(row:Omit<Delivery,"device"|"signature"|"request">){
+    const sock=this.nodeSockets.get(row.targetNodeId), node=this.nodes.get(row.targetNodeId);
+    const epoch=sock&&this.collectionEpochs.get(sock);
+    const renewal=this.renewalIds.get(row.taskId);
+    const approval=renewal && renewal.epoch===epoch ?
+      node?.pendingApprovals.find(a=>a.approvalId===renewal.id && a.nodeId===row.targetNodeId && a.adapterType===row.adapterType) : undefined;
+    const collectionUntil=approval?.status==="approved" ? approval.collectionUntil : undefined;
+    const renewed=collectionUntil && Date.parse(collectionUntil)<=Date.now()+collectionWindow+60000 ? collectionUntil : undefined;
+    return {
+      collectionRenewable:!!(sock && this.renewable.has(sock) && epoch),
+      collectionReset:!renewed && (!this.issued.has(row.taskId)||!!(epoch&&this.issued.get(row.taskId)!==epoch)) || undefined,
+      collectionUntil:renewed,
+      renewalId:approval?.status==="pending" ? approval.approvalId : undefined,
+      renewalStatus:approval?.status
+    };
+  }
+
+  private authorized(t:Delivery){
+    const access=this.access(t);
+    return !access.collectionReset && !!t.execution && Date.now() < (access.collectionUntil ?
+      Date.parse(access.collectionUntil) : Date.parse(t.execution.endedAt)+collectionWindow);
+  }
+
+  private trusted(t:Delivery, sock:WebSocket){
+    const paired=this.pairedDevices.get(t.targetNodeId),node=this.nodes.get(t.targetNodeId);
+    return this.lanProtected() && !this.stopping && !this.updateHeld && !this.deliveries.fault &&
+      this.nodeSockets.get(t.targetNodeId)===sock && node?.online && paired?.status==="allowed" &&
+      !!paired.tokenHash && t.device===deviceKey(node,paired.tokenHash) && t.status==="accepted" &&
+      evaluatePolicy(this.policy,{nodeId:t.targetNodeId,adapterType:t.adapterType,actionClass:"cross_machine",workspacePath:t.workspacePath}).decision!=="deny";
+  }
+
+  private async renewFile(taskId:string){
+    const view=this.deliveries.list().find(t=>t.taskId===taskId);
+    const row=view&&this.deliveries.find(view.requestId);
+    if(!row?.artifact?.collect || !row.workspacePath || !row.sessionId || row.execution?.state!=="done" ||
+        this.authorized(row) || this.requesting.has(taskId))return;
+    const {targetNodeId:id,adapterType,sessionId,workspacePath,artifact:rule}=row;
+    const sock=this.nodeSockets.get(id),epoch=sock&&this.collectionEpochs.get(sock),proof=row.execution.artifact;
+    if(!sock || !epoch || !this.renewable.has(sock) || !this.trusted(row,sock) || proof?.status!=="verified" ||
+        !proof.bytes || proof.bytes>collectionLimit || proof.ruleHash!==artifactKey(rule))return;
+    const prior=this.access(row).renewalId;
+    if(prior)return prior;
+    this.requesting.add(taskId);
+    try{
+      const {result}=await this.requestNodeRpc(id,"renew_file",{adapterType,attemptId:row.requestId,sessionId,
+        renewal:{workspacePath,rule,receiver:this.receiver.address}});
+      const key=(result as {approvalId?:string})?.approvalId;
+      if(!this.trusted(row,sock)||typeof key!=="string"||!/^renew-[a-f0-9-]{36}$/.test(key))return;
+      if(this.renewalIds.size>=256) {
+        const kept=new Set(this.deliveries.list().map(t=>t.taskId));
+        for(const k of this.renewalIds.keys())if(!kept.has(k))this.renewalIds.delete(k);
+      }
+      this.renewalIds.set(taskId,{epoch,id:key});
+      this.broadcastCluster();
+      return key;
+    }finally{this.requesting.delete(taskId)}
+  }
+
+  // A dispatch opt-in is valid for the original live grant only. No replay on restart or renewal.
+  private pumpAuto(){
+    if(this.saving || this.fetchingFile || this.stopping || this.updateHeld || this.deliveries.fault)return;
+    const row=this.deliveries.list().find(t=>t.autoCollect && !t.autoSave && t.execution?.state==="done" &&
+      t.execution.artifact?.status==="verified" && this.issued.has(t.taskId) && !this.renewalIds.has(t.taskId) &&
+      this.nodes.get(t.targetNodeId)?.online && !this.access(t).collectionReset);
+    if(!row)return;
+    this.saving=row.taskId;
+    void this.saveAuto(row.taskId,row.artifact!.output).then(saved=>{
+      try{this.deliveries.markSaved(row.taskId,saved?"saved":"failed")}
+      catch{this.issued.delete(row.taskId)}
+      finally{this.saving=undefined;this.broadcastCluster()}
+    });
+  }
+
+  private async saveAuto(taskId:string,output:string){
+    try{
+      const bytes=await this.collectFile(taskId);
+      if(!bytes || !/^task-[a-f0-9-]{36}$/.test(taskId))return false;
+      const root=this.downloadDir, name=path.win32.basename(output);
+      fs.mkdirSync(root,{recursive:true,mode:0o700});
+      if(path.relative(path.resolve(root),fs.realpathSync(root)))return false;
+      const dir=path.join(root,taskId);
+      fs.mkdirSync(dir,{mode:0o700});
+      const dest=path.join(dir,name);
+      const fd=fs.openSync(dest,"wx",0o600);
+      try{fs.writeFileSync(fd,bytes);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+      return fs.readFileSync(dest).equals(bytes);
+    }catch{return false}
+  }
+
   private async collectFile(taskId:string) {
     const row=this.deliveries.list().find(t=>t.taskId===taskId);
     if (!row || this.fetchingFile || !row.artifact?.collect || row.execution?.state!=="done") return;
@@ -1280,11 +1377,9 @@ export class KivoCloudServer {
     if (!sock || !proof || proof.status!=="verified" || !proof.bytes || proof.bytes>collectionLimit ||
         proof.ruleHash!==artifactKey(row.artifact)) return;
     const valid=()=>{
-      const paired=this.pairedDevices.get(id), node=this.nodes.get(id), t=this.deliveries.find(row.requestId);
-      return this.lanProtected() && !this.stopping && !this.deliveries.fault &&
-        this.nodeSockets.get(id)===sock && node?.online && paired?.status==="allowed" && paired.tokenHash &&
-        t?.device===deviceKey(node,paired.tokenHash) && t.status==="accepted" && t.taskId===taskId &&
-        t.execution?.state==="done" && t.execution.artifact?.sha256===proof.sha256 && Date.now()-Date.parse(t.execution.endedAt)<=collectionWindow;
+      const t=this.deliveries.find(row.requestId);
+      return t && t.taskId===taskId && t.execution?.state==="done" && t.execution.artifact?.sha256===proof.sha256 &&
+        this.trusted(t,sock) && this.authorized(t);
     };
     if (!valid()) return;
     this.fetchingFile=true;
@@ -1293,13 +1388,13 @@ export class KivoCloudServer {
       const data=await this.receiver.open(result,proof);
       if (valid()) return data;
     } catch { /* No raw node errors or file bytes in response diagnostics. */ }
-    finally { this.fetchingFile=false; }
+    finally { this.fetchingFile=false;this.pumpAuto(); }
   }
 
   private requestNodeRpc(
     nodeId: string,
-    method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt" | "collect_file",
-    params: { adapterType?: string; sessionId?: string; dirPath?: string; approvalId?: string; attemptId?: string }
+    method: Extract<WireMessage,{type:"rpc_request"}>["method"],
+    params: Extract<WireMessage,{type:"rpc_request"}>["params"]
   ): Promise<{ result?: unknown; error?: string }> {
     const sock = this.nodeSockets.get(nodeId);
     if (!sock || sock.readyState !== WebSocket.OPEN) {
@@ -1352,6 +1447,8 @@ export class KivoCloudServer {
   private mutations = 0;
   releaseUpdate() { this.updateHeld = false; }
   updateBlocker(hold = false): string | null {
+    if(this.saving||this.fetchingFile||this.requesting.size)return "等待取回文件或申请授权结束";
+    if(this.renewalIds.size && this.deliveries.list().some(row=>this.access(row).renewalId))return "等待文件取回审批";
     if (this.mutations) return "等待正在处理的请求结束";
     if (this.deliveries.fault) return "主控派发记录不可用";
     if (this.pendingDispatchResolvers.size || this.reconciling.size) return "等待派发回执";
@@ -1684,14 +1781,23 @@ export class KivoCloudServer {
           return;
         }
 
-        const file=url.pathname.match(/^\/api\/deliveries\/(task-[a-f0-9-]+)\/file$/);
-        if (req.method==="POST" && file) {
+        const localOperator=()=>{
           const origin=req.headers.origin;
           const token=req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
-          if (!isLoopbackAddress(req.socket.remoteAddress) || !token ||
-              (token!==this.consoleToken && !this.verifySessionToken(token)) ||
-              (origin && origin!=="null" && origin!=="http://"+req.headers.host)) {
+          return isLoopbackAddress(req.socket.remoteAddress) && !!token &&
+            (token===this.consoleToken || this.verifySessionToken(token)) &&
+            (!origin || origin==="null" || origin==="http://"+req.headers.host);
+        };
+        const file=url.pathname.match(/^\/api\/deliveries\/(task-[a-f0-9-]+)\/(file|renew)$/);
+        if (req.method==="POST" && file) {
+          const origin=req.headers.origin;
+          if (!localOperator()) {
             sendJson(res,403,{error:"请在主控电脑解锁 Kivo 后取回文件"});return;
+          }
+          if(file[2]==="renew"){
+            const approvalId=await this.renewFile(file[1]);
+            if(!approvalId){sendJson(res,409,{error:"未能申请，请确认原设备在线、文件内容未变且回执仍在"});return;}
+            sendJson(res,202,{ok:true,approvalId});return;
           }
           const data=await this.collectFile(file[1]);
           if (!data) {sendJson(res,409,{error:"取回失败，请确认设备在线、文件未改变且授权仍有效"});return;}
@@ -1716,6 +1822,7 @@ export class KivoCloudServer {
         }
         if (req.method === "POST" && url.pathname === "/api/dispatch") {
           const body = (await readJsonBody(req)) as DispatchTaskRequest;
+          if(body?.autoCollect && !localOperator()){sendJson(res,403,{error:"请在主控电脑解锁后使用自动保存"});return;}
           const result = await this.dispatchTask(body);
           sendJson(
             res,
@@ -1838,6 +1945,7 @@ export class KivoCloudServer {
         if (req.method === "POST" && aprMatch) {
           const nodeId = decodeURIComponent(aprMatch[1]);
           const approvalId = decodeURIComponent(aprMatch[2]);
+          if(approvalId.startsWith("renew-")&&!localOperator()){sendJson(res,403,{error:"请在主控本机确认取回授权"});return;}
           const body = (await readJsonBody(req)) as {
             allow: boolean;
             resolvedBy?: string;
@@ -2263,6 +2371,7 @@ export class KivoCloudServer {
               return;
             }
             boundNodeId = msg.node.nodeId;
+            if(msg.collectionRenew===true)this.renewable.add(ws);
             if(typeof msg.collectionEpoch==="string"&&/^[a-f0-9-]{36}$/.test(msg.collectionEpoch))
               this.collectionEpochs.set(ws,msg.collectionEpoch);
             if (devRec) {

@@ -521,7 +521,7 @@ export class CodexAdapter implements AgentAdapter {
     return { adapterType: this.type, items: [], updatedAt: new Date().toISOString(), source: "rollout rate_limits", note: "最近的 Codex 会话里没有额度记录，用一次 Codex 后会自动出现" };
   }
 
-  async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {
+  async dispatchTask(req: DispatchTaskRequest, onSettled?: (session:AgentSessionSnapshot)=>void): Promise<{ sessionId: string; message?: string }> {
     const cli = await this.findCodexCli(true);
     if (!cli) {
       throw new Error("未检测到 Codex CLI（可安装 Codex 桌面端或设置环境变量 KIVO_CODEX_BIN）。");
@@ -543,7 +543,7 @@ export class CodexAdapter implements AgentAdapter {
       ? ["exec", "resume", ...modelArgs, "--skip-git-repo-check", "--json", resumeTarget, "-"]
       : ["exec", ...modelArgs, ...(req.codexSandbox ? ["--sandbox",req.codexSandbox] : []), "--cd", cwd, "--skip-git-repo-check", "--json", "-"];
 
-    await this.managedRuns.launch(req,sessionId,cli,args,cwd,{
+    await this.managedRuns.launch(req,sessionId,cli,args,cwd,{onSettled,
       threadId: resumeTarget, stdin:true, initial:resumeTarget ? "正在原 Codex 会话中继续执行追问" : "由 Kivo 启动的 Codex 任务",
       structured:true, onLine:codexEvent, env:codexProcessEnv(),
     });

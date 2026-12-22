@@ -1,4 +1,4 @@
-import {ArtifactPreflightError, validateSandbox, fileRecipient, collectionWindow, readDeliveryFile, type ArtifactRule} from "@kivo/protocol";
+import {dispatchCwd, ArtifactPreflightError, validateSandbox, fileRecipient, collectionWindow, readDeliveryFile, type ArtifactRule} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -111,8 +111,47 @@ export class KivoLocalDaemon {
   private collectionEpoch = crypto.randomUUID();
   private collecting = false;
   private readonly grants = new Map<string, Receiver & {
-    cwd:string; rule:ArtifactRule; session:string; adapter:string; fingerprint:string;
+    cwd:string; rule:ArtifactRule; session:string; adapter:string; fingerprint?:string; expiresAt?:number;
   }>();
+
+  private readonly renewals = new Map<string,Receiver & {
+    id:string; adapter:string; session:string; cwd:string; rule:ArtifactRule;
+  }>();
+
+  private checkRenewal(id:string, adapter:string, session:string, cwd:string, rule:ArtifactRule) {
+    if (!this.cloudToken || this.updateHeld || !rule?.collect || !this.journal?.matchesWorkspace(id,cwd))
+      throw Error("unavailable");
+    validateSandbox({nodeId:this.nodeId,requestId:id,adapterType:adapter,workspacePath:cwd,prompt:"",
+      codexSandbox:adapter==="codex"?"workspace-write":undefined,artifact:rule},true);
+    dispatchCwd(cwd);
+    if (evaluatePolicy(this.policy,{nodeId:this.nodeId,adapterType:adapter,actionClass:"dispatch_task",workspacePath:cwd}).decision==="deny")
+      throw Error("unavailable");
+    const result=this.lookupDispatch(id,adapter);
+    const proof=result?.execution;
+    if (result?.sessionId!==session || proof?.state!=="done" || !proof.artifact) throw Error("unavailable");
+    readDeliveryFile(cwd,rule,proof.artifact);
+    return proof.artifact;
+  }
+
+  private requestRenewal(params:Extract<WireMessage,{type:"rpc_request"}>["params"]) {
+    const {attemptId:id,adapterType:adapter,sessionId:session,renewal}=params;
+    if(!id||!adapter||!session||!renewal)throw Error("unavailable");
+    const {workspacePath:cwd,rule,receiver}=renewal;
+    for(const pending of this.renewals.values())if(pending.id===id)throw Error("already pending");
+    const seal=fileRecipient(receiver);
+    const proof=this.checkRenewal(id,adapter,session,cwd,rule);
+    const approvalId="renew-"+crypto.randomUUID(),now=Date.now();
+    this.renewals.set(approvalId,{id,adapter,session,cwd,rule,seal,generation:this.generation});
+    this.pendingApprovals.set(approvalId,{
+      approvalId,nodeId:this.nodeId,adapterType:adapter,actionClass:"dispatch_task",status:"pending",
+      title:"重新授权取回 · "+rule.output,targetPath:cwd,
+      detail:`仅允许当前主控在 30 分钟内取回 ${rule.output}（${proof.bytes} 字节）。不会重新运行 Agent，也不会改写文件。\nSHA-256 ${proof.sha256}`,
+      createdAt:new Date(now).toISOString(),expiresAt:new Date(now+this.policy.approvalTimeoutSec*1000).toISOString()
+    });
+    this.broadcastSnapshot();
+    this.syncToCloud();
+    return {approvalId};
+  }
 
   private async collectFile(id?:string) {
     const grant = id && this.grants.get(id);
@@ -121,7 +160,8 @@ export class KivoLocalDaemon {
     const result = this.lookupDispatch(id, grant.adapter, grant.fingerprint);
     const proof = result?.execution;
     if (result?.sessionId!==grant.session || proof?.state!=="done" || !proof.artifact ||
-        Date.now()-Date.parse(proof.endedAt)>collectionWindow) throw Error("unavailable");
+        !(Date.now() < (grant.expiresAt ?? Date.parse(proof.endedAt)+collectionWindow)) ||
+        evaluatePolicy(this.policy,{nodeId:this.nodeId,adapterType:grant.adapter,actionClass:"dispatch_task",workspacePath:grant.cwd}).decision==="deny") throw Error("unavailable");
     this.collecting = true;
     try {
       const bytes = readDeliveryFile(grant.cwd,grant.rule,proof.artifact);
@@ -276,6 +316,7 @@ export class KivoLocalDaemon {
     );
     this.discoveredAdapters = discoveries;
 
+    const beforeClose=this.closeSerial;
     const allSessions: AgentSessionSnapshot[] = [];
     for (const adapter of adapters) {
       try {
@@ -285,6 +326,8 @@ export class KivoLocalDaemon {
         // Ignore single-adapter listing errors
       }
     }
+    // Never let a scan started before close replace new terminal data with a running snapshot.
+    if(beforeClose!==this.closeSerial)return this.getNodeSnapshot();
     this.polledSessions = allSessions;
     this.journal?.observe(allSessions);
 
@@ -398,7 +441,7 @@ export class KivoLocalDaemon {
     const copy = {...request,artifact:request.artifact && {...request.artifact}};
     const result = Promise.resolve().then(async () => {
       try {
-        if (this.journal && !this.journal.claim(id,copy.adapterType,fp)) {
+        if (this.journal && !this.journal.claim(id,copy.adapterType,fp,copy.artifact?.collect ? copy.workspacePath : undefined)) {
           return this.lookupDispatch(id,copy.adapterType,fp) ?? unknownDispatch(this.nodeId,copy.adapterType);
         }
         const reply = await this.dispatchOnce(copy,cloudDecision,receiver);
@@ -420,6 +463,7 @@ export class KivoLocalDaemon {
   }
 
   private closeHeld(approvalId: string): void {
+    this.renewals.delete(approvalId);
     const held = this.heldTasks.get(approvalId);
     const id = held?.request.requestId;
     if (id) {
@@ -464,7 +508,8 @@ export class KivoLocalDaemon {
         adapterType: request.adapterType,
         actionClass,
         title: request.title ?? `Dispatch to ${request.adapterType}`,
-        detail: (request.artifact?.collect ? "允许主控取回 " + request.artifact.output + " · 完成后 30 分钟内 · ≤ 4 MiB\n" : "") +
+        detail: (request.autoCollect ? "核验后自动保存到主控的 下载/Kivo 文件夹\n" : "") +
+          (request.artifact?.collect ? "允许主控取回 " + request.artifact.output + " · 完成后 30 分钟内 · ≤ 4 MiB\n" : "") +
           (request.artifact ? "核验文件 " + request.artifact.output +
           (request.artifact.source ? " · 与 " + request.artifact.source + " 原文比对" : " · 新增或内容变化") + "\n" : "") +
           (request.codexSandbox==="workspace-write" ? "授权本次 Codex 工作区写入 · " + request.prompt :
@@ -504,6 +549,17 @@ export class KivoLocalDaemon {
     return this.executeDispatch(request);
   }
 
+  private closeSerial=0;
+  private publishClose(session:AgentSessionSnapshot){
+    const snapshot={...session,nodeId:this.nodeId};
+    this.closeSerial++;
+    this.polledSessions=[snapshot,...this.polledSessions.filter(s=>
+      s.adapterType!==snapshot.adapterType || s.sessionId!==snapshot.sessionId)];
+    this.journal?.observe([snapshot]);
+    this.broadcastSnapshot();
+    this.syncToCloud();
+  }
+
   private async executeDispatch(request: DispatchTaskRequest, approvalId?: string): Promise<DispatchTaskResult> {
     const adapter = this.adapters.get(request.adapterType);
     if (!adapter) {
@@ -524,7 +580,7 @@ export class KivoLocalDaemon {
     }
 
     try {
-      const res = await adapter.dispatchTask(request);
+      const res = await adapter.dispatchTask(request, s=>this.publishClose(s));
       if (request.requestId) {
         if (!res.sessionId) return unknownDispatch(this.nodeId,request.adapterType);
         this.journal?.advance(request.requestId,"accepted",approvalId,res.sessionId);
@@ -606,6 +662,21 @@ export class KivoLocalDaemon {
         actionClass:approval.actionClass, workspacePath:held.request.workspacePath,command:held.request.prompt});
       if (evaluation.decision === "deny" || (held.request.artifact?.collect &&
           held.receiver?.generation!==this.generation)) allow = false;
+    }
+    if(approvalId.startsWith("renew-")){
+      const pending=this.renewals.get(approvalId);
+      this.renewals.delete(approvalId);
+      if(!pending || pending.generation!==this.generation)allow=false;
+      else if(allow){
+        try {
+          const {id,adapter,session,cwd,rule}=pending;
+          this.checkRenewal(id,adapter,session,cwd,rule);
+          const expiresAt=Date.now()+collectionWindow;
+          if(this.grants.size>=128&&!this.grants.has(id))this.grants.delete(this.grants.keys().next().value!);
+          this.grants.set(id,{...pending,expiresAt});
+          approval.collectionUntil=new Date(expiresAt).toISOString();
+        } catch {allow=false;}
+      }
     }
     approval.status = allow ? "approved" : "denied";
     approval.resolvedBy = resolvedBy;
@@ -955,6 +1026,11 @@ export class KivoLocalDaemon {
       this.generation++;
       this.collectionEpoch=crypto.randomUUID();
       this.grants.clear();
+      for(const key of this.renewals.keys()){
+        const a=this.pendingApprovals.get(key);
+        if(a)a.status="expired";
+      }
+      this.renewals.clear();
     }
     if (patch.displayName !== undefined && patch.displayName.trim()) {
       this.displayName = patch.displayName.trim();
@@ -1086,7 +1162,7 @@ export class KivoLocalDaemon {
       const hello: WireMessage = {
         type: "hello",
         usageProtocol: codex?.openUsageReader ? 1 : undefined,
-        collectionEpoch:this.collectionEpoch,
+        collectionEpoch:this.collectionEpoch,collectionRenew:true,
         token: this.cloudToken ?? "",
         node: rest,
         lastSeq: this.seq,
@@ -1142,7 +1218,8 @@ export class KivoLocalDaemon {
           let reply: WireMessage;
           try {
             const result =
-              msg.method === "collect_file" ? await this.collectFile(msg.params.attemptId)
+              msg.method === "renew_file" ? this.requestRenewal(msg.params)
+              : msg.method === "collect_file" ? await this.collectFile(msg.params.attemptId)
               : msg.method === "dispatch_receipt" && msg.params.attemptId && msg.params.adapterType
                 ? { attemptId:msg.params.attemptId, receipt:this.lookupDispatch(msg.params.attemptId,msg.params.adapterType) }
               : msg.method === "stop_worker"
@@ -1444,7 +1521,10 @@ export class KivoLocalDaemon {
 
   async stop(): Promise<void> {
     this.stopped = true;
-    for (const id of this.heldTasks.keys()) {
+    this.generation++;
+    this.collectionEpoch=crypto.randomUUID();
+    this.grants.clear();
+    for (const id of [...this.heldTasks.keys(),...this.renewals.keys()]) {
       this.closeHeld(id);
       const a = this.pendingApprovals.get(id);
       if (a) a.status = "expired";

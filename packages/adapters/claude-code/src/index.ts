@@ -507,7 +507,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     };
   }
 
-  async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {
+  async dispatchTask(req: DispatchTaskRequest, onSettled?: (session:AgentSessionSnapshot)=>void): Promise<{ sessionId: string; message?: string }> {
     const bin = await this.getBinary();
     if (!bin) {
       throw new Error("Claude Code CLI 未安装或不在 PATH 中（可通过 npm i -g @anthropic-ai/claude-code 安装）");
@@ -520,7 +520,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const args = resumeId
       ? ["--resume", resumeId, ...modelArgs, "-p", req.prompt, "--output-format", "stream-json", "--verbose"]
       : ["--session-id", sessionId, ...modelArgs, "-p", req.prompt, "--output-format", "stream-json", "--verbose"];
-    await this.managedRuns.launch(req, sessionId, bin, args, cwd, {structured:true, onLine:claudeEvent});
+    await this.managedRuns.launch(req, sessionId, bin, args, cwd, {onSettled,structured:true, onLine:claudeEvent});
     return {
       sessionId,
       message: resumeId ? "已向原 Claude Code 会话发送追问" : `已在 ${cwd} 启动 Claude Code 任务`,

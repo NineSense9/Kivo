@@ -13,6 +13,8 @@ export interface Delivery {
   adapterType: string;
   workspacePath?: string;
   artifact?: DispatchTaskRequest["artifact"];
+  autoCollect?: true;
+  autoSave?: "saved" | "failed";
   signature: string;
   codexSandbox?: DispatchTaskRequest["codexSandbox"];
   execution?: ExecutionProof;
@@ -39,6 +41,7 @@ export const signature = (r: DispatchTaskRequest) =>
     r.model,
     ...(r.codexSandbox === undefined ? [] : [r.codexSandbox]),
     ...(r.artifact ? [artifactKey(r.artifact)] : []),
+    ...(r.autoCollect ? ["auto"] : []),
   ]);
 export const deviceKey = (n: MachineNode, pairing?: string) =>
   hash([n.nodeId, n.hostname, n.osPlatform, pairing || ""]);
@@ -137,6 +140,9 @@ export class Deliveries {
   list() {
     return this.items.map(({ signature, device, request, ...item }) => item).reverse();
   }
+  markSaved(taskId:string,autoSave:"saved"|"failed") {
+    this.commit(this.items.map(t=>t.taskId===taskId && t.autoCollect ? {...t,autoSave} : t));
+  }
   private commit(next: Delivery[]) {
     if (this.fault) throw Error("派发记录不可用");
     const data = next.filter((x) => !done(x)),
@@ -176,6 +182,7 @@ export class Deliveries {
       adapterType: r.adapterType,
       workspacePath: r.workspacePath,
       artifact: r.artifact && {...r.artifact},
+      autoCollect:r.autoCollect,
       device,
       signature: signature(r),
       codexSandbox: r.codexSandbox,

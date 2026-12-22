@@ -9,6 +9,7 @@ interface Receipt {
   schema: 1;
   key: string;
   fingerprint: string;
+  workspaceHash?: string;
   adapterType: string;
   stage: Stage;
   execution?:ExecutionProof;
@@ -22,7 +23,7 @@ const hash = (value: string) => crypto.createHash("sha256").update(value).digest
 export function fingerprint(req: DispatchTaskRequest, decision: PolicyDecision): string {
   return hash(JSON.stringify([req.nodeId, req.nodeTag, req.adapterType, req.sessionId, req.prompt,
     req.title, req.workspacePath, req.model, req.source, decision, ...(req.codexSandbox===undefined?[]:[req.codexSandbox]),
-    ...(req.artifact ? [artifactKey(req.artifact)] : [])]));
+    ...(req.artifact ? [artifactKey(req.artifact)] : []), ...(req.autoCollect ? ["auto"] : [])]));
 }
 
 export function unknownDispatch(nodeId: string, adapterType: string): DispatchTaskResult {
@@ -60,7 +61,13 @@ export class DispatchJournal {
     }
   }
 
-  claim(id: string, adapterType: string, fp: string): boolean {
+  // v0.5.8 receipts have no workspaceHash. Renewal still needs explicit path approval and matching proof.
+  matchesWorkspace(id:string, dir:string) {
+    const r=this.read(id);
+    return r.stage==="accepted" && !!r.approvalId && (r.workspaceHash===undefined || r.workspaceHash===hash(dir));
+  }
+
+  claim(id: string, adapterType: string, fp: string, workspace?:string): boolean {
     const {file, key} = this.file(id);
     fs.mkdirSync(this.dir, {recursive:true,mode:0o700});
     let fd: number;
@@ -69,7 +76,7 @@ export class DispatchJournal {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
       throw err;
     }
-    this.write(fd,{schema:1,key,adapterType,fingerprint:fp,stage:"intent",ownerPid:process.pid});
+    this.write(fd,{schema:1,key,adapterType,fingerprint:fp,workspaceHash:workspace ? hash(workspace) : undefined,stage:"intent",ownerPid:process.pid});
     return true;
   }
 

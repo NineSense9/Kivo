@@ -104,6 +104,7 @@ export class ManagedRuns {
       onLine?: (r: ManagedRun, line: string) => void;
       hideOutput?: boolean;
       structured?: boolean;
+      onSettled?: (session:AgentSessionSnapshot)=>void;
       env?: NodeJS.ProcessEnv;
     } = {},
   ) {
@@ -185,6 +186,10 @@ export class ManagedRuns {
       else if (r.failure==="incomplete") r.summary = "执行记录不完整，请检查本轮及工具的结束事件";
       else if (!r.summary || r.summary === opts.initial || r.summary === "等待 Agent 输出")
         r.summary = code === 0 ? "CLI 正常退出" : "CLI 异常退出";
+      if(opts.onSettled) {
+        const snapshot=this.snapshots(req.nodeId??"").find(s=>s.sessionId===id);
+        if(snapshot)try{opts.onSettled(snapshot)}catch{ /* Normal polling remains the fallback. */ }
+      }
       this.prune();
     });
     await new Promise<void>((resolve, reject) => {

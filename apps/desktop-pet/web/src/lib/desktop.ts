@@ -26,6 +26,7 @@ export interface KivoDesktopBridge {
   hidePopover(): void;
   notify?(payload: { title: string; body?: string; route?: string }): void;
   pickDirectory?(defaultPath?: string): Promise<string | null>;
+  openSavedFolder?(taskId:string):Promise<boolean>;
   openPath?(targetPath: string): Promise<boolean>;
   getDesktopPrefs?(): Promise<{ autoStart: boolean; closeToTray: boolean }>;
   setDesktopPrefs?(

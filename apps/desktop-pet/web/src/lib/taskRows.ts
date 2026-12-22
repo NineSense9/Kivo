@@ -111,6 +111,7 @@ export function turnDuration(timing: NonNullable<ReturnType<typeof turnTiming>>)
 const followUpAfterMs = 120_000;
 
 export interface ReceiptResult {
+  approvalId?:string;
   status?: Delivery["status"];
   check?: "recorded" | "offline" | "busy" | "acknowledged" | "unavailable" | "checked";
   executionState?: "done" | "error" | "stopped";

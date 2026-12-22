@@ -114,7 +114,7 @@ function rememberWorkspaceForNode(nodeKey: string, dir: string): Record<string, 
 }
 
 export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate: (p: string) => void }) {
-  const { dispatch, policy, localNodeId, settings, isDemo, pairedDevices, deliveryMode, controllerChecks, controllerCollect, link } = useKivo();
+  const { dispatch, policy, localNodeId, settings, isDemo, pairedDevices, deliveryMode, controllerChecks, controllerCollect, autoCollectNodes, link } = useKivo();
   const [draft] = useState(getDraft);
   const [template,showTemplate]=useState<TextItem>();
   const append=(body:string)=>setPrompt(v=>v?v+"\n\n"+body:body);
@@ -141,7 +141,10 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const [check, setCheck] = useState<"off"|"file"|"copy">("off");
   const [output,setOutput]=useState("");
   const [source,setSource]=useState("");
-  const [collect,setCollect]=useState(false);
+  const [collect,allowCollect]=useState(false);
+  const [auto,setAuto]=useState(false);
+  function setCollect(value:boolean){allowCollect(value);setAuto(false)}
+  const canAuto=!!nodeId && autoCollectNodes.includes(nodeId);
   function clearCheck() { setCollect(false);setCheck("off");setOutput("");setSource(""); }
   const [prompt, setPrompt] = useState(draft?.body || "");
   const entries = [...notes, ...addons.filter((x) => x.agents.includes(agent)).flatMap((x) => x.actions)];
@@ -166,6 +169,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const rule = check==="off" ? undefined : {collect:collect ? true as const : undefined,output:output.trim(),source:check==="copy"?source.trim():undefined};
   const ruleError = !rule ? "" : !canCheck ? "该执行端暂不支持核验" :
     !workspace.trim() ? "请先选择工作目录" :
+    auto && !canAuto ? "自动保存需要两端都升级到 0.5.9" :
     collect && !canCollect ? "请确认主控已解锁、设备在线并已配对" :
     collect && rule.output && (!/\.(txt|md|csv|json|pdf|png|jpe?g|webp|docx|xlsx|pptx)$/i.test(rule.output) ||
       /(^|[\\/])\.|[\u202a-\u202e\u2066-\u2069]/.test(rule.output)) ? "仅支持普通文档、数据和图片，请更换文件名" :
@@ -298,7 +302,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   };
 
   const busyRef=useRef(false);
-  const fingerprint=JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl,nodeId,agent,selectedModel,access,workspace.trim(),prompt.trim(),rule]);
+  const fingerprint=JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl,nodeId,agent,selectedModel,access,workspace.trim(),prompt.trim(),rule,auto]);
   const retry=useRef<{key:string;id:string}|null>(null);
   const [submitted,setSubmitted]=useState("");
   const duplicate=!!submitted&&submitted===fingerprint;
@@ -364,6 +368,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         adapterType: group.type,
         codexSandbox: access==="default"?undefined:access,
         artifact: rule,
+        autoCollect:rule?.collect && auto ? true : undefined,
         model: selectedModel || undefined,
         prompt: prompt.trim(),
         workspacePath: workspace.trim() || undefined,
@@ -694,7 +699,13 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   允许主控取回文件
                   <span>完成后 30 分钟内 · ≤ 4 MiB</span>
                 </label>}
-                {collect && <p>支持 TXT、Markdown、CSV、JSON、PDF、Office 文档和常用图片。请在任务中心手动取回，重启后台后授权失效。</p>}
+                {collect && (canAuto||auto) && <label className="collect-choice fc-opt-in">
+                  <input type="checkbox" checked={auto} disabled={busy} onChange={e=>setAuto(e.target.checked)}/>
+                  核验后自动取回
+                  <span>主控 · 下载 / Kivo · 按任务分开保存</span>
+                </label>}
+                {collect && <p>{auto ? "主控后台会在首次核验通过后保存一份。请保持两端后台运行，保存失败可在文件中心手动取回。" :
+                  "在文件中心手动取回。授权到期或后台重启后，可重新申请 30 分钟。"}</p>}
                 {!isTargetLocal && !canCollect && !collect && <p>取回文件需在主控电脑解锁，双方升级至 0.5.5 后选择已配对的在线设备。</p>}
               </div>}
               </div>
@@ -846,7 +857,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 </span>
                 <div>
                   <div className="flight-step-name">{preview.outcome}</div>
-                  <div className="flight-step-sub">{rule ? (collect ? "核验通过后，在主控的任务中心取回文件" : "任务结束后自动核验指定文件") : writing?"工作区写入需经本次审批，拒绝策略优先":"是否触发审批取决于生效的权限规则"}</div>
+                  <div className="flight-step-sub">{rule ? (collect ? auto ? "核验通过后自动保存到主控的下载文件夹" : "核验通过后，在主控的任务中心取回文件" : "任务结束后自动核验指定文件") : writing?"工作区写入需经本次审批，拒绝策略优先":"是否触发审批取决于生效的权限规则"}</div>
                 </div>
               </div>
             </div>

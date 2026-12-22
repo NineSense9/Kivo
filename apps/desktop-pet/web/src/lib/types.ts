@@ -273,6 +273,7 @@ export interface ExecutionProof {
 }
 
 export interface DispatchTaskRequest {
+  autoCollect?:true;
   artifact?:ArtifactRule;
   codexSandbox?: "read-only" | "workspace-write";
   requestId?: string;
@@ -288,6 +289,13 @@ export interface DispatchTaskRequest {
 
 export interface Delivery {
   collectionReset?:boolean;
+  collectionUntil?:string;
+  collectionRenewable?:boolean;
+  renewalId?:string;
+  renewalStatus?:"approved"|"pending"|"denied"|"expired";
+  autoCollect?:true;
+  autoSaving?:boolean;
+  autoSave?:"saved"|"failed";
   artifact?:ArtifactRule;
   preflightFailed?:boolean;
   execution?: ExecutionProof;

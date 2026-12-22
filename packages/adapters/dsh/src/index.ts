@@ -228,7 +228,7 @@ export class DshAdapter implements AgentAdapter {
     };
   }
 
-  async dispatchTask(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }> {
+  async dispatchTask(req: DispatchTaskRequest, onSettled?: (session:AgentSessionSnapshot)=>void): Promise<{ sessionId: string; message?: string }> {
     const bin = this.resolveBinary();
     if (!bin) {
       throw new Error("DSH binary not found. Set KIVO_DSH_BIN to enable DSH task dispatch.");
@@ -242,7 +242,7 @@ export class DshAdapter implements AgentAdapter {
       ? ["--profile", "headless", "--json", "--session-id", resumeId, "-"]
       : ["--profile", "headless", "--json", "-"];
 
-    await this.managedRuns.launch(req, sessionId, bin, args, cwd, {
+    await this.managedRuns.launch(req, sessionId, bin, args, cwd, {onSettled,
       stdin:true,initial:resumeId ? "正在原 DSH 会话中继续执行追问" : "由 Kivo 启动的 DSH 任务",
     });
     return {

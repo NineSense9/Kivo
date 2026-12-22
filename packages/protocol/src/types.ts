@@ -170,6 +170,7 @@ export interface SessionDetail {
 }
 
 export interface PendingApproval {
+  collectionUntil?: string;
   dispatchResult?: DispatchTaskResult;
   approvalId: string;
   nodeId: string;
@@ -228,6 +229,7 @@ export interface ExecutionProof {
 }
 
 export interface DispatchTaskRequest {
+  autoCollect?: true;
   artifact?: ArtifactRule;
   codexSandbox?: "read-only" | "workspace-write";
   requestId?: string;
@@ -325,7 +327,7 @@ export interface AgentAdapter {
   subscribe?(nodeId: string, onEvent: (event: Omit<AgentEvent, "seq">) => void): () => void;
   getSessionDetail?(nodeId: string, sessionId: string): Promise<SessionDetail | null>;
   getQuota?(): Promise<AgentQuota | null>;
-  dispatchTask?(req: DispatchTaskRequest): Promise<{ sessionId: string; message?: string }>;
+  dispatchTask?(req: DispatchTaskRequest, onSettled?: (session:AgentSessionSnapshot)=>void): Promise<{ sessionId: string; message?: string }>;
   respondApproval?(approvalId: string, allow: boolean, reason?: string): Promise<void>;
   abortSession?(sessionId: string, runId?: string): Promise<void>;
   focusSession?(sessionId: string): Promise<void>;
@@ -579,6 +581,7 @@ export type WireMessage =
       type: "hello";
       usageProtocol?: 1;
       collectionEpoch?:string;
+      collectionRenew?:boolean;
       token: string;
       node: Omit<MachineNode, "online">;
       lastSeq: number;
@@ -629,8 +632,9 @@ export type WireMessage =
   | {
       type: "rpc_request";
       requestId: string;
-      method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt" | "collect_file";
-      params: { adapterType?: AgentAdapterType; sessionId?: string; dirPath?: string; approvalId?: string; attemptId?: string };
+      method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt" | "collect_file" | "renew_file";
+      params: { adapterType?: AgentAdapterType; sessionId?: string; dirPath?: string; approvalId?: string; attemptId?: string;
+        renewal?: {receiver:string;workspacePath:string;rule:ArtifactRule} };
     }
   | {
       type: "rpc_response";

@@ -156,3 +156,19 @@ test("batch identifies failed file and never requests remaining entries",async t
  await assert.rejects(files.collectBundle(url,"key",ds),/02-weekly.md/);
  assert.equal(spy.mock.callCount(),2);
 });
+
+test("renewal deadline replaces original, five-minute alerts deduplicate by grant",()=>{
+  const now=Date.now(), d=delivery();
+  d.execution.endedAt=new Date(now-3600000).toISOString();
+  d.collectionUntil=new Date(now+300000).toISOString();
+  assert.equal(files.collectionState(d,ctx,now).status,"ready");
+  assert.equal(files.collectionState(d,ctx,now+300000).status,"expired");
+  assert.equal(files.deadlineAlert(d,now-1),undefined);
+  const key=files.deadlineAlert(d,now);assert.ok(key);
+  assert.equal(files.deadlineAlert(d,now+299999),key);
+  assert.equal(files.deadlineAlert(d,now+300000),undefined);
+  for(const change of [{collectionReset:true},{autoSave:"saved"},{collectionUntil:"bad"}])
+    assert.equal(files.deadlineAlert({...d,...change},now),undefined);
+  d.collectionUntil=new Date(now+200000).toISOString();
+  assert.notEqual(files.deadlineAlert(d,now),key);
+});

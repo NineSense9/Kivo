@@ -358,6 +358,15 @@ if (!app.requestSingleInstanceLock()) {
       const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
       return res.canceled ? null : (res.filePaths[0] ?? null);
     });
+    ipcMain.handle("kivo:saved-folder", async (_e, taskId) => {
+      if (typeof taskId!=="string" || !/^task-[a-f0-9-]{36}$/.test(taskId)) return false;
+      const dir=path.join(require("node:os").homedir(),"Downloads","Kivo",taskId);
+      const fs=require("node:fs");
+      try {
+        if (!fs.lstatSync(dir).isDirectory() || path.relative(dir,fs.realpathSync(dir))) return false;
+        return !(await shell.openPath(dir));
+      } catch { return false; }
+    });
     ipcMain.handle("kivo:open-path", async (_e, targetPath) => {
       if (!targetPath || typeof targetPath !== "string" || !fs.existsSync(targetPath)) return false;
       const err = await shell.openPath(targetPath);

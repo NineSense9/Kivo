@@ -29,6 +29,10 @@ export function Approvals() {
 
   const act = async (nodeId: string, id: string, allow: boolean) => {
     const result = await resolveApproval(nodeId, id, allow);
+    if(id.startsWith("renew-") && result!=="failed" && result!=="demo" && focus===id){
+      window.location.hash="/tasks?view=files&file="+encodeURIComponent(hashQuery().get("file")??"");
+      return;
+    }
     showToast(result === "demo" ? "演示模式，未下发操作" : result === "failed" ? "审批未确认，请检查连接并刷新"
       : result === "sent" ? "已转发审批决定，等待目标设备确认" : allow ? "已批准" : "已拒绝");
   };
@@ -59,9 +63,9 @@ export function Approvals() {
                 <div style={{ minWidth: 0 }}>
                   <div className="hstack" style={{ gap: 8, flexWrap: "wrap" }}>
                     <span style={{ fontWeight: 800, fontSize: 15 }}>{a.title}</span>
-                    <span className="pill sm warn">{ACTION_LABEL[a.actionClass] ?? a.actionClass}</span>
+                    <span className="pill sm warn">{a.approvalId.startsWith("renew-") ? "文件取回 · 30 分钟" : ACTION_LABEL[a.actionClass] ?? a.actionClass}</span>
                   </div>
-                  <div className="muted" style={{ marginTop: 6 }}>{a.detail}</div>
+                  <div className="muted" style={{ marginTop: 6, overflowWrap:"anywhere",whiteSpace:"pre-wrap" }}>{a.detail}</div>
                   <div className="hstack dim" style={{ marginTop: 8, fontSize: 12, gap: 14, flexWrap:"wrap" }}>
                     <span>{agentMeta(a.adapterType).name} @ {node.displayName}</span>
                     {a.targetPath && (

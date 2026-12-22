@@ -22,6 +22,7 @@ import type {
   VoiceStreamEvent,
 } from "./types";
 import { desktop } from "./desktop";
+import { deadlineAlert } from "./collect";
 import type { ReceiptResult } from "./taskRows";
 import { savePolicyTargets, type PolicySaveResult } from "./policySave";
 
@@ -75,6 +76,7 @@ interface CloudSnapshot {
   deliveryMode?:"disk"|"memory"|"error";
   artifactCheck?:boolean;
   artifactCollect?:boolean;
+  autoCollectNodes?:string[];
   deliveries?:Delivery[];
 }
 
@@ -123,7 +125,8 @@ export interface KivoContextValue {
   deliveryMode:CloudSnapshot["deliveryMode"];
   controllerChecks:boolean;
   controllerCollect:boolean;
-  deliveryAction:(id:string,action:"cancel"|"check")=>Promise<ReceiptResult>;
+  autoCollectNodes:string[];
+  deliveryAction:(id:string,action:"cancel"|"check"|"renew")=>Promise<ReceiptResult>;
   dispatch: (req: DispatchTaskRequest) => Promise<DispatchTaskResult>;
   abortSession: (nodeId: string, adapterType: string, sessionId: string, runId?:string) => Promise<boolean>;
   focusSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
@@ -374,6 +377,26 @@ export function KivoProvider({ children }: { children: ReactNode }) {
 
   const anyOnline = localLink === "online" || cloudLink === "online";
   const isDemo = hashQuery().get("demo") === "1" || settings.demoMode === "on" || (settings.demoMode === "auto" && !desktop?.services && !anyOnline && !bootGrace);
+
+  const alerts=useRef(new Set<string>());
+  useEffect(()=>{
+    if(!desktop?.notify || !window.location.hash.startsWith("#/pet") || authLocked ||
+        isDemo || cloudLink!=="online" || !cloud?.artifactCollect || !settings.cloudToken ||
+        !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(settings.cloudUrl))return;
+    const now=Date.now();
+    const due=cloud.deliveries?.filter(d=>{
+      const key=deadlineAlert(d,now);
+      if(!key || alerts.current.has(key) || cloud.pairedDevices?.find(p=>p.nodeId===d.targetNodeId)?.status!=="allowed")return false;
+      if(alerts.current.size>=1024)alerts.current.delete(alerts.current.values().next().value!);
+      alerts.current.add(key);
+      return true;
+    })??[];
+    if(!due.length)return;
+    desktop.notify({title:"文件取回授权将在 5 分钟内到期",
+      body:due.length>1 ? `${due.length} 份交付文件即将到期，点击进入文件中心` :
+        (due[0].artifact?.output??"交付文件")+" · 到期后可重新申请授权",
+      route:"/tasks?view=files"+(due.length===1?"&file="+encodeURIComponent(due[0].taskId):"")});
+  },[tick,cloud,authLocked,isDemo,cloudLink,settings.cloudUrl,settings.cloudToken]);
 
   const nodes = useMemo<MachineNode[]>(() => {
     if (isDemo) return demoNodes();
@@ -1183,6 +1206,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     deliveryMode:isDemo||cloudLink!=="online"?undefined:cloud?.deliveryMode,
     controllerCollect:!isDemo && cloudLink==="online" && cloud?.artifactCollect===true &&
       !!settings.cloudToken?.trim() && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(settings.cloudUrl),
+    autoCollectNodes:cloud?.autoCollectNodes??[],
     controllerChecks:cloudLink==="online" && cloud?.artifactCheck===true,
     async deliveryAction(id,action){
       if(isDemo||cloudLink!=="online"||!cloud?.deliveryMode)throw Error("主控未连接");

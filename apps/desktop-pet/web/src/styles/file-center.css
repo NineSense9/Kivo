@@ -72,3 +72,15 @@
 .fc-manifest li>span { color:var(--text-2); }
 .fc-manifest small { margin:0; font-size:11px; text-align:right; }
 .fc-manifest li[data-verified=true] small { color:var(--ok); }
+
+.fc-deadline,.fc-saved {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:7px 10px;width:100%;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.fc-saved {margin-top:12px;background:color-mix(in srgb,var(--warn) 8%,transparent);padding:10px 12px;border-radius:8px;color:var(--warn)}
+.fc-saved[data-ok=true] {color:var(--ok);background:color-mix(in srgb,var(--ok) 8%,transparent)}
+.fc-deadline {margin-top:5px;color:var(--text-2);--bar:var(--sel)}
+.fc-deadline b,.fc-time {font-variant-numeric:tabular-nums}
+.fc-deadline b {color:var(--bar);font-size:13px;margin-left:3px}
+.fc-deadline progress {width:100%;height:3px;appearance:none;border:0;border-radius:4px;overflow:hidden}
+.fc-deadline progress::-webkit-progress-bar {background:rgba(127,136,160,.17)}
+.fc-deadline progress::-webkit-progress-value {background:var(--bar)}
+.fc-deadline[data-urgent=true],.tk-status[data-urgent=true],.tk-status[data-urgent=true]+small.fc-time {--bar:var(--warn);color:var(--warn)}
+.fc-opt-in {background:color-mix(in srgb,var(--sel) 8%,transparent);border-radius:6px;padding:7px 10px}

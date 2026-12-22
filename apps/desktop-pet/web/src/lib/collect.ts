@@ -22,7 +22,7 @@ export function isCollectedFile(t: TaskRow): t is TaskRow & {delivery: Delivery}
 }
 
 function fileIssue(d: Delivery) {
-  if(d.collectionReset)return "后台已重启或连接设置已变更，取回授权已失效。请在原设备查看";
+  if(d.collectionReset)return "后台已重启或连接已变更，原授权已失效";
   const file = d.execution?.artifact;
   const path = d.artifact?.output;
   if (!verified(d) || !d.taskId || !path || !file?.bytes || !Number.isSafeInteger(file.bytes) ||
@@ -37,7 +37,14 @@ function fileIssue(d: Delivery) {
 }
 
 function expiry(d: Delivery) {
-  return Date.parse(d.execution?.endedAt ?? "") + windowMs;
+  return d.collectionUntil===undefined ? Date.parse(d.execution?.endedAt ?? "") + windowMs :
+    Date.parse(d.collectionUntil) || 0;
+}
+
+export function deadlineAlert(d:Delivery,now=Date.now()){
+  const until=expiry(d);
+  if(d.autoSave!=="saved" && until>now && until-now<=300000 && !fileIssue(d))
+    return d.taskId+"@"+until;
 }
 
 export function collectionState(d: Delivery, access: Access, now = Date.now()): Collection {

@@ -245,11 +245,26 @@
 .delivery-state.sending {
   color: var(--sel);
 }
-.delivery-state.accepted {
+.delivery-state.done {
   color: var(--ok);
 }
+.delivery-state.error {
+  color: var(--err);
+}
+.delivery-state.running,
+.delivery-state.detecting {
+  color: var(--sel);
+}
+.delivery-state.unverified,
+.delivery-state.retrying,
 .delivery-state.unknown {
   color: var(--warn);
+}
+.delivery-detail .delivery-jump {
+  margin-left: 8px;
+  align-items: center;
+  vertical-align: middle;
+  gap: 3px;
 }
 .delivery-state.queued {
   color: var(--text-1);

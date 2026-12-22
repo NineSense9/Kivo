@@ -9,6 +9,7 @@ import { useKivo } from "../lib/store";
 import { directoryValid, transfer, useLibrary, type StudioProps, type Project } from "../lib/studio";
 import { basename, fmtTps } from "../lib/format";
 import { agentMeta } from "../lib/agents";
+import { unavailableLabel } from "../lib/dispatchHosts";
 
 export function Pilot({ groups, navigate }: StudioProps) {
   const { nodes, settings, isDemo, hives, pairedDevices } = useKivo();
@@ -120,7 +121,7 @@ export function Pilot({ groups, navigate }: StudioProps) {
                 >
                   <AgentIcon type={a.type} size={18} />
                   {agentMeta(a.type).name}
-                  {!can && <small>{a.capabilities.l2Dispatch ? "不支持目录" : "仅监控"}</small>}
+                  {!can && <small>{a.capabilities.l2Dispatch ? "不支持目录" : unavailableLabel(a)}</small>}
                 </button>
               );
             })}

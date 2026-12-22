@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
 import { AgentIcon } from "./ui";
 import { groupAgents } from "../lib/aggregate";
+import { groupAvailability } from "../lib/dispatchHosts";
 import { useKivo } from "../lib/store";
 
 export function AgentManagerList({ compact = false }: { compact?: boolean }) {
@@ -40,7 +41,7 @@ export function AgentManagerList({ compact = false }: { compact?: boolean }) {
               <div className="manager-name"><b className="truncate">{g.meta.name}</b>
                 <small className="truncate">{g.hosts.map(h=>h.node.displayName).join(" · ") || g.meta.vendor}</small>
               </div>
-              <span className="manager-can">{g.hosts.some(h=>h.node.online && h.adapter.capabilities.l2Dispatch)?"可派发":g.online?"仅监控":g.installed?"设备离线":"未安装"}</span>
+              <span className="manager-can">{groupAvailability(g.hosts)}</span>
               <button className={"switch"+(visible?" on":"")} aria-label={"显示 "+g.meta.name} aria-pressed={visible}
                 onClick={()=>void setAgentVisible(g.type,!visible)}/>
             </div>

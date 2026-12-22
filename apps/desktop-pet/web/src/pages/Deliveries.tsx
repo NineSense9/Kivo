@@ -17,18 +17,10 @@ import { Head, Find } from "../components/Desk";
 import { AgentIcon } from "../components/ui";
 import { desktop, type ServiceStatus, type WorkerStatus } from "../lib/desktop";
 import type { Delivery } from "../lib/types";
+import { bucket, taskRows, receiptMessage, labels as taskLabels } from "../lib/taskRows";
 import { agentMeta } from "../lib/agents";
 import { useKivo } from "../lib/store";
 import "../styles/deliveries.css";
-const labels = {
-  queued: "等待上线",
-  approval: "待审批",
-  sending: "发送中",
-  unknown: "待核实",
-  cancelled: "已撤销",
-  accepted: "已签收",
-  closed: "已关闭",
-};
 const hints = {
   queued: "仅在原设备重新上线后投递，届时会重新检查权限和 Agent 能力。",
   approval: "请在审批中心核对任务内容和执行目录。",
@@ -73,7 +65,6 @@ export function samples(): Delivery[] {
     };
   });
 }
-const waiting = (x: Delivery) => ["queued", "approval", "sending", "unknown"].includes(x.status);
 const clock = (s: string) =>
   new Date(s).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
 function ServicePanel({ demo }: { demo: boolean }) {
@@ -226,19 +217,25 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
   }, [isDemo, link.cloud]);
   const online = link.cloud === "online";
   const rows = isDemo ? sample : deliveries;
+  const tasks = new Map(taskRows(nodes, rows, []).flatMap(t => t.delivery ? [[t.delivery.taskId, t] as const] : []));
   const name = (x: Delivery) => nodes.find((n) => n.nodeId === x.targetNodeId)?.displayName ?? x.targetNodeId;
-  const pending = rows.filter(waiting).length;
-  const count = [rows.length, pending, rows.length - pending];
+  const group = (x: Delivery) => {
+    const state = bucket(tasks.get(x.taskId)?.phase ?? x.status);
+    return state === "attention" ? 1 : state === "ended" ? 3 : 2;
+  };
+  const count = [rows.length, 0, 0, 0];
+  for (const row of rows) count[group(row)]++;
   const list = rows
     .filter(
       (x) =>
-        (!scope || waiting(x) === (scope === 1)) &&
+        (!scope || group(x) === scope) &&
         [name(x), x.targetNodeId, x.requestId, x.workspacePath, agentMeta(x.adapterType).name]
           .join(" ")
           .toLowerCase()
           .includes(query.trim().toLowerCase()),
     )
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    .sort((a, b) => Date.parse(tasks.get(b.taskId)?.updated || b.updatedAt) -
+      Date.parse(tasks.get(a.taskId)?.updated || a.updatedAt));
   const selected = rows.find((t) => t.taskId === cancel);
   const writable = isDemo || (online && !!deliveryMode && deliveryMode !== "error");
   async function act(x: Delivery, a: "cancel" | "check") {
@@ -262,13 +259,7 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
         tell(a === "check" ? "模拟回执已核实，未重发任务。" : "已撤销演示任务。");
       } else {
         const r = await deliveryAction(x.taskId, a);
-        tell(
-          a === "cancel"
-            ? "排队任务已撤销。"
-            : r === "unknown"
-              ? "未收到有效回执，没有重发任务。"
-              : "已查询设备回执。",
-        );
+        tell(a === "cancel" ? "排队任务已撤销。" : receiptMessage(r));
       }
     } catch {
       tell("操作未确认，请检查设备连接和最新状态。");
@@ -304,7 +295,7 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
       </div>
       <div className="delivery-tools">
         <div className="delivery-filters">
-          {["全部", "待处理", "已处理"].map((label, i) => (
+          {["全部", "需处理", "未结束", "已结束"].map((label, i) => (
             <button
               key={label}
               aria-pressed={scope === i}
@@ -356,7 +347,7 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
         <div className="delivery-columns">
           <span>Agent</span>
           <span>设备与目录</span>
-          <span>派发状态</span>
+          <span>任务状态</span>
           <span>最近更新</span>
           <span>操作</span>
         </div>
@@ -364,7 +355,10 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
           const id = x.taskId,
             expanded = detail === id;
           const actDisabled = !!busy || !writable;
-          const localDate = new Date(x.updatedAt);
+          const t = tasks.get(id);
+          const phase = t?.phase ?? x.status;
+          const localDate = new Date(t?.updated || x.updatedAt);
+          const review = phase === "unverified";
           return (
             <div key={id} className={"delivery-row" + (expanded ? " expanded" : "")}>
               <button
@@ -386,10 +380,10 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
                   <b>{name(x)}</b>
                   <small>{x.workspacePath ?? "默认目录"}</small>
                 </span>
-                <span className={"delivery-state " + x.status}>{labels[x.status]}</span>
+                <span className={"delivery-state " + phase}>{taskLabels[phase]}</span>
                 <time title={localDate.toLocaleString()}>
                   {localDate.toDateString() === new Date().toDateString()
-                    ? clock(x.updatedAt)
+                    ? clock(t?.updated || x.updatedAt)
                     : localDate.toLocaleDateString("zh-CN")}
                 </time>
               </button>
@@ -397,7 +391,7 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
                 <button className="btn sm ghost" disabled={actDisabled} onClick={() => confirm(id)}>
                   撤销
                 </button>
-              ) : x.status === "unknown" ? (
+              ) : x.status === "unknown" || review ? (
                 <button className="btn sm ghost" disabled={actDisabled} onClick={() => void act(x, "check")}>
                   {busy === id ? "查询中…" : "核实回执"}
                 </button>
@@ -412,7 +406,12 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
               )}
               {expanded && (
                 <div className="delivery-detail">
-                  <b>{hints[x.status]}</b>
+                  <b>{review ? "设备已签收，未找到对应会话或结束回执。核实只查询记录，不会重发。" :
+                    phase === "detecting" || phase === "retrying" ? "设备已上线，正在等待 Codex 检测结果。任务尚未下发。" :
+                    x.execution ? "已存执行回执 · " + taskLabels[x.execution.state] +
+                      (x.execution.exitCode != null ? " · 退出码 " + x.execution.exitCode : "") :
+                    hints[x.status]}</b>
+                  <button className="delivery-jump" onClick={() => navigate("/tasks?id=" + encodeURIComponent(id))}>查看任务<ChevronRight size={13}/></button>
                   <div>
                     {x.targetNodeId} · {x.workspacePath ?? "默认目录"}
                   </div>
@@ -471,7 +470,7 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
       </div>
       <div className="delivery-foot">
         <ListFilter size={14} />
-        仅显示经主控派发的普通任务。已签收表示设备已接单，执行进度请查看会话。
+        仅显示经主控派发的普通任务。签收后按匹配的会话和执行回执更新状态。
       </div>
     </div>
   );

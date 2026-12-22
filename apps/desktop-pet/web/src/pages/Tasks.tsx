@@ -23,7 +23,8 @@ import { agentMeta } from "../lib/agents";
 import { relTime, basename } from "../lib/format";
 import { hashQuery } from "../lib/router";
 import { sessionRoute, transfer, directoryValid, type StudioProps } from "../lib/studio";
-import { taskRows, labels, bucket, type TaskRow } from "../lib/taskRows";
+import { taskRows, labels, bucket, receiptMessage, type TaskRow } from "../lib/taskRows";
+import { unavailableLabel } from "../lib/dispatchHosts";
 import { samples } from "./Deliveries";
 import "../styles/tasks.css";
 
@@ -60,7 +61,7 @@ function ExecutionTrace({ t }: { t: TaskRow }) {
         ? "待审批"
         : t.phase === "unknown"
           ? "待核实"
-          : "待签收";
+          : t.phase === "detecting" || t.phase === "retrying" ? labels[t.phase] : "待签收";
   const last = proof
     ? labels[proof.state]
     : t.phase === "accepted"
@@ -106,7 +107,13 @@ function ExecutionTrace({ t }: { t: TaskRow }) {
     </section>
   );
 }
-function summary(t: TaskRow) {
+function summary(t: TaskRow, online: boolean) {
+  if (t.phase === "unverified")
+    return online
+      ? "设备已签收超过 2 分钟，尚无匹配的执行会话或结束回执。可核实回执，或在目标电脑检查文件。核实不会重新执行任务。"
+      : "设备已签收，当前离线。重连后请核实执行结果，避免重复派发。";
+  if (t.phase === "detecting") return "设备已上线，正在检测 Codex。检测结束后将重新核对设备和权限，可随时撤销排队。";
+  if (t.phase === "retrying") return "暂未确认 Codex 可用，等待设备重新检测。任务仍在队列里，可撤销排队。";
   if (
     t.delivery?.execution &&
     t.phase === t.delivery.execution.state &&
@@ -142,7 +149,7 @@ function summary(t: TaskRow) {
 }
 function State({ t }: { t: TaskRow }) {
   return (
-    <span className={"tk-status " + bucket(t.phase) + (t.phase === "error" ? " failed" : "")}>
+    <span className={"tk-status " + bucket(t.phase) + " " + t.phase}>
       <i />
       {labels[t.phase]}
     </span>
@@ -273,13 +280,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
         say(ok ? "已确认 CLI 退出" : "尚未确认停止，请刷新检查");
       } else if (action !== "stop" && d && canChange) {
         const result = await deliveryAction(d.taskId, action);
-        say(
-          action === "cancel"
-            ? "已撤销排队请求"
-            : result === "unknown"
-              ? "还没有新回执，未重发"
-              : "已查询回执，未重发",
-        );
+        say(action === "cancel" ? "已撤销排队请求" : receiptMessage(result));
       }
     } catch {
       say("操作未确认，请刷新状态");
@@ -426,7 +427,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                   </div>
                 </div>
                 <span>{flag(c.l1Watch)}</span>
-                <span>{can ? flag(true) : n.online ? "仅观察" : "离线"}</span>
+                <span>{can ? flag(true) : n.online ? unavailableLabel(a) : "离线"}</span>
                 <span>{flag(can && c.workspaceDispatch !== false)}</span>
                 <span>{n.online && count ? count + " 个" : "—"}</span>
                 <button
@@ -529,7 +530,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                     {name(t.nodeId)}
                   </div>
                   <ExecutionTrace t={t} />
-                  <section className="tk-summary">
+                  <section className={"tk-summary" + (t.phase === "unverified" ? " review" : "")}>
                     <strong>
                       {t.phase === "approval" ? (
                         <ShieldCheck />
@@ -540,9 +541,9 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                       ) : (
                         <Activity />
                       )}
-                      {t.phase === "approval" ? "审批内容" : s ? "最近动态" : "当前进度"}
+                      {t.phase === "approval" ? "审批内容" : t.phase === "unverified" ? "缺少执行结果" : s ? "最近动态" : "当前进度"}
                     </strong>
-                    <p>{summary(t)}</p>
+                    <p>{summary(t, !!n?.online)}</p>
                     {s?.progress && s.progress.total > 0 && (
                       <div className="tk-progress">
                         <progress value={s.progress.done} max={s.progress.total} />
@@ -629,8 +630,9 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                     {d &&
                       (d.status === "unknown" || (d.status === "accepted" && !d.execution && !t.stopId)) && (
                         <button
-                          disabled={!canChange || busy}
-                          className="btn sm"
+                          disabled={!canChange || busy || !n?.online}
+                          title={n?.online ? "只核实当前请求，不重发任务" : "设备上线后可核实"}
+                          className={t.phase === "unverified" ? "btn sm primary" : "btn sm"}
                           onClick={() => void act("check")}
                         >
                           核实回执

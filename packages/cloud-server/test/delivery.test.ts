@@ -216,3 +216,102 @@ test("malformed positive acknowledgements stay uncertain", async (t) => {
   assert.equal(res.uncertain, true);
   assert.equal(res.dispatched, false);
 });
+
+test("cold Codex registration keeps queued work until discovery finishes on the same socket", async (t) => {
+  const { hub, node, load } = fixture(t);
+  await hub.dispatchTask(req);
+  const { WebSocket: Client } = await import("ws");
+  const { port } = await hub.start();
+  const ws = new Client("ws://127.0.0.1:" + port + "/ws/node");
+  t.after(async () => { ws.terminate(); await hub.stop(); });
+  const sends: string[] = [];
+  ws.on("message", (raw) => {
+    const msg = JSON.parse(String(raw));
+    if (msg.type !== "dispatch_task") return;
+    sends.push(msg.request.requestId);
+    ws.send(JSON.stringify({ type:"dispatch_result", taskId:msg.taskId,
+      result:{ nodeId:"B", adapterType:"codex", dispatched:true, sessionId:"s", message:"ok" } }));
+  });
+  await new Promise<void>((resolve) => ws.once("open", resolve));
+  async function until(fn: () => boolean) {
+    for (let i=0; i<150 && !fn(); i++) await new Promise(r=>setTimeout(r,10));
+    assert.ok(fn());
+  }
+  const state = (codexCliStatus: string) => ({
+    ...node, adapters:[{...node.adapters[0], codexCliStatus,
+      capabilities:{...node.adapters[0].capabilities, l2Dispatch:codexCliStatus==="ready"}}],
+  });
+  ws.send(JSON.stringify({type:"hello", node:state("pending"), token:"", lastSeq:0}));
+  await until(()=>hub.getClusterSnapshot().nodes[0]?.online);
+  assert.equal(hub.getClusterSnapshot().deliveries[0].status, "queued");
+  assert.equal(load().getClusterSnapshot().offlineQueue.length, 1);
+  for (const status of ["failed","pending"]) {
+    ws.send(JSON.stringify({...state(status),type:"state_sync"}));
+    await until(()=>hub.getClusterSnapshot().nodes[0].adapters[0].codexCliStatus===status);
+    assert.equal(hub.getClusterSnapshot().deliveries[0].status,"queued");
+    assert.equal(sends.length,0);
+  }
+  for (let i=0;i<3;i++) ws.send(JSON.stringify({...state("ready"),type:"state_sync"}));
+  await until(()=>hub.getClusterSnapshot().deliveries[0]?.status==="accepted");
+  assert.deepEqual(sends,[req.requestId]);
+  assert.equal(load().getClusterSnapshot().deliveries[0].sessionId,"s");
+});
+
+test("deferred discovery respects cancellation, changed policy, identity and missing CLI", async (t) => {
+  for (const reason of ["cancel","policy","identity","missing","scope"]) {
+    const { hub, node, live } = fixture(t);
+    await hub.dispatchTask(req);
+    live(hub);
+    const a=node.adapters[0];
+    a.codexCliStatus="pending";
+    a.capabilities.l2Dispatch=false;
+    let sends=0;
+    hub["sendDispatchOverSocket"]=async()=>{ sends++; throw Error("unexpected dispatch"); };
+    await hub["flushOfflineQueueForNode"]("B");
+    assert.equal(hub.getClusterSnapshot().offlineQueue.length,1);
+    if(reason==="cancel") assert.ok(hub["deliveries"].cancel(hub.getClusterSnapshot().offlineQueue[0].taskId));
+    if(reason==="policy") hub["policy"].tier="observer";
+    if(reason==="identity") hub["nodes"].get("B")!.hostname="other";
+    if(reason==="scope") a.capabilities.workspaceDispatch=false;
+    a.codexCliStatus=reason==="missing"?"missing":"ready";
+    a.capabilities.l2Dispatch=reason!=="missing";
+    await hub["flushOfflineQueueForNode"]("B");
+    assert.equal(hub.getClusterSnapshot().deliveries[0].status,reason==="cancel"?"cancelled":"closed");
+    assert.equal(sends,0);
+  }
+});
+
+test("checking an old acknowledgment distinguishes missing proof, offline and a recovered exit", async (t) => {
+  const {hub,live} = fixture(t);
+  const {port} = await hub.start();
+  t.after(()=>hub.stop());
+  live(hub);
+  let sends=0;
+  const ack={nodeId:"B",adapterType:"codex",dispatched:true,sessionId:"s",message:"ok"};
+  hub["sendDispatchOverSocket"]=async()=>{sends++;return ack};
+  const task = await hub.dispatchTask(req);
+  const check = async () => {
+    const r=await fetch("http://127.0.0.1:"+port+"/api/deliveries/"+task.taskId+"/check",{method:"POST"});
+    assert.equal(r.status,200);
+    return await r.json() as {status:string,check:string,executionState?:string};
+  };
+  hub["nodeSockets"].delete("B");
+  assert.equal((await check()).check,"offline");
+  live(hub);
+  hub["requestNodeRpc"]=async()=>({error:"timeout"});
+  assert.equal((await check()).check,"unavailable");
+  const prove=async(receipt:object)=> {
+    hub["requestNodeRpc"]=async()=>({result:{attemptId:req.requestId,receipt}});
+    return check();
+  };
+  assert.equal((await prove(ack)).check,"acknowledged");
+  const execution={state:"done",endedAt:new Date().toISOString(),exitCode:0};
+  const wrong=await prove({...ack,sessionId:"other",execution});
+  assert.equal(wrong.executionState,undefined);
+  assert.equal(wrong.check,"unavailable");
+  const recovered=await prove({...ack,execution});
+  assert.equal(recovered.status,"accepted");
+  assert.equal(recovered.check,"recorded");
+  assert.equal(recovered.executionState,"done");
+  assert.equal(sends,1);
+});

@@ -1,5 +1,5 @@
 import "../styles/execution.css";
-import { dispatchSummary, targetStatus } from "../lib/dispatchHosts";
+import { dispatchSummary, targetStatus, unavailableLabel } from "../lib/dispatchHosts";
 import { fields } from "../lib/intents";
 import { Variables,type TextItem } from "../components/Template";
 import { clearDraft, getDraft, stored, directoryValid, type Addon, type Note } from "../lib/studio";
@@ -143,6 +143,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const [toast, showToast] = useToast();
 
   const chosenHost = hosts.find((h) => h.node.nodeId === nodeId);
+  const intended = allHosts.find(h => h.node.nodeId === nodeId);
   const chosenNode = chosenHost?.node;
   const chosenNodeKey = chosenNode?.nodeId ?? "__default__";
   const isTargetLocal = Boolean(link.local==="online" && chosenNode && localNodeId && chosenNode.nodeId === localNodeId);
@@ -271,6 +272,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const preview = useMemo(() => {
     if(unavailable)return {tone:"err" as const,outcome:"暂不可派发",text:"请在派发记录中检查主控连接与存储状态。"};
     if(duplicate)return {tone:"info" as const,outcome:"已提交",text:"请先核对派发记录或审批状态。"};
+    if (!chosenNode && intended?.node.online) return { tone:"warn" as const, outcome:unavailableLabel(intended.adapter), text:targetStatus(undefined, false, intended) };
     if (!chosenNode) return { tone: "warn" as const, outcome: "尚未选择设备", text: "请选择支持派发的目标设备。" };
     if (missingDir) return {tone:"warn" as const,outcome:"请选择工作目录",text:"写入任务需要目标设备上的具体文件夹。"};
     if (!policy)
@@ -306,7 +308,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
     if (!isTargetLocal && policy.tier === "copilot")
       return { tone: "warn" as const, outcome: "可能需审批", text: "跨设备派发默认需要人工审批。" };
     return { tone: "ok" as const, outcome: "等待下发", text: "实际执行与审批以主控端和目标节点的检查结果为准。" };
-  }, [policy, workspace, chosenNode, isTargetLocal, deliveryMode, unavailable, duplicate, missingDir, writing]);
+  }, [policy, workspace, chosenNode, intended, isTargetLocal, deliveryMode, unavailable, duplicate, missingDir, writing]);
 
   const submit = async () => {
     if (busyRef.current || busy || invalid || duplicate || unavailable || !prompt.trim() || !group || !chosenNode) return;
@@ -410,7 +412,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               title={
                 g.canDispatch
                   ? `派发给 ${g.meta.name}`
-                  : `${g.meta.name} 当前为仅监控模式（未检测到 CLI 派活入口）`
+                  : dispatchSummary(g.hosts, g.active.length)
               }
               onClick={() => {
                 setAgent(g.type);
@@ -484,15 +486,14 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                         title={
                           canSend
                             ? `派发到 ${h.node.displayName}`
-                            : `${h.node.displayName} 上的 ${group?.meta.name} 当前仅监控（${h.adapter.notes ?? "未检测到 CLI 派活入口"}）`
+                            : h.node.online ? targetStatus(undefined, false, h) : "设备离线，暂无可用的派发入口"
                         }
                         onClick={() => canSend && setNodeId(h.node.nodeId)}
                       >
                         <span className={`dot ${!canSend ? "muted" : h.node.online ? "ok" : "warn"}`} />
                         <span>{h.node.displayName}</span>
                         <span className="dim">{canSend ? (h.node.online ? "在线" : "离线排队")
-                          : h.adapter.codexCliStatus === "pending" ? "检测中"
-                          : h.adapter.codexCliStatus === "failed" ? "待重试" : "仅监控"}</span>
+                          : h.node.online ? unavailableLabel(h.adapter) : "离线"}</span>
                       </button>
                     );
                   })
@@ -714,7 +715,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 <div>
                   <div className="flight-title">调度链路预演</div>
                   <div className="dim" style={{ fontSize: 11.5 }}>
-                    {group?.meta.name} @ {chosenNode?.displayName ?? "未选设备"}
+                  {group?.meta.name} @ {intended?.node.displayName ?? "未选设备"}
                     {selectedModelLabel ? ` · ${selectedModelLabel}` : ""}
                   </div>
                 </div>
@@ -746,7 +747,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 <div>
                   <div className="flight-step-name">2. 本机节点复核</div>
                   <div className="flight-step-sub">
-                    {targetStatus(chosenNode, deliveryMode === "disk")}
+                    {targetStatus(chosenNode, deliveryMode === "disk", intended)}
                   </div>
                 </div>
               </div>

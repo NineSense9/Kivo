@@ -7,6 +7,7 @@ import { fmtTps, relTime } from "../lib/format";
 import { AgentIcon, OsIcon, useToast } from "./ui";
 import { useFirstQuota } from "./QuotaStrip";
 import { DevicePortrait } from "./DevicePortrait";
+import { unavailableLabel } from "../lib/dispatchHosts";
 
 type Navigate = (path: string) => void;
 type Scope = "全部" | "在线" | "离线";
@@ -39,9 +40,9 @@ function Instance({g,online,navigate}:{g:AgentGroup;online:boolean;navigate:Navi
     <span className="num instance-rate">{online&&g.active.length?fmtTps(g.tokPerSec):"—"}</span>
     <div className="fleet-action">
       <button className="btn sm" aria-label={"派发至 "+name} disabled={!dispatchable}
-        title={dispatchable?"指定此设备和 Agent 派发":!online?"设备离线":"仅支持查看会话"}
+        title={dispatchable?"指定此设备和 Agent 派发":!online?"设备离线":adapter.notes || unavailableLabel(adapter)}
         onClick={()=>navigate("/dispatch?"+new URLSearchParams({agent:g.type,node:node.nodeId}))}>
-        {dispatchable&&<Send/>}{!online?"离线":dispatchable?"派发":"仅监控"}
+        {dispatchable&&<Send/>}{!online?"离线":dispatchable?"派发":unavailableLabel(adapter)}
       </button>
       <button className="btn ghost icon sm" title="查看会话与额度" aria-label={"打开详情 "+name}
         onClick={()=>navigate("/agent/"+encodeURIComponent(g.type)+"?node="+encodeURIComponent(node.nodeId))}><ChevronRight/></button>

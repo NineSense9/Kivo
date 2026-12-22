@@ -22,6 +22,7 @@ import type {
   VoiceStreamEvent,
 } from "./types";
 import { desktop } from "./desktop";
+import type { ReceiptResult } from "./taskRows";
 import { savePolicyTargets, type PolicySaveResult } from "./policySave";
 
 type LinkState = "connecting" | "online" | "offline";
@@ -118,7 +119,7 @@ export interface KivoContextValue {
   fetchQuota: (nodeId: string, adapterType: string, refresh?: boolean) => Promise<AgentQuota | null>;
   deliveries:Delivery[];
   deliveryMode:CloudSnapshot["deliveryMode"];
-  deliveryAction:(id:string,action:"cancel"|"check")=>Promise<string>;
+  deliveryAction:(id:string,action:"cancel"|"check")=>Promise<ReceiptResult>;
   dispatch: (req: DispatchTaskRequest) => Promise<DispatchTaskResult>;
   abortSession: (nodeId: string, adapterType: string, sessionId: string, runId?:string) => Promise<boolean>;
   focusSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
@@ -1178,9 +1179,9 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     deliveryMode:isDemo||cloudLink!=="online"?undefined:cloud?.deliveryMode,
     async deliveryAction(id,action){
       if(isDemo||cloudLink!=="online"||!cloud?.deliveryMode)throw Error("主控未连接");
-      const r=await jsonFetch<{ok:boolean;status?:string}>(settings.cloudUrl+"/api/deliveries/"+encodeURIComponent(id)+"/"+action,{method:"POST",headers:cloudHeaders});
+      const r=await jsonFetch<ReceiptResult & {ok:boolean}>(settings.cloudUrl+"/api/deliveries/"+encodeURIComponent(id)+"/"+action,{method:"POST",headers:cloudHeaders},11000);
       if(!r.ok)throw Error("记录已变化");
-      return r.status??"cancelled";
+      return r;
     },
     dispatch,
     abortSession,

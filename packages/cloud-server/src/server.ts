@@ -32,6 +32,12 @@ import {
 } from "@kivo/voice";
 import { HiveManager, HivePlanError, type CreateHiveInput } from "./hive.js";
 
+// A reconnecting Windows node can register before its asynchronous Store probe settles.
+function detectingCodex(node: MachineNode) {
+  return node.adapters.some(a => a.type === "codex" &&
+    (a.codexCliStatus === "pending" || a.codexCliStatus === "failed"));
+}
+
 export interface NotificationRecord {
   id: string;
   channel: "email" | "ntfy" | "bark" | "webhook";
@@ -1150,7 +1156,12 @@ export class KivoCloudServer {
         workspacePath:req.workspacePath,command:req.prompt});
       try{
         if(!node?.online||decision==="deny"||paired?.status==="revoked"||
-          deviceKey(node,paired?.tokenHash)!==item.device||!supports(node,req)){
+          deviceKey(node,paired?.tokenHash)!==item.device){
+          this.deliveries.change(item,"closed");continue;
+        }
+        // Keep the original cancellable queue entry. Never replay a sending or accepted task.
+        if (req.adapterType === "codex" && detectingCodex(node)) continue;
+        if(!supports(node,req)){
           this.deliveries.change(item,"closed");continue;
         }
         const sending=this.deliveries.change(item,"sending");
@@ -1175,21 +1186,33 @@ export class KivoCloudServer {
     try{this.deliveries.observe(n,device)}catch{ /* Storage fault blocks dispatch/update. */ }
   }
 
-  private async reconcile(item:Delivery){
+  private async reconcile(item:Delivery): Promise<"recorded"|"offline"|"unavailable"|"busy"|"acknowledged"|"checked"> {
     const id=item.targetNodeId, sock=this.nodeSockets.get(id), node=this.nodes.get(id);
-    if(!sock||!node||this.deliveries.fault||this.reconciling.has(item.taskId)||
-      item.execution || this.pairedDevices.get(id)?.status==="revoked" || !["approval","unknown","accepted"].includes(item.status)||deviceKey(node,this.pairedDevices.get(id)?.tokenHash)!==item.device)return;
+    if (item.execution) return "recorded";
+    if (!sock || sock.readyState!==WebSocket.OPEN || !node?.online) return "offline";
+    if (this.reconciling.has(item.taskId)) return "busy";
+    if(this.deliveries.fault || this.pairedDevices.get(id)?.status==="revoked" ||
+      !["approval","unknown","accepted"].includes(item.status) ||
+      deviceKey(node,this.pairedDevices.get(id)?.tokenHash)!==item.device) return "unavailable";
     this.reconciling.add(item.taskId);
     try{
       const out=await this.requestNodeRpc(id,"dispatch_receipt",{adapterType:item.adapterType,attemptId:item.requestId});
       const proof=out.result as {attemptId?:string;receipt?:DispatchTaskResult}|undefined;
       if(out.error||this.nodeSockets.get(id)!==sock || this.pairedDevices.get(id)?.status==="revoked" ||
-         deviceKey(node,this.pairedDevices.get(id)?.tokenHash)!==item.device)return;
-      if(proof?.attemptId===item.requestId&&proof.receipt)this.deliveries.resolve(item,proof.receipt);
+         deviceKey(node,this.pairedDevices.get(id)?.tokenHash)!==item.device)return "unavailable";
+      const receipt = proof?.attemptId===item.requestId ? proof.receipt : undefined;
+      if(receipt)this.deliveries.resolve(item,receipt);
       else if(item.status==="approval"&&!this.nodes.get(id)?.pendingApprovals.some(a=>a.approvalId===item.approvalId))
         this.deliveries.change(item,"unknown");
       this.observeApprovals(id);
-    }catch{}finally{this.reconciling.delete(item.taskId);this.broadcastCluster()}
+      const current = this.deliveries.find(item.requestId);
+      if (current?.execution) return "recorded";
+      if (!current || !receipt || receipt.uncertain || receipt.nodeId!==id ||
+          receipt.adapterType!==item.adapterType || current.status==="unknown") return "unavailable";
+      if (current.status!=="accepted") return "checked";
+      return receipt.dispatched===true && !receipt.requiresApproval && receipt.sessionId===current.sessionId &&
+        !receipt.execution ? "acknowledged" : "unavailable";
+    }catch{return "unavailable"}finally{this.reconciling.delete(item.taskId);this.broadcastCluster()}
   }
 
   private requestNodeRpc(
@@ -1577,8 +1600,9 @@ export class KivoCloudServer {
             sendJson(res,cancelled?200:409,{ok:cancelled});return;
           }
           const entry=this.deliveries.find(item.requestId)!;
-          await this.reconcile(entry);
-          sendJson(res,200,{ok:true,status:this.deliveries.find(item.requestId)?.status});return;
+          const check=await this.reconcile(entry);
+          const current=this.deliveries.find(item.requestId);
+          sendJson(res,200,{ok:true,status:current?.status,check,executionState:current?.execution?.state});return;
         }
         if (req.method === "POST" && url.pathname === "/api/dispatch") {
           const body = (await readJsonBody(req)) as DispatchTaskRequest;
@@ -2156,6 +2180,7 @@ export class KivoCloudServer {
           } else if (msg.type === "state_sync" && boundNodeId) {
             const node = this.nodes.get(boundNodeId);
             if (node) {
+              const wasDetecting = detectingCodex(node);
               node.online = true;
               node.lastHeartbeatAt = new Date().toISOString();
               node.adapters = msg.adapters;
@@ -2164,6 +2189,10 @@ export class KivoCloudServer {
               this.observeApprovals(boundNodeId);
               this.broadcastCluster();
               void this.hiveManager.tick();
+              if (wasDetecting && !detectingCodex(node) &&
+                  this.deliveries.queue.some(t => t.targetNodeId === boundNodeId && t.adapterType === "codex")) {
+                await this.flushOfflineQueueForNode(boundNodeId);
+              }
             }
           } else if (msg.type === "event") {
             if (

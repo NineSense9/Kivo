@@ -113,3 +113,13 @@ test("explicit dispatch waits for the shared probe, then checks the file is stil
   assert.equal(await removed, undefined);
   assert.equal(calls, 1);
 });
+
+test("a device that is still probing Codex must not look offline or monitor-only", () => {
+  const a = host(true,false);
+  a.adapter.codexCliStatus = "pending";
+  assert.match(targetStatus(undefined,true,a),/检测/);
+  a.adapter.codexCliStatus = "failed";
+  assert.match(targetStatus(undefined,true,a),/重试/);
+  a.node.online=false;
+  assert.doesNotMatch(dispatchSummary([a],0), /重试|检测/);
+});

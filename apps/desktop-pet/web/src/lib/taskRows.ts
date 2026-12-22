@@ -9,10 +9,13 @@ import type {
 
 export const labels = {
   queued: "排队中",
+  detecting: "等待检测",
+  retrying: "等待重试",
   sending: "发送中",
   approval: "待审批",
   unknown: "待核实",
   accepted: "已签收",
+  unverified: "结果待核实",
   cancelled: "已撤销",
   closed: "已关闭",
   running: "执行中",
@@ -54,15 +57,34 @@ const workerPhase: Record<HiveWorkerTask["status"], Phase> = {
   queued: "queued",
 };
 export const bucket = (p: Phase) =>
-  ["approval", "unknown", "error"].includes(p)
+  ["approval", "unknown", "unverified", "error"].includes(p)
     ? "attention"
     : ["running", "observed", "stopping"].includes(p)
       ? "live"
-      : ["queued", "sending", "accepted", "paused", "draft", "idle"].includes(p)
+      : ["queued", "detecting", "retrying", "sending", "accepted", "paused", "draft", "idle"].includes(p)
         ? "waiting"
         : "ended";
 
-export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: HiveSession[]) {
+// A display threshold only. Never changes the stored receipt, resends or stops an execution.
+const followUpAfterMs = 120_000;
+
+export interface ReceiptResult {
+  status?: Delivery["status"];
+  check?: "recorded" | "offline" | "busy" | "acknowledged" | "unavailable" | "checked";
+  executionState?: "done" | "error" | "stopped";
+}
+
+export function receiptMessage(r: ReceiptResult) {
+  if (r.check === "recorded" && r.executionState) return "已核实执行回执 · " + labels[r.executionState];
+  if (r.check === "offline") return "目标设备离线，未重发任务";
+  if (r.check === "busy") return "正在核实同一条回执，请稍候";
+  if (r.check === "acknowledged") return "仅查到签收记录，暂无结束回执，未重发";
+  if (r.check === "unavailable" || r.status === "unknown") return "未能核实执行结果，未重发任务";
+  if (r.check === "checked" && r.status) return "设备回执 · " + labels[r.status];
+  return "请查看任务中心的最新状态，未重发任务";
+}
+
+export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: HiveSession[], now = Date.now()) {
   const result: TaskRow[] = [];
   const byNode = new Map(nodes.map((n) => [n.nodeId, n]));
   const pending = nodes.flatMap((n) =>
@@ -137,6 +159,13 @@ export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: Hi
     const proof = !w && d?.status === "accepted" ? d.execution : undefined;
     if (proof && (!s || !node?.online || !["running", "thinking", "waiting_approval"].includes(s.state)))
       phase = proof.state;
+    if (!w && d && !proof && !s && phase === "accepted" && now - Date.parse(d.updatedAt) >= followUpAfterMs)
+      phase = "unverified";
+    if (!w && phase === "queued" && node?.online && agent === "codex") {
+      const status = node.adapters?.find(a => a.type === agent)?.codexCliStatus;
+      if (status === "pending") phase = "detecting";
+      if (status === "failed") phase = "retrying";
+    }
     const stopId =
       phase === "running" &&
       !h &&

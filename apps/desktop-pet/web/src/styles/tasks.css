@@ -199,8 +199,19 @@
 .tk-status.attention {
   color: var(--warn);
 }
-.tk-status.failed {
+.tk-status.error {
   color: var(--err);
+}
+.tk-status.done {
+  color: var(--ok);
+}
+.tk-summary.review {
+  background: color-mix(in srgb, var(--warn) 6%, var(--bg-2));
+  border-color: color-mix(in srgb, var(--warn) 26%, var(--line-1));
+}
+.tk-summary.review strong,
+.tk-summary.review strong svg {
+  color: var(--warn);
 }
 .tk-status.live i {
   box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 12%, transparent);

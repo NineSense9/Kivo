@@ -8,7 +8,7 @@ const receipt = {
   taskId: "t",
   status: "accepted",
   sessionId: "s",
-  updatedAt: "2026-12-21",
+  updatedAt: new Date().toISOString(),
 };
 const job = {
   nodeId: "A",
@@ -132,4 +132,41 @@ test("late Antigravity binding matches only its initial acknowledgment and stays
   const rows = taskRows([node([agy])], [d], []);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].phase, "running");
+});
+
+test("after 2 minutes a signed task without a matching run needs verification, not a retry", () => {
+  const now = Date.parse("2026-12-22T02:00:00Z");
+  const ack = { ...receipt, updatedAt: new Date(now - 120000).toISOString() };
+  for (const nodes of [[], [node([])], [{ ...node([]), online: false }]]) {
+    const [fresh] = taskRows(nodes, [ack], [], now - 1);
+    const [old] = taskRows(nodes, [ack], [], now);
+    assert.equal(fresh.phase, "accepted");
+    assert.equal(old.phase, "unverified");
+    assert.equal(old.delivery.status, "accepted");
+    assert.ok(!old.stopId);
+    const [recovered] = taskRows(nodes, [{ ...ack, execution: {state:"done", exitCode:0, endedAt:ack.updatedAt} }], [], now);
+    assert.equal(recovered.phase, "done");
+  }
+  assert.equal(taskRows([node()], [ack], [], now)[0].phase, "running");
+  assert.equal(taskRows([node([])], [{...ack,status:"queued"}], [], now)[0].phase, "queued");
+});
+
+test("task queue explains Codex detection and retry without changing the underlying record", () => {
+  const queued = { ...receipt, status: "queued" };
+  for (const [status, expected] of [["pending", "detecting"],["failed","retrying"],["ready","queued"]]) {
+    const n = { ...node([]), adapters:[{type:"codex",codexCliStatus:status}] };
+    assert.equal(taskRows([n], [queued], [])[0].phase, expected);
+    assert.equal(taskRows([{...n, online:false}], [queued], [])[0].phase, "queued");
+    assert.equal(taskRows([n], [{...queued,adapterType:"dsh"}], [])[0].phase, "queued");
+    assert.equal(queued.status, "queued");
+  }
+});
+
+test("receipt query messages distinguish partial proof, full proof and older controllers", async () => {
+  const { receiptMessage } = await import("../web/src/lib/taskRows.ts");
+  assert.match(receiptMessage({status:"accepted",check:"acknowledged"}), /仅.*签收/);
+  assert.match(receiptMessage({status:"accepted",check:"recorded",executionState:"done"}), /已结束/);
+  assert.match(receiptMessage({status:"accepted",check:"offline"}), /离线/);
+  assert.match(receiptMessage({status:"accepted",check:"unavailable"}), /核实/);
+  assert.doesNotMatch(receiptMessage({status:"accepted"}), /完成|已结束|查询成功/);
 });

@@ -1,5 +1,6 @@
 import {validateSandbox, artifactKey, collectionLimit, collectionWindow, FileReceiver} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
+import {UsageLedger} from "./usage.js";
 import { Deliveries, deviceKey, reply, signature, supports, type Delivery } from "./deliveries.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -247,6 +248,7 @@ export class KivoCloudServer {
 
   private readonly nodes = new Map<string, MachineNode>();
   private readonly nodeSockets = new Map<string, WebSocket>();
+  private readonly usage:UsageLedger;
   private readonly deliveries: Deliveries;
   private get offlineQueue() { return this.deliveries.queue; }
   private stopping = false;
@@ -323,6 +325,7 @@ export class KivoCloudServer {
     this.authToken = options.authToken ?? process.env.KIVO_CLOUD_TOKEN ?? "";
     this.consoleToken = options.consoleToken ?? process.env.KIVO_CONSOLE_TOKEN ?? "";
     this.configFilePath = typeof options.configFilePath === "string" ? options.configFilePath : undefined;
+    this.usage = new UsageLedger(this.configFilePath);
     this.deliveries = new Deliveries(this.configFilePath);
     this.uiHtmlPath = typeof options.uiHtmlPath === "string" ? options.uiHtmlPath : undefined;
 
@@ -1502,6 +1505,13 @@ export class KivoCloudServer {
           return;
         }
 
+        if (req.method === "GET" && url.pathname === "/api/usage") {
+          res.setHeader("Cache-Control","no-store");
+          const since=Number(url.searchParams.get("since"));
+          sendJson(res,200,this.usage.read(Number.isSafeInteger(since)?since:0));
+          return;
+        }
+
         if (req.method === "GET" && url.pathname === "/api/cluster") {
           sendJson(res, 200, this.getClusterSnapshot());
           return;
@@ -1651,6 +1661,7 @@ export class KivoCloudServer {
           this.deliveries.cancelNode(nodeId);
           this.pairedDevices.delete(nodeId);
           this.nodes.delete(nodeId);
+          this.usage.remove(nodeId);
           await this.persistConfig();
           this.broadcastCluster();
           sendJson(res, 200, { ok: true, removed: nodeId });
@@ -2244,6 +2255,7 @@ export class KivoCloudServer {
             this.nodeSockets.set(boundNodeId, ws);
             old?.close(4002,"Connection replaced");
             this.nodes.set(boundNodeId, { ...msg.node, online: true });
+            this.usage.capture(boundNodeId,msg.node.sessions);
             this.observeApprovals(boundNodeId);
             this.broadcastCluster();
             const recover=this.deliveries.forNode(boundNodeId).filter(t=>["approval","unknown"].includes(t.status));
@@ -2268,6 +2280,7 @@ export class KivoCloudServer {
               node.lastHeartbeatAt = new Date().toISOString();
               node.adapters = msg.adapters;
               node.sessions = msg.sessions;
+              this.usage.capture(boundNodeId,node.sessions);
               node.pendingApprovals = msg.pendingApprovals;
               this.observeApprovals(boundNodeId);
               this.broadcastCluster();
@@ -2349,5 +2362,6 @@ export class KivoCloudServer {
     if (this.server) {
       await new Promise<void>((resolve) => this.server!.close(() => resolve()));
     }
+    this.usage.close();
   }
 }

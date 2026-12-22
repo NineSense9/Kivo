@@ -21,6 +21,14 @@ export function codexEvent(run: ManagedRun, raw: string) {
   if (!ev || typeof ev.type !== "string") return;
   if (ev.type === "thread.started" && typeof ev.thread_id === "string" && /^[\w-]{1,128}$/.test(ev.thread_id))
     run.threadId = ev.thread_id;
+  if (ev.type === "turn.started" ||
+      (run.turnEndedAt && ["item.started", "item.completed"].includes(ev.type) && ev.item?.type)) {
+    run.completedTurn = false;
+    run.turnEndedAt = run.replyAt = undefined;
+    run.summary = "等待 Agent 输出";
+  }
+  if (ev.type === "turn.completed" || ev.type === "turn.failed")
+    run.turnEndedAt ??= new Date().toISOString();
   if (ev.type === "turn.failed") {
     run.failedTurn = true;
     run.summary = "Agent 报告本轮执行失败";
@@ -100,5 +108,7 @@ export function codexEvent(run: ManagedRun, raw: string) {
       }
     }
   }
+  // A progress message can precede more work. Only the last uninterrupted reply qualifies.
+  run.replyAt = message && !error && item.text.trim() ? now : undefined;
   run.summary = message ? item.text.slice(0, 240) : title + (error ? " · 失败" : "");
 }

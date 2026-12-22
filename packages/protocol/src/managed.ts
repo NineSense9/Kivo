@@ -33,8 +33,20 @@ export interface ManagedRun {
   changedFiles?: string[];
   failedTurn?: boolean;
   completedTurn?: boolean;
+  // Candidate message time is published only when the provider ends the turn.
+  replyAt?: string;
+  turnEndedAt?: string;
   failure?: import("./types.js").ExecutionProof["failure"];
   codexSandbox?: DispatchTaskRequest["codexSandbox"];
+}
+
+function currentStep(run: ManagedRun) {
+  if (!run.child) return run.summary;
+  if (run.stopRequested) return "已请求停止，等待 CLI 退出";
+  if (!run.turnEndedAt) return run.summary;
+  if (run.failedTurn) return "Agent 报告本轮失败，等待 CLI 退出";
+  if (run.pendingTools?.size) return "工具结束记录不完整，等待 CLI 退出";
+  return run.replyAt ? "Agent 已回复，等待 CLI 退出" : "已收到本轮结束信号，等待 CLI 退出";
 }
 
 // Keep user text out of shell evaluation. Windows shims get a conservative
@@ -229,7 +241,7 @@ export class ManagedRuns {
         workspacePath: r.workspacePath,
         state: r.state,
         model: r.model,
-        currentStep: r.summary,
+        currentStep: currentStep(r),
         summary: r.summary,
         pid: r.child?.pid,
         outputTokens: r.usage?.outputTokens,
@@ -243,6 +255,7 @@ export class ManagedRuns {
         updatedAt: r.updatedAt,
         metadata: {
           managedByKivo: true,
+          usageThread: r.threadId,
           codexSandbox:r.codexSandbox,
           toolCalls:r.toolCalls,
           failedTools:r.failedTools,
@@ -253,6 +266,8 @@ export class ManagedRuns {
           runId: r.runId,
           exitCode: r.exitCode,
           signal: r.signal,
+          turnEndedAt: r.turnEndedAt,
+          replyAt: r.turnEndedAt && !r.failedTurn ? r.replyAt : undefined,
           endedAt: r.endedAt,
           wrapper: r.wrapper,
           stopRequested: r.stopRequested,
@@ -270,7 +285,7 @@ export class ManagedRuns {
       title: r.title,
       state: r.state,
       workspacePath: r.workspacePath,
-      currentStep: r.summary,
+      currentStep: currentStep(r),
       plan: [],
       steps: r.steps?.length ? r.steps.map(step => r.endedAt && step.status==="running"
         ? {...step,status:"error",detail:"进程已退出，未收到此步骤的结束事件"} : step) : [

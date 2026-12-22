@@ -19,6 +19,7 @@ export const labels = {
   cancelled: "已撤销",
   closed: "已关闭",
   running: "执行中",
+  finishing: "等待退出",
   observed: "会话活跃",
   done: "已结束",
   verified: "文件已核验",
@@ -62,11 +63,41 @@ const workerPhase: Record<HiveWorkerTask["status"], Phase> = {
 export const bucket = (p: Phase) =>
   ["approval", "unknown", "unverified", "error","invalidFile","preflight"].includes(p)
     ? "attention"
-    : ["running", "observed", "stopping"].includes(p)
+    : ["running", "finishing", "observed", "stopping"].includes(p)
       ? "live"
       : ["queued", "detecting", "retrying", "sending", "accepted", "paused", "draft", "idle"].includes(p)
         ? "waiting"
         : "ended";
+
+// Managed timestamps come from the execution host. Freeze completed spans on that clock.
+export function turnTiming(session?: Session, now = Date.now()) {
+  const m = session?.metadata;
+  if (!session || m?.managedByKivo !== true || typeof m.turnEndedAt !== "string") return;
+  const started = Date.parse(session.startedAt ?? "");
+  const terminal = Date.parse(m.turnEndedAt);
+  if (!Number.isFinite(started) || !Number.isFinite(terminal) || terminal < started) return;
+  const live = session.state === "running" || session.state === "thinking";
+  if (live ? m.endedAt != null || m.stopRequested : typeof m.endedAt !== "string") return;
+  const end = live ? now : Date.parse(String(m.endedAt));
+  if (!Number.isFinite(end) || (!live && end < terminal)) return;
+  const reply = typeof m.replyAt === "string" ? Date.parse(m.replyAt) : NaN;
+  const replyAt = reply >= started && reply <= terminal ? String(m.replyAt) : undefined;
+  return {
+    live,
+    replyAt,
+    turnEndedAt: m.turnEndedAt,
+    waitMs: Math.max(0, end - terminal),
+    replyToExitMs: !live && replyAt ? end - reply : undefined,
+  };
+}
+
+export function turnDuration(timing: NonNullable<ReturnType<typeof turnTiming>>) {
+  const seconds = (ms: number) => ms < 1000 ? ms + " 毫秒" : (ms / 1000).toFixed(1) + " 秒";
+  if (timing.live) return "已等待 " + Math.floor(timing.waitMs / 1000) + " 秒";
+  return timing.replyToExitMs != null
+    ? "回复至退出 " + seconds(timing.replyToExitMs)
+    : "结束信号至退出 " + seconds(timing.waitMs);
+}
 
 // A display threshold only. Never changes the stored receipt, resends or stops an execution.
 const followUpAfterMs = 120_000;
@@ -173,6 +204,7 @@ export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: Hi
       if (status === "pending") phase = "detecting";
       if (status === "failed") phase = "retrying";
     }
+    // This is still a running process. Preserve the same stop, approval and offline guards.
     const stopId =
       phase === "running" &&
       !h &&
@@ -182,6 +214,7 @@ export function taskRows(nodes: MachineNode[], deliveries: Delivery[], hives: Hi
       typeof m.runId === "string"
         ? m.runId
         : undefined;
+    if (phase === "running" && turnTiming(s, now)?.live) phase = "finishing";
     result.push({
       key: k,
       nodeId,

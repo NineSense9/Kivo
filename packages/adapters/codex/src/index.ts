@@ -305,8 +305,10 @@ export class CodexAdapter implements AgentAdapter {
         readCap = cap;
         const text = file.endsWith(".zst") ? await readZstdTail(file, cap) : await this.readPlainTail(file, cap);
         if (!text) break;
-        parsed = parseCodexRollout(text);
-        if (parsed.steps.length >= 4 || st.size <= cap || file.endsWith(".zst")) break;
+        parsed = parseCodexRollout(text,{previous:cached?.parsed.usage});
+        // On first read, use the existing bounded expansion to look for a missing preceding context.
+        const needContext=!cached && parsed.usage.some(e=>!e.model);
+        if ((!needContext && parsed.steps.length >= 4) || st.size <= cap || file.endsWith(".zst")) break;
       }
       if (!parsed) return null;
       this.rolloutCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, maxBytes: readCap, checkedAt: Date.now(), parsed });

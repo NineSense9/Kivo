@@ -64,3 +64,12 @@
   .meter-summary { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .meter-board nav { flex-wrap:wrap; }
 }
+
+.meter-source { display:flex; align-items:center; flex-wrap:wrap; gap:6px 18px; padding:11px 18px 0; font-size:11px; color:var(--text-2); }
+.meter-source span:first-child { display:inline-flex; align-items:center; gap:7px; }
+.meter-source span:first-child:before { content:""; width:6px; height:6px; background:var(--sel); border-radius:50%; }
+.meter-source[data-frozen=true] span:first-child,.meter-source b { color:var(--warn,#dda953); }
+.meter-source[data-frozen=true] span:first-child:before { background:currentColor; }
+.meter-board td button:disabled { cursor:default; color:var(--text-2); }
+.meter-line button[disabled] { opacity:.5; cursor:default; }
+.meter-summary small { overflow-wrap:anywhere; }

@@ -1,0 +1,51 @@
+.fc-list .tk-row > svg { color: var(--sel); }
+.fc-empty { margin-top: 18px; text-align: center; }
+.fc-empty p { max-width: 40em; line-height: 1.7; }
+.fc-empty > svg { width: 30px; height: 30px; color: var(--sel); }
+.fc-verified, .tk-status.fc-ready { color: var(--ok); }
+.fc-verified { display: inline-flex; gap: 6px; align-items: center; }
+.tk-status.fc-blocked { color: var(--warn); }
+.fc-detail .tk-kicker { flex-wrap: wrap; }
+.fc-detail h2 { margin-top: 8px; }
+.fc-detail .tk-retrieve {
+  display: flex;
+  gap: 9px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 17px 0;
+  padding: 14px;
+  border-radius: 9px;
+  border: 1px solid var(--line-1);
+  background: var(--bg-1);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.tk-retrieve .tk-progress { margin: 0; flex: 1 1 130px; flex-wrap: wrap; }
+.tk-retrieve .tk-progress progress { min-width: 60px; }
+.tk-retrieve .fc-result, .fc-help, .fc-preview { width: 100%; line-height: 1.6; }
+.fc-help { color: var(--text-2); font-size: 12px; }
+.fc-detail p.fc-help { margin-top: 12px; }
+.fc-detail code { font-size: 11px; word-break: break-all; }
+.fc-result { color: var(--ok); font-size: 12px; }
+.fc-result[data-error="true"] { color: var(--warn); }
+.fc-preview {
+  min-width: 0;
+  border-top: 1px solid var(--line-2);
+  padding-top: 8px;
+}
+.fc-preview header { display: flex; justify-content: space-between; align-items: center; }
+.fc-preview pre {
+  margin: 7px 0 0;
+  font: 12.5px/1.7 var(--font-mono);
+  max-height: 200px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-1);
+  user-select: text;
+  unicode-bidi: plaintext;
+}
+@media (max-width: 570px) {
+  .tk-nav { flex-wrap: wrap; }
+  .tk-nav small { display: none; }
+}

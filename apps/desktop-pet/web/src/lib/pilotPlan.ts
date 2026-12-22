@@ -1,0 +1,133 @@
+import type { MachineNode } from "./types";
+import type { Project } from "./studio";
+import type { PairedDeviceInfo } from "./store";
+
+type Context = {
+  nodes: MachineNode[];
+  localNodeId?: string;
+  pairedDevices: PairedDeviceInfo[];
+  hiddenAgents: string[];
+  origin: string;
+  projects: Project[];
+};
+
+// A suggestion is never a grant of write or download access.
+export type DeliverySuggestion = { output: string; wantsCollect: boolean };
+
+export function validFilename(v: string) {
+  return v.length <= 240 && v.split(/[\\/]/).every(part => part && part === part.trim() &&
+    !/[. ]$/.test(part) && !/[\x00-\x1f<>:"|?*]/.test(part) &&
+    !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part));
+}
+
+function suggestedDirectory(path: string, platform: string) {
+  if (platform === "win32" ? !/^[a-z]:[\\/][^\\/]/i.test(path) : !/^\/[^/]/.test(path)) return "";
+  if (platform === "win32" && /[:*?"<>|]/.test(path.slice(2))) return "";
+  if (path.trim() !== path || /[\x00-\x1f\u202a-\u202e\u2066-\u2069]/.test(path) ||
+      path.split(/[\\/]/).some(x => x === "." || x === "..") || /\.\w{1,8}$/i.test(path)) return "";
+  return path;
+}
+
+// Match whole identifiers. A host such as lab-pc2 must not bind to lab-pc.
+function mentions(text: string, name: string) {
+  if (!name?.trim()) return false;
+  const token = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp("(?<![a-z0-9_.-])" + token + "(?![a-z0-9_.-])", "i").test(text);
+}
+
+function deliveryIntent(text: string): DeliverySuggestion {
+  const wantsCollect = /取回|传回|带回|下载到本机/.test(text) &&
+    !/(?:不|无需|别|禁止|取消)(?:用|要|必|需|需要)?(?:再|自动)?(?:取回|传回|带回|下载)/.test(text);
+  const cue = /(?:保存为|输出到?|写入|写一份|写成|生成|导出|创建|交付|另存为|存为|制作|产出|撰写)/.exec(text);
+  if (!cue) return { output: "", wantsCollect };
+  // Start after the creation verb so preceding inputs (e.g. sales.csv) cannot become outputs.
+  const tail = text.slice(cue.index + cue[0].length);
+  if (/(?:参照|读取|参考|根据|使用|输入|分析)\s*\S*\.[a-z0-9]+/i.test(tail)) return { output: "", wantsCollect };
+  const files = [...tail.matchAll(/(?:^|[\s，。；、,「“"'：])([^\s，。；、,「」“”"'<>|?*]+\.[a-z0-9]{1,12})(?![\w.-])/gi)];
+  const name = files.length === 1 ? files[0][1] : "";
+  const safe = !/\.[a-z0-9]{1,12}(?:和|与|或)/i.test(name) && validFilename(name) && !/(?:^|[\\/])\.|[\u202a-\u202e\u2066-\u2069]/.test(name);
+  return { output: safe ? name : "", wantsCollect };
+}
+
+export function planTask(body: string, ctx: Context) {
+  const paths: string[] = [];
+  // Names inside paths are not device or project references.
+  const text = body.replace(/["“「']((?:[a-z]:[\\/]|\/)[^"”」'\n]+)["”」']|(?<![\w.:/\\])(?:[a-z]:[\\/]|\/)[^\s，。；、,「」“”"']*/gi,
+    (raw, quoted, index) => {
+      // Avoid truncating an unquoted path such as D:\Sales Data to D:\Sales.
+      const next = body.slice(index + raw.length).trimStart();
+      const ambiguous = !quoted && (/(?:根据|生成|执行|保存为|读取|导出)/.test(raw) ||
+        (next && !/^(?:[，。；、,]|根据|按照|基于|把|将|用|使用|请|读取|分析|统计|执行|运行|检查|写|整理|创建|生成|输出|导出|保存|完成|修复|测试|审查|和|或)/.test(next)));
+      paths.push(ambiguous ? "" : quoted || raw);
+      return " ";
+    });
+  const projects = ctx.projects.filter(p => p.origin === ctx.origin && mentions(text, p.name));
+  const project = projects.length === 1 ? projects[0] : undefined;
+  const remote = /另(?:外)?一台(?:电脑|设备|机器)?|远程(?:电脑|设备|机器)/.test(text);
+  const local = /(?:^|在|让|用|由)(?:本机|这台电脑)/.test(text);
+  const { nodes, localNodeId } = ctx;
+  const named = nodes.filter(n => [n.displayName, n.hostname].some(name => mentions(text, name)));
+  const hostHint = /(?:让|在|由|给)\s*([a-z0-9_.-]+)\s*上/i.exec(text)?.[1];
+  const unknownHost = hostHint && !named.some(n => [n.displayName, n.hostname]
+    .some(name => name?.toLowerCase() === hostHint.toLowerCase()));
+  const hints = new Set(named.map(n => n.nodeId));
+  if (project) hints.add(project.node);
+  const knownLocal = localNodeId && nodes.some(n => n.nodeId === localNodeId);
+  if (local && knownLocal) hints.add(localNodeId);
+  if (remote && knownLocal && !hints.size) {
+    for (const n of nodes) if (n.nodeId !== localNodeId) hints.add(n.nodeId);
+    for (const p of ctx.pairedDevices) {
+      if (p.nodeId !== localNodeId && p.status === "allowed") hints.add(p.nodeId);
+    }
+  }
+  const selected = nodes.find(n => hints.has(n.nodeId));
+  const conflict = unknownHost || projects.length > 1 || hints.size > 1 || ((remote || local) && !knownLocal) ||
+    (remote && selected?.nodeId === localNodeId);
+  const unavailable = !selected?.online || ctx.pairedDevices.some(p => p.nodeId === selected.nodeId && p.status === "revoked");
+  const target = !conflict && !unavailable ? selected : undefined;
+  const reasons = [!target ? (conflict ? "目标不明确，请选择设备" : !selected ? "请指定设备" : "指定设备离线或配对已撤销") :
+    (project ? "常用项目「" + project.name + "」" : remote ? "另一台电脑" : local ? "本机" : "设备名称匹配") +
+      " · " + target.displayName];
+
+  const types = new Set(["codex", "dsh", "workbuddy", "antigravity", "claude-code", "cursor"]
+    .filter(type => mentions(text, type)));
+  for (const n of nodes) for (const a of n.adapters) {
+    if (mentions(text, a.type) || mentions(text, a.displayName)) types.add(a.type);
+  }
+  if (mentions(text, "Claude Code")) types.add("claude-code");
+  if (mentions(text, "DeepSeek Harness")) types.add("dsh");
+  const agentHint = /(?:用|使用|调用)\s*[a-z0-9_.-]+/i.test(text);
+  const requested = types.size ? (types.size === 1 ? [...types][0] : "") : agentHint ? "" : project?.agent;
+  const adapter = target?.adapters.find(a => a.type === requested && a.installed &&
+    !ctx.hiddenAgents.includes(a.type) && a.capabilities.l2Dispatch && a.capabilities.workspaceDispatch !== false);
+  if (target) reasons.push(adapter ? adapter.displayName + " 支持目录派发" :
+    requested ? requested + " 不可用，请手动选择" : "请指定一个 Agent");
+
+  const matchesProject = !project || paths.length === 0 || paths[0] === project.dir;
+  const candidate = paths.length <= 1 && matchesProject ? paths[0] || project?.dir : "";
+  const dir = target && candidate ? suggestedDirectory(candidate, target.osPlatform) : "";
+  if (target) reasons.push(dir ? (paths.length ? "目录来自原文，需核对" : "使用项目目录") :
+    !matchesProject || paths.length > 1 ? "存在多个目录，请指定一个" : "请填写绝对目录，含空格时用引号括起");
+  return { node: target?.nodeId || "", agent: adapter?.type || "", dir, ...deliveryIntent(body), reason: reasons.join(" · ") };
+}
+
+type Review = {
+  codex: boolean;
+  supportsAccess: boolean;
+  writing: boolean;
+  canCheck: boolean;
+  check: "off" | "file" | "copy";
+  canCollect: boolean;
+  collect: boolean;
+};
+
+export function deliveryBlock(delivery: DeliverySuggestion | undefined, state: Review) {
+  if (!delivery) return "";
+  if (state.codex && !state.supportsAccess) return "目标设备不支持 Codex 工作区写入。";
+  if (state.codex && !state.writing) return "请手动选择「工作区写入」，再核对交付文件。";
+  if (!state.canCheck) return "当前连接或设备不支持交付核验。";
+  if (state.check === "off") return "请选择文件核验方式。";
+  if (delivery.wantsCollect && !state.canCollect) return "当前无法取回，请检查主控解锁、设备配对和取回能力。";
+  if (delivery.wantsCollect && !state.collect) return "请勾选「允许主控取回文件」，任务完成后在任务中心手动取回。";
+  return "";
+}

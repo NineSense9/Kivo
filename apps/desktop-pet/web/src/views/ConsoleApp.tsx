@@ -150,7 +150,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
       content = <HivePage groups={groups} navigate={navigate} />;
       break;
     case "tasks":
-      content = <Tasks navigate={navigate} />;
+      content = <Tasks key={window.location.hash} navigate={navigate} />;
       break;
     case "deliveries":
       content = <Deliveries navigate={navigate} />;

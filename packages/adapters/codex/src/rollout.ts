@@ -61,12 +61,16 @@ function commandTitle(name: string, args: Record<string, unknown>, rawInput?: un
   return { title: name.replace(/_/g, " "), detail: snippet(first ?? (typeof rawInput === "string" ? rawInput : undefined), 120) };
 }
 
-export function parseCodexRollout(text: string, opts: { running?: boolean; maxSteps?: number; nowMs?: number } = {}): ParsedRollout {
+export function parseCodexRollout(text: string, opts: { running?: boolean; maxSteps?: number; nowMs?: number; previous?:UsageEvent[] } = {}): ParsedRollout {
   const steps: TimelineStep[] = [];
   const byCall = new Map<string, TimelineStep>();
   const metrics = emptyMetrics();
   const usage:UsageEvent[]=[];
   let previousTotal:string|undefined;
+  // Only anchor a truncated tail at an exact overlapping reading. A newer turn cannot label older events.
+  const keyOf=(e:UsageEvent)=>[e.at,e.input,e.cache,e.output].join("/");
+  const previous=new Map(opts.previous?.filter(e=>e.model).map(e=>[keyOf(e),e.model]));
+  let turnModel:string|undefined;
   const valid=(n:unknown):n is number=>typeof n==="number" && Number.isSafeInteger(n) && n>=0;
   let plan: PlanItem[] = [];
   const subagents: SubagentSnapshot[] = [];
@@ -107,7 +111,8 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
       continue;
     }
     if (line.type === "turn_context") {
-      if (typeof p.model === "string") metrics.model = p.model;
+      turnModel=typeof p.model==="string"?p.model.slice(0,96):undefined;
+      if (turnModel) metrics.model = turnModel;
       if (typeof p.cwd === "string") workspacePath = p.cwd;
       implicitActive = true;
       continue;
@@ -127,6 +132,7 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
         steps.push({ id: `c${n}`, kind: "message", title: "回复用户", detail: snippet(p.message, 160), status: "done", startedAt: iso });
         lastThinkingId = undefined;
       } else if (ptype === "task_started") {
+        turnModel=undefined;
         activeTurn = true;
         implicitActive = true;
         lastReasoningText = undefined;
@@ -165,7 +171,9 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
           const input = valid(last.input_tokens) && cache!==undefined && last.input_tokens>=cache ?
             last.input_tokens-cache : undefined;
           const event:UsageEvent = {at:ts, input,cache,output:valid(last.output_tokens)?last.output_tokens:undefined,
-            model:metrics.model?.slice(0,96)};
+            model:turnModel};
+          turnModel??=previous.get(keyOf(event));
+          event.model=turnModel;
           if(out>=20 && gap>=1000 && gap<=600000 && out*1000/gap<=500) event.speed=round1(out*1000/gap);
           usage.push(event);
           previousTotal=key;
@@ -298,7 +306,7 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
         : [...trimmed].reverse().find((s) => s.kind === "tool" || s.kind === "thinking")?.tool;
 
   return {
-    usage:usage.slice(-64),
+    usage:usage.slice(-256),
     steps: trimmed,
     plan,
     subagents: subagents.slice(-12),

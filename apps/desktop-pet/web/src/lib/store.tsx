@@ -391,7 +391,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
 
   const source: KivoContextValue["source"] = isDemo
     ? "demo"
-    : cloudLink === "online" && (cloud?.nodes.length ?? 0) > 0
+    : cloudLink === "online" && cloud != null
       ? "cloud"
       : localLink === "online"
         ? "local"

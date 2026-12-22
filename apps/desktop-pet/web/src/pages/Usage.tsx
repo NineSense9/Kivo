@@ -106,7 +106,7 @@ export function Usage({ groups, navigate }: StudioProps) {
   const [sort, order] = useState(0),
     [range, windowSize] = useState(60),
     [samples, record] = useState<Sample[]>([]);
-  const rows = groups
+  const allRows = groups
     .flatMap((g) =>
       g.sessions.map((s) => ({
         s,
@@ -114,8 +114,8 @@ export function Usage({ groups, navigate }: StudioProps) {
         title: sessionDisplayTitle(s, settings.sessionMeta),
         host: nodes.find((n) => n.nodeId === s.nodeId)?.displayName || s.nodeId,
       })),
-    )
-    .filter(
+    );
+  const rows = allRows.filter(
       (r) =>
         (!node || node === r.s.nodeId) &&
         (!agent || agent === r.g.type) &&
@@ -270,7 +270,7 @@ export function Usage({ groups, navigate }: StudioProps) {
           </button>
         )}
       </div>
-      {!live ? <UsageMeter rows={rows} navigate={navigate} edit={prices} /> : <>
+      {!live ? <UsageMeter rows={allRows} navigate={navigate} edit={prices} filters={{node,agent,q}} refresh={sync} /> : <>
       <div className="usage-metrics desk-pane">
         {[
           ["已上报输出", reported.length ? fmtNum(total) : "—", "tokens"],

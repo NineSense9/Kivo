@@ -1,6 +1,8 @@
-import {useState} from "react";
-import {ArrowDownToLine, ArrowDownUp, ChevronRight} from "lucide-react";
-import {aggregateUsage, bucketUsage, priceKey, type Prices, type Sample} from "../lib/meter";
+import {useState,useEffect,useMemo} from "react";
+import {Pause,Play,ArrowDownToLine, ArrowDownUp, ChevronRight} from "lucide-react";
+import {agentMeta} from "../lib/agents";
+import {useKivo} from "../lib/store";
+import {mergeUsage,usageCsv,readingKey,type Reading,type Turn,aggregateUsage, bucketUsage, priceKey, type Prices, type Sample} from "../lib/meter";
 import type {AgentSessionSnapshot} from "../lib/types";
 import type {AgentGroup} from "../lib/aggregate";
 import {fmtNum, fmtTps} from "../lib/format";
@@ -9,7 +11,35 @@ import {AgentIcon} from "./ui";
 import {Filter} from "./Desk";
 
 type Row={s:AgentSessionSnapshot;g:AgentGroup;title:string;host:string};
-type Entry=Sample & {row:Row};
+type Entry=Sample & Reading & {row?:Row;host:string};
+type History={rows:Reading[];turns:Turn[];truncated:boolean;mode:string};
+const fallback:History={rows:[],turns:[],truncated:false,mode:"snapshot"};
+function useHistory(scope:string,days:number,refresh:string,frozen:boolean){
+  const {source,settings,authLocked}=useKivo();
+  const {cloudUrl,cloudToken}=settings;
+  const [data,set]=useState<{scope:string;history:History}>();
+  useEffect(()=>{
+    if(source!=="cloud"||authLocked||frozen)return;
+    let active=true,timer:number,request:AbortController;
+    async function load(){
+      request=new AbortController();
+      const timeout=window.setTimeout(()=>request.abort(),8000);
+      const start=new Date();start.setHours(0,0,0,0);start.setDate(start.getDate()+1-days);
+      try {
+        const res=await fetch(cloudUrl.replace(/\/+$/,"")+"/api/usage?since="+start.getTime(),{
+          headers:cloudToken.trim()?{Authorization:"Bearer "+cloudToken.trim()}:{},
+          signal:request.signal,cache:"no-store",redirect:"error"});
+        if(!res.ok)throw Error();
+        const body=await res.json();
+        if(active)set({scope,history:body?.mode==="sqlite"&&Array.isArray(body.rows)&&Array.isArray(body.turns)?body:fallback});
+      }catch{if(active)set({scope,history:fallback});}
+      finally{window.clearTimeout(timeout);if(active)timer=window.setTimeout(load,15000);}
+    }
+    void load();
+    return ()=>{active=false;request?.abort();window.clearTimeout(timer);};
+  },[scope,source,authLocked,cloudUrl,cloudToken,days,refresh,frozen]);
+  return data?.scope===scope?data.history:fallback;
+}
 const storeKey="kivo.meter.prices.v1";
 function readPrices():Prices {
   try {
@@ -21,7 +51,6 @@ const percent=(v?:number)=>v===undefined?"—":(100*v).toFixed(1)+"%";
 const dollars=(v?:number)=>v===undefined?"—":v>0&&v<0.0001?"<$0.0001":"$"+v.toFixed(v<1?4:2);
 const clock=(at:number)=>new Date(at).toLocaleTimeString("zh-CN",{hour12:false});
 const dateLabel=(at:number)=>new Date(at).toLocaleDateString("zh-CN",{month:"numeric",day:"numeric"});
-const valid=(x?:number)=>Number.isSafeInteger(x)&&x!>=0?x:undefined;
 const dimensions=["用量日志","Agent","模型","设备"] as const;
 const metricNames=["估算费用","用量记录","Tokens","缓存命中率"];
 type Stats=ReturnType<typeof aggregateUsage>;
@@ -29,7 +58,7 @@ const metric=(s:Stats,index:number)=>[s.cost,s.count,s.tokens,s.cacheRate][index
 const renderValue=(n:number|undefined,i:number)=>i===0?dollars(n):i===3?percent(n):fmtNum(n);
 
 function Pricing({events,prices,save}:{events:Entry[];prices:Prices;save:(p:Prices)=>void}) {
-  const options=new Map(events.filter(e=>e.model!=="未上报").map(e=>[priceKey(e),e.row.g.meta.name+" · "+e.model]));
+  const options=new Map(events.filter(e=>e.model!=="未上报").map(e=>[priceKey(e),agentMeta(e.agent).name+" · "+e.model]));
   const [selected,select]=useState(""),[message,notify]=useState("");
   const key=options.has(selected)?selected:[...options.keys()][0];
   function update(p:Prices) {
@@ -53,19 +82,36 @@ function Pricing({events,prices,save}:{events:Entry[];prices:Prices;save:(p:Pric
   </form>;
 }
 
-export function UsageMeter({rows,navigate,edit}:{
+export function UsageMeter({rows,navigate,edit,filters,refresh}:{
+  filters:{node:string;agent:string;q:string}; refresh:string;
   rows:Row[];navigate:StudioProps["navigate"];edit:boolean;
 }) {
   const [days,setDays]=useState(1),[series,select]=useState(2),[tab,view]=useState(0),
     [prices,save]=useState(readPrices),[model,filter]=useState(""),[sort,order]=useState("time"),
     [limit,more]=useState(60),[hover,hint]=useState<number>();
-  const events:Entry[]=rows.flatMap(row=>Array.isArray(row.s.usage)?row.s.usage.slice(-64).flatMap(e=>
-    Number.isFinite(e?.at) && (valid(e?.output)!==undefined||valid(e?.input)!==undefined) ?
-      [{row,agent:row.g.type,model:typeof e.model==="string"&&e.model?e.model.slice(0,96):"未上报",
-        at:e.at,input:valid(e.input),cache:valid(e.cache),output:valid(e.output),speed:e.speed}] : []):[]);
+  const {source,settings,nodes,authLocked}=useKivo();
+  const scope=JSON.stringify([source,authLocked,settings.cloudUrl,settings.localUrl,settings.cloudToken,settings.hiddenAgents,days]);
+  const [saved,freeze]=useState<{scope:string;events:Entry[];now:number;history:History}>();
+  const frozen=saved?.scope===scope?saved:undefined;
+  useEffect(()=>freeze(undefined),[scope]);
+  const current=useHistory(scope,days,refresh,!!frozen);
+  const history=frozen?.history??current;
+  const all=useMemo(()=>{
+    if(frozen)return frozen.events;
+    const lookup=new Map(rows.map(r=>[readingKey({...r.s,agent:r.g.type}),r]));
+    const live=rows.flatMap(r=>Array.isArray(r.s.usage)?r.s.usage.map(e=>({...e,nodeId:r.s.nodeId,
+      sessionId:r.s.sessionId,agent:r.g.type})):[]);
+    const names=new Map(nodes.map(n=>[n.nodeId,n.displayName]));
+    return mergeUsage(history.rows,live,history.turns).filter(e=>!settings.hiddenAgents?.includes(e.agent))
+      .map(e=>({...e,row:lookup.get(readingKey(e)),host:names.get(e.nodeId)||e.nodeId}));
+  },[history,rows,nodes,settings.hiddenAgents,frozen]);
+  const {node,agent,q}=filters;
+  const query=q.trim().toLowerCase();
+  const events=useMemo(()=>all.filter(e=>(!node||node===e.nodeId)&&(!agent||agent===e.agent)&&
+    (!query||[e.row?.title,e.model,e.host,agentMeta(e.agent).name].join(" ").toLowerCase().includes(query))),[all,node,agent,query]);
   const models=[...new Set(events.map(e=>e.model))];
   const chosen=models.includes(model)?model:"";
-  const now=Date.now();
+  const now=frozen?.now??Date.now();
   const buckets=bucketUsage(events.filter(e=>!chosen||e.model===chosen),days,now);
   const selected=buckets.flat().sort((a,b)=>b.at-a.at);
   const summary=aggregateUsage(selected,prices);
@@ -78,36 +124,47 @@ export function UsageMeter({rows,navigate,edit}:{
   const groupBy=(kind:number)=>{
     const map=new Map<string,Entry[]>();
     for(const e of selected) {
-      const k=kind===1?e.agent:kind===2?e.model:e.row.s.nodeId;
+      const k=kind===1?e.agent:kind===2?e.model:e.nodeId;
       const part=map.get(k)??[];part.push(e);map.set(k,part);
     }
     return [...map].map(([key,entries])=>({key,first:entries[0],counts:aggregateUsage(entries,prices)}));
   };
   const groups=[[],groupBy(1),groupBy(2),groupBy(3)];
-  const listing=tab?groups[tab]:selected.map((e,i)=>({key:String(i),first:e,counts:aggregateUsage([e],prices)}));
-  const sorted=listing.sort((a,b)=>sort==="time"?(tab?b.counts.count-a.counts.count:b.first.at-a.first.at):
-    (sort==="up"?1:-1)*((a.counts.tokens??0)-(b.counts.tokens??0)));
-  const exportData=()=>{
-    const devices=new Map<string,number>();
-    const safe=(s:string)=>/^[\w][\w. /()-]{0,95}$/.test(s)?s:"other";
-    const lines=selected.map(e=>{
-      if(!devices.has(e.row.s.nodeId))devices.set(e.row.s.nodeId,devices.size+1);
-      return [new Date(e.at).toISOString(),"node-"+devices.get(e.row.s.nodeId),safe(e.agent),safe(e.model),
-        e.input,e.cache,e.output,aggregateUsage([e],prices).cost].join(",");
-    });
-    saveFile("Kivo-usage.csv",["time_utc,node,agent,model,new_input,cached,output,estimate_usd",...lines].join("\r\n"),"text/csv");
-  };
+  const direction=sort==="up"?1:-1;
+  if(!tab && sort!=="time"){
+    const tokens=(e:Entry)=>e.input!==undefined&&e.cache!==undefined&&e.output!==undefined?
+      e.input+e.cache+e.output:0;
+    selected.sort((a,b)=>direction*(tokens(a)-tokens(b)));
+  }
+  const count=tab?groups[tab].length:selected.length;
+  const sorted=tab?groups[tab].sort((a,b)=>sort==="time"?b.counts.count-a.counts.count:
+    direction*((a.counts.tokens??0)-(b.counts.tokens??0))):
+    selected.slice(0,limit).map((e,i)=>({key:String(i),first:e,counts:aggregateUsage([e],prices)}));
+  const exportData=()=>saveFile("Kivo-usage.csv",usageCsv(selected,prices),"text/csv");
+  const covered=groups[3].length;
+  const missing=groups[2].find(e=>e.key==="未上报")?.counts.count??0;
   return <div className="meter">
     {edit && <Pricing events={events} prices={prices} save={save}/>}
     <div className="meter-line">
-      <div className="fleet-filter">{[1,7,30].map(d=><button key={d} aria-pressed={days===d} onClick={()=>{setDays(d);more(60);hint(undefined);}}>{d===1?"今天":"近 "+d+" 天"}</button>)}</div>
+      <div className="fleet-filter">{[1,7,30].map(d=><button key={d} aria-pressed={days===d} disabled={!!frozen&&days!==d} title={frozen?"恢复实时后可切换日期":undefined} onClick={()=>{setDays(d);more(60);hint(undefined);}}>{d===1?"今天":"近 "+d+" 天"}</button>)}</div>
       <div className="desk-tools"><Filter value={chosen} set={filter} options={models.map(n=>[n,n])} label="筛选模型" all="全部模型"/></div>
-      <div className="spacer"/><button className="btn sm" disabled={!selected.length} onClick={exportData} title="导出当前范围，省略目录、会话名、设备名和正文"><ArrowDownToLine/>导出 CSV</button>
+      <div className="spacer"/>
+      <button className="btn sm" aria-pressed={!!frozen} disabled={!all.length&&!frozen}
+        onClick={()=>freeze(frozen?undefined:{scope,events:all,now,history})}>
+        {frozen?<><Play/>恢复实时</>:<><Pause/>固定快照</>}
+      </button>
+      <button className="btn sm" disabled={!selected.length} onClick={exportData} title="导出当前范围，省略目录、会话名、设备名和正文"><ArrowDownToLine/>导出 CSV</button>
     </div>
     <section className="desk-pane meter-chart">
+      <div className="meter-source" data-frozen={!!frozen}>
+        <span>{frozen?"已固定 "+clock(now):"实时"} · {history.mode==="sqlite"?"主控历史 + 会话":"仅会话快照"}</span>
+        <span>{covered} 台设备有记录</span>
+        {missing>0&&<span title="仍计入完整的 Token 统计，费用暂不计入">{missing} 条模型未上报</span>}
+        {history.truncated&&<b>历史仅显示最新 50,000 条，请缩小日期范围</b>}
+      </div>
       <div className="meter-summary">{metricNames.map((label,i)=><button key={label} aria-pressed={series===i} onClick={()=>select(i)}>
         <span>{label}</span><strong>{i===0&&!summary.priced ? "未配置" : renderValue(metric(summary,i),i)}</strong>
-        <small>{[summary.priced+" 条已计价","含托管轮次与日志事件",summary.complete+" 条字段完整","按输入量加权"][i]}</small>
+        <small>{[summary.priced+" 条已计价","含托管轮次与日志事件",summary.tokens!==undefined?summary.tokens.toLocaleString("en-US")+" · "+summary.complete+" 条完整":"缺少完整记录","按输入量加权"][i]}</small>
       </button>)}</div>
       <div className="meter-caption"><b>{metricNames[series]} · {days===1?"按小时":"按天"}</b>
         {hover!==undefined && labels[hover] && <span>{labels[hover]}　{renderValue(points[hover],series)}　{buckets[hover].length} 条</span>}
@@ -127,24 +184,24 @@ export function UsageMeter({rows,navigate,edit}:{
     <section className="desk-pane meter-board">
       <nav>{dimensions.map((d,i)=><button key={d} aria-pressed={tab===i} onClick={()=>{view(i);order("time");more(60);}}>
         {d} <small>{i?groups[i].length:selected.length}</small></button>)}</nav>
-      {!listing.length ? <div className="desk-empty">当前筛选下没有记录。可扩大日期范围，或在「实时速度」查看会话快照。</div> :
+      {!count ? <div className="desk-empty">当前筛选下没有记录。可扩大日期范围，或在「实时速度」查看会话快照。</div> :
         <div className="meter-scroll"><table>
           <thead><tr>{(tab?[dimensions[tab],"记录数"]:["时间","Agent","设备","模型"]).map(d=><th key={d}>{d}</th>)}
             <th>估算费用</th><th>新增输入</th><th>输出</th><th>缓存读取</th>
             <th><button onClick={()=>order(sort==="down"?"up":"down")}>Tokens <ArrowDownUp size={12}/>{sort==="time"?"":sort==="up"?"↑":"↓"}</button></th>
             <th>命中率</th><th>估算速度</th></tr></thead>
           <tbody>{sorted.slice(0,limit).map(({key,first:e,counts:a})=><tr key={key}>
-            {tab?<><td title={key}>{tab===1?e.row.g.meta.name:tab===3?e.row.host:key}</td><td>{a.count}</td></>:
-            <><td><button title={"打开会话 · "+e.row.title} onClick={()=>navigate(sessionRoute(e.row.s))}>{days>1?dateLabel(e.at)+" ":""}{clock(e.at)} <ChevronRight size={12}/></button></td>
-              <td title={e.row.g.meta.name}><AgentIcon type={e.agent} size={16}/> {e.row.g.meta.name}</td><td title={e.row.host}>{e.row.host}</td><td title={e.model}>{e.model}</td></>}
+            {tab?<><td title={key}>{tab===1?agentMeta(e.agent).name:tab===3?e.host:key}</td><td>{a.count}</td></>:
+            <><td><button disabled={!e.row} title={e.row?"打开会话 · "+e.row.title:"历史记录 · 会话不在当前设备列表中"} onClick={()=>e.row&&navigate(sessionRoute(e.row.s))}>{days>1?dateLabel(e.at)+" ":""}{clock(e.at)} {e.row&&<ChevronRight size={12}/>}</button></td>
+              <td title={agentMeta(e.agent).name}><AgentIcon type={e.agent} size={16}/> {agentMeta(e.agent).name}</td><td title={e.host}>{e.host}</td><td title={e.model}>{e.model}</td></>}
             <td>{dollars(a.cost)}</td><td>{fmtNum(tab?a.complete?a.input:undefined:e.input)}</td>
             <td>{fmtNum(tab?a.complete?a.output:undefined:e.output)}</td><td>{fmtNum(tab?a.complete?a.cache:undefined:e.cache)}</td>
             <td title={String(a.tokens??"未上报")}>{fmtNum(a.tokens)}</td><td>{percent(a.cacheRate)}</td>
             <td>{a.speed?"≈ "+fmtTps(a.speed)+" tok/s":"—"}</td>
           </tr>)}</tbody>
         </table></div>}
-      {sorted.length>limit && <button className="btn sm" onClick={()=>more(limit+60)}>显示更多</button>}
+      {count>limit && <button className="btn sm" onClick={()=>more(limit+60)}>显示更多</button>}
     </section>
-    <small className="meter-foot">当前快照 · 每会话最多保留最近 64 条用量记录。汇总只计输入、缓存和输出齐全的记录，速度按相邻日志时间估算。费用按本机单价估算，未接入账单或首字延迟。</small>
+    <small className="meter-foot">主控保留近 30 天收到的用量。离线、升级前或未上报的记录可能缺失。固定快照后可按当前筛选导出。汇总只计输入、缓存和输出齐全的记录，速度按相邻日志时间估算。费用按本机单价估算，未接入账单或首字延迟。</small>
   </div>;
 }

@@ -1,0 +1,76 @@
+.pilot .pilot-task-heading {
+  margin-top: 0;
+  margin-bottom: 12px;
+}
+.pilot .pilot-task-heading svg,
+.pilot-review > svg {
+  color: var(--sel);
+  flex: none;
+}
+.pilot .pilot-task-heading h2 {
+  font-size: 17px;
+}
+.pilot-plan-actions,
+.pilot-output,
+.pilot-output label,
+.pilot-review {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.pilot-plan-actions {
+  margin-top: 9px;
+  justify-content: space-between;
+}
+.pilot-reason,
+.pilot-review {
+  background: color-mix(in srgb, var(--sel) 7%, transparent);
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+.pilot-reason {
+  border-left: 2px solid var(--sel);
+  border-radius: 0 7px 7px 0;
+  margin-top: 12px;
+  padding: 9px 13px;
+}
+.pilot-output {
+  margin-top: 17px;
+  padding-top: 15px;
+  border-top: 1px solid var(--line-2);
+  color: var(--text-1);
+}
+.pilot-output .input {
+  flex: 1 1 160px;
+  max-width: 100%;
+}
+.pilot-output label {
+  gap: 6px;
+}
+.pilot-collect {
+  font-size: 12px;
+  cursor: pointer;
+}
+.pilot-collect input {
+  margin: 0;
+  accent-color: var(--sel);
+}
+.pilot-output p[role="alert"] {
+  flex-basis: 100%;
+  margin: 0;
+}
+.pilot-review {
+  border-bottom: 1px solid var(--line-2);
+  padding: 12px 16px;
+}
+.pilot-review > div {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.pilot-review strong {
+  color: var(--text-0);
+  font-weight: 550;
+}

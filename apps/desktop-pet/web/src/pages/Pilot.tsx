@@ -1,7 +1,9 @@
+import "../styles/pilotPlan.css";
+import { planTask, validFilename, type DeliverySuggestion } from "../lib/pilotPlan";
 import { fields } from "../lib/intents";
 import { Variables, type TextItem } from "../components/Template";
 import { useState } from "react";
-import { ArrowRight, Bookmark, ChevronRight, FolderOpen, Plus, Sparkles, Trash2 } from "lucide-react";
+import { ArrowRight, Bookmark, ChevronRight, FileCheck2, FolderOpen, Plus, Sparkles, Trash2, WandSparkles } from "lucide-react";
 import { Head } from "../components/Desk";
 import { KivoAvatar, AgentIcon, OsIcon } from "../components/ui";
 import { RemoteFolderModal } from "../components/RemoteFolderModal";
@@ -12,11 +14,16 @@ import { agentMeta } from "../lib/agents";
 import { unavailableLabel } from "../lib/dispatchHosts";
 
 export function Pilot({ groups, navigate }: StudioProps) {
-  const { nodes, settings, isDemo, hives, pairedDevices } = useKivo();
+  const { settings, isDemo } = useKivo();
   const origin = JSON.stringify([isDemo ? "demo" : "live", settings.cloudUrl, settings.localUrl]);
+  return <Planner key={origin} origin={origin} groups={groups} navigate={navigate} />;
+}
+
+function Planner({ origin, groups, navigate }: StudioProps & { origin: string }) {
+  const { nodes, settings, isDemo, hives, pairedDevices, localNodeId, link } = useKivo();
   const notes = useLibrary<TextItem>("notes");
   const [template, showTemplate] = useState<TextItem>();
-  const append = (text: string) => edit((prev) => (prev ? prev + "\n\n" + text : text));
+  const append = (text: string) => updateBody(body ? body + "\n\n" + text : text);
   const projects = useLibrary<Project>("projects");
   const [id, setId] = useState(""),
     [agent, choose] = useState(""),
@@ -37,9 +44,38 @@ export function Pilot({ groups, navigate }: StudioProps) {
   const count = groups.reduce((s, g) => s + g.active.length, 0);
   const pending = groups.reduce((s, g) => s + g.approvals.length, 0);
   const list = projects.items.filter((p) => p.origin === origin);
+  const [proposal, setProposal] = useState<DeliverySuggestion & { reason: string }>();
+  const [adjusted, setAdjusted] = useState(false);
+  const delivery = proposal?.output || proposal?.wantsCollect
+    ? { output: proposal.output, wantsCollect: proposal.wantsCollect } : undefined;
+  const invalidFile = delivery && !validFilename(delivery.output);
+  function generate() {
+    const plan = planTask(body, {
+      origin, projects: list, nodes, pairedDevices, hiddenAgents: settings.hiddenAgents,
+      localNodeId: isDemo || link.local === "online" ? localNodeId : undefined,
+    });
+    setId(plan.node);
+    choose(plan.agent);
+    path(plan.dir);
+    title("");
+    open(false);
+    setAdjusted(false);
+    setProposal(plan);
+  }
+  function updateBody(next: string) {
+    if (proposal) {
+      setProposal(undefined);
+      setId("");
+      choose("");
+      path("");
+      title("");
+    }
+    edit(next);
+  }
   const active = list.find((p) => p.node === id && p.agent === agent && p.dir === dir);
   const select = (key: string) => {
     if (key === id) return;
+    setAdjusted(true);
     setId(key);
     choose("");
     path("");
@@ -47,6 +83,7 @@ export function Pilot({ groups, navigate }: StudioProps) {
     open(false);
   };
   const pick = (p: Project) => {
+    setAdjusted(true);
     select(p.node);
     choose(p.agent);
     path(p.dir);
@@ -88,7 +125,50 @@ export function Pilot({ groups, navigate }: StudioProps) {
       </div>
       <div className="pilot-grid">
         <section className="desk-pane plan">
-          <h2>指定执行位置</h2>
+          <div className="pilot-task-heading">
+            <h2><WandSparkles />一句话调度</h2>
+            {!!notes.items.length && (
+              <select
+                className="pilot-insert"
+                aria-label="插入提示词"
+                value=""
+                onChange={(e) => {
+                  const note = notes.items[Number(e.target.value)];
+                  if (note) {
+                    if (fields(note.body).length) showTemplate(note);
+                    else append(note.body);
+                  }
+                }}
+              >
+                <option disabled value="">
+                  插入提示词
+                </option>
+                {notes.items.map((n, i) => (
+                  <option key={i} value={i}>
+                    {n.title}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          <textarea
+            aria-label="调度任务"
+            className="input"
+            placeholder={String.raw`让另一台电脑上的 Codex 在 E:\Kivo-Test\R45 根据 sales.csv 写一份报告 report.md 并取回本机`}
+            value={body}
+            onChange={(e) => updateBody(e.target.value)}
+          />
+          <div className="pilot-plan-actions">
+            <small>{proposal ? "修改任务内容后需重新生成草稿" : "仅在本机解析，也可直接选择下方目标"}</small>
+            <button className="btn sm" disabled={!body.trim()} onClick={generate}>
+              <Sparkles />生成草稿
+            </button>
+          </div>
+          {proposal && (
+            <div className="pilot-reason" role="status" aria-label="调度建议">
+              {adjusted ? "已手动调整，请核对下方执行位置。" : proposal.reason}
+            </div>
+          )}
           <h3>设备</h3>
           <div className="desk-chips">
             {nodes.map((n) => (
@@ -117,7 +197,7 @@ export function Pilot({ groups, navigate }: StudioProps) {
                   disabled={!can}
                   key={a.type}
                   aria-pressed={a.type === agent && can}
-                  onClick={() => choose(a.type)}
+                  onClick={() => { setAdjusted(true); choose(a.type); }}
                 >
                   <AgentIcon type={a.type} size={18} />
                   {agentMeta(a.type).name}
@@ -135,7 +215,7 @@ export function Pilot({ groups, navigate }: StudioProps) {
               disabled={!node}
               placeholder="目标电脑上的绝对路径"
               value={dir}
-              onChange={(e) => path(e.target.value)}
+              onChange={(e) => { setAdjusted(true); path(e.target.value); }}
             />
             <button disabled={!node} className="btn" onClick={() => open(true)}>
               <FolderOpen />
@@ -144,56 +224,37 @@ export function Pilot({ groups, navigate }: StudioProps) {
           </div>
           <div className="recent-paths">
             {recents.map((x) => (
-              <button key={x} onClick={() => path(x)} title={x}>
+              <button key={x} onClick={() => { setAdjusted(true); path(x); }} title={x}>
                 <FolderOpen />
                 {basename(x)}
               </button>
             ))}
           </div>
-          <div className="pilot-task-heading">
-            <h3>任务内容</h3>
-            {!!notes.items.length && (
-              <select
-                className="pilot-insert"
-                aria-label="插入提示词"
-                value=""
-                onChange={(e) => {
-                  const note = notes.items[Number(e.target.value)];
-                  if (note) {
-                    if (fields(note.body).length) showTemplate(note);
-                    else append(note.body);
-                  }
-                }}
-              >
-                <option disabled value="">
-                  插入提示词
-                </option>
-                {notes.items.map((n, i) => (
-                  <option key={i} value={i}>
-                    {n.title}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-          <textarea
-            aria-label="调度任务"
-            className="input"
-            placeholder="例如，运行项目测试，汇总失败原因并给出修改建议。"
-            value={body}
-            onChange={(e) => edit(e.target.value)}
-          />
+          {proposal && (
+            <div className="pilot-output">
+              <label htmlFor="pilot-output"><FileCheck2 size={15} />交付文件</label>
+              <input id="pilot-output" aria-label="交付文件名" className="input" maxLength={240}
+                value={proposal.output} placeholder="可选，填写项目内的相对路径"
+                onChange={e => setProposal({ ...proposal, output: e.target.value })} />
+              <label className="pilot-collect">
+                <input type="checkbox" checked={proposal.wantsCollect}
+                  onChange={e => setProposal({ ...proposal, wantsCollect: e.target.checked })} />
+                需要取回本机
+              </label>
+              {invalidFile && <p role="alert">请填写工作区内的相对文件名，例如 report.md。</p>}
+            </div>
+          )}
           {((id && !node) ||
             (agent && !adapters.some((a) => a.type === agent)) ||
             (dir && node && !directoryValid(dir, node.osPlatform))) && (
             <p role="alert">请核对设备、Agent 和绝对目录，目标不可用时不会改投其他设备。</p>
           )}
           <div className="desk-actions">
-            <small>下一步可插入提示词并核对目标</small>
+            <small>{delivery ? "下一步核对权限和交付要求" : "下一步核对目标和任务内容"}</small>
             <button
               className="btn primary"
-              disabled={!valid}
-              onClick={() => transfer(navigate, "dispatch", { agent, node: id, dir, body, origin })}
+              disabled={!valid || !!invalidFile}
+              onClick={() => transfer(navigate, "dispatch", { agent, node: id, dir, body, origin, delivery })}
             >
               核对派发
               <ArrowRight />
@@ -289,6 +350,7 @@ export function Pilot({ groups, navigate }: StudioProps) {
           bookmarks={recents}
           onClose={() => open(false)}
           onSelect={(x) => {
+            setAdjusted(true);
             path(x);
             open(false);
           }}

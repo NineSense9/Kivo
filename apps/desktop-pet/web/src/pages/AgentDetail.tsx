@@ -45,6 +45,7 @@ import { STATE_META } from "../lib/agents";
 import { desktop } from "../lib/desktop";
 import { basename, fmtDuration, fmtNum, fmtTps, relTime } from "../lib/format";
 import { hashQuery } from "../lib/router";
+import { turnTiming, turnDuration } from "../lib/taskRows";
 import { isSessionPinned, sessionDisplayTitle, sessionMetaKey } from "../lib/settings";
 import { useKivo } from "../lib/store";
 import type { PlanItem, SessionDetail, TimelineStep } from "../lib/types";
@@ -127,6 +128,8 @@ export function AgentDetail({ group, navigate }: Props) {
   );
   const key = current ? `${current.nodeId}:${current.adapterType}:${current.sessionId}` : "";
   const live = current?.state === "running" || current?.state === "thinking";
+  const timing = turnTiming(current);
+  const currentStep = timing ? current?.currentStep : detail?.currentStep ?? current?.currentStep;
   const isHidden = Boolean(group && (settings.hiddenAgents ?? []).includes(group.type));
 
   useEffect(() => {
@@ -379,10 +382,16 @@ export function AgentDetail({ group, navigate }: Props) {
 
           <div style={{ minWidth: 0 }}>
             <div className={`now-step ${nowTone}`}>
-              {live ? <AgentBot type={group.type} state={current?.state ?? "running"} size={32} shadow={false} tool={current?.currentTool} step={detail?.currentStep ?? current?.currentStep} seed="now" /> : <AgentBot type={group.type} state={current?.state ?? "idle"} size={32} shadow={false} />}
+              {live ? <AgentBot type={group.type} state={current?.state ?? "running"} size={32} shadow={false} tool={current?.currentTool} step={currentStep} seed="now" /> : <AgentBot type={group.type} state={current?.state ?? "idle"} size={32} shadow={false} />}
               <div style={{ minWidth: 0, flex: 1 }}>
-                <div className="now-step-label">{live ? "正在进行" : current?.state === "waiting_approval" ? "等待你的确认" : "最后一步"}</div>
-                <div className="now-step-title truncate">{detail?.currentStep ?? current?.currentStep ?? currentDisplayTitle ?? "—"}</div>
+                <div className="now-step-label">
+                  {timing?.live ? "等待退出" : live ? "正在进行" : current?.state === "waiting_approval" ? "等待你的确认" : "最后一步"}
+                  {timing && " · " + turnDuration(timing)}
+                </div>
+                <div className="now-step-title truncate" title={currentStep}>{currentStep ?? currentDisplayTitle ?? "—"}</div>
+                {timing?.live && timing.replyAt && current?.summary && (
+                  <div className="truncate" title={current.summary}>{current.summary}</div>
+                )}
                 <div className="muted hstack" style={{ gap: 12, marginTop: 4, fontSize: 12 }}>
                   <span
                     className="truncate"

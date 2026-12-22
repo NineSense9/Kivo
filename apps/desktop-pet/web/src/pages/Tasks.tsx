@@ -1,7 +1,6 @@
 import { useState } from "react";
 import {
   ArrowUpRight,
-  Download,
   Check,
   ChevronRight,
   Copy,
@@ -26,9 +25,9 @@ import { agentMeta } from "../lib/agents";
 import { relTime, basename } from "../lib/format";
 import { hashQuery } from "../lib/router";
 import { sessionRoute, transfer, directoryValid, type StudioProps } from "../lib/studio";
-import { taskRows, labels, bucket, receiptMessage, type TaskRow } from "../lib/taskRows";
+import { taskRows, labels, bucket, receiptMessage, turnTiming, turnDuration, type TaskRow } from "../lib/taskRows";
 import { unavailableLabel } from "../lib/dispatchHosts";
-import { downloadDelivery } from "../lib/collect";
+import { FileCenter, FileTransfer } from "../components/FileCenter";
 import { samples } from "./Deliveries";
 import "../styles/tasks.css";
 import type { ArtifactProof } from "../lib/types";
@@ -192,7 +191,6 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
     deliveries,
     deliveryMode,
     deliveryAction,
-    controllerCollect,
     hives,
     isDemo,
     refresh,
@@ -205,8 +203,14 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
     [agent, pickAgent] = useState(""),
     [node, pickNode] = useState(""),
     [query, search] = useState("");
-  const [caps, showCaps] = useState(false),
-    [busy, lock] = useState(false);
+  const view = hashQuery().get("view");
+  const files = view === "files", caps = view === "caps";
+  const taskRoute = (query: Record<string,string>) => {
+    const params = new URLSearchParams(query);
+    if (hashQuery().get("demo") === "1") params.set("demo", "1");
+    navigate("/tasks" + (params.size ? "?" + params : ""));
+  };
+  const [busy, lock] = useState(false);
   const [selected, choose] = useState<string | undefined>(() => {
     const id = hashQuery().get("id");
     return id ? JSON.stringify(["delivery", id]) : undefined;
@@ -264,22 +268,11 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
     d = t?.delivery,
     m = s?.metadata;
   const proof = t && rowProof(t);
+  const timing = t && (t.phase === "finishing" || (s?.metadata?.endedAt && t.phase !== "unknown"))
+    ? turnTiming(s) : undefined;
   const file = proof?.artifact ?? (!d ? m?.artifact as ArtifactProof | undefined : undefined);
   const changes = m?.managedByKivo && Array.isArray(m.changedFiles) ?
     m.changedFiles.filter((x):x is string=>typeof x==="string").slice(0,12) : [];
-  const [fetching,setFetching]=useState("");
-  const expires = proof ? Date.parse(proof.endedAt)+1800000 : 0;
-  const disabledReason = !controllerCollect ? "请在主控电脑解锁后取回" :
-    !n?.online ? "等待设备上线" : (file?.bytes ?? 0)>4194304 ? "文件超过 4 MiB，请在原设备查看" :
-    !pairedDevices.some(p=>p.nodeId===t?.nodeId && p.status==="allowed") ? "设备授权不可用" :
-    Date.now()>=expires ? "取回授权已过期，文件仍在原设备" : "";
-  const download=async()=>{
-    if(!d || fetching || disabledReason) return;
-    setFetching(d.taskId);
-    try { say(await downloadDelivery(settings.cloudUrl,settings.cloudToken!,d)); }
-    catch { say("未能完成取回，请检查网络后重试。无需重新派发"); }
-    finally { setFetching(""); }
-  };
   const startedAt =
     proof?.startedAt ?? (typeof m?.turnStartedAt === "string" ? m.turnStartedAt : s?.startedAt);
   const endedAt = proof?.endedAt ?? (typeof m?.endedAt === "string" ? m.endedAt : undefined);
@@ -386,16 +379,16 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
         </button>
       </Head>
       <nav className="tk-nav" aria-label="任务视图">
-        {[false, true].map((mode) => (
+        {([["", "任务列表"], ["caps", "执行能力"], ["files", "文件中心"]] as const).map(([mode, label]) => (
           <button
-            key={String(mode)}
-            aria-pressed={caps === mode}
+            key={mode}
+            aria-pressed={mode === (files || caps ? view : "")}
             onClick={() => {
-              showCaps(mode);
               reset();
+              taskRoute(mode ? {view:mode} : {});
             }}
           >
-            {mode ? "执行能力" : "任务列表"}
+            {label}
           </button>
         ))}
         <div className="spacer" />
@@ -410,7 +403,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
           {authLocked ? "主控尚未解锁" : "主控未连接"}，仅显示可用的本机数据。
         </p>
       )}
-      <div className="desk-tools tk-tools">
+      {!files && <div className="desk-tools tk-tools">
         <Find
           label={caps ? "搜索设备或 Agent" : "搜索任务、文件、目录或请求号"}
           value={query}
@@ -444,8 +437,10 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
             agentMeta(id).name,
           ])}
         />
-      </div>
-      {caps ? (
+      </div>}
+      {files ? (
+        <FileCenter rows={rows} openTask={(id) => taskRoute({id})}/>
+      ) : caps ? (
         <section className="tk-caps">
           <div className="tk-cap">
             <span>Agent / 设备</span>
@@ -584,12 +579,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                       </strong>
                       {file?.status==="verified" ? <>
                         <p>{d?.artifact?.source ? "与 "+d.artifact.source+" 原文一致，源文件内容未变" : "非空文件已新增或内容已更新"} · {file.bytes?.toLocaleString()} 字节</p>
-                        {d?.artifact?.collect && <div className="tk-retrieve">
-                          <button type="button" className="btn primary sm" disabled={!!fetching || !!disabledReason} onClick={()=>void download()}>
-                            <Download size={14}/>{fetching===d.taskId ? "正在取回…" : "取回文件"}
-                          </button>
-                          <span>{disabledReason || new Date(expires).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",hour12:false})+" 前可取回 · 重启后台后失效"}</span>
-                        </div>}
+                        {d?.artifact?.collect && <FileTransfer d={d}/>}
                         {file.sha256 && <div title={file.sha256}><span>SHA-256</span><code>{short(file.sha256)}</code>
                           <button className="tk-copy" aria-label="复制文件摘要" onClick={()=>void copy(file.sha256!)}><Copy size={13}/></button></div>}
                       </> : <p>{file ? fileHint[file.status] : "缺少与本次规则匹配的核验记录，请在执行设备核对文件。"}</p>}
@@ -607,10 +597,15 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                         <Activity />
                       )}
                       {t.phase === "approval" ? "审批内容" : t.phase === "unverified" ? "缺少执行结果" :
+                        t.phase === "finishing" && timing ? turnDuration(timing) :
                         t.phase==="invalidFile" && s ? "Agent 回复 · 以文件核验为准" :
                         t.phase==="error" || t.phase==="preflight" ? "需要处理" : s && ["verified","done"].includes(t.phase) ? "执行摘要" : s ? "最近动态" : "当前进度"}
                     </strong>
                     <p>{summary(t, !!n?.online)}</p>
+                    {t.phase === "finishing" && <>
+                      {timing?.replyAt && s?.summary && <p>{s.summary}</p>}
+                      <small>{d?.artifact ? "退出后才能确认执行结果和文件核验状态。" : "退出后才能确认执行结果。"}</small>
+                    </>}
                     {changes.length>0 && <details className="tk-changes" open={changes.length<4}>
                       <summary>Agent 报告的文件改动 · 未独立核验</summary>
                       {changes.map((path,i)=><button type="button" key={i} title="复制相对路径" onClick={()=>void copy(path)}><code>{path}</code><Copy size={13}/></button>)}
@@ -636,7 +631,10 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                       info("提交时间", stamp(d?.createdAt || t.approval?.createdAt || ""))}
                     {!startedAt && !endedAt && info("最近更新", stamp(t.updated))}
                     {startedAt && info("启动时间", stamp(startedAt))}
+                    {timing?.replyAt && info("最后回复", stamp(timing.replyAt))}
+                    {timing && info("结束信号", stamp(timing.turnEndedAt))}
                     {endedAt && info("退出时间", stamp(endedAt))}
+                    {timing && !timing.live && info("收尾用时", turnDuration(timing))}
                     {!proof && typeof m?.exitCode === "number" && info("退出码", String(m.exitCode))}
                     {info(
                       "请求编号",

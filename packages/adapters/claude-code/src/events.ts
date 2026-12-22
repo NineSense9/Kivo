@@ -15,19 +15,30 @@ export function claudeEvent(run: ManagedRun, line: string) {
     if (steps.length > 60) steps.shift();
   }
   if (e.type === "result") {
+    run.turnEndedAt ??= now;
     run.completedTurn = true;
-    if (e.is_error !== false || e.subtype !== "success") { run.failedTurn = true; return; }
+    if (e.is_error !== false || e.subtype !== "success") {
+      run.failedTurn = true;
+      run.summary = "Agent 报告本轮执行失败";
+      return;
+    }
     const u = e.usage;
     if (count(u?.input_tokens) && count(u?.output_tokens))
       run.usage = {inputTokens:u.input_tokens, outputTokens:u.output_tokens,
         cacheReadTokens:count(u.cache_read_input_tokens) ? u.cache_read_input_tokens : undefined};
     if (typeof e.result === "string" && e.result.trim()) {
+      run.replyAt ??= now;
       run.summary = e.result.trim().slice(0,240);
       push({id:"result",kind:"message",title:"回复用户",detail:e.result.slice(0,8192),status:"done",startedAt:now});
     } else run.summary = "已收到本轮结束事件";
     return;
   }
   if (!Array.isArray(e.message?.content)) return;
+  if (run.turnEndedAt && e.message.content.length) {
+    run.completedTurn = false;
+    run.turnEndedAt = run.replyAt = undefined;
+    run.summary = "等待 Agent 输出";
+  }
   const pending = run.pendingTools ??= new Set();
   for (const item of e.message.content) {
     const use = e.type === "assistant" && item?.type === "tool_use";

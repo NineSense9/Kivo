@@ -102,13 +102,15 @@ export function AgentDetail({ group, navigate }: Props) {
   const [busyAction, setBusyAction] = useState(false);
   const [toast, showToast] = useToast();
 
+  const [collapsed,collapse]=useState(false);
   const sessionMeta = settings.sessionMeta ?? {};
   const sessions = useMemo(() => {
     const raw = group?.sessions ?? [];
     return [...raw].sort((a, b) => {
       const pa = isSessionPinned(a, sessionMeta) ? 1 : 0;
       const pb = isSessionPinned(b, sessionMeta) ? 1 : 0;
-      return pb - pa;
+      const live=(state:string)=>Number(["running","thinking","waiting_approval"].includes(state));
+      return live(b.state)-live(a.state)||pb-pa||Date.parse(b.updatedAt)-Date.parse(a.updatedAt);
     });
   }, [group?.sessions, sessionMeta]);
   const filteredSessions = useMemo(() => {
@@ -174,7 +176,7 @@ export function AgentDetail({ group, navigate }: Props) {
   }, [key, live]);
 
   const filteredSteps = useMemo(() => {
-    const raw = [...(detail?.steps ?? [])].reverse();
+    const raw = [...(detail?.steps ?? [])].filter(s=>s.kind!=="thinking"||s.detail?.trim()).reverse();
     if (tlFilter === "tools") return raw.filter((s) => s.kind === "tool" || s.kind === "error" || s.kind === "approval");
     if (tlFilter === "key") {
       return raw.filter((s) => {
@@ -187,6 +189,18 @@ export function AgentDetail({ group, navigate }: Props) {
   }, [detail, tlFilter]);
 
   const steps = useMemo(() => filteredSteps.slice(0, limit), [filteredSteps, limit]);
+
+  const turns=useMemo(()=>{
+    const visible=new Set(steps);
+    const groups:TimelineStep[][]=[];
+    let current:TimelineStep[]=[];
+    for (const s of detail?.steps??[]){
+      const boundary=(s.kind==="phase"&&/开始|started/i.test(s.title)) || s.kind==="user"&&current.some(p=>p.kind!=="phase");
+      if(!groups.length||boundary){current=[];groups.push(current)}
+      current.push(s);
+    }
+    return groups.map((entries,i)=>({n:i+1,items:entries.filter(x=>visible.has(x))})).filter(t=>t.items.length).reverse();
+  },[steps,detail]);
 
   const m = detail?.metrics;
   // A managed CLI entry currently reports one launch, without model usage or a tool trace.
@@ -256,12 +270,13 @@ export function AgentDetail({ group, navigate }: Props) {
             {meta.vendor} · {meta.blurb}
           </div>
           <div className="agent-hero-tags">
+            {hashQuery().get("node")&&<button className="tag" onClick={()=>navigate("/agent/"+group.type)}>全部设备</button>}
             {group.hosts.map((h) => (
-              <span key={h.node.nodeId} className={`tag${h.adapter.running ? " on" : ""}`}>
+              <button aria-pressed={hashQuery().get("node")===h.node.nodeId} onClick={()=>navigate("/agent/"+group.type+"?node="+encodeURIComponent(h.node.nodeId))} key={h.node.nodeId} className={`tag${h.adapter.running ? " on" : ""}`}>
                 <span className={`dot ${h.node.online ? "ok" : "muted"}`} />
                 {h.node.displayName}
                 {h.adapter.running ? <span className="dim">· 运行中</span> : null}
-              </span>
+              </button>
             ))}
             {group.hosts[0] && (
               <>
@@ -277,7 +292,7 @@ export function AgentDetail({ group, navigate }: Props) {
           </div>
         </div>
         <div className="page-actions" style={{ position: "relative" }}>
-          <button
+          <details className="agent-more"><summary className="btn ghost" aria-label="更多操作">•••</summary><button
             className="btn ghost"
             onClick={async () => {
               if (isHidden) {
@@ -293,10 +308,7 @@ export function AgentDetail({ group, navigate }: Props) {
             {isHidden ? <Eye /> : <EyeOff />}
             {isHidden ? "恢复显示" : "隐藏"}
           </button>
-          <button className="btn" onClick={() => void refresh()}>
-            <RefreshCw />
-            刷新
-          </button>
+          </details>
           <button className="btn primary" disabled={!dispatchable}
             onClick={() => navigate("/dispatch?" + new URLSearchParams({agent: group.type, ...(deviceId ? {node:deviceId} : {})}))}
             title={dispatchable ? "" : "当前设备暂不支持远程派发"}>
@@ -306,7 +318,7 @@ export function AgentDetail({ group, navigate }: Props) {
         </div>
       </section>
 
-      {group.installed && <QuotaCard key={deviceId} group={group} nodeId={deviceId} />}
+      {group.installed && <div className="compare-quota">{group.hosts.map(h=><QuotaCard key={h.node.nodeId} group={group} nodeId={h.node.nodeId}/>)}</div>}
 
       {sessions.length === 0 ? (
         <div className="card">
@@ -317,14 +329,14 @@ export function AgentDetail({ group, navigate }: Props) {
           </Empty>
         </div>
       ) : (
-        <div className="detail-layout">
-          <div className="card session-card">
+        <div className={"detail-layout"+(collapsed?" wide-timeline":"")}>
+          {!collapsed&&<div className="card session-card">
             <div className="card-head" style={{ paddingBottom: 6 }}>
               <div className="card-title">
                 <ListChecks />
                 会话
               </div>
-              <span className="card-sub">
+              <button className="btn sm ghost" aria-label="收起会话" title="收起会话" onClick={()=>collapse(true)}>收起</button><span className="card-sub">
                 {sessionQuery ? `${filteredSessions.length}/${sessions.length}` : `${sessions.length} 个`}
               </span>
             </div>
@@ -380,9 +392,10 @@ export function AgentDetail({ group, navigate }: Props) {
                 );
               })}
             </div>
-          </div>
+          </div>}
 
           <div style={{ minWidth: 0 }}>
+            {collapsed&&<button className="btn sm ghost" style={{marginBottom:8}} onClick={()=>collapse(false)}><ListChecks/>展开会话</button>}
             <div className={`now-step ${nowTone}`}>
               {live ? <AgentBot type={group.type} state={current?.state ?? "running"} size={32} shadow={false} tool={current?.currentTool} step={currentStep} seed="now" /> : <AgentBot type={group.type} state={current?.state ?? "idle"} size={32} shadow={false} />}
               <div style={{ minWidth: 0, flex: 1 }}>
@@ -463,7 +476,7 @@ export function AgentDetail({ group, navigate }: Props) {
                   </button>
                 )}
                 {group.hosts.some((h) => h.node.nodeId === current.nodeId && h.adapter.capabilities.l2Dispatch) && (
-                  <button className="btn sm" onClick={() => setFollowOpen((v) => !v)}>
+                  <button className="btn sm primary" onClick={() => setFollowOpen((v) => !v)}>
                     <Send />
                     快速追问
                   </button>
@@ -646,11 +659,11 @@ export function AgentDetail({ group, navigate }: Props) {
             <div className="grid g-4" style={{ marginBottom: 16 }}>
               <div className="card metric">
                 <div className="metric-label">
-                  <Gauge style={{ color: "#93c5fd" }} /> 输出速度
+                  <Gauge style={{ color:live?"#93c5fd":"var(--text-3)" }} /> {live?"输出速度":"上次均速"}
                 </div>
                 <div className="metric-speed-row">
-                  <div className="metric-value" style={{ color: liveTps ? "#cfe0ff" : undefined }}>
-                    {fmtTps(liveTps ?? m?.lastTokPerSec)}
+                  <div className="metric-value" style={{ color: liveTps ? "var(--run)" : "var(--text-2)" }}>
+                    {fmtTps(live ? liveTps : m?.avgTokPerSec)}
                     <small>tok/s</small>
                   </div>
                   {(m?.tokPerSecHistory?.length ?? 0) >= 2 && (
@@ -680,7 +693,7 @@ export function AgentDetail({ group, navigate }: Props) {
                 </div>
                 <div className="metric-value">
                   {launchOnly ? "—" : m?.stepCount ?? "—"}
-                  <small>/ {launchOnly ? "—" : m?.toolCalls ?? "—"}</small>
+                  <small> 步 · {launchOnly ? "—" : m?.toolCalls ?? "—"} 次工具</small>
                 </div>
                 <div className="metric-sub">
                   <span>{launchOnly ? "执行明细未上报" : plan.length ? `计划 ${planDone}/${plan.length}` : "无显式计划"}</span>
@@ -778,7 +791,9 @@ export function AgentDetail({ group, navigate }: Props) {
               ) : (
                 <>
                   <div className={`timeline${tlExpanded ? " expanded" : ""}`}>
-                    {steps.map((s) =>
+                    {turns.map(({n,items},i)=><details className="turn-card" key={key+"-"+n+"-"+turns[0].n} open={i===0}>
+                     <summary>第 {n} 轮 <small>{items.length} 步</small></summary>
+                     {items.map((s) =>
                       s.kind === "phase" ? (
                         <div key={s.id} className="tl-phase-line">
                           {s.title}
@@ -791,7 +806,7 @@ export function AgentDetail({ group, navigate }: Props) {
                           onToggle={() => setOpenRows((prev) => ({ ...prev, [s.id]: !prev[s.id] }))}
                         />
                       )
-                    )}
+                    )}</details>)}
                     {filteredSteps.length > limit && (
                       <div className="tl-more">
                         <button className="btn sm ghost" onClick={() => setLimit((n) => n + 30)}>
@@ -803,7 +818,7 @@ export function AgentDetail({ group, navigate }: Props) {
                   </div>
                   <div className="tl-foot">
                     <span>
-                      显示 {steps.length} / {filteredSteps.length} 步 · 最新在上
+                      显示 {steps.length} / {filteredSteps.length} 步 · 最新轮在上，轮内正序
                     </span>
                     <span className="dim">来源 {detail?.source ?? "—"}</span>
                   </div>

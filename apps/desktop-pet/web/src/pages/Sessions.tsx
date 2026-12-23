@@ -1,3 +1,4 @@
+import {localPrices,SessionSort,usageStats} from "../components/SessionSort";
 import { History } from "./History";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, Folder, RefreshCw } from "lucide-react";
@@ -26,9 +27,13 @@ export function Sessions({ groups, navigate }: StudioProps) {
   const notes = useLibrary<Note>("notes");
   const [saved, mark] = useState(false);
   const sessionKey = (s: AgentSessionSnapshot) => JSON.stringify([s.nodeId, s.adapterType, s.sessionId]);
+  const [sort,order]=useState("updated-desc");
+  const prices=localPrices(), by=sort.split("-")[0] as "tokens"|"updated"|"cost";
+  const stats=(s:AgentSessionSnapshot)=>usageStats(s,prices);
   const all = groups
     .flatMap((g) => g.sessions)
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    .sort((a, b) => Number(stats(a)[by]==null)-Number(stats(b)[by]==null) ||
+      ((stats(a)[by]??0)-(stats(b)[by]??0))*(sort.endsWith("asc")?1:-1));
   const host = (s: AgentSessionSnapshot) => nodes.find((n) => n.nodeId === s.nodeId)?.displayName || s.nodeId;
   const title = (s: AgentSessionSnapshot) => sessionDisplayTitle(s, settings.sessionMeta);
   const active = all.find((s) => sessionKey(s) === pick);
@@ -123,7 +128,7 @@ export function Sessions({ groups, navigate }: StudioProps) {
       ) : !pick ? (
         <>
           <div className="desk-tools">
-            <Filter
+            <SessionSort value={sort} change={x=>{order(x);group(false)}}/><Filter
               value={type}
               set={filter}
               label="会话 Agent"
@@ -148,7 +153,7 @@ export function Sessions({ groups, navigate }: StudioProps) {
                 <summary>
                   <ChevronDown />
                   <Folder />
-                  <b>{mode ? basename(ss[0].workspacePath) || "未上报目录" : "最近更新"}</b>
+                  <b>{mode ? basename(ss[0].workspacePath) || "未上报目录" : "全部会话"}</b>
                   {mode && (
                     <small className="truncate">
                       {host(ss[0])}　{ss[0].workspacePath}
@@ -160,7 +165,8 @@ export function Sessions({ groups, navigate }: StudioProps) {
                 {ss.map((s) => (
                   <button key={sessionKey(s)} className="archive-item" onClick={() => select(sessionKey(s))}>
                     <AgentIcon type={s.adapterType} size={21} />
-                    <b className="truncate">{title(s)}</b>
+                    <b className="truncate"><code className="thread-id">{s.sessionId.slice(-7)}</code>{title(s)}
+                    <small className="library-cost">{stats(s).tokens?.toLocaleString()??"—"} tokens · 估算 {stats(s).cost==null?"—":"$"+stats(s).cost!.toFixed(4)}</small></b>
                     <span>{agentMeta(s.adapterType).name}</span>
                     <small>{STATE_META[s.state].label}</small>
                     <small>{relTime(s.updatedAt)}</small>

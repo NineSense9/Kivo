@@ -28,3 +28,5 @@ createRoot(document.getElementById("root")!).render(
     </KivoProvider>
   </StrictMode>
 );
+
+import "./styles/experience.css";

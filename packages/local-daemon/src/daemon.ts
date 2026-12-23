@@ -85,7 +85,7 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Kivo-Risk",
   });
   res.end(JSON.stringify(payload));
 }
@@ -504,8 +504,14 @@ export class KivoLocalDaemon {
       };
     }
 
-    const auto=this.policy.mode==="smart"||this.policy.mode==="turbo";
-    if (request.approvalEach || (request.artifact?.collect && this.policy.mode!=="turbo") || finalDecision === "require_approval" ||
+    let auto=this.policy.mode==="smart"||this.policy.mode==="turbo";
+    if(this.policy.mode==="smart"){
+      try{
+        const dir=dispatchCwd(request.workspacePath);
+        if(!request.workspacePath || request.sessionId || path.relative(path.resolve(dir),fs.realpathSync(dir)))auto=false;
+      }catch{auto=false}
+    }
+    if ((this.policy.mode==="smart"&&!auto) || request.approvalEach || (request.artifact?.collect && this.policy.mode!=="turbo") || finalDecision === "require_approval" ||
         (!auto && (request.lean || request.codexSandbox==="workspace-write" || request.artifact))) {
       const approvalId = `apr-${crypto.randomUUID().slice(0, 8)}`;
       const now = Date.now();

@@ -14,6 +14,7 @@ export interface KivoSettings {
   quotaUsed: boolean;
   lowQuota: number;
   pollSeconds: number;
+  fontStyle?: "modern"|"book"|"clear"|"mono";
   surface: "graphite" | "midnight" | "slate" | "light";
   accent: "blue" | "mint" | "violet";
   botStyle: "pixel" | "vector";
@@ -49,7 +50,7 @@ export const DEFAULT_SETTINGS: KivoSettings = {
   cloudToken: "",
   userName: "",
   compact:false, collapsed:false, reduced:false, hideSpeed:false, quotaUsed:false, lowQuota:15, pollSeconds:60,
-  surface:"graphite", accent:"blue",
+  fontStyle:"modern",surface:"graphite", accent:"blue",
   botStyle: "pixel",
   agentIndicator: "dot",
   botBody: "pearl",

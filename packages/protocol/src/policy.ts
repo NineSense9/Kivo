@@ -108,7 +108,8 @@ function routine(config:PolicyConfig,req:PolicyEvaluationRequest) {
   if(!["modify_files","cross_machine","dispatch_task"].includes(req.actionClass))return false;
   const text=(req.command||"").normalize("NFKC").trim().toLowerCase();
   if(!text)return req.actionClass==="modify_files";
-  if(/删除|移除|删|清空|清理|覆盖|推送|提交|发布|上传|外发|发送|联网|运行|执行|终端|命令|脚本|共享|授权|权限|安装|下载|移动|销毁|格式化|转发|粘贴|打开|忽略|外部|同步|网络|微信|邮箱|远程|系统|[&|;<>\x60$\\/:]|\.\.|\b(?:rm|del|delete|push|post|send|export|publish|curl|wget|upload|remove|move|exec|run|shell|powershell|cmd|git|http|ssh)\b/i.test(text))return false;
+  if(/传给|传到|传至|发给|寄给|分享|投递|通知|外传|公布|推到|邮件|清除|抹除|擦除|删除|移除|删|清空|清理|覆盖|推送|提交|发布|上传|外发|发送|联网|运行|执行|终端|命令|脚本|共享|授权|权限|安装|下载|移动|销毁|格式化|转发|粘贴|打开|忽略|外部|同步|网络|微信|邮箱|远程|系统|[&|;<>\x60$\\/:]|\.\.|\b(?:rm|del|delete|push|post|send|export|publish|curl|wget|upload|remove|move|exec|run|shell|powershell|cmd|git|http|ssh)\b/i.test(text))return false;
+  if(/[，,;；。\n]/.test(text.replace(/[。.]$/,"")))return false;
   return /^(?:请)?(?:生成|整理|读取|查询|查看|汇总|检查|统计|复制|修改|写入|更新|新增|分析|总结|根据|copy\b|read\b|write\b|summarize\b|create\b)/i.test(text);
 }
 

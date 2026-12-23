@@ -51,12 +51,12 @@ export function TemplateBody({
   body,
   apply,
   label,
-  copy = true,
+  copy = true,chat,
 }: {
   body: string;
   apply: (s: string) => void;
   label: string;
-  copy?: boolean;
+  copy?: boolean;chat?:(text:string)=>void;
 }) {
   const [values, set] = useState(new Map<string, string>()),
     [msg, tell] = useState("");
@@ -91,10 +91,11 @@ export function TemplateBody({
         <small>{(ready || body).length} 字符</small>
       </div>
       <div className="snippet-body">
-        {ready ?? body.replace(/\{\{\s*([^{}]+?)\s*\}\}/gu, (raw, k: string) => values.get(k.trim()) || raw)}
+        {body.split(/(\{\{\s*[^{}]+?\s*\}\})/gu).map((part,i)=>i%2?<mark key={i}>{values.get(part.slice(2,-2).trim())||part}</mark>:part)}
       </div>
       <div className="desk-actions">
         <small role="status">{msg || (!ready ? "请先填写全部变量" : "")}</small>
+        {chat&&<button className="btn sm" disabled={!ready} onClick={()=>ready&&chat(ready)}>填入对话</button>}
         {copy && (
           <button
             className="btn sm"

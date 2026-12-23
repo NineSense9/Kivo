@@ -32,6 +32,7 @@ import { useKivo } from "../lib/store";
 
 export const prefSections = [
   ["general", "通用", SlidersHorizontal],
+  ["fonts", "外观与字体", BookOpen],
   ["agents", "Agent 与额度", Folders],
   ["pet", "桌宠与工位", Sparkles],
   ["network", "连接设置", MonitorSmartphone],
@@ -136,7 +137,8 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
           </button>
 
           {item("pilot", "Kivo 调度", <Sparkles />)}
-          {item("tasks","任务中心",<PanelsTopLeft />)}
+          {item("tasks","任务中心",<PanelsTopLeft />,needsCheck>0?<span className="nav-badge">{needsCheck}</span>:undefined)}
+          {item("files","文件中心",<Folders/>)}
           {item(
             "devices",
             "设备中心",
@@ -188,7 +190,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
                     <span className="agent-row-name truncate">{g.meta.name}</span>
                   </span>
                   <span className="agent-row-sub">
-                    {settings.agentIndicator === "bot" && <StateDot state={g.state} />}
+                    
                     <span className="truncate" title={sub}>
                       {g.active.length > 0
                         ? STATE_META[g.state].label +
@@ -198,7 +200,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
                   </span>
                 </span>
                 <span className="agent-indicator">
-                  {settings.agentIndicator === "dot" ? (
+                  {g.state==="idle" ? <span className="idle-orb"/> : settings.agentIndicator === "dot"||!["running","thinking","waiting_approval"].includes(g.state) ? (
                     <GlowDot state={g.state} progress={g.active.length > 0 ? g.lead?.progress : undefined} />
                   ) : (
                     <AgentBot
@@ -226,8 +228,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
             <Hexagon />,
             buzzingWorkers > 0 ? <span className="nav-badge soft">{buzzingWorkers}</span> : undefined,
           )}
-          {item("dispatch", "派发任务", <Send />)}
-          {item("deliveries", "派发记录", <ListChecks />,needsCheck>0?<span className="nav-badge">{needsCheck}</span>:undefined)}
+
           {item(
             "approvals",
             "审批中心",

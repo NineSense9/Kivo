@@ -29,6 +29,9 @@ export function Editor({
         />
       </label>
       <label>
+        分类标签
+        <input className="input" maxLength={18} value={v.category||""} placeholder="例如 工程、写作" onChange={e=>set({...v,category:e.target.value})}/>
+      </label><label>
         提示词正文
         <textarea
           className="input"
@@ -66,8 +69,8 @@ export function Prompts({ navigate }: StudioProps) {
     [q, query] = useState(""),
     [picked, select] = useState(""),
     [builtIn, examples] = useState(false);
-  const showing: Note[] = (builtIn ? recipes : items)
-    .filter((n) => (n.title + "\n" + n.body).toLowerCase().includes(q.trim().toLowerCase()))
+  const showing: Note[] = ((builtIn ? recipes : items) as Note[])
+    .filter((n) => (n.title + "\n" + n.body+(n.category||"")).toLowerCase().includes(q.trim().toLowerCase()))
     .sort((a: Note, b: Note) => Number(!!b.star) - Number(!!a.star));
   const current = showing.find((n) => n.id === picked) ?? showing[0];
   const toggle = (on: boolean) => {
@@ -139,7 +142,7 @@ export function Prompts({ navigate }: StudioProps) {
                   </span>
                   <small className="truncate">{n.body}</small>
                   <small>
-                    {fields(n.body).length ? fields(n.body).length + " 个变量" : "固定指令"}　·　
+                    <span className="note-topic">{n.category||(builtIn?"示例":"通用")}</span> {fields(n.body).length ? fields(n.body).length + " 个变量" : "固定指令"}　·　
                     {n.body.length} 字符
                   </small>
                 </button>
@@ -187,7 +190,7 @@ export function Prompts({ navigate }: StudioProps) {
             </div>
             <TemplateBody
               body={current.body}
-              label="填入派发"
+              label="填入派发" chat={body=>transfer(navigate,"chat",{body})}
               apply={(body) => transfer(navigate, "dispatch", { body })}
             />
           </div>

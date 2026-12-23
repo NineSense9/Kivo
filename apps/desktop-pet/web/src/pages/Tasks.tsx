@@ -226,13 +226,15 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
     [agent, pickAgent] = useState(""),
     [node, pickNode] = useState(""),
     [query, search] = useState("");
-  const view = hashQuery().get("view");
+  const standalone=location.hash.split("?")[0]==="#/files";
+  const view = standalone?"files":hashQuery().get("view");
   const files = view === "files", caps = view === "caps";
   const taskRoute = (query: Record<string,string>) => {
     const params = new URLSearchParams(query);
     if (hashQuery().get("demo") === "1") params.set("demo", "1");
     navigate("/tasks" + (params.size ? "?" + params : ""));
   };
+  const {controllerPolicy,policy}=useKivo();
   const [busy, lock] = useState(false);
   const [selected, choose] = useState<string | undefined>(() => {
     const id = hashQuery().get("id");
@@ -384,7 +386,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
     ) : null;
   return (
     <div className="page-inner workdesk tasks">
-      <Head title="任务中心">
+      <Head title={standalone?"文件中心":"任务中心"}>
         {!isDemo && !authLocked && settings.cloudToken && link.cloud==="online" &&
           /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(settings.cloudUrl) &&
           <button className="btn sm" title="近 24 小时的传输与任务耗时、校验摘要，不含正文和路径"
@@ -426,7 +428,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
           新建任务
         </button>
       </Head>
-      <nav className="tk-nav" aria-label="任务视图">
+      {!standalone&&<nav className="tk-nav" aria-label="任务视图">
         {([["", "任务列表"], ["caps", "执行能力"], ["files", "文件中心"]] as const).map(([mode, label]) => (
           <button
             key={mode}
@@ -444,7 +446,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
           <Monitor size={14} />
           {devices.filter((n) => n.online).length} / {devices.length} 台在线
         </small>
-      </nav>
+      </nav>}
       {!isDemo && link.cloud !== "online" && (
         <p className="tk-note">
           <WifiOff size={14} />
@@ -799,7 +801,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                       <button
                         disabled={busy}
                         className="btn danger sm"
-                        onClick={() => ask({ key: t.key, identity, action: "stop" })}
+                        onClick={() => (controllerPolicy??policy)?.mode==="turbo"?void act("stop"):ask({ key: t.key, identity, action: "stop" })}
                       >
                         <Square />
                         停止执行

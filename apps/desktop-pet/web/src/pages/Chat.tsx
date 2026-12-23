@@ -1,7 +1,7 @@
 import {compactContext,memoryBudget,type Dialogue} from "../../../../../packages/protocol/src/compact";
 import {PermissionMode} from "../components/PermissionMode";
 import { localAction, currentProjects, validProject } from "../lib/localActions";
-import { transfer, type Draft } from "../lib/studio";
+import { getDraft,clearDraft,transfer, type Draft } from "../lib/studio";
 import { agentMeta } from "../lib/agents";
 import { Head } from "../components/Desk";
 import { ArrowUpRight, FolderOpen, Keyboard, Monitor, Square } from "lucide-react";
@@ -80,7 +80,8 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
     save([selected,{...threads[0],msgs,manual},...threads.slice(1)].filter((t,i,all)=>i===0||(t.msgs.length>1&&all.findIndex(x=>x.id===t.id)===i)));
     setMsgs(selected.msgs);force(!!selected.manual);setInput("");
   }
-  const [input, setInput] = useState("");
+  const [input, setInput] = useState(()=>getDraft()?.body??"");
+  useEffect(()=>{clearDraft()},[]);
   const [busy, setBusy] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -398,7 +399,7 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
             {threads.map((t,i)=><option key={t.id} value={t.id}>{(i?t.msgs:msgs).find(m=>m.role==="me")?.text.slice(0,26)||"新会话"}</option>)}</select>
             <button onClick={onCall}><Phone/>发起语音通话</button>
             <h3>在途任务 · {running.length}</h3>
-            {running.slice(0,3).map(r=><button key={r.requestId} onClick={()=>navigate("/tasks?request="+encodeURIComponent(r.requestId))}><span className="truncate">{r.adapterType} · {r.targetNodeId}</span><small>{r.status==="approval"?"待审批":"跟踪中"}</small></button>)}
+            {running.slice(0,3).map(r=><button key={r.requestId} onClick={()=>navigate("/tasks?id="+encodeURIComponent(r.taskId))}><span className="truncate">{r.adapterType} · {r.targetNodeId}</span><small>{r.status==="approval"?"待审批":"跟踪中"}</small></button>)}
             {!running.length&&<p>当前没有待跟进的任务</p>}
           </section>
           <section>

@@ -146,9 +146,7 @@ export function QuotaCard({ group, nodeId }: { group: AgentGroup; nodeId?: strin
         </div>
         <div className="hstack" style={{ gap: 8 }}>
           {quota && <span className="card-sub">来源 {quota.source}</span>}
-          <button className="btn sm ghost icon" title="手动刷新额度（后台每 1 分钟静默更新）" disabled={loading} onClick={() => void load(true, false)}>
-            <RefreshCw className={loading ? "spin" : undefined} />
-          </button>
+          {loading&&<RefreshCw size={13} className="spin"/>}
         </div>
       </div>
       <div style={{ padding: "12px 20px 16px" }}>

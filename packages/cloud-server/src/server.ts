@@ -216,7 +216,7 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Kivo-Risk",
   });
   res.end(JSON.stringify(payload));
 }
@@ -833,15 +833,33 @@ export class KivoCloudServer {
     return [
       "你是 Kivo，用户的独立多机多 Agent 控制面总管家。",
       "请结合下方实时多机集群数据，用自然、简洁、准确的中文回答用户问题。",
-      "若用户明确要求给某个支持派活的 Agent 派发任务，或明确要求批准/拒绝某个待审批项，请在回答末尾追加一行动作标签（普通问答、闲聊或查询状态时严禁输出标签）：",
+      "仅当用户本条指令明确包含派发、节点 ID、Agent 和任务原文时，请在回答末尾追加一行动作标签（普通问答、闲聊或查询状态时严禁输出标签）：",
       '- 派发任务：<kivo_action>{"type":"dispatch","adapterType":"设备上可派活的类型标识","prompt":"具体任务说明","workspacePath":"目标设备的绝对目录","nodeId":"目标设备ID"}</kivo_action>',
-      '- 处理审批：<kivo_action>{"type":"resolve_approval","approvalId":"apr-xxxx","nodeId":"可选设备ID","allow":true}</kivo_action>',
+      "所有授权、审批请引导到审批中心。",
       "有多个可能的目标时先询问用户。严格保留用户指定的设备与目录，不能猜测目录。",
       "输出动作标签前先简短说明即将提交什么操作（系统会自动执行并附带真实策略校验结果，切勿编造执行结果）。",
       "",
       "[实时集群状态]",
       context,
     ].join("\n");
+  }
+
+  // Only one dispatch that is grounded in the current message may become an action.
+  // Re-parse the actual JSON rather than looking for type strings inside untrusted text.
+  private authorizedReply(raw:string, message:string) {
+    let sent=false;
+    return raw.replace(/<kivo_action>([\s\S]*?)<\/kivo_action>/gi,(_,json:string)=>{
+      try {
+        const a=JSON.parse(json);
+        if(!sent && a.type==="dispatch" && /^(?:请|帮我|请帮我)?(?:派发|派给|让.+执行|调度|dispatch\b)/i.test(message.trim())
+          && [a.prompt,a.nodeId,a.adapterType].every(x=>typeof x==="string"&&x.trim()&&message.toLowerCase().includes(x.toLowerCase()))
+          && (!a.workspacePath||message.includes(a.workspacePath))){
+          sent=true;
+          return "<kivo_action>"+JSON.stringify(a)+"</kivo_action>";
+        }
+      } catch { /* malformed action must never execute */ }
+      return "请到调度或审批中心核对。";
+    });
   }
 
   private async executeChatActions(rawReply: string): Promise<{ cleanReply: string; actions: ChatActionOutcome[] }> {
@@ -1014,10 +1032,7 @@ export class KivoCloudServer {
         yield { type: "token", text: pendingBuf };
       }
 
-      // A remembered instruction or an assistant response cannot authorize a dispatch or approve a request.
-      const explicit=/^(?:请|帮我|请帮我)?(?:派发|派给|让.+执行|调度|dispatch\b)/i.test(message.trim());
-      const visible=rawReply.replace(/<kivo_action>[\s\S]*?<\/kivo_action>/gi,tag=>
-        explicit && /"type"\s*:\s*"dispatch"/.test(tag) && !/resolve_approval/.test(tag)?tag:"请到调度或审批中心核对。");
+      const visible=this.authorizedReply(rawReply,message);
       const { cleanReply, actions } = await this.executeChatActions(visible);
       for (const action of actions) {
         yield { type: "action", action };

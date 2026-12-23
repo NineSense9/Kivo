@@ -1,3 +1,4 @@
+import {PermissionMode} from "../components/PermissionMode";
 import { useEffect, useState } from "react";
 import { Ban, CheckCircle2, Eye, FolderLock, FolderSearch, Plus, Rocket, Save, ShieldHalf, Trash2, X } from "lucide-react";
 import { Switch, useToast } from "../components/ui";
@@ -9,8 +10,8 @@ import type { ActionClass, PermissionRule, PolicyConfig } from "../lib/types";
 
 const TIERS = [
   { id: "observer", name: "只读观察", icon: Eye, color: "#94a3b8", desc: "只看不动：监控状态、汇报进度、发告警，拒绝一切远程写入与派活。" },
-  { id: "copilot", name: "半托管", icon: ShieldHalf, color: "#60a5fa", desc: "推荐。白名单目录内常规任务直接放行；删除、推送、跨机、操控桌面等敏感动作必须审批。" },
-  { id: "autopilot", name: "全托管", icon: Rocket, color: "#34d399", desc: "白名单目录内全自动执行，只拦截命令黑名单。适合隔离的实验机。" },
+  { id: "copilot", name: "半托管", icon: ShieldHalf, color: "#60a5fa", desc: "允许调度，启用时先按请求批准逐项核对。" },
+  { id: "autopilot", name: "全托管", icon: Rocket, color: "#34d399", desc: "兼容旧版策略。切换后需单独选择执行权限，不会自动开启完全访问。" },
 ] as const;
 
 const ACTIONS: Array<{ id: ActionClass | "*"; label: string }> = [
@@ -86,7 +87,7 @@ export function Policy() {
           <div className="page-title">权限策略</div>
           <div className="page-desc">决定 Kivo 能替你做到哪一步。策略同时下发到云端与本机节点，两端独立校验，以更严格的结果为准。</div>
         </div>
-        <div className="page-actions">
+        <div className="page-actions"><PermissionMode/>
           <button className="btn primary" disabled={saving || !policy} onClick={() => void save()}>
             <Save />
             {saving ? "等待确认…" : "保存策略"}
@@ -108,7 +109,7 @@ export function Policy() {
       <div className="grid g-3" style={{ marginBottom: 16 }}>
         {TIERS.map((t) => {
           const Icon = t.icon;
-          const on = !draft.mode && draft.tier === t.id;
+          const on = draft.tier === t.id;
           return (
             <button key={t.id} className={`tier-card${on ? " on" : ""}`} onClick={() => set({ tier: t.id,mode:"strict" })}>
               {on && <CheckCircle2 className="tier-check" />}
@@ -128,7 +129,7 @@ export function Policy() {
             <FolderLock />
             工作目录白名单
           </div>
-          <div className="card-sub">留空表示不限制。白名单外的派活会进入审批。</div>
+          <div className="card-sub">{draft.mode==="smart"?"只有明确列出的目录可以放行常规操作，留空时须审批。":draft.mode==="turbo"?"完全访问不受目录白名单限制，仍保留禁止规则。":draft.mode==="strict"?"请求批准模式下仍需逐次核对。":"留空表示不限制。白名单外的派活会进入审批。"}</div>
           <div className="chips">
             {draft.workspaceWhitelist.map((p) => (
               <span key={p} className="chip mono">

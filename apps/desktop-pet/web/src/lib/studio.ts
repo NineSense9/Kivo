@@ -4,7 +4,7 @@ import type { AgentGroup } from "./aggregate";
 import type { AgentSessionSnapshot } from "./types";
 
 export type StudioProps = { groups: AgentGroup[]; navigate: (path: string) => void };
-export type Note = { id: string; title: string; body: string; star?: boolean };
+export type Note = { category?:string; id: string; title: string; body: string; star?: boolean };
 export type Addon = {
   name: string;
   description: string;

@@ -297,6 +297,15 @@ export function SettingsPage({ section, navigate }: { section: string; navigate:
   return (
     <div className={"page-inner workdesk preferences " + (section === "pet" ? "pet-page" : "")}>
       <Head title={prefSections.find((t) => t[0] === section)?.[1] || "通用"} />
+      {section==="fonts"&&<section className="font-studio">
+        <p>选择后立即应用到当前设备。缺少指定字体时使用系统字体。</p>
+        <div className="font-choices">{([["modern","现代默认","清晰紧凑，日常调度"],["book","Claude 书卷风","温润衬线，长文阅读"],["clear","Kimi 清润风","舒展字距，报表核对"],["mono","极客等宽风","对齐代码，调试排查"]] as const).map(([id,name,desc])=>
+        <button key={id} data-choice={id} data-font={id} aria-pressed={(s.fontStyle||"modern")===id} onClick={()=>change({fontStyle:id})}>
+        <b>{name}</b><small>{desc}</small>
+        <p>让设备各司其职。<br/>One studio, many agents.</p>
+        <code>kivo.run("简报")</code><div><span>输出速率</span><strong>128.06 <small>tok/s</small></strong></div></button>)}</div>
+        <button className="btn sm" onClick={()=>navigate("/settings/general")}>配色与密度</button>
+      </section>}
       {section === "general" && (
         <>
           <h2>外观</h2>

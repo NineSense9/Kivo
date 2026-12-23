@@ -43,7 +43,7 @@ const TITLES: Record<string, string> = {
   usage: "用量分析",
 
   hive: "蜂巢模式",
-  tasks: "任务中心",
+  files:"文件中心",tasks: "任务中心",
   deliveries: "派发记录",
   dispatch: "派发任务",
   approvals: "审批中心",
@@ -149,6 +149,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
     case "hive":
       content = <HivePage groups={groups} navigate={navigate} />;
       break;
+    case "files":
     case "tasks":
       content = <Tasks key={window.location.hash} navigate={navigate} />;
       break;
@@ -196,7 +197,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
       data-density={settings.compact ? "compact" : "normal"}
       data-side={settings.collapsed ? "rail" : "full"}
       data-accent={settings.accent}
-      data-surface={settings.surface}
+      data-font={settings.fontStyle||"modern"} data-surface={settings.surface}
       data-motion={settings.reduced ? "reduce" : "full"}
     >
       <Sidebar

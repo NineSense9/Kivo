@@ -229,7 +229,7 @@ export function FileTransfer({d}:{d:Delivery}){
 type Props = {rows: TaskRow[]; openTask: (id: string) => void};
 export function FileCenter(props:Props){
   const {settings}=useKivo();
-  const [view,show]=useState(hashQuery().has("pull")?1:0);
+  const [view,show]=useState(hashQuery().has("pull")||location.hash.startsWith("#/files")?1:0);
   return <>
     <div className="tk-filters pull-tabs">
       {["任务交付","取回已有文件","本机授权"].map((s,i)=><button key={s} aria-pressed={view===i} onClick={()=>show(i)}>{s}</button>)}

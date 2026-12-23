@@ -441,3 +441,13 @@ test("Kivo asks for a target if two hosts can dispatch the same agent",async ()=
   assert.equal(out.actions[0]?.status,"denied");
   assert.equal(hub["offlineQueue"].length,0);
 });
+
+test("controlled pilot draft carries explicit per-step approvals without eager dispatch", async () => {
+  const { mgr, calls } = fixture();
+  const input = { goal:"fixture",workers:chain,queen,approvalEach:true };
+  const hive = await mgr.createHive(input);
+  assert.equal(calls.length,0);
+  await mgr.launchHive(hive.hiveId);
+  assert.equal(calls.length,1);
+  assert.equal(Reflect.get(calls[0],"approvalEach"),true);
+});

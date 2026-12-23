@@ -42,6 +42,7 @@ export interface CreateHiveInput {
   maxConcurrency?: number;
   workers?: Array<Partial<HiveWorkerTask>>;
   autoPlan?: boolean;
+  approvalEach?: boolean;
 }
 
 interface RawPlanWorker {
@@ -394,6 +395,7 @@ export class HiveManager {
       hiveId,
       title: input.title?.trim() || input.goal.trim().slice(0, 42) || "未命名蜂巢任务",
       goal: input.goal.trim(),
+      approvalEach: input.approvalEach === true,
       status: input.autoPlan ? "planning" : "ready",
       queen,
       planFilePath,
@@ -983,6 +985,7 @@ export class HiveManager {
       workspacePath: worker.workspacePath || undefined,
       title: `[${worker.workerId}] ${worker.title}`,
       prompt: this.buildWorkerPrompt(hive, worker),
+      approvalEach: hive.approvalEach,
       source: "cloud",
     }).catch((err): DispatchTaskResult => ({
       dispatched: false, uncertain: true, nodeId: worker.nodeId ?? "", adapterType: worker.adapterType,

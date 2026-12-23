@@ -243,6 +243,7 @@ export interface ExecutionProof {
 }
 
 export interface DispatchTaskRequest {
+  approvalEach?: boolean;
   approvedAt?:string;
   autoCollect?: true;
   artifact?: ArtifactRule;
@@ -569,6 +570,7 @@ export type HiveStatus =
   | "error";
 
 export interface HiveSession {
+  approvalEach?: boolean;
   hiveId: string;
   title: string;
   goal: string;

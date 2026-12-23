@@ -1132,7 +1132,10 @@ export class KivoCloudServer {
       return refuse("取回文件需要启用密码保护，并选择已配对的在线设备");
     if(!allowOfflineQueue){
       if(!online)return {...refuse("等待目标设备上线"),nodeId,queued:true};
-      return this.sendDispatchOverSocket(sock!,"task-"+crypto.randomUUID(),nodeId,request,cloudEval.decision);
+      if (request.approvalEach && (this.pairedDevices.get(nodeId)?.status==="revoked" || !supports(target,request)))
+        return refuse("协作设备或 Agent 已不可用");
+      return this.sendDispatchOverSocket(sock!,"task-"+crypto.randomUUID(),nodeId,request,
+        request.approvalEach ? "require_approval" : cloudEval.decision);
     }
     const paired=this.pairedDevices.get(nodeId);
     if(paired?.status==="revoked"|| !supports(target,request))return refuse("目标设备或 Agent 不支持此次派发");

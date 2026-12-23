@@ -1,5 +1,5 @@
 import "../styles/pilotPlan.css";
-import { pullIntent, windowsAdvice, agentBusy, planTask, draftIssue, type DeliverySuggestion } from "../lib/pilotPlan";
+import { type Alias, recommend, reviewDraft, reviewedPrompt, pullIntent, windowsAdvice, agentBusy, planTask, draftIssue, type DeliverySuggestion } from "../lib/pilotPlan";
 import { fields } from "../lib/intents";
 import { Variables, type TextItem } from "../components/Template";
 import { useState } from "react";
@@ -20,7 +20,7 @@ export function Pilot({ groups, navigate }: StudioProps) {
 }
 
 function Planner({ origin, groups, navigate }: StudioProps & { origin: string }) {
-  const { nodes, settings, isDemo, controllerCollect, hives, pairedDevices, localNodeId, link } = useKivo();
+  const { fetchQuota, createHive, nodes, settings, isDemo, controllerCollect, hives, pairedDevices, localNodeId, link } = useKivo();
   const notes = useLibrary<TextItem>("notes");
   const [template, showTemplate] = useState<TextItem>();
   const append = (text: string) => updateBody(body ? body + "\n\n" + text : text);
@@ -49,7 +49,30 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
   const delivery = proposal?.output || proposal?.wantsCollect
     ? { output: proposal.output, wantsCollect: proposal.wantsCollect, suggestAuto: proposal.wantsCollect && proposal.suggestAuto } : undefined;
   const invalidFile = draftIssue(delivery);
-  const intent=pullIntent(body,nodes);
+  const aliases = useLibrary<Alias>("aliases");
+  const [alias, setAlias] = useState(""), [owner, setOwner] = useState("");
+  const [quotas, setQuotas] = useState<Record<string,number>>({});
+  const [review, setReview] = useState(false), [reviewer, setReviewer] = useState("");
+  const [creating, setCreating] = useState(false), [problem, setProblem] = useState("");
+  const memory = aliases.items.filter(a=>a.origin===origin);
+  const context = {origin, projects:list, aliases:memory, nodes, pairedDevices, controllerCollect,
+    hiddenAgents:settings.hiddenAgents, localNodeId:isDemo || link.local==="online" ? localNodeId : undefined};
+  const intent=pullIntent(body,nodes,context);
+  const choices = proposal && !intent ? recommend(body,context,quotas)
+    .filter(r=>(!id || r.node===id) && (!agent || r.agent===agent)) : [];
+  const aliasConflict = !!alias.trim() && (/^[0-9]+$|[\\/:\x00-\x1f]/.test(alias.trim()) ||
+    [...memory.map(a=>a.name),...list.map(p=>p.name),...nodes.flatMap(n=>[n.displayName,n.hostname])]
+      .some(s=>s?.toLowerCase()===alias.trim().toLowerCase()));
+  const collaborators = adapters.filter(a=>a.capabilities.l2Dispatch && a.capabilities.workspaceDispatch!==false);
+  async function addReview(){
+    if(creating || !valid || !body.trim() || !collaborators.some(a=>a.type===reviewer))return;
+    setCreating(true);
+    try{
+      const res=await createHive(reviewDraft(reviewedPrompt(body,advice,protect),id,agent,dir,reviewer));
+      if(res.ok && res.hive) navigate("/hive?id="+encodeURIComponent(res.hive.hiveId));
+      else setProblem(res.error||"无法保存草稿，请检查主控连接");
+    }finally{setCreating(false)}
+  }
   const [protect,setProtect]=useState(true);
   const advice=windowsAdvice(node?.osPlatform,agent,dir,proposal?.output||"",body);
   function generate() {
@@ -59,10 +82,18 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
       return;
     }
     setProtect(true);
-    const plan = planTask(body, {
-      origin, projects: list, nodes, pairedDevices, controllerCollect, hiddenAgents: settings.hiddenAgents,
-      localNodeId: isDemo || link.local === "online" ? localNodeId : undefined,
-    });
+    const plan = planTask(body, context);
+    setReview(/独立复核|协同|分工|再.{0,14}(复核|验收)/.test(body));
+    setReviewer("");
+    setQuotas({});
+    for(const choice of recommend(body,context)){
+      void fetchQuota(choice.node,choice.agent).then(q=>{
+        if(!q||q.error)return;
+        const values=q.items.map(i=>i.remainingFraction ?? (i.total&&i.remaining!=null?i.remaining/i.total:NaN))
+          .filter(v=>Number.isFinite(v)&&v>=0&&v<=1);
+        if(values.length)setQuotas(old=>({...old,[choice.node+":"+choice.agent]:Math.min(...values)}));
+      });
+    }
     setId(plan.node);
     choose(plan.agent);
     path(plan.dir);
@@ -79,13 +110,13 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
       path("");
       title("");
     }
-    edit(next);
+    setReview(false); setProblem(""); edit(next);
   }
   const active = list.find((p) => p.node === id && p.agent === agent && p.dir === dir);
   const select = (key: string) => {
     if (key === id) return;
     setAdjusted(true);
-    setId(key);
+    setReviewer(""); setId(key);
     choose("");
     path("");
     title("");
@@ -160,6 +191,9 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
               </select>
             )}
           </div>
+          {!!list.length && <div className="pilot-shortcuts">{list.map((p,i)=>
+            <button key={i} title={p.dir} disabled={!nodes.some(n=>n.nodeId===p.node&&online(n))}
+              onClick={()=>pick(p)}><Bookmark size={12}/>{p.name}</button>)}</div>}
           <textarea
             aria-label="调度任务"
             className="input"
@@ -182,6 +216,14 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
             <strong>已有文件主动取回</strong> · {intent.nodeId||"请选择来源设备"} · {intent.query||"浏览授权目录"}
             <p>只列出候选文件，核对后再授权。不会启动 Agent。</p>
           </div>:<>
+          {proposal && <div className="pilot-options">
+            <strong>{!node?"在哪台电脑执行？":!agent?"选择执行 Agent":!dir?"还需要项目目录":"已选执行环境"}</strong>
+            {choices.map(r=><button key={JSON.stringify([r.node,r.agent])} className="pilot-choice"
+              aria-pressed={id===r.node&&agent===r.agent} onClick={()=>{select(r.node);choose(r.agent);setAdjusted(true)}}>
+              <AgentIcon type={r.agent} size={16}/><b>{r.label}</b>
+              {r.reasons.map(v=><span key={v}>{v}</span>)}</button>)}
+            {!choices.length&&<small>没有匹配当前交付要求的在线组合，请手动核对设备与能力。</small>}
+          </div>}
           <h3>设备</h3>
           <div className="desk-chips">
             {nodes.map((n) => (
@@ -192,7 +234,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
                 onClick={() => select(n.nodeId)}
               >
                 <OsIcon platform={n.osPlatform} tags={n.tags} />
-                {n.displayName}
+                {n.displayName}{memory.filter(m=>m.node===n.nodeId).map(m=><small key={m.name}>{m.name}</small>)}
                 <i className={"dot " + (online(n) ? "ok" : "muted")} />
               </button>
             ))}
@@ -266,7 +308,20 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
           )}
           {advice && <label className="pull-utf"><span><input type="checkbox" checked={protect} onChange={e=>setProtect(e.target.checked)}/> Windows UTF-8 保护</span>
             <small>{protect?advice:"已关闭，不追加提示"}</small></label>}
-          <div className="desk-actions">
+          <label className="pilot-mode"><input type="checkbox" checked={review}
+            onChange={e=>setReview(e.target.checked)}/>蜂巢协同 · 执行后独立复核</label>
+          {review?<section className="pilot-options">
+            <b>01　执行与交付</b><small>{node?.displayName||"待选设备"} · {agent||"待选 Agent"} · {dir||"待选目录"}</small>
+            <b><span>02　</span><span>独立复核与汇总</span></b>
+            <select className="input" aria-label="复核 Agent" value={reviewer} onChange={e=>setReviewer(e.target.value)}>
+              <option value="">选择同目录复核 Agent</option>
+              {collaborators.map(a=><option key={a.type} value={a.type}>{a.displayName}{a.type===agent?" · 新会话":""}</option>)}
+            </select>
+            <small>执行成功后才可复核。仅创建草稿，在蜂巢启动后逐项审批。复核按提示只读，实际权限以客户端为准。蜂巢不继承单任务的交付核验与自动取回。</small>
+            {problem&&<small role="alert">{problem}</small>}
+            <button className="btn primary" disabled={!valid||!body.trim()||creating||!collaborators.some(a=>a.type===reviewer)}
+              onClick={addReview}>创建蜂巢草稿</button>
+          </section>:<div className="desk-actions">
             <small>{delivery ? "下一步核对权限和交付要求" : "下一步核对目标和任务内容"}</small>
             <button
               className="btn primary"
@@ -276,9 +331,29 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
               核对派发
               <ArrowRight />
             </button>
-          </div></>}
+          </div>}</>}
         </section>
         <aside>
+          <section className="desk-pane pilot-memory">
+            <h2><OsIcon platform={node?.osPlatform||"win32"} />设备别名</h2>
+            <small>仅保存在当前主控，可用不同称呼指向同一设备</small>
+            <select className="input" aria-label="别名对应设备" value={owner} onChange={e=>setOwner(e.target.value)}>
+              <option value="">选择设备</option>
+              {nodes.filter(online).map(n=><option key={n.nodeId} value={n.nodeId}>{n.displayName} · {n.nodeId}</option>)}
+            </select>
+            <div className="desk-tools">
+              <input className="input" aria-label="设备别名" value={alias} maxLength={32} placeholder="如 主力台式机"
+                onChange={e=>setAlias(e.target.value)}/>
+              <button className="btn sm" disabled={!alias.trim()||aliasConflict||!nodes.some(n=>n.nodeId===owner&&online(n))}
+                onClick={()=>{if(aliases.save([...aliases.items,{origin,name:alias.trim(),node:owner}]))setAlias("")}}>保存别名</button>
+            </div>
+            {(aliases.error||aliasConflict)&&<small role="alert">{aliases.error||"请使用未占用的名称，避免纯数字与路径符号"}</small>}
+            {memory.map(m=><div className="project-link" key={m.name}>
+              <button disabled={!nodes.some(n=>n.nodeId===m.node&&online(n))} onClick={()=>select(m.node)}>
+                <b>{m.name}</b><small>{nodes.find(n=>n.nodeId===m.node)?.displayName||"不可用"}</small></button>
+              <button aria-label={"移除别名 "+m.name} onClick={()=>aliases.save(aliases.items.filter(a=>a!==m))}><Trash2 size={14}/></button>
+            </div>)}
+          </section>
           <section className="desk-pane">
             <h2>
               <Bookmark />

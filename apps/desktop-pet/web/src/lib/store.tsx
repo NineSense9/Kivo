@@ -1,4 +1,4 @@
-﻿import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { demoDetail, demoNodes, demoQuota } from "./demo";
 import { sessionMetaKey, useSettings, wsUrl, type KivoSettings } from "./settings";
 import { hashQuery } from "./router";
@@ -161,6 +161,7 @@ export interface KivoContextValue {
     maxConcurrency?: number;
     workers?: Array<Partial<HiveWorkerTask>>;
     autoPlan?: boolean;
+    approvalEach?: boolean;
   }) => Promise<{ ok: boolean; hive?: HiveSession; error?: string }>;
   updateHive: (hiveId: string, patch: Partial<Pick<HiveSession, "title" | "goal" | "maxConcurrency" | "queen" | "workers">>) => Promise<boolean>;
   deleteHive: (hiveId: string) => Promise<boolean>;

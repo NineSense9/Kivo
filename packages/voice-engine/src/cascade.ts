@@ -1,3 +1,4 @@
+import {compactContext,type Dialogue} from "@kivo/protocol";
 import type { LlmApiProtocol, VoiceConfig } from "@kivo/protocol";
 import { StreamingSentenceChunker } from "./chunker.js";
 import { streamLlmTokens, type LlmStreamMessage } from "./llm-stream.js";
@@ -83,7 +84,9 @@ export class CascadeVoiceSession {
     const turnContent = contextNote
       ? `${userUtterance}\n\n[当前多机实时状态]\n${contextNote}`
       : userUtterance;
-    this.history.push({ role: "user", content: turnContent });
+    const prior=compactContext(this.history.slice(1) as Dialogue[]);
+    this.history.splice(1,this.history.length-1,...prior.items);
+    this.history.push({ role: "user", content: userUtterance });
 
     const startedAt = Date.now();
     const chunker = new StreamingSentenceChunker();
@@ -110,7 +113,7 @@ export class CascadeVoiceSession {
         apiKey: this.config.llm.apiKey,
         model: this.config.llm.model,
         extraHeaders: this.config.llm.extraHeaders,
-        messages: this.history.slice(-14),
+        messages: [...this.history.slice(0,-1),{role:"user",content:turnContent}],
         signal: controller.signal,
       });
 

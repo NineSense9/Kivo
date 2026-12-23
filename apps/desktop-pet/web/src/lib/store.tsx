@@ -134,7 +134,7 @@ export interface KivoContextValue {
   savePolicy: (policy: PolicyConfig,confirmTurbo?:boolean) => Promise<PolicySaveResult>;
   controllerPolicy?: PolicyConfig;
   chat: (message: string) => Promise<string>;
-  chatStream: (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal) => Promise<void>;
+  chatStream: (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal, history?:import("@kivo/protocol").Dialogue[]) => Promise<void>;
   resetChat: () => Promise<void>;
   voiceTurn: (text: string, onEvent: (ev: VoiceStreamEvent) => void, signal?: AbortSignal) => Promise<void>;
   voiceInterrupt: () => Promise<void>;
@@ -701,7 +701,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   );
 
   const chatStream = useCallback(
-    async (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal) => {
+    async (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal, history?:import("@kivo/protocol").Dialogue[]) => {
       if (isDemo) {
         onEvent({ type: "done", reply: "演示模式仅支持本机指令。请试试「汇总当前状态」。", actions: [] });
         return;
@@ -715,7 +715,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       const res = await fetch(`${settings.cloudUrl}/api/chat/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...cloudHeaders },
-        body: JSON.stringify({ message }),
+        body: JSON.stringify({ message,history }),
         signal,
       });
       if (!res.ok) {

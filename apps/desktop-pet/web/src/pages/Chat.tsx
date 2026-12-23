@@ -1,3 +1,4 @@
+import {compactContext,memoryBudget,type Dialogue} from "../../../../../packages/protocol/src/compact";
 import {PermissionMode} from "../components/PermissionMode";
 import { localAction, currentProjects, validProject } from "../lib/localActions";
 import { transfer, type Draft } from "../lib/studio";
@@ -29,7 +30,20 @@ const WELCOME: Msg = {
 };
 const QUICK = ["汇总当前状态", "打开本机历史", "打开提示词库", "去审批中心"];
 
-export function Chat({ onCall, navigate }: { onCall: () => void; navigate: (p: string) => void }) {
+export function Chat(props:{onCall:()=>void;navigate:(p:string)=>void}){
+  const {settings,isDemo,authLocked}=useKivo();
+  const scope="kivo.conversations.v1."+JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl]);
+  return authLocked?<p>解锁后查看会话</p>:<Conversation key={scope} {...props} scope={scope}/>;
+}
+interface Thread {id:string;msgs:Msg[];manual?:boolean}
+function restore(scope:string):Thread[]{
+  try{
+    const list=JSON.parse(localStorage.getItem(scope)||"[]");
+    if(Array.isArray(list)&&list.length&&list.every(t=>typeof t?.id==="string"&&Array.isArray(t.msgs)&&t.msgs.every((m:Msg)=>typeof m?.text==="string")))return list;
+  }catch{}
+  return [{id:crypto.randomUUID(),msgs:[WELCOME]}]
+}
+function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => void; navigate: (p: string) => void }) {
   const ctx = useKivo();
   const { chatStream, resetChat, llmProfile, link } = ctx;
   const projects = currentProjects(ctx);
@@ -51,12 +65,34 @@ export function Chat({ onCall, navigate }: { onCall: () => void; navigate: (p: s
     );
   };
   const { active } = useModelProfiles();
-  const [msgs, setMsgs] = useState<Msg[]>([WELCOME]);
+  const [threads,save]=useState(()=>restore(scope));
+  const [msgs, setMsgs] = useState<Msg[]>(threads[0].msgs);
+  const [manual,force]=useState(!!threads[0].manual);
+  const [failed,warn]=useState(false);
+  const remote=msgs.filter(m=>m.id&&!m.local&&!m.pending);
+  const turns:Dialogue[]=remote.map(m=>({role:m.role==="me"?"user":"assistant",content:[m.text,...(m.actions??[]).map(a=>a.summary)].join("\n")}));
+  const memory=compactContext(turns,manual);
+  const ratio=Math.min(100,Math.ceil(100*memory.chars/memoryBudget));
+  const running=ctx.deliveries.filter(d=>!d.execution&&["sending","queued","approval","accepted"].includes(d.status));
+  function switchThread(id?:string){
+    if(busy)return;
+    const selected=threads.find(t=>t.id===id)??{id:crypto.randomUUID(),msgs:[WELCOME]};
+    save([selected,{...threads[0],msgs,manual},...threads.slice(1)].filter((t,i,all)=>i===0||(t.msgs.length>1&&all.findIndex(x=>x.id===t.id)===i)));
+    setMsgs(selected.msgs);force(!!selected.manual);setInput("");
+  }
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
+  useEffect(()=>{
+    if(busy)return;
+    try{
+      localStorage.setItem(scope,JSON.stringify([{...threads[0],msgs,manual},...threads.slice(1)].map(t=>({...t,
+        msgs:t.msgs.map(({id,text,role,local,actions})=>({id,text,role,local,actions:actions?.map(a=>({...a,detail:undefined}))}))}))));
+      warn(false);
+    }catch{warn(true)}
+  },[msgs,threads,busy,manual,scope]);
   useEffect(() => {
     scroller.current?.scrollTo({
       top: scroller.current.scrollHeight,
@@ -70,7 +106,7 @@ export function Chat({ onCall, navigate }: { onCall: () => void; navigate: (p: s
     const remote = msgs.some((m) => m.role === "me" && !m.local);
     abortRef.current?.abort();
     setBusy(false);
-    setMsgs([WELCOME]);
+    setMsgs([WELCOME]);force(false);
     if (remote) await resetChat();
   };
 
@@ -144,7 +180,7 @@ export function Chat({ onCall, navigate }: { onCall: () => void; navigate: (p: s
             );
           }
         },
-        controller.signal,
+        controller.signal,memory.items,
       );
     } catch (e) {
       if (!controller.signal.aborted) {
@@ -176,6 +212,7 @@ export function Chat({ onCall, navigate }: { onCall: () => void; navigate: (p: s
   return (
     <div className="page-inner workdesk chat-studio">
       <Head title="对话与呼叫">
+        <button className="btn" disabled={busy} onClick={()=>switchThread()}>＋ 新建会话</button>
         {msgs.length > 1 && (
           <button className="btn ghost" onClick={() => void clear()} title="清空上下文">
             <RotateCcw />
@@ -210,7 +247,8 @@ export function Chat({ onCall, navigate }: { onCall: () => void; navigate: (p: s
               </div>
             ) : (
               msgs.map((m) => (
-                <div key={m.id} className={`msg${m.role === "me" ? " me" : ""}`}>
+                <div key={m.id}>{memory.cut>0&&m.id===remote[memory.cut]?.id&&<div className="memory-cut">{manual?"上下文已压缩":"上下文已自动压缩"} · 保留近期原文</div>}
+                <div className={`msg${m.role === "me" ? " me" : ""}`}>
                   {m.role === "kivo" && (
                     <KivoAvatar mood={m.pending ? "thinking" : "idle"} size={32} shadow={false} />
                   )}
@@ -306,7 +344,7 @@ export function Chat({ onCall, navigate }: { onCall: () => void; navigate: (p: s
                       </>
                     )}
                   </div>
-                </div>
+                </div></div>
               ))
             )}
           </div>
@@ -346,13 +384,23 @@ export function Chat({ onCall, navigate }: { onCall: () => void; navigate: (p: s
             )}
           </div>
           <div className="chat-hint"><PermissionMode/>
-            <Keyboard /> Enter 发送　·　Shift + Enter 换行 <div className="spacer" />
+            <button type="button" className="btn sm ghost" title={memory.chars+" / "+memoryBudget+" 字符 · 上下文预算"} disabled={busy||turns.length<=6} onClick={()=>force(true)}>
+              <i className="memory-ring" style={{background:"conic-gradient(#75a2ef "+ratio+"%,var(--line-2) 0)"}}/>{ratio}% · 压缩记忆</button>
+            {failed&&"本地存储失败"} <div className="spacer" />
             {!ctx.isDemo && link.cloud === "online" && modelReady
               ? protocolLabel(llmProfile!.protocol) + " · 模型可用"
               : "本机指令可用"}
           </div>
         </div>
         <aside>
+          <section><h3><Monitor/>总管工作台</h3>
+            <select className="input" aria-label="切换本地对话" disabled={busy} value={threads[0].id} onChange={ev=>switchThread(ev.target.value)}>
+            {threads.map((t,i)=><option key={t.id} value={t.id}>{(i?t.msgs:msgs).find(m=>m.role==="me")?.text.slice(0,26)||"新会话"}</option>)}</select>
+            <button onClick={onCall}><Phone/>发起语音通话</button>
+            <h3>在途任务 · {running.length}</h3>
+            {running.slice(0,3).map(r=><button key={r.requestId} onClick={()=>navigate("/tasks?request="+encodeURIComponent(r.requestId))}><span className="truncate">{r.adapterType} · {r.targetNodeId}</span><small>{r.status==="approval"?"待审批":"跟踪中"}</small></button>)}
+            {!running.length&&<p>当前没有待跟进的任务</p>}
+          </section>
           <section>
             <h3>
               <Sparkles />
@@ -391,7 +439,7 @@ export function Chat({ onCall, navigate }: { onCall: () => void; navigate: (p: s
               <Cpu />
               执行方式
             </h3>
-            <p>快捷指令直接调用 Kivo 功能。“派给”只创建草稿，普通模型对话可能触发操作与审批。</p>
+            <p>快捷指令直接调用 Kivo 功能。“派给”只创建草稿，明确派发仍按权限策略执行。会话明文保存在本机，历史摘要仅作参考。</p>
           </section>
         </aside>
       </div>

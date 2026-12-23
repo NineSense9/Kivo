@@ -183,3 +183,9 @@
 .guard-choice:hover,.guard-choice[aria-pressed=true]{background:rgba(121,160,238,.12);border-color:#7395d9}
 .guard-choice.turbo strong,.btn.turbo{color:light-dark(#a24100,#ffc178)}
 .btn.turbo {background:#ef8a2424;border-color:#e38c4799}
+
+.memory-ring { width:15px;height:15px;border-radius:50%;mask:radial-gradient(circle,transparent 46%,#000 50%); }
+.memory-cut {text-align:center; color:var(--text-3);font-size:11px;border-top:1px solid var(--line-2);padding:10px}
+.chat-studio .chat-hint {flex-wrap:wrap;min-height:38px;height:auto}
+.chat-studio aside {overflow:auto;min-height:0}
+.chat-studio aside select {max-width:100%;width:100%;margin:8px 0}

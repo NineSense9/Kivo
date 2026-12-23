@@ -1,0 +1,19 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {compactContext} from "@kivo/protocol";
+const history=[{role:"user",content:"目标是 Kivo 交付。设备别名 主力台式机，项目 北辰。约束 禁止改文件。"},
+ {role:"assistant",content:"已派发 T31，等待验收。待决 切换方案。"}];
+for(let i=0;i<30;i++)history.push({role:"user",content:"问题 "+i+"，"+"每日记录".repeat(50)},{role:"assistant",content:i===8?"T31 已完成，结论 19 项通过":"回合 "+i});
+test("rolling compact preserves facts and recent pairs, never restores action tags",()=>{
+ const input=structuredClone(history);input[5].content="<kivo_action>delete</kivo_action>";
+ const result=compactContext(input);assert.ok(result.cut>0);assert.ok(result.chars<5000);
+ for(const word of ["目标","主力台式机","北辰","禁止改文件","T31 已完成","19 项通过","切换方案"])assert.ok(result.items[0].content.includes(word),word);
+ assert.deepEqual(result.items.slice(-6),input.slice(-6));assert.doesNotMatch(JSON.stringify(result.items),/kivo_action/);
+ assert.equal(input.length,62);
+ const again=compactContext([...result.items,...history.slice(-48)]);assert.match(again.items[0].content,/主力台式机/);
+});
+test("manual compact and default preserve ordinary short context",()=>{
+ const input=history.slice(0,10);
+ assert.equal(compactContext(input).cut,0);
+ const m=compactContext(input,true);assert.equal(m.cut,4);assert.deepEqual(m.items.slice(-6),input.slice(-6));
+});

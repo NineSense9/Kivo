@@ -11,7 +11,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import {
   buildAvatarVisualState,
   createDefaultPolicyConfig,
-  evaluatePolicy,
+  evaluatePolicy, validModeChange,
   mergeLocalAndCloudDecisions,
   type ActionClass,
   type AgentAdapter,
@@ -247,7 +247,8 @@ export class KivoLocalDaemon {
     return this.policy;
   }
 
-  async updatePolicy(next: Partial<PolicyConfig>): Promise<PolicyConfig> {
+  async updatePolicy(next: Partial<PolicyConfig>,confirmed=false): Promise<PolicyConfig> {
+    if(!validModeChange(this.policy,next,confirmed))throw Error("请先确认权限变更");
     this.policy = {
       ...this.policy,
       ...next,
@@ -503,7 +504,9 @@ export class KivoLocalDaemon {
       };
     }
 
-    if (request.approvalEach || request.lean || finalDecision === "require_approval" || request.codexSandbox==="workspace-write" || request.artifact) {
+    const auto=this.policy.mode==="smart"||this.policy.mode==="turbo";
+    if (request.approvalEach || (request.artifact?.collect && this.policy.mode!=="turbo") || finalDecision === "require_approval" ||
+        (!auto && (request.lean || request.codexSandbox==="workspace-write" || request.artifact))) {
       const approvalId = `apr-${crypto.randomUUID().slice(0, 8)}`;
       const now = Date.now();
       const approval: PendingApproval = {
@@ -551,7 +554,13 @@ export class KivoLocalDaemon {
     }
 
     if (request.requestId) this.journal?.advance(request.requestId,"launching");
-    return this.executeDispatch(request);
+    const result=await this.executeDispatch(request);
+    if(request.requestId && request.artifact?.collect && result.dispatched && result.sessionId && receiver?.generation===this.generation) {
+      if(this.grants.size>=128)this.grants.delete(this.grants.keys().next().value!);
+      this.grants.set(request.requestId,{...receiver,session:result.sessionId,rule:{...request.artifact},
+        adapter:request.adapterType,cwd:request.workspacePath!,fingerprint:fingerprint(request,cloudDecision)});
+    }
+    return result;
   }
 
   private snapshotSerial=0;
@@ -1349,7 +1358,10 @@ export class KivoLocalDaemon {
 
         if (req.method === "PUT" && url.pathname === "/api/policy") {
           const body = (await readJsonBody(req)) as Partial<PolicyConfig>;
-          const updated = await this.updatePolicy(body);
+          const confirmed=["127.0.0.1","::1","::ffff:127.0.0.1"].includes(req.socket.remoteAddress||"") &&
+            req.headers["x-kivo-risk"]==="confirm-turbo-v1" && (!req.headers.origin||req.headers.origin==="null"||req.headers.origin==="http://"+req.headers.host);
+          if(!body||!validModeChange(this.policy,body,confirmed)){sendJson(res,403,{error:"请在本机确认风险"});return}
+          const updated = await this.updatePolicy(body,confirmed);
           sendJson(res, 200, updated);
           return;
         }

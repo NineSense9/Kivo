@@ -90,6 +90,28 @@ const SENSITIVE_ACTIONS = new Set<ActionClass>([
   "cross_machine",
 ]);
 
+export function validModeChange(prev:PolicyConfig,next:Partial<PolicyConfig>,confirmed=false) {
+  if (!Object.hasOwn(next,"mode")) return true;
+  return next.mode==="strict"||next.mode==="smart"||next.mode==="turbo"&&(prev.mode==="turbo"||confirmed);
+}
+
+// Only positively identified routine requests may skip review. Explicit commands require approval.
+function routine(config:PolicyConfig,req:PolicyEvaluationRequest) {
+  const file=req.workspacePath?.replace(/\\/g,"/")||"";
+  if (!/^(?:[A-Za-z]:\/|\/[^/])/.test(file)||file.replace(/^[A-Za-z]:/,"").includes(":")||
+      file.split("/").some(part=>/[. ]$/.test(part)))return false;
+  if (!config.workspaceWhitelist.some(path=>{
+    const prefix=path.replace(/\\/g,"/").replace(/\/+$/,"");
+    if(!prefix||/^[A-Za-z]:$/.test(prefix))return false;
+    return /^[A-Za-z]:/.test(file)?isWithinWhitelist(file,[prefix]):file===prefix||file.startsWith(prefix+"/");
+  }))return false;
+  if(!["modify_files","cross_machine","dispatch_task"].includes(req.actionClass))return false;
+  const text=(req.command||"").normalize("NFKC").trim().toLowerCase();
+  if(!text)return req.actionClass==="modify_files";
+  if(/删除|移除|删|清空|清理|覆盖|推送|提交|发布|上传|外发|发送|联网|运行|执行|终端|命令|脚本|共享|授权|权限|安装|下载|移动|销毁|格式化|转发|粘贴|打开|忽略|外部|同步|网络|微信|邮箱|远程|系统|[&|;<>\x60$\\/:]|\.\.|\b(?:rm|del|delete|push|post|send|export|publish|curl|wget|upload|remove|move|exec|run|shell|powershell|cmd|git|http|ssh)\b/i.test(text))return false;
+  return /^(?:请)?(?:生成|整理|读取|查询|查看|汇总|检查|统计|复制|修改|写入|更新|新增|分析|总结|根据|copy\b|read\b|write\b|summarize\b|create\b)/i.test(text);
+}
+
 export function evaluatePolicy(
   config: PolicyConfig,
   req: PolicyEvaluationRequest
@@ -112,6 +134,7 @@ export function evaluatePolicy(
   const sortedRules = [...config.rules].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
   for (const rule of sortedRules) {
     if (matchesRule(req, rule)) {
+      if(config.mode && rule.decision==="allow")continue;
       return {
         decision: rule.decision,
         reason: rule.name ? `Matched custom rule: ${rule.name}` : `Matched custom rule: ${rule.id}`,
@@ -137,6 +160,12 @@ export function evaluatePolicy(
       reason: `Tier "observer" denies mutating action "${req.actionClass}"`,
       tierApplied: config.tier,
     };
+  }
+
+  if(config.mode) {
+    const allow=config.mode==="turbo" || (config.mode==="smart" && routine(config,req));
+    return {decision:allow?"allow":"require_approval",tierApplied:config.tier,
+      reason:allow?"当前模式允许，本次操作留痕":config.mode==="strict"?"严格模式逐项批准":"目录或操作需要人工确认"};
   }
 
   if (config.tier === "copilot") {

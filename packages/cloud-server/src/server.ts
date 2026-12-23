@@ -13,7 +13,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import {
   buildAvatarVisualState,
   createDefaultPolicyConfig,
-  evaluatePolicy,
+  evaluatePolicy, validModeChange,
   type AgentAdapterType,
   type AgentEvent,
   type DispatchTaskRequest,
@@ -1646,8 +1646,18 @@ export class KivoCloudServer {
           return;
         }
 
+        const localOperator=()=>{
+          const origin=req.headers.origin;
+          const token=req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+          return isLoopbackAddress(req.socket.remoteAddress) && !!token &&
+            (token===this.consoleToken || this.verifySessionToken(token)) &&
+            (!origin || origin==="null" || origin==="http://"+req.headers.host);
+        };
         if (req.method === "PUT" && url.pathname === "/api/policy") {
           const body = (await readJsonBody(req)) as Partial<PolicyConfig>;
+          if(!body || !validModeChange(this.policy,body,localOperator()&&req.headers["x-kivo-risk"]==="confirm-turbo-v1")){
+            sendJson(res,403,{error:"完全访问需要在主控本机解锁并确认风险"});return;
+          }
           this.policy = { ...this.policy, ...body };
           await this.persistConfig();
           this.broadcastCluster();
@@ -1797,13 +1807,6 @@ export class KivoCloudServer {
           return;
         }
 
-        const localOperator=()=>{
-          const origin=req.headers.origin;
-          const token=req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
-          return isLoopbackAddress(req.socket.remoteAddress) && !!token &&
-            (token===this.consoleToken || this.verifySessionToken(token)) &&
-            (!origin || origin==="null" || origin==="http://"+req.headers.host);
-        };
         if(url.pathname.startsWith("/api/v1/")){
           let requestId:string=crypto.randomUUID();
           if(!localOperator()){sendJson(res,403,{requestId,code:"LOCAL_ONLY",retryable:false});return}

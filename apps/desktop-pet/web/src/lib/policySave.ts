@@ -11,6 +11,7 @@ interface Targets {
   cloudHeaders: Record<string, string>;
   localOnline: boolean;
   cloudOnline: boolean;
+  confirmTurbo?:boolean;
   demo: boolean;
 }
 
@@ -35,7 +36,7 @@ export async function savePolicyTargets(
     try {
       const response = await send(url.replace(/\/+$/, "") + "/api/policy", {
         method: "PUT",
-        headers: { "Content-Type": "application/json", ...headers },
+        headers: { "Content-Type": "application/json", ...headers, ...(targets.confirmTurbo?{"X-Kivo-Risk":"confirm-turbo-v1"}:{}) },
         redirect: "error",
         signal: AbortSignal.timeout(8000),
         body,

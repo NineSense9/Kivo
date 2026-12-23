@@ -104,12 +104,13 @@ export function Policy() {
           本机与主控策略不同。当前按本机配置编辑，保存会同时更新两端，请先核对。
         </div>
       )}
+      {draft.mode&&<p>执行模式 · {draft.mode==="turbo"?"完全访问":draft.mode==="smart"?"智能守护":"请求批准"}。切换基础策略将重置为请求批准。</p>}
       <div className="grid g-3" style={{ marginBottom: 16 }}>
         {TIERS.map((t) => {
           const Icon = t.icon;
-          const on = draft.tier === t.id;
+          const on = !draft.mode && draft.tier === t.id;
           return (
-            <button key={t.id} className={`tier-card${on ? " on" : ""}`} onClick={() => set({ tier: t.id })}>
+            <button key={t.id} className={`tier-card${on ? " on" : ""}`} onClick={() => set({ tier: t.id,mode:"strict" })}>
               {on && <CheckCircle2 className="tier-check" />}
               <div className="tier-icon" style={{ color: t.color }}>
                 <Icon />

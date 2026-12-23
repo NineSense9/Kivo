@@ -1,3 +1,4 @@
+import {PermissionMode} from "../components/PermissionMode";
 import { localAction, currentProjects, validProject } from "../lib/localActions";
 import { transfer, type Draft } from "../lib/studio";
 import { agentMeta } from "../lib/agents";
@@ -344,7 +345,7 @@ export function Chat({ onCall, navigate }: { onCall: () => void; navigate: (p: s
               </button>
             )}
           </div>
-          <div className="chat-hint">
+          <div className="chat-hint"><PermissionMode/>
             <Keyboard /> Enter 发送　·　Shift + Enter 换行 <div className="spacer" />
             {!ctx.isDemo && link.cloud === "online" && modelReady
               ? protocolLabel(llmProfile!.protocol) + " · 模型可用"

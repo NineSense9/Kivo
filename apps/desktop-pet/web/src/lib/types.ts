@@ -141,6 +141,7 @@ export interface PermissionRule {
 }
 
 export interface PolicyConfig {
+  mode?: "strict" | "smart" | "turbo";
   tier: PermissionTier;
   approvalTimeoutSec: number;
   escalateToIm: boolean;

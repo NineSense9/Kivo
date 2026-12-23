@@ -131,7 +131,7 @@ export interface KivoContextValue {
   abortSession: (nodeId: string, adapterType: string, sessionId: string, runId?:string) => Promise<boolean>;
   focusSession: (nodeId: string, adapterType: string, sessionId: string) => Promise<boolean>;
   resolveApproval: (nodeId: string, approvalId: string, allow: boolean) => Promise<"sent" | "resolved" | "demo" | "failed">;
-  savePolicy: (policy: PolicyConfig) => Promise<PolicySaveResult>;
+  savePolicy: (policy: PolicyConfig,confirmTurbo?:boolean) => Promise<PolicySaveResult>;
   controllerPolicy?: PolicyConfig;
   chat: (message: string) => Promise<string>;
   chatStream: (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal) => Promise<void>;
@@ -676,7 +676,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   );
 
   const savePolicy = useCallback(
-    (p: PolicyConfig) => savePolicyTargets(p, {
+    (p: PolicyConfig,confirmTurbo=false) => savePolicyTargets(p, {
+      confirmTurbo,
       localUrl: settings.localUrl,
       cloudUrl: settings.cloudUrl,
       cloudHeaders,

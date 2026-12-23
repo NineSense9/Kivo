@@ -1,3 +1,4 @@
+import {PermissionMode} from "../components/PermissionMode";
 import { ChevronRight, Minus, Phone, RefreshCw, Search, Square, X } from "lucide-react";
 import { desktop } from "../lib/desktop";
 import { fmtTps } from "../lib/format";
@@ -23,7 +24,7 @@ export function Topbar({ crumbs, workingCount, totalTps, onRefresh, onCall, onOp
         ))}
       </div>
       <div className="spacer" />
-      <button type="button" className="topbar-search no-drag" onClick={onOpenSearch} title="快速搜索 Agent、会话与命令 (Ctrl+K)">
+      <PermissionMode compact/><button type="button" className="topbar-search no-drag" onClick={onOpenSearch} title="快速搜索 Agent、会话与命令 (Ctrl+K)">
         <Search style={{ width: 13, height: 13 }} />
         <span>快速跳转…</span>
         <kbd className="kbd">Ctrl K</kbd>

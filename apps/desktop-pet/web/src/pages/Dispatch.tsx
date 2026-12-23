@@ -327,6 +327,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         outcome: "将被拦截",
         text: "当前为「只读观察」模式，所有远程派活都会被拒绝。",
       };
+    if(policy.mode)return {tone:"info" as const,outcome:policy.mode==="strict"?"请求批准":policy.mode==="smart"?"智能守护":"完全访问",text:"按主控与执行设备中更严格的策略处理。"};
     const wl = policy.workspaceWhitelist;
     const inWl =
       wl.length === 0 ||
@@ -670,7 +671,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                     aria-pressed={access===value} onClick={()=>setAccess(value)}>{label}</button>)}
               </div>
               <small className={writing?"caution":""} aria-live="polite">
-                {missingDir?"请选择具体文件夹":writing?"本次写入需审批":access==="read-only"?"请求只读沙箱":"使用设备端默认配置"}
+                {missingDir?"请选择具体文件夹":writing?(policy?.mode?"按两端策略核对写入":"本次写入需审批"):access==="read-only"?"请求只读沙箱":"使用设备端默认配置"}
               </small>
             </div>
           )}

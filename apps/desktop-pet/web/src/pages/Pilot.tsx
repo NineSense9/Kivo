@@ -1,3 +1,4 @@
+import {PermissionMode} from "../components/PermissionMode";
 import "../styles/pilotPlan.css";
 import { type Alias, projectRootHint, recommend, reviewDraft, reviewedPrompt, pullIntent, windowsAdvice, agentBusy, planTask, draftIssue, type DeliverySuggestion } from "../lib/pilotPlan";
 import { fields } from "../lib/intents";
@@ -204,7 +205,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
             value={body}
             onChange={(e) => updateBody(e.target.value)}
           />
-          <div className="pilot-plan-actions">
+          <div className="pilot-plan-actions"><PermissionMode/>
             <small>{proposal ? "修改任务内容后需重新生成草稿" : "仅在本机解析，也可直接选择下方目标"}</small>
             <button className="btn sm" disabled={!body.trim()} onClick={generate}>
               <Sparkles />{intent?"查看取回候选":"生成草稿"}

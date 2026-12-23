@@ -1,3 +1,4 @@
+import {Pulls} from "./pulls.js";
 import {validateSandbox, artifactKey, collectionLimit, collectionWindow, FileReceiver} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
 import {UsageLedger} from "./usage.js";
@@ -327,6 +328,16 @@ export class KivoCloudServer {
     this.authToken = options.authToken ?? process.env.KIVO_CLOUD_TOKEN ?? "";
     this.consoleToken = options.consoleToken ?? process.env.KIVO_CONSOLE_TOKEN ?? "";
     this.configFilePath = typeof options.configFilePath === "string" ? options.configFilePath : undefined;
+    this.pulls=new Pulls(this.configFilePath,this.downloadDir,id=>{
+      const d=this.pairedDevices.get(id);
+      return !this.stopping&&!this.updateHeld&&this.nodeSockets.has(id)&&d?.status==="allowed"?d.tokenHash:undefined;
+    },async(id,packet)=>{
+      const socket=this.nodeSockets.get(id);
+      const out=await this.requestNodeRpc(id,"existing_files",{packet});
+      if(!socket||this.nodeSockets.get(id)!==socket)throw Error("OFFLINE");
+      if(out.error)throw Error(out.error==="CHANNEL"?"CHANNEL":"NO_REPLY");
+      return out.result;
+    });
     this.usage = new UsageLedger(this.configFilePath);
     this.deliveries = new Deliveries(this.configFilePath);
     this.uiHtmlPath = typeof options.uiHtmlPath === "string" ? options.uiHtmlPath : undefined;
@@ -1278,6 +1289,7 @@ export class KivoCloudServer {
   private readonly renewable=new WeakSet<WebSocket>();
   private readonly renewalIds=new Map<string,{epoch:string;id:string}>();
   private readonly requesting=new Set<string>();
+  private readonly pulls:Pulls;
   private readonly downloadDir:string;
   private saving?:string;
 
@@ -1405,7 +1417,7 @@ export class KivoCloudServer {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(requestId);
         resolve({ error: "Timed out waiting for node response" });
-      }, method==="collect_file"?20000:8000);
+      }, method==="existing_files"?60000:method==="collect_file"?20000:8000);
       this.pendingRpc.set(requestId, { socket: sock, resolve: (msg) => {
         clearTimeout(timer);
         resolve(msg);
@@ -1447,6 +1459,7 @@ export class KivoCloudServer {
   private mutations = 0;
   releaseUpdate() { this.updateHeld = false; }
   updateBlocker(hold = false): string | null {
+    if(this.pulls.busy)return "等待已有文件取回结束";
     if(this.saving||this.fetchingFile||this.requesting.size)return "等待取回文件或申请授权结束";
     if(this.renewalIds.size && this.deliveries.list().some(row=>this.access(row).renewalId))return "等待文件取回审批";
     if (this.mutations) return "等待正在处理的请求结束";
@@ -1788,6 +1801,20 @@ export class KivoCloudServer {
             (token===this.consoleToken || this.verifySessionToken(token)) &&
             (!origin || origin==="null" || origin==="http://"+req.headers.host);
         };
+        if(url.pathname.startsWith("/api/v1/")){
+          let requestId:string=crypto.randomUUID();
+          if(!localOperator()){sendJson(res,403,{requestId,code:"LOCAL_ONLY",retryable:false});return}
+          try{
+            const a=req.method==="POST"?await readJsonBody(req) as Record<string,unknown>:{};
+            if(typeof a?.requestId==="string"&&/^[\w-]{8,96}$/.test(a.requestId))requestId=a.requestId;
+            const result=await this.pulls.route(req.method!,url.pathname.slice(8),a);
+            sendJson(res,200,{requestId,...result});
+          }catch(e){
+            const m=(e as Error).message,code=/^[A-Z_]+$/.test(m)?m:"BAD_REQUEST";
+            sendJson(res,code==="BAD_REQUEST"?400:409,{requestId,code,retryable:["NO_REPLY","OFFLINE","BUSY"].includes(code)});
+          }
+          return;
+        }
         const file=url.pathname.match(/^\/api\/deliveries\/(task-[a-f0-9-]+)\/(file|renew)$/);
         if (req.method==="POST" && file) {
           const origin=req.headers.origin;
@@ -2486,6 +2513,7 @@ export class KivoCloudServer {
 
   async stop(): Promise<void> {
     this.stopping=true;
+    await this.pulls.stop();
     clearInterval(this.monitor);
     await this.hiveManager.stop();
     for(const ws of this.consoleWss?.clients??[])ws.terminate();

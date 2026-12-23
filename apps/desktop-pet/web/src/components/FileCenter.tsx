@@ -1,3 +1,4 @@
+import { ExistingFiles, LocalRoots } from "./ExistingFiles";
 import { useMemo, useLayoutEffect, useRef, useState } from "react";
 import { ArrowUpRight, Download, Eye, FileCheck2, FileText, FolderOpen, ShieldCheck, X } from "lucide-react";
 import {desktop} from "../lib/desktop";
@@ -226,7 +227,17 @@ export function FileTransfer({d}:{d:Delivery}){
 }
 
 type Props = {rows: TaskRow[]; openTask: (id: string) => void};
-export function FileCenter({ rows, openTask }: Props) {
+export function FileCenter(props:Props){
+  const {settings}=useKivo();
+  const [view,show]=useState(hashQuery().has("pull")?1:0);
+  return <>
+    <div className="tk-filters pull-tabs">
+      {["任务交付","取回已有文件","本机授权"].map((s,i)=><button key={s} aria-pressed={view===i} onClick={()=>show(i)}>{s}</button>)}
+    </div>
+    {view===0?<Delivered {...props}/>:view===1?<ExistingFiles key={settings.cloudUrl+settings.cloudToken}/>:<LocalRoots/>}
+  </>;
+}
+function Delivered({ rows, openTask }: Props) {
   const context = useKivo();
   const [query, search] = useState("");
   const [node, pick] = useState("");

@@ -25,7 +25,7 @@ import { agentMeta } from "../lib/agents";
 import { relTime, basename } from "../lib/format";
 import { hashQuery } from "../lib/router";
 import { sessionRoute, transfer, directoryValid, type StudioProps } from "../lib/studio";
-import { toolNote, taskRows, labels, bucket, receiptMessage, runProgress, turnTiming, turnDuration, type TaskRow } from "../lib/taskRows";
+import { stageDurations, toolNote, taskRows, labels, bucket, receiptMessage, runProgress, turnTiming, turnDuration, type TaskRow } from "../lib/taskRows";
 import { unavailableLabel } from "../lib/dispatchHosts";
 import { FileCenter, FileTransfer } from "../components/FileCenter";
 import { samples } from "./Deliveries";
@@ -284,6 +284,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
     if (!Number.isFinite(delta)||delta<0||Date.parse(value)>Date.parse(endedAt??new Date().toISOString())) return;
     return stamp(value)+" · +"+(delta/1000).toFixed(1)+" 秒";
   };
+  const stages=t?.agent==="codex"&& (proof||m?.managedByKivo)?stageDurations(proof?{...proof}:{...m,startedAt}):[];
   const firstTool=marker(proof?.firstToolAt??m?.firstToolAt);
   const firstMessage=marker(proof?.firstMessageAt??m?.firstMessageAt);
   const options = devices.flatMap((n) =>
@@ -582,6 +583,12 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                     {name(t.nodeId)}
                   </div>
                   <ExecutionTrace t={t} />
+                  {stages.length>0 && <section className="pull-stages" aria-label="执行分段耗时">
+                    {stages.map(({label,ms})=><div key={label}><span>{label}</span>
+                      <b>{ms<1000?ms+" ms":(ms/1000).toFixed(2)+" 秒"}</b></div>)}
+                  </section>}
+                  {!!m?.turnEndedAt && !proof && !m.endedAt && t.phase==="finishing" ?
+                    <small>本轮已返回，仍在等待 CLI 退出和文件核验。无需重复派发。</small>:null}
                   {stepNote && <div className="run-tool-note" role="status">{stepNote}</div>}
                   {progress&&<section className="tk-startup" data-slow={progress.slow} aria-label="执行进度">
                     <header><Activity size={15}/><strong>{progress.label}</strong><time>{progress.elapsed}</time></header>

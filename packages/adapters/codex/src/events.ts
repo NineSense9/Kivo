@@ -96,10 +96,14 @@ export function codexEvent(run: ManagedRun, raw: string) {
   // The timeline is capped. Keep the outcome count across the whole run,
   // accounting for a terminal event repeated or corrected for the same item.
   if (!message && old?.status !== step.status) {
-    if (step.status === "error") run.failedTools = (run.failedTools ?? 0) + 1;
+    if (step.status === "error") {
+      run.failedTools = (run.failedTools ?? 0) + 1;
+      run.recoveredAt=undefined;
+    }
     else if (old?.status === "error") run.failedTools = (run.failedTools ?? 1) - 1;
   }
   if (!message) {
+    if(step.status==="done" && run.failedTools && old?.status!=="done")run.recoveredAt??=now;
     const pending = (run.pendingTools ??= new Set());
     if (step.status === "running") pending.add(id);
     else pending.delete(id);

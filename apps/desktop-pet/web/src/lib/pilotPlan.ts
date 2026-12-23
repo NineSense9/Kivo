@@ -38,7 +38,7 @@ export function draftIssue(d?: DeliverySuggestion) {
 
 // Make the compatibility note visible to both the sender and the approver.
 export function windowsAdvice(os: string | undefined, agent: string, dir: string, output: string, prompt: string) {
-  if (os !== "win32" || agent !== "codex" || !/[^\x00-\x7F]/.test(dir + output + prompt) ||
+  if (os !== "win32" || !agent || !/[^\x00-\x7F]/.test(dir + output + prompt) ||
       /\$OutputEncoding\b/i.test(prompt)) return "";
   return "如使用 Windows PowerShell 将含中文的脚本或文件名通过管道传给 Python，请在同一命令中先设置 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)，再用 python -X utf8 - 读取。";
 }
@@ -190,4 +190,21 @@ export function deliveryBlock(delivery: DeliverySuggestion | undefined, state: R
   if (delivery.wantsCollect && !state.canCollect) return "当前无法取回，请检查主控解锁、设备配对和取回能力。";
   if (delivery.wantsCollect && !state.collect) return "请勾选「允许主控取回文件」，再选择手动或自动取回。";
   return "";
+}
+
+export function reviewedPrompt(text:string,advice:string,enabled=true){
+  const original=text.trim();
+  return enabled && advice && original && !original.includes(advice)? original+"\n\n"+advice : original;
+}
+
+// Classify before choosing an adapter. An ambiguous source must be selected manually.
+export function pullIntent(text:string,nodes:MachineNode[]){
+  const verb=/(?:拿|传|取|发|带|拷)(?:过来|回来|给我|回)|取回|下载到(?:主控|本机)|传到(?:主控|本机)|下载已有/;
+  if(!verb.test(text))return;
+  if(!/已有|授权目录|最新的?/.test(text)&&/(?:生成|撰写|写一|完成后|创建|执行后|输出|汇总成|整理成|制作|导出|编写|修改后)/.test(text))return;
+  const matches=nodes.filter(n=>[n.nodeId,n.hostname,n.displayName].some(name=>mentions(text,name)));
+  const nodeId=matches.length===1?matches[0].nodeId:"";
+  const query=text.match(/[\w\u4e00-\u9fff-]+\.[a-z0-9]{1,10}(?=\s|$|[，。、“”」]|拿|传|取|发)/i)?.[0]
+    ?? text.split(/最新(?:的)?|已有的?|目录(?:里|下|中)的?|文件夹(?:里|下|中)的?|上的/).at(-1)!.split(verb)[0];
+  return {nodeId,query:/[\\/:]/.test(text)?"":query.replace(/^[「“"'\s]+|[」”"'，。 \s]+$/g,"").slice(0,120)};
 }

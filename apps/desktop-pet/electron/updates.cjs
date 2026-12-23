@@ -78,9 +78,39 @@ async function checksums(response) {
 }
 
 // Resolve latest once. Never follow a tag URL or a file path supplied by the manifest.
-async function lookupReleasePage(current, portable, request) {
-  const signal = AbortSignal.timeout(20000);
-  const r = await request(repo + "/latest", { redirect: "manual", signal });
+async function lookupReleasePage(current, portable, request, policy) {
+  const deadline=Date.now()+24000;
+  async function stage(name,work) {
+    for(let attempt=1;attempt<=3;attempt++){
+      const start=Date.now(),remaining=deadline-start;
+      const ctl=new AbortController();
+      const timer=setTimeout(()=>ctl.abort(new Error("timeout")),Math.max(1,Math.min(policy.attemptMs??6500,remaining)));
+      let status=0;
+      try{
+        if(remaining<=0)throw Error("deadline");
+        const result=await work(async (url,options)=>{
+          const res=await request(url,{...options,signal:ctl.signal});
+          status=res.status;
+          if(status>=400){await res.body?.cancel();throw Error("HTTP")}
+          return res;
+        });
+        policy.trace?.({stage:name,attempt,status,elapsedMs:Date.now()-start});
+        return result;
+      }catch(err){
+        const timeout=ctl.signal.aborted||err.name==="TimeoutError"||remaining<=0;
+        const transient=timeout||[408,500,502,503,504].includes(status)||err instanceof TypeError||
+          ["ECONNRESET","ETIMEDOUT","EAI_AGAIN"].includes(err.code);
+        const diagnostic={stage:name,attempt,status,elapsedMs:Date.now()-start,
+          reason:timeout?"timeout":status>=400?"HTTP "+status:transient?"network":"invalid"};
+        const delay=(policy.backoffMs??240)*2**(attempt-1)+Math.floor(Math.random()*75);
+        const retry=attempt<3&&transient&&Date.now()+delay<deadline;
+        policy.trace?.({...diagnostic,backoffMs:retry?delay:0});
+        if(!retry)throw Object.assign(Error("release lookup failed"),{diagnostic});
+        await new Promise(resolve=>setTimeout(resolve,delay));
+      }finally{clearTimeout(timer)}
+    }
+  }
+  const r = await stage("tag",get=>get(repo + "/latest", { redirect: "manual" }));
   await r.body?.cancel();
   const url = r.headers.get("location") || "";
   const prefix = repo + "/tag/";
@@ -95,12 +125,10 @@ async function lookupReleasePage(current, portable, request) {
   if (!update) return null;
   const base = repo + "/download/" + tag + "/";
   const name = assetName(update.version, portable);
-  const files = await checksums(
-    await request(base + "SHA256SUMS.txt", { signal }),
-  );
+  const files = await stage("manifest",async get=>checksums(await get(base + "SHA256SUMS.txt")));
   const digest = files.get(name);
   if (!digest || !files.has(name + ".sig")) throw Error("incomplete manifest");
-  const head = await request(base + name, { method: "HEAD", signal });
+  const head = await stage("asset",get=>get(base + name, { method: "HEAD" }));
   const rawSize = head.headers.get("content-length") || "";
   const size = Number(rawSize);
   if (!head.ok || !/^[1-9]\d*$/.test(rawSize) || !validSize(size))
@@ -129,7 +157,7 @@ function retryHint(headers) {
   );
 }
 
-async function lookup(current, portable, request = fetch) {
+async function lookup(current, portable, request = fetch, policy={}) {
   let r;
   try {
     r = await request(
@@ -146,8 +174,11 @@ async function lookup(current, portable, request = fetch) {
   } catch {
     // A transport failure may be specific to api.github.com.
   }
-  if (r?.ok) return select(await r.json(), current, portable);
-  await r?.body?.cancel();
+  if (r?.ok) {
+    try {return select(await r.json(),current,portable)}
+    catch(err){if(!(err instanceof TypeError || err.name==="TimeoutError" || err.name==="AbortError"))throw err;r=undefined}
+  }
+  await r?.body?.cancel().catch(()=>{});
   const limited =
     r?.status === 429 ||
     (r?.status === 403 &&
@@ -157,13 +188,14 @@ async function lookup(current, portable, request = fetch) {
   if (r && !limited && r.status < 500)
     throw new UpdateCheckError("GitHub 版本检查失败（HTTP " + r.status + "）");
   try {
-    return await lookupReleasePage(current, portable, request);
-  } catch {
-    throw new UpdateCheckError(
-      limited
-        ? "GitHub API 已限流，备用检查未成功。" + retryHint(r.headers)
-        : "GitHub 版本接口和发布页均检查失败，请稍后重试",
-    );
+    return await lookupReleasePage(current, portable, request,policy);
+  } catch (err) {
+    const d=err.diagnostic||{stage:"release",reason:"invalid",attempt:1};
+    const where={tag:"发布地址",manifest:"校验清单",asset:"安装文件",release:"发布信息"}[d.stage];
+    const why={network:"网络连接中断",timeout:"请求超时",invalid:"内容无效"}[d.reason]||d.reason;
+    const msg=limited?"GitHub API 已限流。"+retryHint(r.headers):"GitHub 版本接口不可用";
+    throw Object.assign(new UpdateCheckError(msg+"。备用入口的"+where+"检查失败（"+why+"，已尝试 "+d.attempt+" 次）。"),
+      {diagnostic:{...d,apiStatus:r?.status??0}});
   }
 }
 
@@ -480,6 +512,10 @@ function register({
       e.sender.getURL().split("#")[0] !== pathToFileURL(ui).href
     )
       throw Error("仅支持本地控制台");
+    if(action==="release"){
+      await shell.openExternal(repo+"/latest");
+      return {enabled:prefs().enabled!==false,message:"已打开 GitHub 发布页"};
+    }
     if (typeof action === "boolean") save({ enabled: action });
     if (
       action === "cancel" &&

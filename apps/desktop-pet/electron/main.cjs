@@ -361,6 +361,31 @@ if (!app.requestSingleInstanceLock()) {
       const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
       return res.canceled ? null : (res.filePaths[0] ?? null);
     });
+    ipcMain.handle("kivo:roots",async (event,action,id)=>{
+      if(!isConsole(event))throw Error("仅本机桌面可管理授权");
+      const {FileRoots}=await import(pathToFileURL(path.join(ROOT_DIR,"packages/local-daemon/dist/src/source-files.js")).href);
+      const roots=new FileRoots(path.join(require("node:os").homedir(),".kivo","node-config.json"));
+      if(action==="remove")roots.remove(id);
+      if(action==="add"){
+        const picked=await dialog.showOpenDialog(consoleWin,{title:"选择允许主控只读取回的文件夹",properties:["openDirectory"]});
+        if(!picked.canceled){
+          const dir=picked.filePaths[0];
+          const decision=await dialog.showMessageBox(consoleWin,{type:"warning",buttons:["取消","允许读取"],defaultId:0,cancelId:0,
+            message:"允许已配对主控搜索和取回此目录及子目录的文件？",detail:dir+"\n请仅选择需要共享的资料目录，切勿选择含凭据的文件夹。"});
+          if(decision.response===1&&isConsole(event)){
+            try{await roots.add(dir,roots.localKey()||require("node:crypto").randomBytes(32).toString("base64url"))}
+            catch{throw Error("请先配对主控，并选择未授权的本地普通目录")}
+          }
+        }
+      }
+      if(action==="copy"){
+        const key=roots.localKey();if(!key)throw Error("请先授权本机目录");
+        const clipboard=require("electron").clipboard;
+        clipboard.writeText(key);
+        setTimeout(()=>{if(clipboard.readText()===key)clipboard.clear()},90000).unref();
+      }
+      return roots.list();
+    });
     const {savedFile,savedFolder} = require("./saved-file.cjs");
     const savedRoot = path.join(require("node:os").homedir(),"Downloads","Kivo");
     ipcMain.handle("kivo:saved-folder", async (e, taskId) => {

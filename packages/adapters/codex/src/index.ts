@@ -539,7 +539,8 @@ export class CodexAdapter implements AgentAdapter {
     const sessionId = resumeTarget ?? `kivo-codex-${crypto.randomUUID().slice(0, 8)}`;
     const cwd = dispatchCwd(req.workspacePath);
 
-    const modelArgs = req.model?.trim() ? ["-m", req.model.trim()] : [];
+    // Scope to this managed process. All exit, stream and artifact checks still run.
+    const modelArgs = ["-c", "analytics.enabled=false", ...(req.model?.trim() ? ["-m", req.model.trim()] : [])];
     const args = resumeTarget
       ? ["exec", "resume", ...modelArgs, "--skip-git-repo-check", "--json", resumeTarget, "-"]
       : ["exec", ...modelArgs, ...(req.codexSandbox ? ["--sandbox",req.codexSandbox] : []), "--cd", cwd, "--skip-git-repo-check", "--json", "-"];

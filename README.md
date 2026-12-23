@@ -3,6 +3,8 @@
 > **Calm multi-machine AI agent control plane & minimalist desktop companion.**  
 > Orchestrate **Antigravity**, **DeepSeek Harness (DSH)**, **Codex**, **Claude Code**, **Cursor**, and **WorkBuddy** across all your machines — featuring pixel studio desks, seated subagent offices, live quotas & `tok/s`, streaming natural-language chat & voice calls, user-defined permission gates, and zero big-tech IM lock-in.
 
+**Local candidate 0.5.11** · [Retrieve existing files between paired Windows desktops](./docs/usage-0511.md) · Inspect the source, relative path and SHA-256 before approving. Transfers use a separate encrypted channel and require no agent. The task center now shows process startup, first output, tool recovery and CLI shutdown timings.
+
 [简体中文](./README.zh-CN.md) · [0.5.10 saved reports, previews and task progress (中文)](./docs/usage-0510.md) · [0.5.9 file renewal, automatic retrieval and receipts (中文)](./docs/usage-059.md) · [0.5.8 usage reconciliation, task progress and ZIP preview (中文)](./docs/usage-058.md) · [0.5.7 usage history, scheduling and batch downloads (中文)](./docs/usage-057.md) · [Architecture](./docs/ARCHITECTURE.md) · [Docker Self-Hosting](./deploy/docker-compose.yml)
 
 ![Kivo Agent Studio](./docs/screenshots/overview.png)

@@ -1,0 +1,134 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {createHash,randomBytes,randomUUID} from "node:crypto";
+import {setTimeout as wait} from "node:timers/promises";
+import {KivoLocalDaemon} from "../../../packages/local-daemon/dist/src/daemon.js";
+import {KivoCloudServer} from "../../../packages/cloud-server/dist/src/server.js";
+import {FileRoots} from "../../../packages/local-daemon/dist/src/source-files.js";
+import {createDefaultPolicyConfig} from "@kivo/protocol";
+const sha=b=>createHash("sha256").update(b).digest("hex");
+test("paired WS · encrypted pull, approvals, once-only persistence and fail closed",{skip:process.platform!=="win32"},async t=>{
+ const base=fs.mkdtempSync(path.join(os.tmpdir(),"pull-")),downloadDir=path.join(base,"save");
+ const initialPolicy=createDefaultPolicyConfig("autopilot"),consoleToken=randomUUID();
+ const opts={port:0,host:"127.0.0.1",configFilePath:path.join(base,"hub.json"),downloadDir,initialPolicy,consoleToken};
+ const hub=new KivoCloudServer(opts), nodes=[], keys=[], grants=[];
+ const port=(await hub.start()).port, url="http://127.0.0.1:"+port, cloudUrl=url.replace("http","ws")+"/ws/node";
+ hub.requirePairing=true;
+ t.after(async()=>{for(const n of nodes)await n.stop();await hub.stop();await fs.promises.rm(base,{recursive:true,force:true,maxRetries:10,retryDelay:200})});
+ async function api(endpoint,body,status=200){
+   const r=await fetch(url+"/api/v1/"+endpoint,{headers:{Authorization:"Bearer "+consoleToken,"Content-Type":"application/json"},method:body?"POST":"GET",body:JSON.stringify(body)});
+   const j=await r.json();assert.equal(r.status,status,endpoint+": "+JSON.stringify(j).slice(0,200));return j;
+ }
+ const sizes=[1024,1048576,8388608];
+ for(const id of ["A","B"]){
+   const home=path.join(base,id),folder=path.join(home,"样本"),nodeConfigFilePath=path.join(home,"config.json"),cloudToken=randomUUID();
+   fs.mkdirSync(folder,{recursive:true});fs.writeFileSync(nodeConfigFilePath,JSON.stringify({cloudUrl,cloudToken}));
+   for(const size of sizes)fs.writeFileSync(path.join(folder,size+".dat"),Buffer.alloc(size,id));
+   const secret=randomBytes(32).toString("base64url");keys.push(secret);
+   const registry=new FileRoots(nodeConfigFilePath);grants.push([registry,await registry.add(folder,secret)]);
+   hub.pairedDevices.set(id,{nodeId:id,displayName:id,pairedAt:new Date().toISOString(),status:"allowed",tokenHash:sha(cloudToken)});
+   const node=new KivoLocalDaemon({port:0,host:"127.0.0.1",cloudUrl,cloudToken,nodeId:id,displayName:id,initialPolicy,pollIntervalMs:200,nodeConfigFilePath,adapters:[]});
+   nodes.push(node);await node.start();
+ }
+ for(let i=0;i<100&&hub.getClusterSnapshot().visual.onlineNodes!==2;i++)await wait(50);
+ assert.equal(hub.getClusterSnapshot().visual.onlineNodes,2);
+ await api("nodes/B/file-link",{secret:keys[0]},409);
+ await api("nodes/B/file-link",{secret:keys[1]});
+ const {roots}=await api("nodes/B/file-roots");let rootId=roots[0].rootId;
+ await api("file-searches",{nodeId:"B",rootId,path:"C:\\bad"},400);
+ const plan=async(ns)=>{
+   const r=await api("file-searches",{nodeId:"B",rootId,extensions:["dat"]});
+   const fileRefs=ns.map(n=>r.items.find(e=>e.name===n+".dat").fileRef);
+   const p=await api("transfer-plans",{searchId:r.searchId,fileRefs,channel:"kivo",recipientDeviceId:"desktop"});
+   const {approvalId}=await api("transfer-plans/"+p.planId+"/approve",{confirm:true});
+   return {approvalId,planId:p.planId,requestId:randomUUID()};
+ };
+ const poll=async(id,done=x=>!["transferring","verifying"].includes(x.state))=>{
+   for(let k=0;k<1200;k++){const r=await api("transfers/"+id);if(done(r))return r;await wait(50)}throw Error("timeout");
+ };
+ const p=await plan(sizes.slice(0,2));
+ await api("transfers",{...p,approvalId:randomUUID()},409);
+ const [a,b]=await Promise.all([api("transfers",p),api("transfers",p)]);
+ assert.equal(a.transferId,b.transferId);
+ await api("transfers",{...p,requestId:randomUUID()},409);
+ await api("transfers",{...p,planId:randomUUID()},409);
+ const got=await poll(a.transferId);assert.equal(got.state,"received",JSON.stringify(got));
+ for(const f of got.files)assert.deepEqual(fs.readFileSync(path.join(downloadDir,got.transferId,f.name)),Buffer.alloc(f.bytes,"B"));
+ assert.equal(fs.readdirSync(downloadDir).length,1);
+ assert.equal(nodes[0].fileSource.operations,0);assert.equal(hub.getClusterSnapshot().deliveries.length,0);
+ const cold=new KivoCloudServer(opts);
+ assert.equal((await cold.pulls.route("POST","transfers",p)).transferId,a.transferId);
+ const large=async()=>api("transfers",await plan([sizes[2]]));
+ const next=await large();
+ const id="transfers/"+next.transferId;
+ await poll(next.transferId,x=>x.bytesConfirmed>0);const paused=await api(id+"/pause",{requestId:next.requestId});
+ assert.equal(paused.state,"paused");
+ await api(id+"/resume",{requestId:next.requestId,offset:0},409);
+ await api(id+"/resume",{requestId:next.requestId,offset:paused.bytesConfirmed});
+ await api(id+"/cancel",{requestId:next.requestId});
+ assert.equal((await poll(next.transferId,r=>r.state==="cancelled")).state,"cancelled");
+ assert.equal(fs.readdirSync(downloadDir).length,1);
+ assert.equal(sha(fs.readFileSync(path.join(base,"B","样本","8388608.dat"))),sha(Buffer.alloc(sizes[2],"B")));
+ const source=nodes[1].fileSource,orig=source.handle.bind(source);
+ source.handle=async args=>{const r=await orig(args);if(args.op==="chunk")r.data=Buffer.alloc(1024,"X").toString("base64");return r};
+ const bad=await api("transfers",await plan([1024]));
+ assert.equal((await poll(bad.transferId)).code,"HASH_MISMATCH");
+ assert.equal(fs.readdirSync(downloadDir).length,1);source.handle=orig;
+ const commit=hub.pulls.acknowledge;
+ hub.pulls.acknowledge=()=>{throw Error("lost")};
+ const lost=await plan([1024]),created=await api("transfers",lost);
+ assert.equal((await poll(created.transferId)).state,"unverified");
+ assert.equal((await api("transfers",lost)).transferId,created.transferId);
+ assert.equal(fs.readdirSync(downloadDir).length,2);
+ hub.pulls.acknowledge=commit;
+ const recheck=await plan([1024]);
+ const temporary=path.join(base,"B","样本","1024.dat");
+ fs.writeFileSync(temporary,Buffer.alloc(1024,"C"));
+ const changed=await api("transfers",recheck);
+ assert.equal((await poll(changed.transferId)).code,"FILE_CHANGED");
+ fs.writeFileSync(temporary,Buffer.alloc(1024,"B"));
+ const pending=await large();
+ await poll(pending.transferId,x=>x.bytesConfirmed>0);
+ grants[1][0].remove(rootId);
+ const denied=await poll(pending.transferId);
+ assert.equal(denied.state,"failed");assert.ok(["ROOT_REVOKED","CHANNEL"].includes(denied.code));
+ assert.equal(fs.readdirSync(downloadDir).length,2);
+ rootId=await grants[1][0].add(path.join(base,"B","样本"),keys[1]);
+ const timing=[];
+ for(const size of sizes)for(let i=0;i<(process.env.PULL_BENCH==="1"?7:1);i++){
+   const args=await plan([size]),start=performance.now();
+   const x=await api("transfers",args),result=await poll(x.transferId);
+   assert.equal(result.state,"received");assert.equal(result.receipt.files[0].sha256,sha(Buffer.alloc(size,"B")));
+   const metric={size,i,ms:performance.now()-start,firstMs:result.firstByteAt-result.createdAt,internalMs:result.updatedAt-result.createdAt};
+   timing.push(metric);console.log(JSON.stringify(metric));
+ }
+ if(process.env.TRACE_DIR)fs.writeFileSync(path.join(process.env.TRACE_DIR,"metrics.json"),JSON.stringify(timing));
+ let seals=0;
+ source.handle=async args=>{
+   const result=await orig(args);
+   if(args.op==="seal"&&++seals===2){
+     const folder=fs.readdirSync(downloadDir).find(n=>n.endsWith(".partial"));
+     fs.writeFileSync(path.join(downloadDir,folder,"1024.dat"),Buffer.alloc(1024,"!"));
+   }
+   return result;
+ };
+ const tamper=await api("transfers",await plan([1024]));
+ assert.equal((await poll(tamper.transferId)).code,"HASH_MISMATCH");source.handle=orig;
+ const beforeDisconnect=fs.readdirSync(downloadDir).length;
+ const disconnect=await plan([8388608]),x=await api("transfers",disconnect);
+ await poll(x.transferId,r=>r.bytesConfirmed>0);
+ hub.nodeSockets.get("B").close();
+ const stopped=await poll(x.transferId);assert.equal(stopped.state,"paused");
+ for(let i=0;i<400&&!hub.nodeSockets.has("B");i++)await wait(50);
+ await api("transfers/"+x.transferId+"/resume",{requestId:x.requestId,offset:stopped.bytesConfirmed});
+ const resumed=await poll(x.transferId);
+ assert.equal(resumed.state,"received");
+ assert.equal(fs.readdirSync(downloadDir).length,beforeDisconnect+1);
+ assert.equal((await api("transfers",disconnect)).transferId,x.transferId);
+ assert.equal(fs.readdirSync(downloadDir).some(s=>s.startsWith(".")),false);
+ assert.equal(nodes[0].fileSource.operations,0);assert.equal(hub.getClusterSnapshot().deliveries.length,0);
+ console.log("unselected file RPC 0 / dispatch 0 / user intervention 0 / no adapters");
+});

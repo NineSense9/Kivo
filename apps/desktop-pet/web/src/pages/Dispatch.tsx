@@ -1,5 +1,5 @@
 import "../styles/pilotPlan.css";
-import { deliveryBlock, validFilename, collectionHint, windowsAdvice } from "../lib/pilotPlan";
+import { deliveryBlock, validFilename, collectionHint, reviewedPrompt, windowsAdvice } from "../lib/pilotPlan";
 import "../styles/execution.css";
 import { dispatchSummary, targetStatus, unavailableLabel } from "../lib/dispatchHosts";
 import { fields } from "../lib/intents";
@@ -176,7 +176,9 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
       ? "请填写工作区内的相对文件路径" :
     rule.source?.replaceAll("\\","/").toLowerCase()===rule.output.replaceAll("\\","/").toLowerCase()
       ? "原文件和输出文件不能相同" : "";
-  const advice = windowsAdvice(chosenNode?.osPlatform,agent,workspace,output,prompt);
+  const [protect,setProtect]=useState(draft?.utf8??true);
+  const advice = windowsAdvice(chosenNode?.osPlatform,agent,workspace,output||delivery?.output||"",prompt);
+  const effectivePrompt=reviewedPrompt(prompt,advice,protect);
   const missingDir=writing && (!/^(?:[a-z]:[\\/]|\/)[^\\/]/i.test(workspace.trim()) ||
     workspace.split(/[\\/]/).some(x=>x==="."||x===".."));
   useEffect(()=>setAccess("default"),[nodeId,agent,settings.cloudUrl,settings.localUrl]);
@@ -302,7 +304,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   };
 
   const busyRef=useRef(false);
-  const fingerprint=JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl,nodeId,agent,selectedModel,access,workspace.trim(),prompt.trim(),rule,auto]);
+  const fingerprint=JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl,nodeId,agent,selectedModel,access,workspace.trim(),effectivePrompt,rule,auto]);
   const retry=useRef<{key:string;id:string}|null>(null);
   const [submitted,setSubmitted]=useState("");
   const duplicate=!!submitted&&submitted===fingerprint;
@@ -370,7 +372,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         artifact: rule,
         autoCollect:rule?.collect && auto ? true : undefined,
         model: selectedModel || undefined,
-        prompt: prompt.trim(),
+        prompt: effectivePrompt,
         workspacePath: workspace.trim() || undefined,
         source: "pet",
       });
@@ -726,10 +728,10 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
               }}
             />
 
-            {advice && <div className="exec-encoding">
-              <span>Windows 中文任务 · PowerShell 5.1 管道可能丢失中文</span>
-              <button type="button" className="btn ghost sm" disabled={busy} title={advice} onClick={()=>append(advice)}>加入 UTF-8 提示</button>
-            </div>}
+            {advice && <label className="pull-utf">
+              <span><input type="checkbox" checked={protect} disabled={busy} onChange={e=>setProtect(e.target.checked)}/> Windows UTF-8 保护</span>
+              <small>{protect?"审批原文将追加以下提示。"+advice:"已关闭，按原文提交"}</small>
+            </label>}
             {entries.length > 0 && (
               <div className="composer-starters">
                 <span className="composer-starters-tag">我的指令</span>

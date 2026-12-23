@@ -257,6 +257,10 @@ export interface ArtifactProof {
   sha256?:string;
 }
 export interface ExecutionProof {
+  approvedAt?:string;
+  threadReadyAt?:string;
+  responseStartedAt?:string;
+  recoveredAt?:string;
   firstMessageAt?: string;
   firstToolAt?: string;
   turnEndedAt?: string;

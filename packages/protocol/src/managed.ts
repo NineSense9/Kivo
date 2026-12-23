@@ -7,6 +7,8 @@ import type { AgentSessionSnapshot, DispatchTaskRequest, SessionDetail, AgentSta
 export interface ManagedRun {
   sessionId: string;
   requestId?: string;
+  approvedAt?: string;
+  recoveredAt?: string;
   runId: string;
   threadId?: string;
   title: string;
@@ -126,6 +128,7 @@ export class ManagedRuns {
     const r: ManagedRun = {
       sessionId: id,
       requestId: req.requestId,
+      approvedAt: req.approvedAt,
       codexSandbox: req.codexSandbox,
       runId: randomUUID(),
       threadId: opts.threadId,
@@ -283,6 +286,8 @@ export class ManagedRuns {
           usageThread: r.threadId,
           ...(this.type === "codex" ? {
             progressVersion: 1,
+            approvedAt:r.approvedAt,
+            recoveredAt:r.recoveredAt,
             threadReadyAt: r.threadReadyAt,
             responseStartedAt: r.responseStartedAt,
             firstMessageAt: r.firstMessageAt,

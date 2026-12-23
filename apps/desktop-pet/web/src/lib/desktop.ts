@@ -14,7 +14,7 @@ export interface KivoDesktopBridge {
     action: "info" | "scan" | "status" | "cancel" | "search" | "pin" | "read" | "clear",
     args?: Record<string, unknown>,
   ): Promise<T>;
-  updates?(action?: boolean | "check"|"cancel"|"dismiss"): Promise<{ enabled: boolean; last?: number; message: string; state?:UpdateState }>;
+  updates?(action?: boolean | "check"|"release"|"cancel"|"dismiss"): Promise<{ enabled: boolean; last?: number; message: string; state?:UpdateState }>;
   onUpdate?(cb:(state:UpdateState)=>void):()=>void;
   platform: string;
   petClick(): void;
@@ -26,6 +26,7 @@ export interface KivoDesktopBridge {
   hidePopover(): void;
   notify?(payload: { title: string; body?: string; route?: string }): void;
   pickDirectory?(defaultPath?: string): Promise<string | null>;
+  roots?(action:"list"|"add"|"remove"|"copy",id?:string):Promise<Array<{rootId:string;dir:string}>>;
   savedFile?(action:"open"|"read",entry:{taskId:string;name:string;bytes:number;sha256:string}):Promise<boolean|Uint8Array>;
   openSavedFolder?(taskId:string):Promise<boolean>;
   openPath?(targetPath: string): Promise<boolean>;

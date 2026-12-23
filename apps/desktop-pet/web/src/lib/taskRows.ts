@@ -335,3 +335,22 @@ export function toolNote(session?: Session, receipt?: Delivery["execution"]) {
   const file = receipt ? receipt.artifact : m?.artifact as {status?:string} | undefined;
   return text + (file?.status === "verified" ? "，交付文件已核验通过" : "，请在时间线核对执行细节");
 }
+
+// Only compare events from this same execution node. Missing milestones stay absent.
+export function stageDurations(run:Record<string,unknown>){
+  const result:{label:string;ms:number}[]=[];
+  const time=(key:string)=>typeof run[key]==="string"?Date.parse(run[key] as string):NaN;
+  function add(label:string,left:string,right:string){
+    const ms=time(right)-time(left);
+    if(ms>=0)result.push({label,ms});
+  }
+  add("批准至启动","approvedAt","startedAt");
+  add("会话初始化","startedAt","threadReadyAt");
+  add("准备本轮","threadReadyAt","responseStartedAt");
+  add("等待首条消息",Number.isFinite(time("responseStartedAt"))?"responseStartedAt":"startedAt","firstMessageAt");
+  add("启动至首次工具","startedAt","firstToolAt");
+  add("启动至后续工具成功","startedAt","recoveredAt");
+  add("CLI 收尾","turnEndedAt","processExitedAt");
+  add("关闭输出流","processExitedAt","endedAt");
+  return result;
+}

@@ -33,7 +33,9 @@ export function cleanExecution(value: unknown): ExecutionProof | undefined {
   // Optional timestamps can be absent on older nodes. Never discard a valid exit
   // just because an optional timestamp is malformed or outside the run.
   const times: Partial<ExecutionProof> = {};
-  for (const key of ["firstMessageAt","firstToolAt","turnEndedAt","processExitedAt"] as const) {
+  const approval=instant((value as ExecutionProof).approvedAt);
+  if(approval&&startedAt&&approval<=startedAt)times.approvedAt=approval;
+  for (const key of ["threadReadyAt","responseStartedAt","recoveredAt","firstMessageAt" ,"firstToolAt","turnEndedAt","processExitedAt"] as const) {
     const at = instant((value as ExecutionProof)[key]);
     if (startedAt && at && at >= startedAt && at <= endedAt) times[key] = at;
   }
@@ -68,6 +70,7 @@ export function terminalSessions(nodeId: string, sessions: AgentSessionSnapshot[
       state: s.state === "paused" && m.stopRequested === true ? "stopped" : s.state,
       startedAt: agy ? m.turnStartedAt : s.startedAt,
       endedAt: m.endedAt,
+      approvedAt:m.approvedAt, threadReadyAt:m.threadReadyAt,responseStartedAt:m.responseStartedAt,recoveredAt:m.recoveredAt,
       firstMessageAt: m.firstMessageAt,
       firstToolAt: m.firstToolAt,
       turnEndedAt: m.turnEndedAt,

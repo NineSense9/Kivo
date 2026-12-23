@@ -1,5 +1,5 @@
 import "../styles/pilotPlan.css";
-import { agentBusy, planTask, draftIssue, type DeliverySuggestion } from "../lib/pilotPlan";
+import { pullIntent, windowsAdvice, agentBusy, planTask, draftIssue, type DeliverySuggestion } from "../lib/pilotPlan";
 import { fields } from "../lib/intents";
 import { Variables, type TextItem } from "../components/Template";
 import { useState } from "react";
@@ -49,7 +49,16 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
   const delivery = proposal?.output || proposal?.wantsCollect
     ? { output: proposal.output, wantsCollect: proposal.wantsCollect, suggestAuto: proposal.wantsCollect && proposal.suggestAuto } : undefined;
   const invalidFile = draftIssue(delivery);
+  const intent=pullIntent(body,nodes);
+  const [protect,setProtect]=useState(true);
+  const advice=windowsAdvice(node?.osPlatform,agent,dir,proposal?.output||"",body);
   function generate() {
+    if(intent){
+      sessionStorage.setItem("kivo-pull-draft",JSON.stringify({...intent,origin}));
+      navigate("/tasks?view=files&pull=1");
+      return;
+    }
+    setProtect(true);
     const plan = planTask(body, {
       origin, projects: list, nodes, pairedDevices, controllerCollect, hiddenAgents: settings.hiddenAgents,
       localNodeId: isDemo || link.local === "online" ? localNodeId : undefined,
@@ -161,7 +170,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
           <div className="pilot-plan-actions">
             <small>{proposal ? "修改任务内容后需重新生成草稿" : "仅在本机解析，也可直接选择下方目标"}</small>
             <button className="btn sm" disabled={!body.trim()} onClick={generate}>
-              <Sparkles />生成草稿
+              <Sparkles />{intent?"查看取回候选":"生成草稿"}
             </button>
           </div>
           {proposal && (
@@ -169,6 +178,10 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
               {adjusted ? "已手动调整，请核对下方执行位置。" : proposal.reason}
             </div>
           )}
+          {intent?<div className="pilot-reason" role="status">
+            <strong>已有文件主动取回</strong> · {intent.nodeId||"请选择来源设备"} · {intent.query||"浏览授权目录"}
+            <p>只列出候选文件，核对后再授权。不会启动 Agent。</p>
+          </div>:<>
           <h3>设备</h3>
           <div className="desk-chips">
             {nodes.map((n) => (
@@ -251,17 +264,19 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
             (dir && node && !directoryValid(dir, node.osPlatform))) && (
             <p role="alert">请核对设备、Agent 和绝对目录，目标不可用时不会改投其他设备。</p>
           )}
+          {advice && <label className="pull-utf"><span><input type="checkbox" checked={protect} onChange={e=>setProtect(e.target.checked)}/> Windows UTF-8 保护</span>
+            <small>{protect?advice:"已关闭，不追加提示"}</small></label>}
           <div className="desk-actions">
             <small>{delivery ? "下一步核对权限和交付要求" : "下一步核对目标和任务内容"}</small>
             <button
               className="btn primary"
               disabled={!valid || !!invalidFile}
-              onClick={() => transfer(navigate, "dispatch", { agent, node: id, dir, body, origin, delivery })}
+              onClick={() => transfer(navigate, "dispatch", { agent, node: id, dir, body, origin, delivery, utf8:protect })}
             >
               核对派发
               <ArrowRight />
             </button>
-          </div>
+          </div></>}
         </section>
         <aside>
           <section className="desk-pane">

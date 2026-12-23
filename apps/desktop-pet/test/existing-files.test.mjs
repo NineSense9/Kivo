@@ -1,0 +1,53 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import {randomBytes,createHash} from "node:crypto";
+const source = await import("../../../packages/local-daemon/dist/src/source-files.js").catch(e=>{
+  if(e.code!=="ERR_MODULE_NOT_FOUND")throw e;return {};
+});
+const secret=randomBytes(32).toString("base64url");
+test("file roots · snapshots, confinement, revocation and opaque refs",{skip:process.platform!=="win32"},async t=>{
+  assert.equal(typeof source.FileSource,"function");
+  const base=fs.mkdtempSync(path.join(os.tmpdir(),"roots-"));
+  t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+  const target=path.join(base,"本地资料"), outside=path.join(base,"outside"), config=path.join(base,"node.json");
+  const up={cloudUrl:"ws://localhost/ws/node",cloudToken:"fixture"};
+  fs.writeFileSync(config,JSON.stringify(up));
+  fs.mkdirSync(target);fs.mkdirSync(outside);
+  fs.symlinkSync(outside,path.join(target,"跳转"),"junction");
+  fs.writeFileSync(path.join(outside,"开题秘密.md"),"outside");
+  for(const [i,name] of ["开题旧.md","开题新.MD","~$开题锁.md","开题.tmp","开题新.docx","其他.md"].entries()){
+    const f=path.join(target,name);fs.writeFileSync(f,name);fs.utimesSync(f,100+i,100+i);
+  }
+  const reg=new source.FileRoots(config);
+  await assert.rejects(reg.add(path.join(target,"跳转"),secret));
+  const rootId=await reg.add(target,secret);
+  const src=new source.FileSource(config,()=>up);
+  const run=(op,args={})=>src.handle({op,rootId,...args});
+  assert.deepEqual((await run("roots")).roots,[{label:"本地资料",rootId,canDownload:true}]);
+  const args={query:"开题",extensions:["md"],limit:1};
+  const page=await run("search",args);
+  assert.equal(page.items[0].name,"开题新.MD");
+  assert.ok(page.nextCursor);assert.ok(!JSON.stringify(page).includes(base));
+  assert.equal((await run("search",{...args,cursor:page.nextCursor})).items[0].name,"开题旧.md");
+  await assert.rejects(run("search",{...args,cursor:page.nextCursor,query:""}),/CURSOR/);
+  assert.equal((await run("search")).items.length,4);
+  await assert.rejects(run("search",{rootId:target}),/REVOKED/);
+  const select={searchId:page.searchId,fileRefs:[page.items[0].fileRef]};
+  await assert.rejects(run("plan",{...select,fileRefs:[path.join(outside,"开题秘密.md")]}));
+  const {planId,files}=await run("plan",select);
+  assert.equal(files[0].sha256,createHash("sha256").update("开题新.MD").digest("hex"));
+  const read=()=>run("chunk",{planId,index:0,offset:0});
+  assert.equal(Buffer.from((await read()).data,"base64").toString(),"开题新.MD");
+  fs.writeFileSync(path.join(target,"开题新.MD"),"开题假.MD");
+  await assert.rejects(read(),/FILE_CHANGED/);
+  const page2=await run("search",args);
+  const plan2=await run("plan",{searchId:page2.searchId,fileRefs:[page2.items[0].fileRef]});
+  fs.renameSync(path.join(target,"开题新.MD"),path.join(outside,"移出.md"));
+  await assert.rejects(run("chunk",{planId:plan2.planId,index:0,offset:0}),/FILE_CHANGED/);
+  up.cloudToken="changed";assert.equal((await run("roots")).roots.length,0);
+  up.cloudToken="fixture";reg.remove(rootId);
+  await assert.rejects(run("search"),/REVOKED/);
+});

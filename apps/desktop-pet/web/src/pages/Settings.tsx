@@ -159,7 +159,7 @@ function Update() {
   const [prefs, set] = useState<{ enabled: boolean; last?: number; message: string }>(),
     [busy, wait] = useState(false),
     [error, tell] = useState("");
-  async function run(v?: boolean | "check") {
+  async function run(v?: boolean | "check" | "release") {
     wait(true);
     try {
       tell("");
@@ -214,6 +214,10 @@ function Update() {
           }
         >
           <span>NineSense9 / Kivo</span>
+          {desktop && /失败|不可用|限流|未找到/.test(error||prefs?.message||"") && <>
+            <button className="btn sm" disabled={busy} onClick={()=>void run("check")}>重试</button>
+            <button className="btn sm" disabled={busy} onClick={()=>void run("release")}>打开发布页</button>
+          </>}
         </Row>
       </div>
       <h2>快捷操作</h2>

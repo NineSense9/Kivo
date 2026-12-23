@@ -213,6 +213,10 @@ export interface ArtifactProof {
 }
 
 export interface ExecutionProof {
+  approvedAt?:string;
+  threadReadyAt?:string;
+  responseStartedAt?:string;
+  recoveredAt?:string;
   firstMessageAt?: string;
   firstToolAt?: string;
   turnEndedAt?: string;
@@ -229,6 +233,7 @@ export interface ExecutionProof {
 }
 
 export interface DispatchTaskRequest {
+  approvedAt?:string;
   autoCollect?: true;
   artifact?: ArtifactRule;
   codexSandbox?: "read-only" | "workspace-write";
@@ -632,8 +637,8 @@ export type WireMessage =
   | {
       type: "rpc_request";
       requestId: string;
-      method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt" | "collect_file" | "renew_file";
-      params: { adapterType?: AgentAdapterType; sessionId?: string; dirPath?: string; approvalId?: string; attemptId?: string;
+      method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt" | "collect_file" | "renew_file" | "existing_files";
+      params: { packet?:string; adapterType?: AgentAdapterType; sessionId?: string; dirPath?: string; approvalId?: string; attemptId?: string;
         renewal?: {receiver:string;workspacePath:string;rule:ArtifactRule} };
     }
   | {

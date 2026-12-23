@@ -1,3 +1,4 @@
+import {FileSource} from "./source-files.js";
 import {dispatchCwd, ArtifactPreflightError, validateSandbox, fileRecipient, collectionWindow, readDeliveryFile, type ArtifactRule} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
 import crypto from "node:crypto";
@@ -97,6 +98,7 @@ export class KivoLocalDaemon {
   private readonly port: number;
   private readonly pollIntervalMs: number;
   private readonly policyFilePath?: string;
+  private readonly fileSource?: FileSource;
   private readonly nodeConfigFilePath?: string;
   private readonly adapters = new Map<AgentAdapterType, AgentAdapter>();
   private readonly hookSessions = new Map<string, AgentSessionSnapshot>();
@@ -200,6 +202,7 @@ export class KivoLocalDaemon {
     this.policyFilePath = options.policyFilePath;
     this.nodeConfigFilePath = options.nodeConfigFilePath;
     if (this.nodeConfigFilePath) {
+      this.fileSource=new FileSource(this.nodeConfigFilePath,()=>({cloudUrl:this.cloudUrl,cloudToken:this.cloudToken}));
       this.journal = new DispatchJournal(path.join(path.dirname(this.nodeConfigFilePath), "receipts-v1"),this.nodeId);
     }
     this.policy = options.initialPolicy ?? createDefaultPolicyConfig("copilot");
@@ -514,7 +517,7 @@ export class KivoLocalDaemon {
           (request.artifact ? "核验文件 " + request.artifact.output +
           (request.artifact.source ? " · 与 " + request.artifact.source + " 原文比对" : " · 新增或内容变化") + "\n" : "") +
           (request.codexSandbox==="workspace-write" ? "授权本次 Codex 工作区写入 · " + request.prompt :
-            localEval.reason + " · " + request.prompt.slice(0,140)),
+            localEval.reason + " · " + request.prompt),
         targetPath: request.workspacePath,
         createdAt: new Date(now).toISOString(),
         expiresAt: new Date(now + this.policy.approvalTimeoutSec * 1000).toISOString(),
@@ -561,7 +564,7 @@ export class KivoLocalDaemon {
     this.syncToCloud();
   }
 
-  private async executeDispatch(request: DispatchTaskRequest, approvalId?: string): Promise<DispatchTaskResult> {
+  private async executeDispatch(request: DispatchTaskRequest, approvalId?: string,approvedAt?:string): Promise<DispatchTaskResult> {
     const adapter = this.adapters.get(request.adapterType);
     if (!adapter) {
       return {
@@ -581,7 +584,7 @@ export class KivoLocalDaemon {
     }
 
     try {
-      const res = await adapter.dispatchTask(request, s=>this.publishRun(s,true), s=>this.publishRun(s,false));
+      const res = await adapter.dispatchTask({...request,approvedAt}, s=>this.publishRun(s,true), s=>this.publishRun(s,false));
       if (request.requestId) {
         if (!res.sessionId) return unknownDispatch(this.nodeId,request.adapterType);
         this.journal?.advance(request.requestId,"accepted",approvalId,res.sessionId);
@@ -701,7 +704,7 @@ export class KivoLocalDaemon {
       const result = Promise.resolve().then(async () => {
         try {
           if (id) this.journal?.advance(id,"launching",approvalId);
-          const out = await this.executeDispatch(held.request,approvalId);
+          const out = await this.executeDispatch(held.request,approvalId,approval.resolvedAt);
           if (id && out.dispatched && out.sessionId && held.request.artifact?.collect &&
               held.receiver?.generation===this.generation) {
             if (this.grants.size>=128) this.grants.delete(this.grants.keys().next().value!);
@@ -1219,7 +1222,11 @@ export class KivoLocalDaemon {
           let reply: WireMessage;
           try {
             const result =
-              msg.method === "renew_file" ? this.requestRenewal(msg.params)
+              msg.method === "existing_files" ? await (async()=>{
+                if(ws!==this.cloudWs||!this.fileSource||this.updateHeld||this.stopped||!this.cloudToken)throw Error("CHANNEL");
+                try{return await this.fileSource.receive(this.nodeId,msg.params.packet)}catch{throw Error("CHANNEL")}
+              })()
+              : msg.method === "renew_file"  ? this.requestRenewal(msg.params)
               : msg.method === "collect_file" ? await this.collectFile(msg.params.attemptId)
               : msg.method === "dispatch_receipt" && msg.params.attemptId && msg.params.adapterType
                 ? { attemptId:msg.params.attemptId, receipt:this.lookupDispatch(msg.params.attemptId,msg.params.adapterType) }
@@ -1269,7 +1276,7 @@ export class KivoLocalDaemon {
     if (this.mutations) return "等待正在处理的请求结束";
     if (this.cloudUrl && (!this.cloudConnected || this.cloudWs?.readyState !== WebSocket.OPEN))
       return "主控连接中断，等待恢复";
-    if (this.collecting) return "等待文件取回结束";
+    if (this.collecting || this.fileSource?.busy) return "等待文件取回结束";
     if (this.launching || [...this.dispatchReceipts.values()].some(r => !r.settled)) return "正在启动任务";
     if (this.heldTasks.size) return "等待本机审批";
     for (const adapter of this.adapters.values()) if (adapter.hasActiveWork?.()) return "本机 Agent 正在执行任务";

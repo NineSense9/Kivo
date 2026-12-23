@@ -3,6 +3,7 @@ import {createPortal} from "react-dom";
 import {ShieldCheck,ShieldAlert,ChevronDown} from "lucide-react";
 import {useKivo} from "../lib/store";
 import {useToast} from "./ui";
+const state={saved:"已确认",offline:"离线",auth:"未授权",failed:"未确认",demo:"演示"};
 const levels={
  strict:["请求批准","所有派发逐项核对。只读状态查询直接返回。"],
  smart:["智能守护","仅放行白名单内可识别的常规任务。越界、删除、外发与高风险命令需审批。"],
@@ -20,9 +21,9 @@ export function PermissionMode({compact=false}:{compact?:boolean}){
    if(m==="turbo"&&!risk){warn(true);return}
    setBusy(true);
    try{
-    const res=await savePolicy({...policy,mode:m},risk&&m==="turbo");
+    const res=await savePolicy({...policy,mode:m},risk&&m==="turbo",true);
     const ok=res.local==="saved"&&res.cloud==="saved";
-    toast(isDemo?"演示模式未更改权限":ok?"权限已同步":("本机 "+res.local+" · 主控 "+res.cloud+"，请核对两端策略"));
+    toast(isDemo?"演示模式未更改权限":ok?"权限已同步":("本机 "+state[res.local]+" · 主控 "+state[res.cloud]+"，请核对两端策略"));
     dialog.current?.close();
    }finally{setBusy(false)}
  }
@@ -35,6 +36,6 @@ export function PermissionMode({compact=false}:{compact?:boolean}){
  <>{(Object.keys(levels) as Mode[]).map(m=><button type="button" aria-pressed={m===mode} key={m} className={"guard-choice "+m}
  disabled={busy||!policy||policy.tier==="observer"||(!isDemo&&m==="turbo"&&(link.local!=="online"||link.cloud!=="online"||!settings.cloudToken||!/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/?$/i.test(settings.cloudUrl)))}
  onClick={()=>choose(m)}><strong>{levels[m][0]} {m==="smart"?"· 推荐":m==="turbo"?"· Turbo":""}</strong><small>{levels[m][1]}</small></button>)}
- <p>{policy?.tier==="observer"?"只读观察已锁定，请先核对策略。":"完全访问需在主控本机解锁。同步本机与主控。远端节点可独立要求审批，蜂巢和文件授权仍须确认。"}{controllerPolicy&&controllerPolicy.mode!==mode?" 两端模式不同。":""}</p></>}
+ <p>{policy?.tier==="observer"?"只读观察已锁定，请先核对策略。":"完全访问需在主控本机解锁。仅同步档位，两端保留各自规则。远端节点可独立要求审批，蜂巢和文件授权仍须确认。"}{controllerPolicy&&controllerPolicy.mode!==mode?" 两端模式不同。":""}</p></>}
  <button className="btn ghost" onClick={()=>dialog.current?.close()}>取消</button></dialog>,document.body)}</>
 }

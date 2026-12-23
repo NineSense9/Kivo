@@ -12,6 +12,7 @@ interface Targets {
   localOnline: boolean;
   cloudOnline: boolean;
   confirmTurbo?:boolean;
+  modeOnly?:boolean;
   demo: boolean;
 }
 
@@ -30,7 +31,9 @@ export async function savePolicyTargets(
   send: typeof fetch = fetch,
 ): Promise<PolicySaveResult> {
   if (targets.demo) return { local: "demo", cloud: "demo" };
-  const body = JSON.stringify(policy);
+  // A quick switch must not copy this node's allowlist or rules to the controller.
+  if (targets.modeOnly && !policy.mode) return {local:"failed",cloud:"failed"};
+  const body = JSON.stringify(targets.modeOnly ? {mode:policy.mode} : policy);
   const put = async (url: string, online: boolean, headers: Record<string, string>): Promise<SaveStatus> => {
     if (!online) return "offline";
     try {
@@ -43,7 +46,9 @@ export async function savePolicyTargets(
       });
       if (response.status === 401 || response.status === 403) return "auth";
       if (!response.ok) return "failed";
-      return policyKey(await response.json()) === policyKey(policy) ? "saved" : "failed";
+      const applied = await response.json();
+      const matched = targets.modeOnly ? applied?.mode === policy.mode : policyKey(applied) === policyKey(policy);
+      return matched ? "saved" : "failed";
     } catch {
       return "failed";
     }

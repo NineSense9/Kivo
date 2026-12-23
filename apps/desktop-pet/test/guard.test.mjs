@@ -14,3 +14,17 @@ for(const mode of ["strict","smart","turbo"])test("policy boundary "+mode,()=>{
  if(mode==="smart"){p.workspaceWhitelist=[];assert.equal(check("copy"),ask)}
  p.rules=[{scopeNode:"*",scopeAgent:"*",actionClass:"*",decision:"deny"}];assert.equal(check("copy"),"deny");
 });
+test("quick switch changes only mode and checks each independent acknowledgement", async ()=>{
+ const {savePolicyTargets}=await import("../web/src/lib/policySave.ts");
+ const local=createDefaultPolicyConfig("copilot"), cloud={...local,workspaceWhitelist:["D:/cloud"],commandBlacklist:["block-private"]};
+ const settings={localUrl:"http://a",cloudUrl:"http://b",cloudHeaders:{},localOnline:true,cloudOnline:true,modeOnly:true,demo:false};
+ let updates=[];
+ const result=await savePolicyTargets({...local,mode:"strict"},settings,async(url,init)=>{
+   const change=JSON.parse(init.body);updates.push(change);
+   return Response.json({...url.startsWith("http://a")?local:cloud,...change});
+ });
+ assert.deepEqual(updates,[{mode:"strict"},{mode:"strict"}]);
+ assert.deepEqual(result,{cloud:"saved",local:"saved"});
+ const stale=await savePolicyTargets({...local,mode:"strict"},settings,async()=>Response.json(cloud));
+ assert.deepEqual(stale,{cloud:"failed",local:"failed"});
+});

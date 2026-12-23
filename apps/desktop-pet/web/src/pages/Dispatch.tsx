@@ -689,7 +689,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   <button key={value} type="button" disabled={busy} aria-pressed={check===value}
                     onClick={()=>{setCheck(value);if(value==="off")setCollect(false)}}>{label}</button>)}
               </div>
-              <small>{rule ? "需审批 · 单文件 ≤ 16 MiB" : "可选"}</small>
+              <small>{rule ? ((policy?.mode==="smart"||policy?.mode==="turbo")?"按双端策略 · 单文件 ≤ 16 MiB":"需审批 · 单文件 ≤ 16 MiB") : "可选"}</small>
               {rule && <div className="file-fields">
                 {check==="copy" && <label>原文件<input className="input mono" placeholder="input.txt" value={source}
                   maxLength={240} disabled={busy} onChange={e=>setSource(e.target.value)} /></label>}

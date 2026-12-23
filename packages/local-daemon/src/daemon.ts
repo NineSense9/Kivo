@@ -503,7 +503,7 @@ export class KivoLocalDaemon {
       };
     }
 
-    if (request.lean || finalDecision === "require_approval" || request.codexSandbox==="workspace-write" || request.artifact) {
+    if (request.approvalEach || request.lean || finalDecision === "require_approval" || request.codexSandbox==="workspace-write" || request.artifact) {
       const approvalId = `apr-${crypto.randomUUID().slice(0, 8)}`;
       const now = Date.now();
       const approval: PendingApproval = {
@@ -518,7 +518,7 @@ export class KivoLocalDaemon {
           (request.artifact ? "核验文件 " + request.artifact.output +
           (request.artifact.source ? " · 与 " + request.artifact.source + " 原文比对" : " · 新增或内容变化") + "\n" : "") +
           (request.codexSandbox==="workspace-write" ? "授权本次 Codex 工作区写入 · " + request.prompt :
-            localEval.reason + " · " + request.prompt),
+            (request.approvalEach ? "蜂巢逐项审批 · 仅批准本次步骤" : localEval.reason) + " · " + request.prompt),
         targetPath: request.workspacePath,
         createdAt: new Date(now).toISOString(),
         expiresAt: new Date(now + this.policy.approvalTimeoutSec * 1000).toISOString(),

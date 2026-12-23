@@ -85,10 +85,24 @@
 .pilot-shortcuts,.pilot-choice,.pilot-mode,.pilot-shortcuts button{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .pilot-shortcuts{margin:0 0 10px}
 .pilot-mode{font-size:13px;margin:14px 0;cursor:pointer}
-.pilot-options{border-radius:12px;border:1px solid var(--line);padding:12px;margin-top:12px;font-size:13px}
+.pilot-options{border-radius:12px;border:1px solid var(--line-2);padding:12px;margin-top:12px;font-size:13px}
 .pilot-choice,.pilot-shortcuts button{border-radius:8px;padding:7px 9px;font-size:12px;text-align:left;background:color-mix(in srgb,var(--text-1) 4%,transparent);overflow-wrap:anywhere}
 .pilot-choice span{color:var(--text-2)}
 .pilot-choice span+span:before{content:"·";margin-right:7px}
 .pilot-choice:hover,.pilot-choice[aria-pressed=true],.pilot-shortcuts button:hover{background:color-mix(in srgb,var(--sel) 11%,transparent);color:var(--sel)}
 .pilot .desk-tools button{flex:none}
 .pilot .desk-chips button{max-width:100%;flex-wrap:wrap;overflow-wrap:anywhere}
+
+.pilot .pilot-options{background:color-mix(in srgb,var(--bg-0) 25%,transparent);gap:8px}
+.pilot .pilot-choice{background:var(--bg-2);border:1px solid var(--line-2);padding:9px 11px;gap:8px}
+.pilot .pilot-choice span{font-size:11.5px}
+.pilot .pilot-choice span:first-of-type{color:var(--ok);font-weight:600}
+.pilot .pilot-choice span:last-child{margin-left:auto}
+.pilot .pilot-choice span:last-child:before{content:none}
+.pilot .pilot-choice:hover,.pilot .pilot-choice[aria-pressed=true]{border-color:color-mix(in srgb,var(--sel) 50%,transparent);background:var(--brand-soft)}
+.pilot-mode input{accent-color:var(--sel)}
+.pilot .pilot-shortcuts button{background:var(--brand-soft);color:var(--sel);font-weight:550}
+.pilot .pilot-memory h2{margin:0}
+.pilot .pilot-memory .project-link{margin:0}
+.pilot .pilot-mode small{color:var(--text-2)}
+.pilot .pilot-options small{line-height:1.65}

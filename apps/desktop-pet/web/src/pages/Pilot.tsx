@@ -1,8 +1,8 @@
 import "../styles/pilotPlan.css";
-import { type Alias, recommend, reviewDraft, reviewedPrompt, pullIntent, windowsAdvice, agentBusy, planTask, draftIssue, type DeliverySuggestion } from "../lib/pilotPlan";
+import { type Alias, projectRootHint, recommend, reviewDraft, reviewedPrompt, pullIntent, windowsAdvice, agentBusy, planTask, draftIssue, type DeliverySuggestion } from "../lib/pilotPlan";
 import { fields } from "../lib/intents";
 import { Variables, type TextItem } from "../components/Template";
-import { useState } from "react";
+import { useState, useRef } from "react";
 import { ArrowRight, Bookmark, ChevronRight, FileCheck2, FolderOpen, Plus, Sparkles, Trash2, WandSparkles } from "lucide-react";
 import { Head } from "../components/Desk";
 import { KivoAvatar, AgentIcon, OsIcon } from "../components/ui";
@@ -50,7 +50,8 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
     ? { output: proposal.output, wantsCollect: proposal.wantsCollect, suggestAuto: proposal.wantsCollect && proposal.suggestAuto } : undefined;
   const invalidFile = draftIssue(delivery);
   const aliases = useLibrary<Alias>("aliases");
-  const [alias, setAlias] = useState(""), [owner, setOwner] = useState("");
+  const [alias, setAlias] = useState(""), [owner, setOwner] = useState(()=>new URLSearchParams(location.hash.split("?")[1]).get("alias")||"");
+  const quotaRequest = useRef(0);
   const [quotas, setQuotas] = useState<Record<string,number>>({});
   const [review, setReview] = useState(false), [reviewer, setReviewer] = useState("");
   const [creating, setCreating] = useState(false), [problem, setProblem] = useState("");
@@ -78,7 +79,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
   const advice=windowsAdvice(node?.osPlatform,agent,dir,proposal?.output||"",body);
   function generate() {
     if(intent){
-      sessionStorage.setItem("kivo-pull-draft",JSON.stringify({...intent,origin}));
+      sessionStorage.setItem("kivo-pull-draft",JSON.stringify({...intent,origin,project:projectRootHint(body,context)}));
       navigate("/tasks?view=files&pull=1");
       return;
     }
@@ -86,10 +87,11 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
     const plan = planTask(body, context);
     setReview(/独立复核|协同|分工|再.{0,14}(复核|验收)/.test(body));
     setReviewer("");
+    const generation=++quotaRequest.current;
     setQuotas({});
     for(const choice of recommend(body,context)){
       void fetchQuota(choice.node,choice.agent).then(q=>{
-        if(!q||q.error)return;
+        if(!q||q.error||generation!==quotaRequest.current||!Array.isArray(q.items))return;
         const values=q.items.map(i=>i.remainingFraction ?? (i.total&&i.remaining!=null?i.remaining/i.total:NaN))
           .filter(v=>Number.isFinite(v)&&v>=0&&v<=1);
         if(values.length)setQuotas(old=>({...old,[choice.node+":"+choice.agent]:Math.min(...values)}));
@@ -215,13 +217,13 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
           )}
           {intent?<div className="pilot-reason" role="status">
             <strong>已有文件主动取回</strong> · {intent.nodeId||"请选择来源设备"} · {intent.query||"浏览授权目录"}
-            <p>只列出候选文件，核对后再授权。不会启动 Agent。</p>
+            <p>{projectRootHint(body,context)?"请在文件中心选择项目对应的授权目录。":""}只列出候选文件，核对后再授权。不会启动 Agent。</p>
           </div>:<>
           {proposal && <div className="pilot-options">
             <strong>{!node?"在哪台电脑执行？":!agent?"选择执行 Agent":!dir?"还需要项目目录":"已选执行环境"}</strong>
-            {choices.map(r=><button key={JSON.stringify([r.node,r.agent])} className="pilot-choice"
+            {choices.map((r,i)=><button key={JSON.stringify([r.node,r.agent])} className="pilot-choice"
               aria-pressed={id===r.node&&agent===r.agent} onClick={()=>{select(r.node);choose(r.agent);setAdjusted(true)}}>
-              <AgentIcon type={r.agent} size={16}/><b>{r.label}</b>
+              <AgentIcon type={r.agent} size={16}/><b>{r.label}</b>{i===0&&r.score>=0&&(!choices[1]||choices[1].score<r.score)&&<span>推荐</span>}
               {r.reasons.map(v=><span key={v}>{v}</span>)}</button>)}
             {!choices.length&&<small>没有匹配当前交付要求的在线组合，请手动核对设备与能力。</small>}
           </div>}
@@ -287,7 +289,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
               </button>
             ))}
           </div>
-          {proposal && (
+          {proposal && !review && (
             <div className="pilot-output">
               <label htmlFor="pilot-output"><FileCheck2 size={15} />交付文件</label>
               <input id="pilot-output" aria-label="交付文件名" className="input" maxLength={240}
@@ -343,7 +345,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
             <small>仅保存在当前主控，可用不同称呼指向同一设备</small>
             <select className="input" aria-label="别名对应设备" value={owner} onChange={e=>setOwner(e.target.value)}>
               <option value="">选择设备</option>
-              {nodes.filter(online).map(n=><option key={n.nodeId} value={n.nodeId}>{n.displayName} · {n.nodeId}</option>)}
+              {nodes.filter(online).map(n=><option key={n.nodeId} value={n.nodeId}>{n.displayName}{n.displayName!==n.nodeId?" · "+n.nodeId:""}</option>)}
             </select>
             <div className="desk-tools">
               <input className="input" aria-label="设备别名" value={alias} maxLength={32} placeholder="如 主力台式机"

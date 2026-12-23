@@ -206,7 +206,7 @@ export function pullIntent(text:string,nodes:MachineNode[],ctx?:Context){
   const verb=/(?:拿|传|取|发|带|拷)(?:过来|回来|给我|回)|取回|下载到(?:主控|本机)|传到(?:主控|本机)|下载已有/;
   if(!verb.test(text))return;
   if(!/已有|授权目录|最新的?/.test(text)&&/(?:生成|撰写|写一|完成后|创建|执行后|输出|汇总成|整理成|制作|导出|编写|修改后)/.test(text))return;
-  const matches=nodes.filter(n=>[n.nodeId,n.hostname,n.displayName].some(name=>mentions(text,name)));
+  const matches=nodes.filter(n=>[/^\d+$/.test(n.nodeId)?"":n.nodeId,n.hostname,n.displayName].some(name=>mentions(text,name)));
   const refs=new Set(matches.map(n=>n.nodeId));
   for(const a of [...ctx?.aliases||[], ...ctx?.projects||[]])
     if(a.origin===ctx?.origin && mentions(text,a.name))refs.add(a.node);
@@ -217,15 +217,24 @@ export function pullIntent(text:string,nodes:MachineNode[],ctx?:Context){
   return {nodeId,query:/[\\/:]/.test(text)?"":query.replace(/^[「“"'\s]+|[」”"'，。 \s]+$/g,"").slice(0,120)};
 }
 
+// A remembered workspace is not a file access grant, even if there is one root.
+export function projectRootHint(text:string,ctx:Context) {
+  return ctx.projects.filter(p=>p.origin===ctx.origin && mentions(text,p.name)).map(p=>p.name).join("、");
+}
+
 // Ordering is advisory. Do not apply the first result to the form.
 export function recommend(text:string,ctx:Context,quotas:Record<string,number> = {}) {
   const request=deliveryIntent(text);
+  const explicit=new Set(ctx.nodes.flatMap(n=>n.adapters)
+    .filter(a=>mentions(text,a.type)||mentions(text,a.displayName)).map(a=>a.type));
+  for(const type of ["codex","dsh","workbuddy","antigravity","claude-code","cursor"])
+    if(mentions(text,type))explicit.add(type);
   return ctx.nodes.flatMap(n=>{
     if (!n.online || ctx.pairedDevices.some(p=>p.nodeId===n.nodeId && p.status==="revoked")) return [];
     const load = n.sessions?.filter(s=>["running","thinking","waiting_approval"].includes(s.state)).length || 0;
     return n.adapters.flatMap(a=>{
       const cap=a.capabilities;
-      if (!a.installed || !cap.l2Dispatch || cap.workspaceDispatch===false || ctx.hiddenAgents.includes(a.type) ||
+      if ((explicit.size && !explicit.has(a.type)) || !a.installed || !cap.l2Dispatch || cap.workspaceDispatch===false || ctx.hiddenAgents.includes(a.type) ||
           ((request.output||request.wantsCollect) && (!cap.artifactCheck|| (a.type==="codex"&&!cap.codexSandbox))) ||
           (request.wantsCollect && (!cap.artifactCollect || !ctx.controllerCollect || n.nodeId===ctx.localNodeId ||
            !ctx.pairedDevices.some(p=>p.nodeId===n.nodeId&&p.status==="allowed")))) return [];

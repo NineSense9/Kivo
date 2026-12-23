@@ -164,6 +164,7 @@ export function ExistingFiles(){
       tell("请重新选择并核对文件。旧批次不会重复执行。");
       return;
     }
+    if(draft?.project && !job && r.roots.length){setRoot("");tell("请选择项目「"+draft.project+"」对应的授权目录，再搜索文件。");return}
     if(r.roots.length===1){setRoot(r.roots[0].rootId);if(!job&&draft?.query)await find(r.roots[0].rootId)}
     if(!r.roots.length)tell("请先在来源电脑添加授权目录。");
   }

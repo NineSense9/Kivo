@@ -37,3 +37,15 @@ test("two-stage review is a draft with approval per worker",()=>{
  assert.equal(h.workers[1].workspacePath,h.workers[0].workspacePath);
  assert.equal(h.workers[1].adapterType,"dsh");
 });
+
+test("numbers never select a device, projects require an explicit authorized root",()=>{
+ const selection=P.pullIntent("把最新的2份资料拿过来",[node("2")],ctx);
+ assert.equal(selection.nodeId,"");
+ assert.equal(P.projectRootHint("把毕设最新的开题报告拿过来",ctx),"毕设");
+ assert.equal(P.projectRootHint("把主力机上的文件拿过来",ctx),"");
+});
+test("respect explicit agent even when the host is missing",()=>{
+ const other={...nodes[0].adapters[0],type:"dsh",displayName:"DeepSeek Harness"};
+ const options={...ctx,nodes:[{...nodes[0],adapters:[...nodes[0].adapters,other]}]};
+ assert.deepEqual(P.recommend("让 Codex 整理资料",options).map(x=>x.agent),["codex"]);
+});

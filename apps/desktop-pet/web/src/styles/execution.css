@@ -203,3 +203,8 @@
 .trace-kind.mcp{color:color-mix(in srgb,#a27bec 70%,var(--text-1))}
 .trace-kind.file{color:color-mix(in srgb,#27b38a 65%,var(--text-1))}
 .trace-kind em{color:var(--text-1);font-style:normal;padding:2px 6px;border-radius:5px;background:#e5a12420;border:1px solid #e5a12455}
+
+.phase-detail .phase-step{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 12px;font-variant-numeric:tabular-nums}
+.phase-step .trace-kind{font-weight:600;font-size:12px}
+.phase-detail .phase-step>span:nth-child(2){grid-row:2;grid-column:1/-1;color:var(--text-2)}
+.phase-detail .phase-step>span:last-child{color:var(--text-1);text-align:right}

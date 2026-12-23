@@ -9,6 +9,9 @@ import { useFirstQuota } from "./QuotaStrip";
 import { DevicePortrait } from "./DevicePortrait";
 import { unavailableLabel } from "../lib/dispatchHosts";
 
+import {stored} from "../lib/studio";
+import type {Alias} from "../lib/pilotPlan";
+
 type Navigate = (path: string) => void;
 type Scope = "全部" | "在线" | "离线";
 const platforms:Record<string,string> = {win32:"Windows",darwin:"macOS",linux:"Linux"};
@@ -57,6 +60,8 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
   const [selected,setSelected]=useState<string>();
   const [busy,setBusy]=useState(false);
   const [toast,showToast]=useToast();
+  const origin=JSON.stringify([isDemo?"demo":"live",settings.cloudUrl,settings.localUrl]);
+  const aliases=stored<Alias>("aliases").filter(a=>a?.origin===origin&&typeof a.name==="string");
   const ids=new Set([...nodes.map(n=>n.nodeId),...pairedDevices.map(p=>p.nodeId)]);
   const devices=[...ids].map(id=>{
     const node=nodes.find(n=>n.nodeId===id);
@@ -70,12 +75,12 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
       (w.status==="stop_unconfirmed"||w.status==="reconciling")).map(w=>({h,w})));
     const running=online?agents.reduce((n,g)=>n+g.active.length,0):0;
     const approvals=online?agents.reduce((n,g)=>n+g.approvals.length,0):0;
-    return {id,node,record,online,platform,name,agents,pending,running,approvals,revoked,local:id===localNodeId,
+    return {id,aliases:aliases.filter(a=>a.node===id).map(a=>a.name),node,record,online,platform,name,agents,pending,running,approvals,revoked,local:id===localNodeId,
       last:node?.lastHeartbeatAt??record?.lastSeenAt,os:[platforms[platform]||platform||"系统未知",node?.arch].filter(Boolean).join(" · ")};
   }).sort((a,b)=>Number(b.local)-Number(a.local)||Number(b.online)-Number(a.online)||a.name.localeCompare(b.name));
   const q=query.trim().toLowerCase();
   const list=devices.filter(d=>(scope==="全部"||d.online===(scope==="在线"))&&
-    [d.name,d.id,d.os,...d.agents.flatMap(g=>[g.meta.name,g.type])].some(s=>s.toLowerCase().includes(q)));
+    [d.name,d.id,d.os,...d.aliases,...d.agents.flatMap(g=>[g.meta.name,g.type])].some(s=>s.toLowerCase().includes(q)));
   const active=list.find(d=>d.id===selected)??list[0];
   const onlineCount=devices.filter(d=>d.online).length;
   const clear=()=>{setScope("全部");setQuery("");setSelected(undefined)};
@@ -96,7 +101,7 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
     </header>
     <div className="fleet-layout">
       <aside className="host-directory">
-        <label className="studio-input"><Search size={15}/><input type="search" aria-label="搜索设备或 Agent" placeholder="搜索设备或 Agent…"
+        <label className="studio-input"><Search size={15}/><input type="search" aria-label="搜索设备或 Agent" placeholder="搜索设备、别名或 Agent…"
           value={query} onChange={e=>setQuery(e.target.value)} onKeyDown={e=>{if(e.key==="Escape")setQuery("")}}/>
           {query&&<button aria-label="清除设备搜索" onClick={()=>setQuery("")}><X size={14}/></button>}
         </label>
@@ -104,7 +109,7 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
         {list.map(d=><button className="host-row" key={d.id} onClick={()=>setSelected(d.id)} aria-pressed={active?.id===d.id}>
           <span className="host-glyph"><OsIcon platform={d.platform} tags={d.node?.tags}/><i className={"dot "+(d.online?"ok":"muted")}/></span>
           <span className="host-copy">
-            <b className="truncate" title={d.name}>{d.name}</b>
+            <b className="truncate" title={d.name}>{d.aliases[0]||d.name}</b>
             <small className="truncate">{platforms[d.platform]||d.platform||"未知"} · {d.revoked?"已吊销":!d.online?"离线":d.running?d.running+" 活跃":"空闲"}</small>
           </span>
           {d.pending.length+d.approvals>0?<span className="fleet-alert">{d.pending.length+d.approvals}</span>:<ChevronRight className="host-next"/>}
@@ -125,6 +130,12 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
               <div className="truncate">{active.os}</div>
             </div>
             <div className="fleet-last" title={active.last?new Date(active.last).toLocaleString():"暂无记录"}><Clock3 size={13}/>{active.online?"最近心跳":"最后在线"} · {relTime(active.last)}</div>
+          </div>
+          <div className="fleet-alias">
+            <span>调度别名</span>
+            {active.aliases.map(a=><b key={a}>{a}</b>)}
+            <button className="btn sm ghost" onClick={()=>navigate("/pilot?alias="+encodeURIComponent(active.id))}>
+              {active.aliases.length?"管理别名":"添加别名"}<ArrowUpRight size={14}/></button>
           </div>
           <div className="host-stats">
             <div>运行会话<strong>{active.online?active.running:"—"}</strong></div>

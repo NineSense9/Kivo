@@ -361,6 +361,8 @@ if (!app.requestSingleInstanceLock()) {
       const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
       return res.canceled ? null : (res.filePaths[0] ?? null);
     });
+    ipcMain.handle("kivo:consumed-key",(event,key)=>
+      isConsole(event) && require("./file-clipboard.cjs")(require("electron").clipboard,key));
     ipcMain.handle("kivo:roots",async (event,action,id)=>{
       if(!isConsole(event))throw Error("仅本机桌面可管理授权");
       const {FileRoots}=await import(pathToFileURL(path.join(ROOT_DIR,"packages/local-daemon/dist/src/source-files.js")).href);
@@ -382,7 +384,7 @@ if (!app.requestSingleInstanceLock()) {
         const key=roots.localKey();if(!key)throw Error("请先授权本机目录");
         const clipboard=require("electron").clipboard;
         clipboard.writeText(key);
-        setTimeout(()=>{if(clipboard.readText()===key)clipboard.clear()},90000).unref();
+        setTimeout(()=>require("./file-clipboard.cjs")(clipboard,key),90000).unref();
       }
       return roots.list();
     });

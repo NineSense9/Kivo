@@ -23,6 +23,7 @@ export interface AdapterCapabilities {
   l2Dispatch: boolean;
   workspaceDispatch?: boolean;
   codexSandbox?: boolean;
+  leanCodex?: boolean;
   artifactCheck?: boolean;
   artifactCollect?: boolean;
   l2Approve: boolean;
@@ -213,7 +214,7 @@ export interface ArtifactProof {
 }
 
 export interface ToolSpan {
-  kind:"command"|"tool";
+  kind:"command"|"file"|"mcp"|"tool";name?:string;reason?:"timeout"|"denied"|"exit"|"failed";
   startedAt:string;
   endedAt?:string;
   failed?:boolean;
@@ -247,6 +248,7 @@ export interface DispatchTaskRequest {
   approvedAt?:string;
   autoCollect?: true;
   artifact?: ArtifactRule;
+  lean?:true;
   codexSandbox?: "read-only" | "workspace-write";
   requestId?: string;
   nodeId?: string;

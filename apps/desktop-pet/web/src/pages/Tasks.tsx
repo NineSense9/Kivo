@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import {
-  ArrowUpRight,
+  Download, Terminal, FilePenLine, Plug, Wrench, ArrowUpRight,
   Check,
   ChevronRight,
   Copy,
@@ -18,6 +18,7 @@ import {
   FileCheck2,
   FileWarning,
 } from "lucide-react";
+import {saveFile} from "../lib/studio";
 import { Head, Find, Filter, Dialog } from "../components/Desk";
 import { AgentIcon, useToast } from "../components/ui";
 import { useKivo } from "../lib/store";
@@ -384,6 +385,20 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
   return (
     <div className="page-inner workdesk tasks">
       <Head title="任务中心">
+        {!isDemo && !authLocked && settings.cloudToken && link.cloud==="online" &&
+          /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(settings.cloudUrl) &&
+          <button className="btn sm" title="近 24 小时的传输与任务耗时、校验摘要，不含正文和路径"
+            onClick={async()=>{
+              try{
+                const res=await fetch(settings.cloudUrl.replace(/\/+$/,"")+"/api/v1/diagnostics",{
+                  headers:{Authorization:"Bearer "+settings.cloudToken},cache:"no-store",redirect:"error"});
+                if(!res.ok)throw Error();
+                const data=await res.json();
+                if(data.schema!==1 || !Array.isArray(data.transfers)||!Array.isArray(data.tasks))throw Error();
+                saveFile("Kivo-diagnostics-"+Date.now()+".json",JSON.stringify(data,null,2));
+                say("已发起导出 · 近 24 小时脱敏摘要");
+              }catch{say("导出失败，请在主控电脑解锁并确认版本。")}
+            }}><Download size={14}/>导出脱敏摘要</button>}
         <button
           className={"btn sm ghost " + (busy ? "tk-spin" : "")}
           title="刷新任务"
@@ -611,7 +626,11 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                       <b>{ms<1000?ms+" ms":(ms/1000).toFixed(2)+" 秒"}</b></div>)}
                   </section>
                     {proof?.toolSpans?.map((step,i)=><div className="phase-step" key={i}>
-                      <span>{i+1} · {step.kind==="command"?"命令":"工具"}{step.failed?" · 失败":""}</span>
+                      <span className={"trace-kind "+step.kind}>
+                        {step.kind==="command"?<Terminal/>:step.kind==="file"?<FilePenLine/>:step.kind==="mcp"?<Plug/>:<Wrench/>}
+                        {i+1} · {step.kind==="command"?"命令":step.kind==="file"?"文件修改":step.kind==="mcp"?"MCP 工具"+(step.name?" · "+step.name:""):"工具"}
+                        {step.failed&&<em>{step.reason==="timeout"?"超时":step.reason==="denied"?"访问被拒绝":step.reason==="exit"?"非零退出":"失败"}</em>}
+                      </span>
                       <span>{stamp(step.startedAt)} → {stamp(step.endedAt||"")}</span>
                       <span>{step.endedAt?Date.parse(step.endedAt)-Date.parse(step.startedAt):"—"} ms{step.gapMs!==undefined?" · 间隔 "+step.gapMs+" ms":""}</span>
                     </div>)}

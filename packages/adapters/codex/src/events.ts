@@ -1,3 +1,4 @@
+import {safeMcpName,type ToolSpan} from "@kivo/protocol";
 import path from "node:path";
 import type { ManagedRun, TimelineStep } from "@kivo/protocol";
 
@@ -54,7 +55,10 @@ export function codexEvent(run: ManagedRun, raw: string) {
   const item = ev.item;
   if (!["item.started", "item.completed"].includes(ev.type) || !item || typeof item.type !== "string") return;
   const message = item.type === "agent_message";
-  const title = message ? "回复用户" : names.get(item.type);
+  const mcp=item.type==="mcp_tool_call";
+  const name=mcp && typeof item.server==="string" && typeof item.tool==="string"
+    ? safeMcpName(item.server+"/"+item.tool) : undefined;
+  const title = message ? "回复用户" : name ? "MCP 工具 · "+name : names.get(item.type);
   if (!title || (message && (typeof item.text !== "string" || ev.type !== "item.completed"))) return;
   const steps = (run.steps ??= []);
   const id =
@@ -63,11 +67,15 @@ export function codexEvent(run: ManagedRun, raw: string) {
     old = steps[index],
     now = new Date().toISOString();
   const error =
-    ["failed", "error", "declined"].includes(item.status) ||
+    ["failed", "error", "declined"].includes(item.status) || (mcp && (!!item.error || item.result?.isError===true)) ||
     (Number.isInteger(item.exit_code) && item.exit_code !== 0);
   // Receipt times refer to visible events, not private reasoning or provider token latency.
   if (message && !error && item.text.trim()) run.firstMessageAt ??= now;
   if (!message) run.firstToolAt ??= now;
+  const rawReason=typeof item.error==="string"?item.error:item.error?.message;
+  const reason:ToolSpan["reason"]=!error?undefined:Number.isInteger(item.exit_code)?"exit":
+    typeof rawReason==="string" && /timeout|timed out|超时/i.test(rawReason)?"timeout":
+    typeof rawReason==="string" && /denied|forbidden|unauthorized|拒绝/i.test(rawReason)?"denied":"failed";
   const step: TimelineStep = {
     id,
     kind: message ? "message" : "tool",
@@ -81,7 +89,7 @@ export function codexEvent(run: ManagedRun, raw: string) {
         ? "退出码 " + item.exit_code
         : Array.isArray(item.changes)
           ? item.changes.length + " 项文件变更"
-          : undefined,
+          : reason==="timeout"?"调用超时":reason==="denied"?"访问被拒绝":reason?"调用未成功":undefined,
   };
   if (old) {
     if (old.status !== "running" && step.status === "running") return;
@@ -108,11 +116,14 @@ export function codexEvent(run: ManagedRun, raw: string) {
     const spans=run.toolSpans??=[];
     const span=spans.find(x=>x.id===id);
     if(ev.type==="item.started"&&!span&&!old){
-      spans.push({id,kind:item.type==="command_execution"?"command":"tool",startedAt:now});
+      spans.push({id,kind:item.type==="command_execution"?"command":mcp?"mcp":item.type==="file_change"?"file":"tool",
+        ...(name?{name}:{}),startedAt:now});
       if(spans.length>128)spans.shift();
     }else if(ev.type==="item.completed"&&span){
       span.endedAt??=now;
       span.failed=error;
+      if(name)span.name=name;
+      span.reason=reason;
     }
     if(step.status==="done" && run.failedTools && old?.status!=="done")run.recoveredAt??=now;
     const pending = (run.pendingTools ??= new Set());

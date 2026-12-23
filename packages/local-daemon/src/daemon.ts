@@ -503,7 +503,7 @@ export class KivoLocalDaemon {
       };
     }
 
-    if (finalDecision === "require_approval" || request.codexSandbox==="workspace-write" || request.artifact) {
+    if (request.lean || finalDecision === "require_approval" || request.codexSandbox==="workspace-write" || request.artifact) {
       const approvalId = `apr-${crypto.randomUUID().slice(0, 8)}`;
       const now = Date.now();
       const approval: PendingApproval = {
@@ -512,7 +512,8 @@ export class KivoLocalDaemon {
         adapterType: request.adapterType,
         actionClass,
         title: request.title ?? `Dispatch to ${request.adapterType}`,
-        detail: (request.autoCollect ? "核验后自动保存到主控的 下载/Kivo 文件夹\n" : "") +
+        detail: (request.lean ? "轻量执行模式 · 仅本次 Codex 禁用已配置 MCP、应用与插件，保留工作区命令与文件能力。\n" : "") +
+          (request.autoCollect ? "核验后自动保存到主控的 下载/Kivo 文件夹\n" : "") +
           (request.artifact?.collect ? "允许主控取回 " + request.artifact.output + " · 完成后 30 分钟内 · ≤ 4 MiB\n" : "") +
           (request.artifact ? "核验文件 " + request.artifact.output +
           (request.artifact.source ? " · 与 " + request.artifact.source + " 原文比对" : " · 新增或内容变化") + "\n" : "") +

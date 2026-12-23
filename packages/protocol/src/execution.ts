@@ -1,5 +1,12 @@
 import type { AgentSessionSnapshot, ExecutionProof, ArtifactProof } from "./types.js";
 
+export function safeMcpName(value:unknown){
+  if(typeof value!=="string")return;
+  const parts=value.split("/");
+  if(parts.length===2&&parts.every(s=>/^[a-zA-Z][a-zA-Z0-9_-]{0,47}$/.test(s) &&
+     !/(?:^sk[-_]|^gh[pousr]_|^eyJ|token|secret|password|api[_-]?key|[a-z0-9]{25})/i.test(s)))return value;
+}
+
 function instant(x: unknown) {
   if (typeof x !== "string" || !Number.isFinite(Date.parse(x))) return;
   const iso = new Date(x).toISOString();
@@ -42,10 +49,12 @@ export function cleanExecution(value: unknown): ExecutionProof | undefined {
     for(const span of proof.toolSpans.slice(-128)){
       const start=instant(span?.startedAt),end=instant(span?.endedAt);
       if(!start||!end||start<startedAt||end<start||end>endedAt||
-         (span.kind!=="command"&&span.kind!=="tool"))continue;
+         !["command","tool","mcp","file"].includes(span.kind))continue;
       const gap=span.kind==="command"&&lastCommand?Math.max(0,Date.parse(start)-lastCommand):undefined;
       if(span.kind==="command")lastCommand=Math.max(lastCommand,Date.parse(end));
-      spans.push({kind:span.kind,startedAt:start,endedAt:end,...(span.failed===true?{failed:true}:{}),
+      const name=span.kind==="mcp"?safeMcpName(span.name):undefined;
+      const reason=span.failed===true&&span.reason&&["timeout","denied","exit","failed"].includes(span.reason)?span.reason:undefined;
+      spans.push({kind:span.kind,...(name?{name}:{}),...(reason?{reason}:{}),startedAt:start,endedAt:end,...(span.failed===true?{failed:true}:{}),
         ...(gap===undefined?{}:{gapMs:gap})});
     }
     if(spans.length)times.toolSpans=spans;

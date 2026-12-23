@@ -23,6 +23,7 @@ const hash = (value: string) => crypto.createHash("sha256").update(value).digest
 export function fingerprint(req: DispatchTaskRequest, decision: PolicyDecision): string {
   return hash(JSON.stringify([req.nodeId, req.nodeTag, req.adapterType, req.sessionId, req.prompt,
     req.title, req.workspacePath, req.model, req.source, decision, ...(req.codexSandbox===undefined?[]:[req.codexSandbox]),
+    ...(req.lean ? ["lean-v1"] : []),
     ...(req.artifact ? [artifactKey(req.artifact)] : []), ...(req.autoCollect ? ["auto"] : [])]));
 }
 

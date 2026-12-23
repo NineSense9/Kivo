@@ -197,3 +197,9 @@
 .phase-step { border-top:1px solid var(--line-1); padding:8px 0; justify-content:space-between; font-size:11px }
 .live-phase small,.phase-detail small,.tk-detail>small { display:block; margin-top:10px; font-size:12px; line-height:1.7; color:var(--text-2); overflow-wrap:anywhere }
 @media(min-width:956px){.tasks .tk-detail {max-height:max(320px,calc(100vh - 286px))}}
+
+.trace-kind{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px;color:var(--sel);overflow-wrap:anywhere}
+.trace-kind svg{width:14px;height:14px}
+.trace-kind.mcp{color:color-mix(in srgb,#a27bec 70%,var(--text-1))}
+.trace-kind.file{color:color-mix(in srgb,#27b38a 65%,var(--text-1))}
+.trace-kind em{color:var(--text-1);font-style:normal;padding:2px 6px;border-radius:5px;background:#e5a12420;border:1px solid #e5a12455}

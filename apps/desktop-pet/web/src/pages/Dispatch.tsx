@@ -176,6 +176,8 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
       ? "请填写工作区内的相对文件路径" :
     rule.source?.replaceAll("\\","/").toLowerCase()===rule.output.replaceAll("\\","/").toLowerCase()
       ? "原文件和输出文件不能相同" : "";
+  const [lean,setLean]=useState(!!draft?.lean);
+  const canLean=agent==="codex" && chosenHost?.adapter.capabilities.leanCodex===true;
   const [protect,setProtect]=useState(draft?.utf8??true);
   const advice = windowsAdvice(chosenNode?.osPlatform,agent,workspace,output||delivery?.output||"",prompt);
   const effectivePrompt=reviewedPrompt(prompt,advice,protect);
@@ -192,7 +194,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const review = deliveryBlock(delivery, {
     codex: agent === "codex", supportsAccess, writing, canCheck, check, canCollect: !!canCollect, collect,
   });
-  const targetInvalid =
+  const targetInvalid = (lean&&(!canLean||!workspace.trim())) ||
     (access!=="default"&&!supportsAccess) || missingDir ||
     expired ||
     (!!workspace &&
@@ -304,7 +306,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   };
 
   const busyRef=useRef(false);
-  const fingerprint=JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl,nodeId,agent,selectedModel,access,workspace.trim(),effectivePrompt,rule,auto]);
+  const fingerprint=JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl,nodeId,agent,selectedModel,access,lean,workspace.trim(),effectivePrompt,rule,auto]);
   const retry=useRef<{key:string;id:string}|null>(null);
   const [submitted,setSubmitted]=useState("");
   const duplicate=!!submitted&&submitted===fingerprint;
@@ -368,6 +370,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         requestId:retry.current.id,
         nodeId: chosenNode?.nodeId,
         adapterType: group.type,
+        lean:lean?true:undefined,
         codexSandbox: access==="default"?undefined:access,
         artifact: rule,
         autoCollect:rule?.collect && auto ? true : undefined,
@@ -656,6 +659,8 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 title="保留任务正文，移除核验和取回要求">取消交付要求</button>
             </div>
           )}
+          {(canLean||lean)&&<label className="pilot-mode"><input type="checkbox" disabled={busy} checked={lean} onChange={e=>setLean(e.target.checked)}/>
+            轻量执行模式 <small>{canLean?"本次禁用 MCP、应用与插件，保留工作区工具。需指定目录并审批。":"此节点不支持，请关闭或切换目标。"}</small></label>}
           {supportsAccess && (
             <div className="exec-access">
               <span><ShieldCheck size={14}/> 执行权限</span>

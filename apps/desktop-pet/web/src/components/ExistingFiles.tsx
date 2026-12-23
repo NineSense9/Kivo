@@ -25,11 +25,17 @@ function size(n:number){return n>=1048576?(n/1048576).toFixed(2)+" MiB":n>=1024?
 export function LocalRoots(){
   const [items,set]=useState<{rootId:string;dir:string}[]>([]),[note,tell]=useState("");
   const [busy,lock]=useState(false);
+  const [until,setUntil]=useState(0),[time,setTime]=useState(Date.now);
+  useEffect(()=>{
+    if(!until)return;
+    const timer=setInterval(()=>{setTime(Date.now());if(Date.now()>=until)clearInterval(timer)},500);
+    return ()=>clearInterval(timer);
+  },[until]);
   async function change(action:"add"|"list"|"copy"|"remove",id?:string){
     lock(true);tell("");
     try{
       set(await desktop!.roots!(action,id));
-      if(action==="copy")tell("已复制。仅通过可信渠道粘贴到主控，切勿发送给其他人。90 秒后清除本次剪贴板内容。");
+      if(action==="copy"){setTime(Date.now());setUntil(Date.now()+90000);tell("已复制。仅粘贴到主控的连接目录。")}
     }catch{tell("请确认本机已配对，并选择未授权的本地普通文件夹。")}
     finally{lock(false)}
   }
@@ -42,7 +48,7 @@ export function LocalRoots(){
         <button className="btn sm" disabled={busy} onClick={()=>void change("remove",i.rootId)}>撤销授权</button></div>)}
       <div className="pull-actions"><button className="btn primary" disabled={busy} onClick={()=>void change("add")}>添加授权目录</button>
         {!!items.length&&<button className="btn" disabled={busy} onClick={()=>void change("copy")}>复制文件连接密钥</button>}</div>
-      <small role="status">{note}</small>
+      <small role="status">{note}{until>time?" 剪贴板内容若未改变，将在 "+Math.ceil((until-time)/1000)+" 秒后清除。":until?" 已到清理时间，请勿重复粘贴。":""}</small>
     </>}
   </section>
 }
@@ -100,6 +106,7 @@ export function ExistingFiles(){
   const [query,edit]=useState<string>(draft?.query||""),[ext,suffix]=useState(""),[key,enter]=useState("");
   const [page,show]=useState<SearchPage>(),[refs,choose]=useState<string[]>([]),[plan,review]=useState<Plan>();
   const [jobs,track]=useState<Job[]>([]),[busy,lock]=useState(false),[note,tell]=useState(""),[link,connect]=useState(false);
+  const [clipboardStatus,setClipboardStatus]=useState("");
   const [uncertain,unknown]=useState(false);
   const [auth,setAuth]=useState(false),[now,tick]=useState(Date.now);
   const generation=useRef(0),pending=useRef(false),epoch=useRef(0),seen=useRef(new Set<string>());
@@ -145,6 +152,10 @@ export function ExistingFiles(){
     reset();setRoot("");setRoots([]);
     const r=await api<{roots:Root[]}>(source+(secret?"file-link":"file-roots"),secret?{secret}:undefined);
     enter("");connect(false);setAuth(false);setRoots(r.roots);
+    if(secret){
+      const removed=await desktop?.consumedKey?.(secret).catch(()=>false);
+      setClipboardStatus(removed?"已连接，剪贴板中的本次密钥已清除。":"已连接。如密钥仍在剪贴板中，请及时清除。");
+    }
     if(job&&!authError(job.code)){
       if(!r.roots.some(x=>x.rootId===job.rootId)){invalidate("ROOT_REVOKED");return}
       setRoot(job.rootId);
@@ -157,7 +168,7 @@ export function ExistingFiles(){
     if(!r.roots.length)tell("请先在来源电脑添加授权目录。");
   }
   useEffect(()=>{sessionStorage.removeItem("kivo-pull-draft");reset();setRoot("");setRoots([]);connect(false);enter("");
-    epoch.current++;setAuth(false);
+    epoch.current++;setAuth(false);setClipboardStatus("");
     const job=retry.current;retry.current=undefined;
     if(node)void run(()=>load(undefined,job));
   },[node]);
@@ -219,6 +230,7 @@ export function ExistingFiles(){
         <input className="input pull-ext" aria-label="后缀筛选" disabled={busy} placeholder="pdf, docx" value={ext} onChange={e=>{reset();suffix(e.target.value)}}/>
         <button className="btn" disabled={busy||!root}>搜索</button>
       </form>
+      {clipboardStatus&&<small role="status">{clipboardStatus}</small>}
       {note&&<p role="alert" className="pull-warn">{note}</p>}
       {busy&&<p role="status">正在核对来源设备与文件…</p>}
       {!page&&!busy&&<p>在来源电脑的「本机授权」中选择文件夹。只搜索已授权的目录，按最近修改时间排序。</p>}

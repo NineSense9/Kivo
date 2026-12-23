@@ -56,3 +56,21 @@ check("nonce bound clock challenge never authorizes stale or replayed reads",asy
   const fresh=await send(await sealPull(key,{...req,nonce:randomUUID()}));
   await assert.rejects(send(await sealPull(key,{...payload,challenge:fresh.challenge,nonce:randomUUID(),ts:fresh.ts-61000})),/CHANNEL/);
 });
+
+check("piggyback credentials expire at 60s and cannot be consumed twice",async({src,key,step})=>{
+  const send=async args=>openPull(key,await src.receive("B",await sealPull(key,{nodeId:"B",nonce:randomUUID(),...args})));
+  const read=c=>send({kind:"read",challenge:c.challenge,ts:c.ts,wantNext:true,args:{op:"roots"}});
+  const a=await read(await send({kind:"clock"}));
+  assert.equal(a.nextChallenge?.ttlMs,60000);
+  const b=await read(a.nextChallenge);
+  await assert.rejects(read(a.nextChallenge),/CHANNEL/);
+  step(60000);
+  await assert.rejects(read(b.nextChallenge),/CHANNEL/);
+});
+check("old controllers do not accumulate unused challenges",async({src,key})=>{
+  for(let i=0;i<70;i++){
+    const send=async args=>openPull(key,await src.receive("B",await sealPull(key,{nodeId:"B",nonce:randomUUID(),...args})));
+    const {challenge,ts}=await send({kind:"clock"});
+    assert.equal((await send({kind:"read",challenge,ts,args:{op:"roots"}})).nextChallenge,undefined);
+  }
+});

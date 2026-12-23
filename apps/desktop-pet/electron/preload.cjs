@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld("kivoDesktop", {
   hidePopover: () => ipcRenderer.send("kivo:hide-popover"),
   notify: (payload) => ipcRenderer.send("kivo:notify", payload),
   pickDirectory: (defaultPath) => ipcRenderer.invoke("kivo:pick-directory", defaultPath),
+  consumedKey: key => ipcRenderer.invoke("kivo:consumed-key",key),
   roots: (action,id) => ipcRenderer.invoke("kivo:roots",action,id),
   savedFile: (action,entry) => ipcRenderer.invoke("kivo:saved-file",action,entry),
   openSavedFolder: (taskId) => ipcRenderer.invoke("kivo:saved-folder",taskId),

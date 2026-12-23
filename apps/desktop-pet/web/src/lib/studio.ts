@@ -95,7 +95,7 @@ export function parseAddon(name: string, raw: string): Addon {
   };
 }
 // Transient handoff only. No prompt, path or task data in the URL or browser history.
-export type Draft = { utf8?:boolean; body: string; agent?: string; node?: string; dir?: string; label?: string; origin?: string; delivery?: DeliverySuggestion };
+export type Draft = { lean?:boolean; utf8?:boolean; body: string; agent?: string; node?: string; dir?: string; label?: string; origin?: string; delivery?: DeliverySuggestion };
 const drafts = new Map<string, Draft>();
 export function transfer(navigate: StudioProps["navigate"], route: string, draft: Draft) {
   const id = crypto.randomUUID();

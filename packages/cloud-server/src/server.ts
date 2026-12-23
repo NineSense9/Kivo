@@ -1,5 +1,5 @@
 import {Pulls} from "./pulls.js";
-import {validateSandbox, artifactKey, collectionLimit, collectionWindow, FileReceiver} from "@kivo/protocol";
+import {cleanExecution,validateSandbox, artifactKey, collectionLimit, collectionWindow, FileReceiver} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
 import {UsageLedger} from "./usage.js";
 import { Deliveries, deviceKey, reply, signature, supports, type Delivery } from "./deliveries.js";
@@ -1807,6 +1807,19 @@ export class KivoCloudServer {
         if(url.pathname.startsWith("/api/v1/")){
           let requestId:string=crypto.randomUUID();
           if(!localOperator()){sendJson(res,403,{requestId,code:"LOCAL_ONLY",retryable:false});return}
+          if(req.method==="GET"&&url.pathname==="/api/v1/diagnostics"){
+            res.setHeader("Cache-Control","no-store");
+            const until=Date.now(),from=until-86400000;
+            const tasks=this.deliveries.list().filter(t=>Date.parse(t.createdAt)>=from&&Date.parse(t.createdAt)<=until).map(t=>{
+              const proof=cleanExecution(t.execution);
+              // Tool and service names are useful locally but can identify a project.
+              const execution=proof && {...proof,toolSpans:proof.toolSpans?.map(({name,...span})=>span)};
+              return {batch:crypto.createHash("sha256").update(t.taskId).digest("hex").slice(0,16),
+                createdMs:Date.parse(t.createdAt),lean:t.lean===true,execution};
+            });
+            sendJson(res,200,{schema:1,from,until,transfers:this.pulls.diagnostics(from,until),tasks});
+            return;
+          }
           try{
             const a=req.method==="POST"?await readJsonBody(req) as Record<string,unknown>:{};
             if(typeof a?.requestId==="string"&&/^[\w-]{8,96}$/.test(a.requestId))requestId=a.requestId;

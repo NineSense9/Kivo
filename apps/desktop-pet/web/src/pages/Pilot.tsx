@@ -73,6 +73,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
       else setProblem(res.error||"无法保存草稿，请检查主控连接");
     }finally{setCreating(false)}
   }
+  const [lean,setLean]=useState(false);
   const [protect,setProtect]=useState(true);
   const advice=windowsAdvice(node?.osPlatform,agent,dir,proposal?.output||"",body);
   function generate() {
@@ -81,7 +82,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
       navigate("/tasks?view=files&pull=1");
       return;
     }
-    setProtect(true);
+    setLean(false);setProtect(true);
     const plan = planTask(body, context);
     setReview(/独立复核|协同|分工|再.{0,14}(复核|验收)/.test(body));
     setReviewer("");
@@ -306,6 +307,9 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
             (dir && node && !directoryValid(dir, node.osPlatform))) && (
             <p role="alert">请核对设备、Agent 和绝对目录，目标不可用时不会改投其他设备。</p>
           )}
+          {!review && agent==="codex" && adapters.some(a=>a.type===agent&&a.capabilities.leanCodex) &&
+            <label className="pilot-mode"><input type="checkbox" checked={lean} onChange={e=>setLean(e.target.checked)}/>
+              轻量执行模式 <small>本次禁用 MCP、应用与插件，保留工作区工具</small></label>}
           {advice && <label className="pull-utf"><span><input type="checkbox" checked={protect} onChange={e=>setProtect(e.target.checked)}/> Windows UTF-8 保护</span>
             <small>{protect?advice:"已关闭，不追加提示"}</small></label>}
           <label className="pilot-mode"><input type="checkbox" checked={review}
@@ -326,7 +330,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
             <button
               className="btn primary"
               disabled={!valid || !!invalidFile}
-              onClick={() => transfer(navigate, "dispatch", { agent, node: id, dir, body, origin, delivery, utf8:protect })}
+              onClick={() => transfer(navigate, "dispatch", { agent, node: id, dir, body, origin, delivery, lean:agent==="codex"&&lean, utf8:protect })}
             >
               核对派发
               <ArrowRight />

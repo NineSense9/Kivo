@@ -7,8 +7,11 @@ import {setTimeout as wait} from "node:timers/promises";
 type FileMeta={fileRef:string;relativeDir:string;name:string;bytes:number;sha256:string;modifiedAt:string};
 type Target={nodeId:string;rootId:string;binding:string};
 type Plan=Target & {planId:string;expiresAt:number;ttlMs:number;files:FileMeta[];approvalId?:string};
+type Metrics={clockCount:number;clockMs:number;chunkCount:number;chunkMs:number;verifyMs:number;
+  proofs:Array<{source:string;received:string}>};
+type Chain={next?:{challenge:string;ts:number;until:number};metrics:Metrics};
 type Transfer=Omit<Plan,"binding"> & {transferId:string;state:string;requestId:string;bytesTotal:number;bytesConfirmed:number;
-  sessionUntil?:number;idleUntil?:number;createdAt:number;updatedAt:number;firstByteAt?:number;code?:string;receipt?:{files:FileMeta[];at:number}};
+  metrics?:Metrics;sessionUntil?:number;idleUntil?:number;createdAt:number;updatedAt:number;firstByteAt?:number;code?:string;receipt?:{files:FileMeta[];at:number}};
 type Ledger={keys:Record<string,{binding:string;secret:string}>;rows:Transfer[]};
 const fail=(s:string):never=>{throw Error(s)};
 const active=(r:Transfer)=>["transferring","verifying","paused","cancelling"].includes(r.state);
@@ -64,7 +67,7 @@ export class Pulls {
       fs.renameSync(tmp,this.file);
     }catch{this.broken=true;throw Error("STORAGE")}
   }
-  private async rpc(target:Target,args:object,secret?:string){
+  private async rpc(target:Target,args:{op:string;[key:string]:unknown},secret?:string,chain?:Chain,closing=false){
     const {nodeId,rootId,binding}=target;
     const link=this.ledger.keys["node:"+nodeId];
     const key=secret||(link?.binding===binding&&link.secret);
@@ -80,10 +83,39 @@ export class Pulls {
       if(reply.error)fail(reply.error);
       return reply;
     };
-    const clock=await request({kind:"clock"});
-    if(!clock.challenge||!Number.isFinite(clock.ts))fail("CHANNEL");
-    const {result}=await request({kind:"read",ts:clock.ts,challenge:clock.challenge,args:{...args,rootId}});
-    return result;
+    // Never share credentials across batches, user actions, retries or nodes.
+    const next=chain?.next;
+    if(chain)chain.next=undefined;
+    const metrics=closing ? undefined : chain?.metrics;
+    const fresh=async()=>{
+      const start=performance.now();
+      if(metrics)metrics.clockCount++;
+      try{
+        const stamp=await request({kind:"clock"});
+        if(!stamp.challenge||!Number.isFinite(stamp.ts))fail("CHANNEL");
+        return stamp;
+      }finally{if(metrics)metrics.clockMs+=performance.now()-start}
+    };
+    const read=async(sample:{ts:number;challenge:string},chained:boolean)=>{
+      const start=performance.now();
+      const wantNext=!!chain&&!closing;
+      const chunk=metrics && args.op==="chunk"?metrics:undefined;
+      if(chunk)chunk.chunkCount++;
+      try{
+        const reply=await request({kind:"read",ts:sample.ts,challenge:sample.challenge,
+          wantNext,chained,args:{...args,rootId}});
+        const n=reply.nextChallenge;
+        if(chain&&wantNext&&typeof n?.challenge==="string"&&n.challenge.length===36&&
+          Number.isFinite(n.ts)&&n.ttlMs===60000)
+          chain.next={challenge:n.challenge,ts:n.ts,until:start+59000};
+        return reply.result;
+      }finally{if(chunk)chunk.chunkMs+=performance.now()-start}
+    };
+    if(next&&performance.now()<next.until){
+      try{return await read(next,true)}
+      catch(e){if((e as Error).message!=="STALE_CHALLENGE")throw e}
+    }
+    return read(await fresh(),false);
   }
   async route(method:string,url:string,a:Record<string,any>){
     if(!this.file||this.broken)throw Error("STORAGE");
@@ -171,6 +203,30 @@ export class Pulls {
     return fail("BAD_REQUEST");
   }
   async stop(){for(const row of this.jobs.keys())row.state="cancelling";await Promise.all(this.jobs.values())}
+  diagnostics(from:number,until:number){
+    if(this.broken)fail("STORAGE");
+    const num=(v:unknown)=>typeof v==="number"&&Number.isFinite(v)&&v>=0?v:null;
+    const digest=(v:unknown)=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v)?v:null;
+    const codes=["SESSION_EXPIRED","PLAN_EXPIRED","CHANNEL","ROOT_REVOKED","HASH_MISMATCH","FILE_CHANGED",
+      "OFFLINE","CANCELLED","INTERRUPTED","RECEIPT_MISSING","CLEANUP_FAILED","BAD_CHUNK","IO_ERROR","NO_REPLY"];
+    return this.ledger.rows.filter(r=>typeof r.createdAt==="number" && r.createdAt>=from && r.createdAt<=until).map(r=>{
+      const m=r.metrics;
+      let partial:boolean|null=null;
+      if(typeof r.transferId==="string"&&/^task-[a-f0-9-]{36}$/.test(r.transferId)){
+        try{partial=!!fs.lstatSync(this.stage(r),{throwIfNoEntry:false})}catch{/* unavailable */}
+      }
+      const at=num(r.receipt?.at),first=num(r.firstByteAt);
+      return {batch:createHash("sha256").update(r.transferId).digest("hex").slice(0,16),
+        state:["received","unverified","failed","cancelled","transferring","verifying","paused","cancelling"].includes(r.state)?r.state:"unknown",
+        code:r.code&&codes.includes(r.code)?r.code:null,createdMs:r.createdAt,firstBlockMs:first,receiptMs:at,
+        firstMs:first===null?null:first-r.createdAt,totalMs:at===null?null:at-r.createdAt,
+        endMs:num(r.updatedAt),confirmed:num(r.bytesConfirmed),bytes:num(r.bytesTotal),partial,
+        clockCount:num(m?.clockCount),clockMs:num(m?.clockMs),chunkCount:num(m?.chunkCount),
+        chunkMs:num(m?.chunkMs),verifyMs:num(m?.verifyMs),
+        files:r.files.map((f,i)=>({bytes:num(f.bytes),plan:digest(f.sha256),source:digest(m?.proofs?.[i]?.source),
+          received:digest(m?.proofs?.[i]?.received)}))};
+    });
+  }
   private stage(row:Transfer){return path.join(this.dir,"."+row.transferId+".partial")}
   private cleanup(row:Transfer){
     const folder=this.stage(row);
@@ -184,6 +240,9 @@ export class Pulls {
     row.receipt={at:Date.now(),files:row.files};row.state="received";this.write();
   }
   private async receive(row:Transfer,p:Plan){
+    const metrics:Metrics={clockCount:0,clockMs:0,chunkCount:0,chunkMs:0,verifyMs:0,proofs:[]};
+    row.metrics=metrics;
+    const chain:Chain={metrics};
     let published=false,staged=false;
     const dir=this.stage(row), final=path.join(this.dir,row.transferId);
     const guardStamp=(f:string)=>{
@@ -197,7 +256,9 @@ export class Pulls {
     let nextProbe=0;
     const exchange=async(op:string,args:object={})=>{
       const started=Date.now();
-      const value=await this.rpc(p,{op,sessionId,transferId:row.transferId,...args});
+      const begin=performance.now();
+      const value=await this.rpc(p,{op,sessionId,transferId:row.transferId,...args},undefined,chain);
+      if(op==="check"||op==="seal")metrics.verifyMs+=performance.now()-begin;
       if(op==="start")sessionId=value.sessionId;
       if(!sessionId||!Number.isFinite(value.sessionTtlMs)||!Number.isFinite(value.idleTtlMs))fail("SESSION_EXPIRED");
       row.sessionUntil=started+value.sessionTtlMs;
@@ -286,6 +347,7 @@ export class Pulls {
           await gate();
           const proof=await rpc("seal");
           await gate();
+          const verifying=performance.now();
           const hash=createHash("sha256"),buf=Buffer.alloc(1048576);
           for(let offset=0;offset<file.bytes;){
             const got=fs.readSync(fd,buf,0,buf.length,offset);
@@ -293,7 +355,10 @@ export class Pulls {
             hash.update(buf.subarray(0,got));offset+=got;
             await wait(0);await gate();
           }
-          if(fs.fstatSync(fd).size!==file.bytes||proof.sha256!==file.sha256||hash.digest("hex")!==file.sha256)fail("HASH_MISMATCH");
+          const received=hash.digest("hex");
+          metrics.verifyMs+=performance.now()-verifying;
+          metrics.proofs.push({source:proof.sha256,received});
+          if(fs.fstatSync(fd).size!==file.bytes||proof.sha256!==file.sha256||received!==file.sha256)fail("HASH_MISMATCH");
         }finally{current=undefined;fs.closeSync(fd)}
         stamps.set(filename,guardStamp(filename));
       }
@@ -315,7 +380,7 @@ export class Pulls {
       row.updatedAt=Date.now();try{this.write()}catch{this.broken=true}
     }finally{
       this.resumeChecks.delete(row);
-      if(sessionId)await this.rpc(p,{op:"close",sessionId,transferId:row.transferId}).catch(()=>{});
+      if(sessionId)await this.rpc(p,{op:"close",sessionId,transferId:row.transferId},undefined,chain,true).catch(()=>{});
     }
   }
 }

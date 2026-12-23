@@ -1,7 +1,7 @@
 import { usageReader } from "./history.js";
 import { storeLookup } from "./storeLookup.js";
 import { codexEvent } from "./events.js";
-import { codexProcessEnv } from "./env.js";
+import { codexProcessEnv, leanArgs } from "./env.js";
 import { validateSandbox } from "@kivo/protocol";
 import { dispatchCwd, ManagedRuns } from "@kivo/protocol";
 import { execFile } from "node:child_process";
@@ -204,7 +204,7 @@ export class CodexAdapter implements AgentAdapter {
         l2Dispatch: Boolean(cli),
         workspaceDispatch: Boolean(cli),
         artifactCheck: Boolean(cli),
-        codexSandbox: Boolean(cli),
+        codexSandbox: Boolean(cli), leanCodex: Boolean(cli),
         l2Approve: false,
         l2Abort: true,
         l2FocusWindow: false,
@@ -540,7 +540,11 @@ export class CodexAdapter implements AgentAdapter {
     const cwd = dispatchCwd(req.workspacePath);
 
     // Scope to this managed process. All exit, stream and artifact checks still run.
-    const modelArgs = ["-c", "analytics.enabled=false", ...(req.model?.trim() ? ["-m", req.model.trim()] : [])];
+    const leanFlags=req.lean?await leanArgs(flags=>new Promise<string>((resolve,reject)=>{
+      execFile(cli,["mcp","list","--json",...flags],{cwd,env:codexProcessEnv(),windowsHide:true,
+        timeout:12000,maxBuffer:1024*1024,encoding:"utf8"},(err,out)=>err?reject(Error("MCP")):resolve(out));
+    })):[];
+    const modelArgs = ["-c", "analytics.enabled=false", ...leanFlags, ...(req.model?.trim() ? ["-m", req.model.trim()] : [])];
     const args = resumeTarget
       ? ["exec", "resume", ...modelArgs, "--skip-git-repo-check", "--json", resumeTarget, "-"]
       : ["exec", ...modelArgs, ...(req.codexSandbox ? ["--sandbox",req.codexSandbox] : []), "--cd", cwd, "--skip-git-repo-check", "--json", "-"];

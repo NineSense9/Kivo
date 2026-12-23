@@ -13,6 +13,7 @@ export interface AdapterCapabilities {
   l2Dispatch: boolean;
   workspaceDispatch?: boolean;
   codexSandbox?: boolean;
+  leanCodex?: boolean;
   artifactCheck?: boolean;
   artifactCollect?:boolean;
   l2Approve: boolean;
@@ -257,7 +258,7 @@ export interface ArtifactProof {
   sha256?:string;
 }
 export interface ExecutionProof {
-  toolSpans?:{kind:"command"|"tool";startedAt:string;endedAt?:string;failed?:boolean;gapMs?:number}[];
+  toolSpans?:{kind:"command"|"file"|"mcp"|"tool";name?:string;reason?:"timeout"|"denied"|"exit"|"failed";startedAt:string;endedAt?:string;failed?:boolean;gapMs?:number}[];
   verifiedAt?:string;
   firstOutputAt?:string;
   approvedAt?:string;
@@ -282,6 +283,7 @@ export interface ExecutionProof {
 export interface DispatchTaskRequest {
   autoCollect?:true;
   artifact?:ArtifactRule;
+  lean?:true;
   codexSandbox?: "read-only" | "workspace-write";
   requestId?: string;
   nodeId?: string;

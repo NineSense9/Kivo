@@ -16,6 +16,7 @@ export interface Delivery {
   autoCollect?: true;
   autoSave?: "saved" | "failed";
   signature: string;
+  lean?:true;
   codexSandbox?: DispatchTaskRequest["codexSandbox"];
   execution?: ExecutionProof;
   createdAt: string;
@@ -39,6 +40,7 @@ export const signature = (r: DispatchTaskRequest) =>
     r.sessionId,
     r.source,
     r.model,
+    ...(r.lean ? ["lean-v1"] : []),
     ...(r.codexSandbox === undefined ? [] : [r.codexSandbox]),
     ...(r.artifact ? [artifactKey(r.artifact)] : []),
     ...(r.autoCollect ? ["auto"] : []),
@@ -50,6 +52,7 @@ export const supports = (n: MachineNode, r: DispatchTaskRequest) =>
     (a) =>
       a.type === r.adapterType &&
       a.installed &&
+      (!r.lean || a.capabilities.leanCodex===true) &&
       (r.codexSandbox === undefined || a.capabilities.codexSandbox === true) &&
       (!r.artifact?.collect || a.capabilities.artifactCollect === true) &&
       (r.artifact === undefined || a.capabilities.artifactCheck === true) &&
@@ -185,7 +188,7 @@ export class Deliveries {
       autoCollect:r.autoCollect,
       device,
       signature: signature(r),
-      codexSandbox: r.codexSandbox,
+      lean:r.lean, codexSandbox: r.codexSandbox,
       createdAt: now,
       updatedAt: now,
       status: online ? "sending" : "queued",

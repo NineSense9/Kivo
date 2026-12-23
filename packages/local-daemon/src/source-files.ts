@@ -61,6 +61,12 @@ export class FileSource {
   private wall=()=>Date.now();
   operations=0;
   busy=false;
+  private issueNext(nodeId:string){
+    if(this.challenges.size>=64)return;
+    const challenge=randomUUID();
+    this.challenges.set(challenge,{nodeId,until:this.now()+60000});
+    return {challenge,ts:this.wall(),ttlMs:60000};
+  }
   async receive(nodeId:string,packet:unknown){
     const key=this.key();
     if(!key)throw Error("CHANNEL");
@@ -74,12 +80,14 @@ export class FileSource {
     // challenge is single use, short-lived and volatile even across restarts.
     const reply={kind:"result",nodeId,nonce:req.nonce};
     if(req.kind==="clock"){
-      if(this.challenges.size>=64)throw Error("CHANNEL");
-      const challenge=randomUUID();
-      this.challenges.set(challenge,{nodeId,until:now+60000});
-      return sealPull(key,{...reply,challenge,ts:this.wall(),ttlMs:60000});
+      const sample=this.issueNext(nodeId);
+      if(!sample)throw Error("CHANNEL");
+      return sealPull(key,{...reply,...sample});
     }
+    // Only an authenticated non-executed request may ask for a fresh clock.
     const issued=this.challenges.get(req.challenge);
+    if(req.kind==="read" && req.chained===true && !issued)
+      return sealPull(key,{...reply,error:"STALE_CHALLENGE"});
     this.challenges.delete(req.challenge);
     if(!issued||issued.nodeId!==nodeId||req.kind!=="read"||!Number.isFinite(req.ts)||
        Math.abs(req.ts-this.wall())>60000)throw Error("CHANNEL");
@@ -89,7 +97,9 @@ export class FileSource {
       this.operations++;
       const result=await this.handle({...req.args,nodeId});
       if(key!==this.key())throw Error("ROOT_REVOKED");
-      return await sealPull(key,{...reply,result});
+      // Old peers never opt in. They must not exhaust the 64-slot challenge pool.
+      const nextChallenge=req.wantNext===true ? this.issueNext(nodeId) : undefined;
+      return await sealPull(key,{...reply,result,nextChallenge});
     }catch(e){
       const message=(e as Error).message;
       return await sealPull(key,{...reply,error:/^[A-Z_]+$/.test(message)?message:"READ_FAILED"});

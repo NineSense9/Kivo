@@ -66,11 +66,13 @@ export function sessionMetaKey(adapterType: string, sessionId: string): string {
 }
 
 export function sessionDisplayTitle(
-  session: { adapterType: string; sessionId: string; title: string },
+  session: { adapterType: string; sessionId: string; title: string; workspacePath?:string },
   sessionMeta?: Record<string, SessionCustomMeta>
 ): string {
   const alias = sessionMeta?.[sessionMetaKey(session.adapterType, session.sessionId)]?.alias?.trim();
-  return alias || session.title;
+  const project=session.workspacePath?.split(/[\\/]/).filter(Boolean).pop();
+  const name=alias||(/^Codex [\da-f]{8}$/i.test(session.title)?"":session.title.trim());
+  return [project&&project!==name?project:"",name].filter(Boolean).join(" / ")||"未命名会话";
 }
 
 export function isSessionPinned(

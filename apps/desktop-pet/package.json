@@ -1,6 +1,6 @@
 {
   "name": "@kivo/desktop-pet",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Kivo multi-machine AI Agent Studio & minimalist desktop companion",
   "author": "NineSense9",
   "type": "module",

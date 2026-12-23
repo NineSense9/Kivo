@@ -26,6 +26,7 @@ async function parse(file, agent, stats, stop) {
     date = "",
     bytes = 0;
   const turns = [];
+  let model="", totals=null, mixed=false;
   const last = new Map();
   try {
     for await (const line of lines) {
@@ -52,7 +53,13 @@ async function parse(file, agent, stats, stop) {
           dir = plain(p.cwd);
           continue;
         }
+        if (source==="event_msg" && p.type==="token_count") {
+          const u=p.info?.total_token_usage;
+          if(u) totals=[u.input_tokens,u.cached_input_tokens,u.output_tokens];
+        }
         if (source === "turn_context") {
+          if(p.model && model && model!==p.model)mixed=true;
+          model=plain(p.model)||model;
           dir = plain(p.cwd) || dir;
           continue;
         }
@@ -105,7 +112,9 @@ async function parse(file, agent, stats, stop) {
   }
   const title =
     (turns.find((x) => x.role === "user") || turns[0])?.body.trim().replace(/\s+/g, " ").slice(0, 112) || "";
-  return { turns, dir, id: id || path.basename(file).split(".jsonl")[0], date, title };
+  const tokens=totals&&totals.every(x=>Number.isSafeInteger(x)&&x>=0)&&totals[0]>=totals[1]
+    ? [totals[0]-totals[1],totals[1],totals[2],mixed?"":model] : null;
+  return { tokens, turns, dir, id: id || path.basename(file).split(".jsonl")[0], date, title };
 }
 async function* files(dir, agent, stats, stop, depth = 0) {
   if (depth > (agent === "codex" ? 5 : 1)) return;
@@ -135,7 +144,14 @@ class Library {
   constructor(opts) {
     this.opts = opts;
     this.db = new DatabaseSync(opts.db);
+    this.prices={};
+    this.db.function("estimate",(agent,model,i,c,o)=>{
+      const rate=model&&this.prices?.[JSON.stringify([agent,model])];
+      return Array.isArray(rate)&&rate.length===3&&rate.every(x=>Number.isFinite(x)&&x>=0&&x<=1e6)
+        ?(i*rate[0]+c*rate[1]+o*rate[2])/1e6:null;
+    });
     this.db.exec(
+      "CREATE TABLE IF NOT EXISTS totals(id TEXT PRIMARY KEY,i INTEGER,c INTEGER,o INTEGER,model TEXT);" +
       "PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=1000;" +
         "CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,agent TEXT,stamp TEXT,sid TEXT,title TEXT,dir TEXT,updated TEXT,count INTEGER,star INTEGER DEFAULT 0);" +
         "CREATE TABLE IF NOT EXISTS turns(id TEXT,pos INTEGER,role TEXT,body TEXT,time TEXT,PRIMARY KEY(id,pos));" +
@@ -160,11 +176,12 @@ class Library {
       )
       .run(id);
     this.db.prepare("DELETE FROM turns WHERE id=?").run(id);
+    this.db.prepare("DELETE FROM totals WHERE id=?").run(id);
     this.db.prepare("DELETE FROM sessions WHERE id=?").run(id);
   }
   clear() {
     this.db.exec(
-      "BEGIN; DELETE FROM turns;DELETE FROM sessions;DELETE FROM flags;INSERT INTO text_index(text_index) VALUES('delete-all');COMMIT; VACUUM;",
+      "BEGIN; DELETE FROM totals; DELETE FROM turns;DELETE FROM sessions;DELETE FROM flags;INSERT INTO text_index(text_index) VALUES('delete-all');COMMIT; VACUUM;",
     );
     return this.info();
   }
@@ -197,7 +214,7 @@ class Library {
           try {
             const st = await fs.lstat(file);
             if (!st.isFile() || st.isSymbolicLink() || st.size > maxFile) throw Error("skip");
-            stamp = [st.size, st.mtimeMs, st.ctimeMs].join("/");
+            stamp = ["v2",st.size, st.mtimeMs, st.ctimeMs].join("/");
             mtime = st.mtime.toISOString();
             if (prev?.stamp === stamp) {
               stats.unchanged++;
@@ -214,6 +231,7 @@ class Library {
             stats.empty++;
             continue;
           }
+          if(parsed.tokens)db.prepare("INSERT OR REPLACE INTO totals VALUES(?,?,?,?,?)").run(id,...parsed.tokens);
           row.run(
             id,
             agent,
@@ -247,7 +265,7 @@ class Library {
       throw e;
     }
   }
-  search({ q = "", agent = "", star = false, page = 0, linear = false } = {}) {
+  search({ by="",asc=false,prices={},q = "", agent = "", star = false, page = 0, linear = false } = {}) {
     if (
       typeof q !== "string" ||
       q.length > 240 ||
@@ -276,11 +294,13 @@ class Library {
       where.push("(hit IS NOT NULL OR instr(lower(title||char(10)||dir||char(10)||sid),lower(?))>0)");
       bind.push(q);
     }
+    this.prices=prices;
+    const sort=["updated","tokens","cost"].includes(by)?by+" IS NULL,"+by+(asc?" ASC":" DESC"):"star DESC,updated DESC";
     const base =
       (q ? "WITH hits AS (" + matches + ") " : "") +
-      "SELECT s.id,agent,sid,title,dir,updated,count,star," +
+      "SELECT s.id,agent,sid,title,dir,updated,count,star,i+c+o AS tokens,estimate(agent,model,i,c,o) AS cost," +
       (q ? "hit" : "NULL hit") +
-      " FROM sessions s " +
+      " FROM sessions s LEFT JOIN totals USING(id) " +
       (q ? "LEFT JOIN hits USING(id) " : "") +
       (where.length ? "WHERE " + where.join(" AND ") : "");
     // Return the count and the first page in one pass. Avoid repeating the full-text query.
@@ -288,7 +308,7 @@ class Library {
       .prepare(
         "SELECT *,count(*) OVER() AS matches FROM (" +
           base +
-          ") ORDER BY star DESC,updated DESC,id LIMIT 40 OFFSET ?",
+          ") ORDER BY "+sort+",id LIMIT 40 OFFSET ?",
       )
       .all(...bind, offset(page) * 40);
     const total =

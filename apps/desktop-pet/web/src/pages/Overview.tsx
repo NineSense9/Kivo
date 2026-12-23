@@ -1,3 +1,4 @@
+import {SessionSort,localPrices,usageStats} from "../components/SessionSort";
 import { useEffect, useState } from "react";
 import { Activity, ArrowUpRight, ChevronRight, Gauge, LayoutGrid, List, MonitorSmartphone,
   Plus, Radio, Search, ShieldCheck, SlidersHorizontal, X } from "lucide-react";
@@ -49,6 +50,8 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
   const output = groups.flatMap(g => g.sessions).reduce((sum, s) => sum + (s.outputTokens ?? 0), 0);
   const target = selected && groups.find(g => g.hosts.some(h => h.node.nodeId === selected.nodeId &&
     h.adapter.capabilities.l2Dispatch));
+  const [sort,setSort]=useState("updated-desc");
+  const prices=localPrices(), metric=sort.split("-")[0] as "updated"|"tokens"|"cost";
   const scoped = groups.flatMap(g => g.sessions.map(s => ({ s, g, node: nodes.find(n => n.nodeId === s.nodeId) })))
     .filter(row => !nodeId || row.s.nodeId === nodeId)
     .map(({s, g, node}) => {
@@ -57,8 +60,9 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
       const active = state === "running" || state === "thinking";
       const attention = state === "waiting_approval" || state === "error";
       const rank = attention ? 0 : active ? 1 : 2;
-      return {s, g, node, title, state, active, attention, rank};
-    }).sort((a, b) => a.rank - b.rank || Date.parse(b.s.updatedAt) - Date.parse(a.s.updatedAt));
+      return {s, g, node, title, state, active, attention, rank,stats:usageStats(s,prices)};
+    }).sort((a, b) => Number(a.stats[metric]==null)-Number(b.stats[metric]==null) ||
+        ((a.stats[metric]??0)-(b.stats[metric]??0))*(sort.endsWith("asc")?1:-1)||a.rank-b.rank);
   const q = query.trim().toLowerCase();
   const rows = scoped.filter(r => (scope === "all" || (scope === "running" ? r.active : r.attention)) &&
     (!q || [r.title, r.g.meta.name, r.s.model, r.node?.displayName, r.s.workspacePath, r.s.currentStep]
@@ -183,7 +187,7 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
       </section>
       ) : (
         <section className="sessions" aria-label="跨设备会话">
-          <div className="session-tools">
+          <div className="session-tools" style={{flexWrap:"wrap"}}><SessionSort value={sort} change={setSort}/>
             <div className="session-tabs">
               {tabs.map(([key, label, count]) => <button key={key} aria-pressed={scope === key}
                 onClick={() => setScope(key)}>{label}<span>{count}</span></button>)}
@@ -213,7 +217,7 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
                 <button key={JSON.stringify([s.nodeId, g.type, s.sessionId])} className="session-columns session-row"
                   onClick={() => navigate("/agent/" + encodeURIComponent(g.type) + "?session=" + encodeURIComponent(s.nodeId + ":" + s.sessionId) + "&node=" + encodeURIComponent(s.nodeId))}>
                   <span className="session-name" title={[title, sub, s.model, s.workspacePath].filter(Boolean).join("\n")}>
-                    <b className="truncate">{title}</b>{sub && <small className="truncate">{sub}</small>}
+                    <b className="truncate"><code className="thread-id">{s.sessionId.slice(-7)}</code>{title}</b>{sub && <small className="truncate">{sub}</small>}
                   </span>
                   <span className="client-cell" title={g.meta.name}><AgentIcon type={g.type} size={21} /><span className="truncate">{g.meta.name}</span></span>
                   <span className="machine-cell" title={node?.displayName}><OsIcon platform={node?.osPlatform ?? ""} tags={node?.tags} />

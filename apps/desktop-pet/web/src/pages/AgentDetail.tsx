@@ -354,7 +354,7 @@ export function AgentDetail({ group, navigate }: Props) {
                   >
                     <span className="session-item-top">
                       <StateDot state={s.state} />
-                      <span className="session-item-title truncate">{displayTitle}</span>
+                      <span className="session-item-title truncate"><code className="thread-id">{s.sessionId.slice(-7)}</code>{displayTitle}</span>
                       {pinned && <Pin className="session-pin-ico" aria-label="已置顶" />}
                     </span>
                     {s.currentStep && <span className="session-item-step truncate">{s.currentStep}</span>}
@@ -430,7 +430,7 @@ export function AgentDetail({ group, navigate }: Props) {
                 <button
                   className="btn sm ghost"
                   onClick={() => {
-                    setRenameDraft(currentDisplayTitle);
+                    setRenameDraft(sessionMeta?.[sessionMetaKey(current.adapterType,current.sessionId)]?.alias||current.title);
                     setRenameOpen((v) => !v);
                   }}
                   title="仅在 Kivo 内重命名该会话，不改动原 Agent 项目名"

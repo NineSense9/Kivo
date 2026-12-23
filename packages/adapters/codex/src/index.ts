@@ -69,6 +69,41 @@ export class CodexAdapter implements AgentAdapter {
   hasActiveWork() { return this.managedRuns.active; }
   private readonly opts: CodexAdapterOptions;
   private rolloutIndex = new Map<string, string>();
+  private sizes = new Map<string,number>();
+  private async changedRollouts() {
+    const sizes = new Map<string,number>(), changed = new Set<string>();
+    const files = [...this.rolloutIndex].filter(([,file]) => file.startsWith(path.join(this.codexHome,"sessions")+path.sep));
+    // Bound concurrent stat calls. Never open every transcript to find one active writer.
+    for (let i=0;i<files.length;i+=32) await Promise.all(files.slice(i,i+32).map(async ([id,file])=>{
+      try {
+        const {size} = await fsp.stat(file);
+        sizes.set(id,size);
+        const prev=this.sizes.get(id), state=this.lastKnown.get(id)?.state;
+        if ((prev!==undefined && prev!==size) || state==="thinking" || state==="running") changed.add(id);
+      } catch { /* rotated */ }
+    }));
+    this.sizes=sizes;
+    return changed;
+  }
+
+  private async threads() {
+    const file=path.join(this.codexHome,"state_5.sqlite");
+    if(!fs.existsSync(file))return [];
+    try {
+      const {DatabaseSync}=await import("node:sqlite");
+      const db=new DatabaseSync(file,{readOnly:true});
+      try {
+        return db.prepare("SELECT id,title,updated_at FROM threads ORDER BY updated_at DESC LIMIT 512").all()
+          .flatMap(row=>{
+            const id=String(row.id).toLowerCase(), n=Number(row.updated_at), ts=n<1e12?n*1000:n;
+            const file=this.rolloutIndex.get(id);
+            if(!file?.startsWith(path.join(this.codexHome,"sessions")+path.sep)|| !Number.isFinite(ts)||ts<=0||ts>8e15)return [];
+            return [{id,title:String(row.title||"").trim().replace(/\s+/g," ").slice(0,112),updatedAt:new Date(ts).toISOString()}];
+          });
+      } finally { db.close(); }
+    } catch { return []; } // absent SQLite, busy database or unknown schema
+  }
+
   private rolloutIndexBuiltAt = 0;
   private readonly rolloutCache = new Map<string, RolloutCacheEntry>();
   private readonly lastKnown = new Map<string, AgentSessionSnapshot>();
@@ -268,9 +303,9 @@ export class CodexAdapter implements AgentAdapter {
       for (const e of entries) {
         const p = path.join(dir, e.name);
         if (e.isDirectory()) await walk(p, depth + 1);
-        else if (e.name.startsWith("rollout-") && /\.jsonl(\.zst)?$/.test(e.name)) {
+        else if (e.isFile() && e.name.startsWith("rollout-") && /\.jsonl(\.zst)?$/.test(e.name)) {
           const m = e.name.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-          if (m) index.set(m[1].toLowerCase(), p);
+          if (m && !index.has(m[1].toLowerCase())) index.set(m[1].toLowerCase(), p);
         }
       }
     };
@@ -377,9 +412,11 @@ export class CodexAdapter implements AgentAdapter {
     }
 
     // Also pick up any rollout files from today/yesterday not yet indexed in session_index.jsonl.
+    await this.buildRolloutIndex();
     const todayIds = await this.scanTodayRollouts();
+    const changed=await this.changedRollouts(), threads=await this.threads();
     const seen = new Set(results.map((r) => r.sessionId.toLowerCase()));
-    for (const id of todayIds) {
+    for (const id of new Set([...changed,...threads.slice(0,this.maxSessions).map(x=>x.id),...todayIds])) {
       if (seen.has(id) || this.managedRuns.has(id)) continue;
       seen.add(id);
       results.unshift({
@@ -388,24 +425,34 @@ export class CodexAdapter implements AgentAdapter {
         adapterType: this.type,
         title: `Codex ${id.slice(0, 8)}`,
         state: "idle",
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(0).toISOString(),
         metadata: { source: "rollout-scan" },
       });
     }
 
     // Always inspect the most recent rollouts + today's rollouts for true live state and timestamps.
     // session_index.jsonl only records thread creation time, and Windows NTFS freezes mtime while a handle is open.
+    const database=new Map(threads.map(x=>[x.id,x]));
+    for(const row of results){
+      const rec=database.get(row.sessionId.toLowerCase());
+      if(rec && !row.metadata?.managedByKivo){row.title=rec.title||row.title;row.updatedAt=rec.updatedAt}
+    }
+    results.sort((a,b)=>Date.parse(b.updatedAt)-Date.parse(a.updatedAt));
     const todaySet = new Set(todayIds);
     const toInspect = results
       .filter((s) => !s.metadata?.managedByKivo)
-      .filter((s, idx) => idx < 5 || todaySet.has(s.sessionId.toLowerCase()))
-      .slice(0, 8);
+      .filter((s, idx) => idx < this.maxSessions || todaySet.has(s.sessionId.toLowerCase()) || changed.has(s.sessionId.toLowerCase()));
 
     await Promise.all(
       toInspect.map(async (s) => {
         const prevKnown = this.lastKnown.get(s.sessionId);
         const parsed = await this.loadRollout(s.sessionId, 1024 * 1024);
         if (!parsed) return;
+        if (/^Codex [\da-f]{8}$/i.test(s.title)) {
+          const first=parsed.steps.find(step=>step.kind==="user"&&step.detail)?.detail;
+          s.title=prevKnown?.title && !/^Codex [\da-f]{8}$/i.test(prevKnown.title) ? prevKnown.title :
+            first?.replace(/\s+/g," ").trim().slice(0,80)||s.title;
+        }
         s.usage = parsed.usage;
         s.state = parsed.inferredState;
         s.currentStep = parsed.currentStep;
@@ -426,7 +473,8 @@ export class CodexAdapter implements AgentAdapter {
       })
     );
 
-    results.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    const active=(s:AgentSessionSnapshot)=>Number(s.state==="running"||s.state==="thinking");
+    results.sort((a, b) => active(b)-active(a)||Date.parse(b.updatedAt)-Date.parse(a.updatedAt));
     let observed=0;
     const final = results.filter(s=>s.metadata?.managedByKivo || observed++ < this.maxSessions);
     for (const s of final) this.lastKnown.set(s.sessionId, s);

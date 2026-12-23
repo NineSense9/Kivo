@@ -1,3 +1,4 @@
+import {SessionSort,localPrices} from "../components/SessionSort";
 import { useEffect, useState, useRef } from "react";
 import {
   BookMarked,
@@ -31,6 +32,8 @@ type Entry = {
   star: number;
   count: number;
   sid: string;
+  tokens?:number;
+  cost?:number;
   hit?: number;
   excerpt?: string;
 };
@@ -123,6 +126,7 @@ function Hi({ text, q }: { text: string; q: string }) {
 const failure = (e: unknown) => String(e).split("Error: ").pop() || "无法读取本机历史";
 export function History() {
   const { isDemo } = useKivo();
+  const [sort,setSort]=useState("updated-desc");
   const api = desktop?.history;
   const [q, query] = useState(""),
     [agent, filter] = useState(""),
@@ -204,7 +208,7 @@ export function History() {
       async () => {
         try {
           let r: Result;
-          if (api) r = await api<Result>("search", { agent, q: term, star, page });
+          if (api) r = await api<Result>("search", { agent, q: term, star, page,by:sort.split("-")[0],asc:sort.endsWith("asc"),prices:localPrices() });
           else {
             const test = (s: string) => s.toLowerCase().includes(term.toLowerCase());
             const rows = fixtures
@@ -212,7 +216,7 @@ export function History() {
               .map((x) => ({ ...x, hit: x.items.find((y) => test(y.body))?.pos }))
               .filter((x) => x.hit !== undefined || [x.title, x.dir, x.sid].some(test))
               .map((x) => ({ ...x, excerpt: x.items[x.hit ?? 0]?.body }))
-              .sort((a, b) => b.star - a.star);
+              .sort((a, b) => (Date.parse(a.updated)-Date.parse(b.updated))*(sort.endsWith("asc")?1:-1));
             r = { rows, total: rows.length };
           }
           if (!active) return;
@@ -236,7 +240,7 @@ export function History() {
       active = false;
       clearTimeout(t);
     };
-  }, [term, agent, star, page, revision, info?.last, busy !== null]);
+  }, [sort,term, agent, star, page, revision, info?.last, busy !== null]);
   useEffect(() => {
     load(undefined);
     if (!focus) return;
@@ -420,7 +424,7 @@ export function History() {
       ) : (
         <div className="history-split">
           <div className="history-side">
-            <div className="history-bar">
+            <div className="history-bar" style={{flexWrap:"wrap"}}><SessionSort value={sort} change={x=>{setSort(x);go(0)}}/>
               <strong>{data ? data.total + " 份会话" : "正在查找…"}</strong>
               <div className="spacer" />
               {data && data.total > 40 && (
@@ -445,7 +449,7 @@ export function History() {
                   <span>
                     <AgentIcon type={r.agent} size={19} />
                     <b className="truncate">
-                      <Hi text={r.title} q={term} />
+                      <code className="thread-id">{r.sid.slice(-7)}</code><Hi text={[basename(r.dir),r.title].filter(Boolean).join(" / ")} q={term} />
                     </b>
                     {!!r.star && <Pin />}
                   </span>
@@ -457,7 +461,7 @@ export function History() {
                     )}
                   </small>
                   <small>
-                    {r.count} 条消息　·　{relTime(r.updated)}
+                    {r.tokens?.toLocaleString()??"—"} tokens · {r.cost==null?"—":"$"+r.cost.toFixed(4)} · {relTime(r.updated)}
                   </small>
                 </button>
               ))}

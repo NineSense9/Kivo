@@ -40,6 +40,9 @@ export interface ManagedRun {
   replyAt?: string;
   threadReadyAt?: string;
   responseStartedAt?: string;
+  firstOutputAt?: string;
+  verifiedAt?:string;
+  toolSpans?: (import("./types.js").ToolSpan & {id:string})[];
   firstMessageAt?: string;
   firstToolAt?: string;
   turnEndedAt?: string;
@@ -154,14 +157,15 @@ export class ManagedRuns {
     };
     const line = (s: string) => {
       if (!s.trim() || opts.hideOutput) return;
-      const terminal = r.turnEndedAt, failures = r.failedTools, last = r.steps?.at(-1)?.status;
+      const ready=r.threadReadyAt,turn=r.responseStartedAt,first=r.firstMessageAt,count=r.stepCount,terminal = r.turnEndedAt, failures = r.failedTools, last = r.steps?.at(-1)?.status;
       if (opts.onLine) opts.onLine(r, s);
       else r.summary = s.trim().slice(-240);
       r.updatedAt = now();
-      if (r.turnEndedAt !== terminal || failures !== r.failedTools ||
+      if ((this.type==="codex"&&(ready!==r.threadReadyAt||turn!==r.responseStartedAt||first!==r.firstMessageAt||count!==r.stepCount||last!==r.steps?.at(-1)?.status)) || r.turnEndedAt !== terminal || failures !== r.failedTools ||
           (last === "error" && r.steps?.at(-1)?.status !== last)) notify(opts.onProgress);
     };
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+      if(chunk) r.firstOutputAt ??= now();
       const lines = (tail + chunk).split(/\r?\n/);
       tail = lines.pop()!.slice(-65536);
       for (const l of lines) line(l);
@@ -178,6 +182,7 @@ export class ManagedRuns {
     // A descendant can keep inherited pipes open after exit. Only close finalizes the receipt.
     child.once("exit", () => {
       r.processExitedAt = r.updatedAt = now();
+      if(this.type==="codex")notify(opts.onProgress);
     });
     child.once("close", (code, signal) => {
       if (!started) return;
@@ -191,7 +196,10 @@ export class ManagedRuns {
         allToolsFailed || r.failedPatch ? "tools" :
         opts.structured && (!r.completedTurn || r.pendingTools?.size) ? "incomplete" : undefined;
       r.state = r.stopRequested ? "paused" : r.failure ? "error" : "done";
-      if (check && r.state === "done") r.artifact = check();
+      if (check && r.state === "done") {
+        r.artifact = check();
+        r.verifiedAt = r.updatedAt = now();
+      }
       if (r.stopRequested) r.summary = "停止请求后，CLI 进程已退出";
       else if (r.failedTurn) r.summary = "Agent 报告本轮执行失败";
       else if (code !== 0 && opts.structured) r.summary = "CLI 异常退出，请检查本机 Agent 日志";
@@ -286,6 +294,9 @@ export class ManagedRuns {
           usageThread: r.threadId,
           ...(this.type === "codex" ? {
             progressVersion: 1,
+            firstOutputAt:r.firstOutputAt,
+            toolSpans:r.toolSpans?.map(({id,...span})=>span),
+            verifiedAt:r.verifiedAt,
             approvedAt:r.approvedAt,
             recoveredAt:r.recoveredAt,
             threadReadyAt: r.threadReadyAt,

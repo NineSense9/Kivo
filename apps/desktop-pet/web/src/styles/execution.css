@@ -178,3 +178,22 @@
 .collect-choice span { color:var(--text-2); font-size:11px; }
 .file-check button.insert-file { color:var(--sel); background:color-mix(in srgb,var(--sel) 9%,transparent); }
 .file-check button.insert-file:hover { background:color-mix(in srgb,var(--sel) 16%,transparent); }
+
+.tasks .tk-detail { padding-bottom:26px; scroll-padding-block:16px; scrollbar-gutter:stable; min-width:0 }
+.tasks .tk-detail::after { content:""; display:block; block-size:6px }
+.tasks .tk-detail .run-tool-note { border-radius:8px; padding:9px 12px; line-height:1.65; color:var(--text-1); border:1px solid color-mix(in srgb,var(--warn) 29%,transparent); background:color-mix(in srgb,var(--warn) 6%,transparent) }
+.live-phase { margin-block:16px 12px; padding:14px; border:1px solid color-mix(in srgb,var(--sel) 18%,transparent); background:color-mix(in srgb,var(--sel) 6%,transparent); border-radius:10px }
+.live-phase header,.phase-step { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:13px }
+.live-phase svg,.live-phase time,.live-phase [aria-current] { color:var(--sel) }
+.live-phase time { margin-left:auto; font:600 14px var(--font-mono); font-variant-numeric:tabular-nums }
+.live-phase ol { list-style:none; padding:0; margin:14px 0 0; display:grid; grid-template-columns:repeat(4,1fr); gap:5px }
+.live-phase li { font-size:11px; color:var(--text-2) }
+.live-phase li::before { content:""; display:block; height:3px; background:var(--line-2); margin-bottom:6px; border-radius:4px }
+.live-phase [data-past=true]::before { background:var(--ok) }
+.live-phase [aria-current]::before { background:var(--sel) }
+.phase-detail { margin-block:10px 14px; color:var(--text-2); font-size:12px }
+.phase-detail summary { cursor:pointer; width:fit-content; padding-block:4px }
+.phase-detail summary:hover { color:var(--sel) }
+.phase-step { border-top:1px solid var(--line-1); padding:8px 0; justify-content:space-between; font-size:11px }
+.live-phase small,.phase-detail small,.tk-detail>small { display:block; margin-top:10px; font-size:12px; line-height:1.7; color:var(--text-2); overflow-wrap:anywhere }
+@media(min-width:956px){.tasks .tk-detail {max-height:max(320px,calc(100vh - 286px))}}

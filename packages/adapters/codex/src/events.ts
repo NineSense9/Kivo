@@ -103,6 +103,17 @@ export function codexEvent(run: ManagedRun, raw: string) {
     else if (old?.status === "error") run.failedTools = (run.failedTools ?? 1) - 1;
   }
   if (!message) {
+    // A completion without a start carries no measurable duration. Never
+    // synthesize a zero-duration command or count a repeated event twice.
+    const spans=run.toolSpans??=[];
+    const span=spans.find(x=>x.id===id);
+    if(ev.type==="item.started"&&!span&&!old){
+      spans.push({id,kind:item.type==="command_execution"?"command":"tool",startedAt:now});
+      if(spans.length>128)spans.shift();
+    }else if(ev.type==="item.completed"&&span){
+      span.endedAt??=now;
+      span.failed=error;
+    }
     if(step.status==="done" && run.failedTools && old?.status!=="done")run.recoveredAt??=now;
     const pending = (run.pendingTools ??= new Set());
     if (step.status === "running") pending.add(id);

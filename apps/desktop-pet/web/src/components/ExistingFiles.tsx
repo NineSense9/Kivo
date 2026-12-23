@@ -1,5 +1,5 @@
 import {useEffect,useState,useRef} from "react";
-import {ArrowDownToLine, FolderOpen, FileText, ShieldCheck, Search, Monitor, ArrowRight} from "lucide-react";
+import {ArrowDownToLine, FolderOpen, FileText, ShieldCheck, Search, Monitor, ArrowRight, Copy, X, ChevronDown, FileSpreadsheet, FileImage, Archive, File, RotateCw, Check, Pause, Play, Eye} from "lucide-react";
 import {desktop} from "../lib/desktop";
 import {useKivo} from "../lib/store";
 import "../styles/pull.css";
@@ -7,13 +7,13 @@ import "../styles/pull.css";
 type Root={rootId:string;label:string;canDownload:boolean};
 type Item={name:string;relativeDir:string;fileRef:string;bytes:number;modifiedAt:string;sha256?:string};
 type SearchPage={items:Item[];searchId:string;nextCursor?:string;expiresAt:number};
-type Plan={nodeId:string;rootId:string;files:Item[];planId:string;expiresAt:number};
-type Job=Plan & {transferId:string;requestId:string;state:string;bytesConfirmed:number;bytesTotal:number;code?:string;updatedAt:number};
+type Plan={ttlMs:number;nodeId:string;rootId:string;files:Item[];planId:string;expiresAt:number};
+type Job=Plan & {sessionTtlMs?:number;idleTtlMs?:number;transferId:string;requestId:string;state:string;bytesConfirmed:number;bytesTotal:number;code?:string;updatedAt:number};
 const active=["transferring","paused","cancelling","verifying"];
 const labels:Record<string,string>={paused:"已暂停",cancelling:"正在清理",cancelled:"已取消",transferring:"取回中",verifying:"正在核验",received:"已核验落盘",failed:"取回失败",unverified:"待核实"};
 const messages:Record<string,string>={
-  OFFLINE:"设备离线或尚未配对，请确认来源设备。",NEED_LINK:"首次使用请从来源电脑复制文件连接密钥。",CHANNEL:"连接密钥不匹配或授权已撤销，请在来源设备核对。",
-  FILE_CHANGED:"文件已更改或移出目录，请重新搜索。",HASH_MISMATCH:"文件校验失败，已拒绝保存。",ROOT_REVOKED:"授权已撤销，请在来源电脑重新授权。",
+  OFFLINE:"设备离线或尚未配对，请确认来源设备。",NEED_LINK:"首次使用请从来源电脑复制文件连接密钥。",CHANNEL:"来源目录授权已变更或暂不可用，请先核对来源电脑的「本机授权」。",SESSION_EXPIRED:"续传时间已到，临时文件已清理。请重新核对文件。",BAD_OFFSET:"已写入位置不一致，请重新核对文件。",
+  FILE_CHANGED:"文件已更改或移出目录，请重新搜索。",HASH_MISMATCH:"文件校验失败，已拒绝保存。",ROOT_REVOKED:"来源目录授权已撤销，请先核对来源电脑的「本机授权」。",
   BAD_FILTER:"关键词不能包含路径，后缀请用逗号分隔。",LOCAL_ONLY:"请在主控电脑解锁后使用。",NAME_CONFLICT:"存在同名文件，请分开取回。",
   PLAN_EXPIRED:"计划已过期，请重新核对文件。",SEARCH_EXPIRED:"候选已过期，请重新搜索。",CURSOR_EXPIRED:"候选已过期，请重新搜索。",
   SEARCH_LIMIT:"目录过大，请授权更小的子目录。",BUSY:"请等待当前取回结束。",TOO_LARGE:"单批最多 1 GiB。",NO_REPLY:"设备未响应，请检查连接。",
@@ -47,6 +47,47 @@ export function LocalRoots(){
   </section>
 }
 
+const authError=(code?:string)=>code==="CHANNEL"||code==="ROOT_REVOKED";
+function clock(ms:number){
+  const secs=Math.ceil(Math.max(0,ms)/1000);
+  return String(Math.floor(secs/60)).padStart(2,"0")+":"+String(secs%60).padStart(2,"0");
+}
+function Kind({name}:{name:string}){
+  const ext=name.split(".").pop()?.toLowerCase()||"";
+  const [Icon,tone]=/^(csv|xlsx?)$/.test(ext)?[FileSpreadsheet,"data"]:/^(png|jpe?g|webp)$/.test(ext)?[FileImage,"image"]:
+    /^(zip|rar|7z)$/.test(ext)?[Archive,"archive"]:/^(docx?|md|txt|pdf|json)$/.test(ext)?[FileText,"doc"]:[File,"other"];
+  return <i className="pull-kind" data-tone={tone}><Icon size={17}/></i>;
+}
+function Proof({f}:{f:Item}){
+  const [copied,set]=useState("");
+  return <div className="pull-proof">
+    <div className="pull-line"><strong>{f.relativeDir==="."?f.name:f.relativeDir+"/"+f.name}</strong><small>{size(f.bytes)}</small></div>
+    <div className="pull-line"><small>SHA-256</small><button className="tk-copy" aria-label={"复制摘要 "+f.name} onClick={async()=>{
+      try{await navigator.clipboard.writeText(f.sha256!);set("已复制")}catch{set("请手动复制")}
+    }}>{copied||<Copy size={13}/>}</button></div>
+    <code>{f.sha256}</code>
+  </div>;
+}
+function LocalPreview({job}:{job:Job}){
+  const [view,set]=useState<{name:string;text:string}>();
+  if(!desktop?.savedFile)return null;
+  const items=job.files.filter(f=>f.sha256&&f.bytes>0&&f.bytes<=512*1024&&/\.(txt|md|csv|json)$/i.test(f.name));
+  if(!items.length)return null;
+  async function preview(f:Item){
+    try{
+      const data=await desktop!.savedFile!("read",{taskId:job.transferId,name:f.name,bytes:f.bytes,sha256:f.sha256!});
+      if(!(data instanceof Uint8Array)||data.length!==f.bytes)throw Error();
+      const text=new TextDecoder("utf-8",{fatal:true}).decode(data);
+      if(text.includes("\0"))throw Error();
+      set({name:f.name,text});
+    }catch{set({name:f.name,text:"无法核验本地 UTF-8 文本，请检查文件是否已移动或修改。"})}
+  }
+  return <div className="pull-local">{items.map(f=><button className="btn sm" key={f.fileRef} onClick={()=>void preview(f)}>
+    <Eye size={14}/>预览{job.files.length>1?" "+f.name:""}</button>)}
+    {view&&<section className="fc-preview"><header><strong>{view.name}</strong><button className="tk-copy" aria-label="关闭预览" onClick={()=>set(undefined)}><X size={14}/></button></header><pre>{view.text}</pre></section>}
+  </div>;
+}
+
 export function ExistingFiles(){
   const {nodes,isDemo,settings:{cloudUrl,cloudToken,localUrl}}=useKivo();
   const [draft]=useState(()=>{
@@ -60,44 +101,80 @@ export function ExistingFiles(){
   const [page,show]=useState<SearchPage>(),[refs,choose]=useState<string[]>([]),[plan,review]=useState<Plan>();
   const [jobs,track]=useState<Job[]>([]),[busy,lock]=useState(false),[note,tell]=useState(""),[link,connect]=useState(false);
   const [uncertain,unknown]=useState(false);
-  const generation=useRef(0),pending=useRef(false);
+  const [auth,setAuth]=useState(false),[now,tick]=useState(Date.now);
+  const generation=useRef(0),pending=useRef(false),epoch=useRef(0),seen=useRef(new Set<string>());
+  const selected=useRef(node);selected.current=node;
+  const previous=useRef<SearchPage[]>([]);
+  const retry=useRef<Job|undefined>(undefined);
+  const remaining=plan?Math.max(0,plan.expiresAt-now):0;
+  useEffect(()=>{if(plan){const id=setInterval(()=>tick(Date.now()),400);return ()=>clearInterval(id)}},[plan]);
+  function invalidate(code:string){
+    epoch.current++;reset();setRoot("");setRoots([]);connect(false);setAuth(true);enter("");tell(hint(code));
+  }
   const allowed=!isDemo&&cloudToken?.trim()&&/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(cloudUrl);
   const host=(id:string)=>nodes.find(n=>n.nodeId===id)?.displayName||id;
   const source="nodes/"+encodeURIComponent(node)+"/";
   async function api<T>(route:string,data?:object):Promise<T>{
     if(!allowed)throw Error("LOCAL_ONLY");
+    const current=epoch.current;
     const r=await fetch(cloudUrl.replace(/\/+$/,"")+"/api/v1/"+route,{method:data?"POST":"GET",signal:AbortSignal.timeout(65000),
       cache:"no-store",redirect:"error",headers:{"Authorization":"Bearer "+cloudToken!.trim(),"Content-Type":"application/json"},
       body:data?JSON.stringify(data):undefined});
-    const j=await r.json();if(!r.ok)throw Error(j.code||"LOCAL_ONLY");return j;
+    const j=await r.json();if(route!=="transfers"&&current!==epoch.current)throw Error("STALE");if(!r.ok)throw Error(j.code||"LOCAL_ONLY");return j;
   }
   async function run(fn:()=>Promise<void>){
     if(pending.current)return;pending.current=true;lock(true);tell("");
     try{await fn()}catch(e){
-      const code=(e as Error).message;if(["NEED_LINK","CHANNEL"].includes(code))connect(true);
+      const code=(e as Error).message;
+      if(code==="STALE")return;
+      if(authError(code)){invalidate(code);return}
+      if(code==="NEED_LINK"){reset();setAuth(false);connect(true)}
+      if(["SEARCH_EXPIRED","PLAN_EXPIRED","FILE_CHANGED"].includes(code))reset();
       tell(hint(code));
     }finally{pending.current=false;lock(false)}
   }
-  function reset(){show(undefined);review(undefined);choose([]);tell("")}
-  async function find(id=root,more=false){
+  function reset(){previous.current=[];show(undefined);review(undefined);choose([]);tell("")}
+  async function find(id=root,more=false,text=query,filter=ext){
     resetSelection();
-    const next=await api<SearchPage>("file-searches",{nodeId:node,rootId:id,query,extensions:ext.split(/[，, ]+/).filter(Boolean),cursor:more?page?.nextCursor:undefined});
-    show(more&&page?{...next,items:[...page.items,...next.items]}:next);
+    const next=await api<SearchPage>("file-searches",{nodeId:node,rootId:id,limit:16,query:text,extensions:filter.split(/[，, ]+/).filter(Boolean),cursor:more?page?.nextCursor:undefined});
+    if(more&&page)previous.current.push(page);else previous.current=[];
+    show(next);choose([]);
     function resetSelection(){review(undefined);if(!more){choose([]);show(undefined)}}
   }
-  async function load(secret?:string){
+  async function load(secret?:string,job?:Job){
+    reset();setRoot("");setRoots([]);
     const r=await api<{roots:Root[]}>(source+(secret?"file-link":"file-roots"),secret?{secret}:undefined);
-    enter("");connect(false);setRoots(r.roots);
-    if(r.roots.length===1){setRoot(r.roots[0].rootId);if(draft?.query)await find(r.roots[0].rootId)}
+    enter("");connect(false);setAuth(false);setRoots(r.roots);
+    if(job&&!authError(job.code)){
+      if(!r.roots.some(x=>x.rootId===job.rootId)){invalidate("ROOT_REVOKED");return}
+      setRoot(job.rootId);
+      const text=job.files.length===1?job.files[0].name:"";edit(text);suffix("");
+      await find(job.rootId,false,text,"");
+      tell("请重新选择并核对文件。旧批次不会重复执行。");
+      return;
+    }
+    if(r.roots.length===1){setRoot(r.roots[0].rootId);if(!job&&draft?.query)await find(r.roots[0].rootId)}
     if(!r.roots.length)tell("请先在来源电脑添加授权目录。");
   }
   useEffect(()=>{sessionStorage.removeItem("kivo-pull-draft");reset();setRoot("");setRoots([]);connect(false);enter("");
-    if(node)void run(()=>load());
+    epoch.current++;setAuth(false);
+    const job=retry.current;retry.current=undefined;
+    if(node)void run(()=>load(undefined,job));
   },[node]);
+  function recover(j:Job){
+    if(j.nodeId!==node){retry.current=j;pick(j.nodeId)}
+    else void run(()=>load(undefined,j));
+  }
   async function refresh(){
     const version=++generation.current;
     const r=await api<{items:Job[]}>("transfers");
-    if(generation.current===version){track(r.items);unknown(false)}
+    if(generation.current===version){
+      for(const item of r.items)if(authError(item.code)&&!seen.current.has(item.transferId)){
+        seen.current.add(item.transferId);
+        if(selected.current===item.nodeId)invalidate(item.code!);
+      }
+      track(r.items);unknown(false);
+    }
   }
   const moving=jobs.some(j=>active.includes(j.state));
   useEffect(()=>{
@@ -105,7 +182,7 @@ export function ExistingFiles(){
     const sync=()=>void refresh().catch(()=>unknown(true));
     sync();const timer=setInterval(sync,moving?450:4000);
     return ()=>{clearInterval(timer);generation.current++};
-  },[moving,allowed]);
+  },[moving,allowed,node]);
   async function approve(p:Plan){
     const {approvalId}=await api<{approvalId:string}>("transfer-plans/"+p.planId+"/approve",{confirm:true});
     review(undefined);choose([]);
@@ -121,21 +198,24 @@ export function ExistingFiles(){
   return <div className="pull-grid">
     <section className="pull-pane">
       <h3><Search size={16}/>查找已有文件 <small>只读 · 无需 Agent</small></h3>
-      <div className="pull-fields">
+      <div className="pull-fields"><div className="pull-select">
         <select className="input" disabled={busy} aria-label="来源设备" value={node} onChange={e=>pick(e.target.value)}>
           <option value="">选择来源设备</option>
           {nodes.map(n=><option key={n.nodeId} value={n.nodeId} disabled={!n.online}>{n.displayName}{n.displayName!==n.nodeId?" · "+n.nodeId:""}{!n.online?" · 离线":""}</option>)}
-        </select>
-        <select className="input" aria-label="授权目录" disabled={busy||!roots.length} value={root} onChange={e=>{reset();setRoot(e.target.value)}}>
+        </select><ChevronDown size={14}/></div>
+        <div className="pull-select"><select className="input" aria-label="授权目录" disabled={busy||!roots.length} value={root} onChange={e=>{reset();setRoot(e.target.value)}}>
           <option value="">选择授权目录</option>
           {roots.map(r=><option key={r.rootId} value={r.rootId}>{r.label} · {r.rootId.slice(0,6)}</option>)}
-        </select>
+        </select><ChevronDown size={14}/></div>
       </div>
+      {auth&&<div className="pull-actions"><button className="btn primary sm" disabled={busy} onClick={()=>void run(()=>load())}><RotateCw size={13}/>重新检查授权</button>
+        <button className="btn sm ghost" onClick={()=>connect(!link)}>更新连接密钥</button></div>}
       {link&&<form className="pull-line" onSubmit={e=>{e.preventDefault();void run(()=>load(key.trim()))}}>
         <input type="password" autoComplete="off" className="input" aria-label="文件连接密钥" value={key} onChange={e=>enter(e.target.value)} placeholder="在来源电脑「本机授权」复制密钥"/>
         <button className="btn" disabled={busy||!key.trim()}>连接目录</button></form>}
       <form className="pull-line" onSubmit={e=>{e.preventDefault();void run(()=>find())}}>
-        <input className="input" aria-label="文件关键词" placeholder="搜索文件名" disabled={busy} value={query} onChange={e=>{reset();edit(e.target.value)}}/>
+        <div className="pull-query"><input className="input" aria-label="文件关键词" placeholder="搜索文件名" disabled={busy} value={query} onChange={e=>{reset();edit(e.target.value)}}/>
+        {query&&<button type="button" className="tk-copy" aria-label="清空关键词" disabled={busy} onClick={()=>{reset();edit("")}}><X size={14}/></button>}</div>
         <input className="input pull-ext" aria-label="后缀筛选" disabled={busy} placeholder="pdf, docx" value={ext} onChange={e=>{reset();suffix(e.target.value)}}/>
         <button className="btn" disabled={busy||!root}>搜索</button>
       </form>
@@ -143,20 +223,24 @@ export function ExistingFiles(){
       {busy&&<p role="status">正在核对来源设备与文件…</p>}
       {!page&&!busy&&<p>在来源电脑的「本机授权」中选择文件夹。只搜索已授权的目录，按最近修改时间排序。</p>}
       {page&&<>
-        <div className="pull-line pull-meta"><span>最近修改优先 · {page.items.length} 个文件</span><span>已选 {refs.length} / 16</span></div>
+        <div className="pull-line pull-meta"><span>最近修改优先 · 已选 {refs.length} / {page.items.length}</span><div>
+          <button disabled={busy||!!plan||!page.items.length} onClick={()=>choose(page.items.map(f=>f.fileRef))}>全选本页</button>
+          <button disabled={busy||!!plan||!refs.length} onClick={()=>choose([])}>清空</button></div></div>
         <div className="pull-list">
           {page.items.map(f=><label className="pull-row" key={f.fileRef}>
             <input type="checkbox" checked={refs.includes(f.fileRef)} disabled={busy||!!plan||(!refs.includes(f.fileRef)&&refs.length>=16)}
               onChange={e=>choose(e.target.checked?[...refs,f.fileRef]:refs.filter(x=>x!==f.fileRef))}/>
-            <FileText size={17}/><span><strong>{f.name}</strong><small>{f.relativeDir==="."?"根目录":f.relativeDir}</small></span>
+            <Kind name={f.name}/><span><strong>{f.name}</strong><small>{f.relativeDir==="."?"根目录":f.relativeDir}</small></span>
             <span>{size(f.bytes)}<small>{new Date(f.modifiedAt).toLocaleString("zh-CN",{hour12:false})}</small></span>
           </label>)}
           {!page.items.length&&<p>没有匹配文件。请调整关键词或后缀。</p>}
         </div>
         <div className="pull-actions">
-          {page.nextCursor&&<button className="btn sm" disabled={busy||!!plan} onClick={()=>void run(()=>find(root,true))}>加载更多</button>}
+          {!!previous.current.length&&<button className="btn sm" disabled={busy||!!plan} onClick={()=>{show(previous.current.pop());choose([])}}>上一页</button>}
+          {page.nextCursor&&<button className="btn sm" disabled={busy||!!plan} onClick={()=>void run(()=>find(root,true))}>下一页</button>}
           <button className="btn primary" disabled={busy||moving||!refs.length||!!plan||uncertain} onClick={()=>void run(async()=>{
-            review(await api<Plan>("transfer-plans",{searchId:page.searchId,fileRefs:refs,channel:"kivo",recipientDeviceId:"desktop"}))
+            const next=await api<Plan>("transfer-plans",{searchId:page.searchId,fileRefs:refs,channel:"kivo",recipientDeviceId:"desktop"});
+            tick(Date.now());review({...next,expiresAt:Date.now()+Math.min(180000,Math.max(0,next.ttlMs||0))})
           })}>核对文件</button>
         </div>
       </>}
@@ -165,12 +249,12 @@ export function ExistingFiles(){
       {plan&&<section className="pull-pane pull-review" aria-label="取回审批">
         <h3><ShieldCheck size={17}/>取回审批</h3>
         <p>{host(plan.nodeId)}{host(plan.nodeId)!==plan.nodeId?" · "+plan.nodeId:""} / {roots.find(r=>r.rootId===plan.rootId)?.label} <ArrowRight size={12}/> 主控 · 下载 / Kivo</p>
-        {plan.files.map(f=><div className="pull-proof" key={f.fileRef}>
-          <strong>{f.relativeDir}/{f.name}</strong> · {f.bytes.toLocaleString()} 字节
-          <code>SHA-256 {f.sha256}</code></div>)}
-        <p>仅授权本次取回，源文件不变。请在 {new Date(plan.expiresAt).toLocaleTimeString()} 前确认。</p>
+        {plan.files.map(f=><Proof key={f.fileRef} f={f}/>)}
+        <div className="pull-timer"><span>确认剩余</span><time>{clock(remaining)}</time></div>
+        <p>批准后最多传输 30 分钟。暂停或空闲满 10 分钟后需重新核对。撤销授权将立即阻止读取。</p>
         <div className="pull-actions"><button className="btn sm" disabled={busy} onClick={()=>review(undefined)}>返回选择</button>
-          <button className="btn primary" disabled={busy||moving||uncertain} onClick={()=>void run(()=>approve(plan))}>批准并取回</button></div>
+          {remaining>0?<button className="btn primary" disabled={busy||moving||uncertain} onClick={()=>void run(()=>approve(plan))}><Check size={15}/>批准并取回</button>:
+            <button className="btn primary" disabled={busy} onClick={()=>void run(()=>find())}>重新核对文件</button>}</div>
       </section>}
       <section className="pull-pane">
         <h3><ArrowDownToLine size={17}/>取回记录 <small>最近 50 批</small></h3>
@@ -180,16 +264,20 @@ export function ExistingFiles(){
           <div className="pull-line"><strong>{j.files[0].name}{j.files.length>1?" 等 "+j.files.length+" 份":""}</strong>
             <b role="status">{labels[j.state]}</b></div>
           <small>{host(j.nodeId)} · {size(j.bytesConfirmed)} / {size(j.bytesTotal)} · {new Date(j.updatedAt).toLocaleTimeString()}</small>
+          {j.state==="paused"&&<div className="pull-timer"><span>续传剩余</span>
+            <time>{j.idleTtlMs===undefined?"正在确认":clock(Math.min(j.sessionTtlMs??Infinity,j.idleTtlMs))}</time></div>}
           {active.includes(j.state)&&<progress value={j.bytesConfirmed} max={j.bytesTotal||1}/>}
           {j.code&&j.state!=="cancelled"&&<p className="pull-warn">{hint(j.code)} ({j.code})</p>}
           <div className="pull-actions">
+            {j.state==="failed"&&<button className="btn sm" disabled={busy} onClick={()=>recover(j)}><RotateCw size={13}/>{authError(j.code)?"重新检查授权":"重新核对文件"}</button>}
             {j.state==="received"&&desktop?.openSavedFolder&&<button className="btn sm" onClick={()=>void desktop!.openSavedFolder!(j.transferId).then(ok=>{if(!ok)tell("未找到保存目录，请检查下载文件夹。")})}>打开文件夹</button>}
             {["paused","transferring","verifying"].includes(j.state)&&<>
-              {j.state!=="verifying"&&<button className="btn sm" disabled={busy} onClick={()=>void run(()=>control(j,j.state==="paused"?"resume":"pause"))}>{j.state==="paused"?"继续":"暂停"}</button>}
-              <button className="btn sm" disabled={busy} onClick={()=>void run(()=>control(j,"cancel"))}>取消取回</button></>}
+              {j.state!=="verifying"&&<button className="btn sm" disabled={busy} onClick={()=>void run(()=>control(j,j.state==="paused"?"resume":"pause"))}>{j.state==="paused"?<><Play size={13}/>继续</>:<><Pause size={13}/>暂停</>}</button>}
+              <button className="btn sm" disabled={busy} onClick={()=>void run(()=>control(j,"cancel"))}>取消并清理</button></>}
           </div>
+          {j.state==="received"&&<LocalPreview job={j}/>}
           <details><summary>批次详情</summary><small>{j.transferId}</small>
-            {j.files.map(f=><div className="pull-proof" key={f.fileRef}>{f.relativeDir}/{f.name}<code>SHA-256 {f.sha256}</code></div>)}
+            {j.files.map(f=><Proof key={f.fileRef} f={f}/>)}
           </details>
         </article>)}
       </section>

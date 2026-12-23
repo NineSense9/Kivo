@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import {
   ArrowUpRight,
   Check,
@@ -65,6 +65,28 @@ const stamp = (s: string) =>
         hour12: false,
       })
     : "—";
+function PhaseBar({session}:{session:NonNullable<TaskRow["session"]>}){
+  const m=session.metadata!;
+  const spans=Array.isArray(m.toolSpans)?m.toolSpans:[];
+  const current=spans.find(x=>x&&!x.endedAt);
+  const last=spans.at(-1);
+  const command=spans.filter(x=>x?.kind==="command").indexOf(current)+1;
+  const pending=m.processExitedAt||m.turnEndedAt;
+  const phase=pending?3:current?2:(last||m.firstMessageAt||m.firstToolAt)?2:m.responseStartedAt?1:0;
+  const title=pending?m.processExitedAt?"等待输出流关闭":"收尾核验 · 等待 CLI 退出":
+    current?command?"正在执行第 "+command+" 条命令":"正在调用工具":
+    phase===2?"等待下一轮模型指令":phase===1?"等待模型首条消息":m.threadReadyAt?"会话就绪，等待本轮开始":"正在初始化会话";
+  const at=pending||current?.startedAt||last?.endedAt||m.firstMessageAt||m.firstToolAt||m.responseStartedAt||m.threadReadyAt||session.startedAt;
+  const [now,setNow]=useState(Date.now);
+  useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),500);return ()=>clearInterval(timer)},[]);
+  const seconds=Math.floor((now-Date.parse(String(at)))/1000);
+  return <section className="live-phase" aria-label="执行进度">
+    <header><Activity size={15}/><strong>{title}</strong><time>{seconds>=0?Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0"):"计时中"}</time></header>
+    <ol>{["初始化","首条响应","执行","收尾"].map((name,i)=><li key={name} data-past={i<phase} aria-current={i===phase?"step":undefined}>{name}</li>)}</ol>
+    {phase===1&&seconds>=30&&<small>仍在等待响应。可以离开此页，任务会继续执行。</small>}
+  </section>;
+}
+
 function ExecutionTrace({ t }: { t: TaskRow }) {
   const d = t.delivery;
   if (!d || t.worker) return null;
@@ -583,18 +605,21 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                     {name(t.nodeId)}
                   </div>
                   <ExecutionTrace t={t} />
-                  {stages.length>0 && <section className="pull-stages" aria-label="执行分段耗时">
+                  {n?.online&&s&&s.adapterType==="codex"&&m?.managedByKivo===true&&["running","finishing"].includes(t.phase)&&!m.endedAt&&<PhaseBar session={s}/>}
+                  {stages.length>0 && <details className="phase-detail"><summary>执行分段耗时</summary><section className="pull-stages" aria-label="执行分段耗时">
                     {stages.map(({label,ms})=><div key={label}><span>{label}</span>
                       <b>{ms<1000?ms+" ms":(ms/1000).toFixed(2)+" 秒"}</b></div>)}
-                  </section>}
+                  </section>
+                    {proof?.toolSpans?.map((step,i)=><div className="phase-step" key={i}>
+                      <span>{i+1} · {step.kind==="command"?"命令":"工具"}{step.failed?" · 失败":""}</span>
+                      <span>{stamp(step.startedAt)} → {stamp(step.endedAt||"")}</span>
+                      <span>{step.endedAt?Date.parse(step.endedAt)-Date.parse(step.startedAt):"—"} ms{step.gapMs!==undefined?" · 间隔 "+step.gapMs+" ms":""}</span>
+                    </div>)}
+                    <small>各项可能重叠。命令间等待包括模型、网络和其他步骤，缺失事件不作估算。</small>
+                  </details>}
                   {!!m?.turnEndedAt && !proof && !m.endedAt && t.phase==="finishing" ?
                     <small>本轮已返回，仍在等待 CLI 退出和文件核验。无需重复派发。</small>:null}
                   {stepNote && <div className="run-tool-note" role="status">{stepNote}</div>}
-                  {progress&&<section className="tk-startup" data-slow={progress.slow} aria-label="执行进度">
-                    <header><Activity size={15}/><strong>{progress.label}</strong><time>{progress.elapsed}</time></header>
-                    <small>{progress.slow?"设备仍在线，暂未收到文字或工具事件。可切换页面查看其他任务，无需重复派发。":
-                      progress.tool?"工具已开始工作，尚未收到文字回复。":"从进程启动开始计时，收到消息后将显示执行摘要。"}</small>
-                  </section>}
                   {(t.phase==="verified" || t.phase==="invalidFile") && (
                     <section className={"tk-file "+t.phase} aria-label="文件核验结果">
                       <strong>{t.phase==="verified" ? <FileCheck2/> : <FileWarning/>}

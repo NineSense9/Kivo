@@ -212,7 +212,17 @@ export interface ArtifactProof {
   sha256?: string;
 }
 
+export interface ToolSpan {
+  kind:"command"|"tool";
+  startedAt:string;
+  endedAt?:string;
+  failed?:boolean;
+  gapMs?:number;
+}
 export interface ExecutionProof {
+  toolSpans?:ToolSpan[];
+  firstOutputAt?:string;
+  verifiedAt?:string;
   approvedAt?:string;
   threadReadyAt?:string;
   responseStartedAt?:string;

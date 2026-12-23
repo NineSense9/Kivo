@@ -6,9 +6,9 @@ import {setTimeout as wait} from "node:timers/promises";
 
 type FileMeta={fileRef:string;relativeDir:string;name:string;bytes:number;sha256:string;modifiedAt:string};
 type Target={nodeId:string;rootId:string;binding:string};
-type Plan=Target & {planId:string;expiresAt:number;files:FileMeta[];approvalId?:string};
+type Plan=Target & {planId:string;expiresAt:number;ttlMs:number;files:FileMeta[];approvalId?:string};
 type Transfer=Omit<Plan,"binding"> & {transferId:string;state:string;requestId:string;bytesTotal:number;bytesConfirmed:number;
-  createdAt:number;updatedAt:number;firstByteAt?:number;code?:string;receipt?:{files:FileMeta[];at:number}};
+  sessionUntil?:number;idleUntil?:number;createdAt:number;updatedAt:number;firstByteAt?:number;code?:string;receipt?:{files:FileMeta[];at:number}};
 type Ledger={keys:Record<string,{binding:string;secret:string}>;rows:Transfer[]};
 const fail=(s:string):never=>{throw Error(s)};
 const active=(r:Transfer)=>["transferring","verifying","paused","cancelling"].includes(r.state);
@@ -33,6 +33,12 @@ export class Pulls {
   private plans=new Map<string,Plan>();
   private jobs=new Map<Transfer,Promise<void>>();
   private broken=false;
+  private resumeChecks=new Set<Transfer>();
+  private view(row:Transfer){
+    const {approvalId,sessionUntil,idleUntil,...data}=row;
+    const now=Date.now();
+    return {...data,sessionTtlMs:sessionUntil&&Math.max(0,sessionUntil-now),idleTtlMs:idleUntil&&Math.max(0,idleUntil-now)};
+  }
   get busy(){return !!this.jobs.size}
   constructor(config:string|undefined,private dir:string,private binding:(node:string)=>string|undefined,
     private send:(node:string,packet:string)=>Promise<unknown>){
@@ -64,14 +70,20 @@ export class Pulls {
     const key=secret||(link?.binding===binding&&link.secret);
     if(!key)throw Error("NEED_LINK");
     if(!binding||this.binding(nodeId)!==binding)throw Error("OFFLINE");
-    const nonce=randomUUID();
-    const packet=await sealPull(key,{nodeId,nonce,kind:"read",ts:Date.now(),args:{...args,rootId}});
-    const out=await this.send(nodeId,packet);
-    if(this.binding(nodeId)!==binding)throw Error("OFFLINE");
-    const reply=await openPull(key,out).catch(()=>fail("CHANNEL"));
-    if(reply.kind!=="result"||reply.nonce!==nonce||reply.nodeId!==nodeId)throw Error("CHANNEL");
-    if(reply.error)fail(reply.error);
-    return reply.result;
+    const request=async(payload:object)=>{
+      const nonce=randomUUID();
+      const packet=await sealPull(key,{nodeId,nonce,...payload});
+      const out=await this.send(nodeId,packet);
+      if(this.binding(nodeId)!==binding)throw Error("OFFLINE");
+      const reply=await openPull(key,out).catch(()=>fail("CHANNEL"));
+      if(reply.kind!=="result"||reply.nonce!==nonce||reply.nodeId!==nodeId)throw Error("CHANNEL");
+      if(reply.error)fail(reply.error);
+      return reply;
+    };
+    const clock=await request({kind:"clock"});
+    if(!clock.challenge||!Number.isFinite(clock.ts))fail("CHANNEL");
+    const {result}=await request({kind:"read",ts:clock.ts,challenge:clock.challenge,args:{...args,rootId}});
+    return result;
   }
   async route(method:string,url:string,a:Record<string,any>){
     if(!this.file||this.broken)throw Error("STORAGE");
@@ -97,7 +109,7 @@ export class Pulls {
       const t={nodeId,rootId,binding:this.binding(nodeId)||""};
       const page=await this.rpc(t,{...a,op:"search"});
       if(this.searches.size>=128)this.searches.delete(this.searches.keys().next().value!);
-      this.searches.set(page.searchId,{...t,expiresAt:page.expiresAt});
+      this.searches.set(page.searchId,{...t,expiresAt:Date.now()+page.ttlMs});
       return page;
     }
     if(method==="POST"&&url==="transfer-plans"){
@@ -105,11 +117,13 @@ export class Pulls {
       const {searchId,fileRef,fileRefs,channel,recipientDeviceId}=a;
       if(channel!=="kivo"||recipientDeviceId!=="desktop"||(fileRef&&fileRefs))fail("BAD_REQUEST");
       const target=this.searches.get(searchId)??fail("SEARCH_EXPIRED");
-      const {planId,expiresAt,files}=await this.rpc(target,{op:"plan",searchId,fileRefs:fileRefs||[fileRef]});
+      const {planId,ttlMs,files}=await this.rpc(target,{op:"plan",searchId,fileRefs:fileRefs||[fileRef]});
       validate(files);
+      if(!Number.isFinite(ttlMs)||ttlMs<=0||ttlMs>180000)fail("PLAN_EXPIRED");
+      const expiresAt=Date.now()+ttlMs;
       const {nodeId,rootId}=target;
-      this.plans.set(planId,{...target,planId,expiresAt,files});
-      return {nodeId,rootId,files,planId,expiresAt,channel,recipientDeviceId,state:"awaiting_approval"};
+      this.plans.set(planId,{...target,planId,expiresAt,ttlMs,files});
+      return {nodeId,rootId,files,planId,expiresAt,ttlMs,channel,recipientDeviceId,state:"awaiting_approval"};
     }
     if(method==="POST"&&head==="transfer-plans"&&action==="approve"){
       only(a,"confirm");
@@ -118,7 +132,7 @@ export class Pulls {
       return {approvalId:plan.approvalId??=randomUUID()};
     }
     const rows=this.ledger.rows;
-    if(method==="GET"&&url==="transfers")return {items:rows.slice(-50).reverse().map(({approvalId,...r})=>r)};
+    if(method==="GET"&&url==="transfers")return {items:rows.slice(-50).reverse().map(r=>this.view(r))};
     if(method==="POST"&&url==="transfers"){
       only(a,"requestId planId approvalId");
       const {planId,approvalId,requestId}=a;
@@ -126,7 +140,7 @@ export class Pulls {
       const previous=rows.find(r=>r.requestId===requestId||r.planId===planId);
       if(previous){
         if(previous.requestId!==requestId||planId!==previous.planId||approvalId!==previous.approvalId)fail("CONFLICT");
-        return previous;
+        return this.view(previous);
       }
       const p=this.plans.get(planId)??fail("PLAN_EXPIRED");
       if(!approvalId||approvalId!==p.approvalId||p.binding!==this.binding(p.nodeId))fail("APPROVAL_REQUIRED");
@@ -137,22 +151,22 @@ export class Pulls {
       // No await before durable consumption. Replays resolve here even after a restart.
       rows.push(row);this.write();this.plans.delete(planId);
       this.jobs.set(row,this.receive(row,p).finally(()=>this.jobs.delete(row)));
-      return row;
+      return this.view(row);
     }
     if(head==="transfers"&&id){
       const row=rows.find(r=>r.transferId===id)??fail("NOT_FOUND");
-      if(method==="GET"&&!action)return row;
+      if(method==="GET"&&!action)return this.view(row);
       only(a,action==="resume"?"requestId offset":"requestId");
       if(method!=="POST"||a.requestId!==row.requestId)fail("CONFLICT");
       if(action==="cancel"&&active(row))row.state="cancelling";
       else if(action==="pause"&&row.state==="transferring")row.state="paused";
       else if(action==="resume"&&row.state==="paused"&&a.offset===row.bytesConfirmed){
         if(!this.binding(row.nodeId))fail("OFFLINE");
-        row.code=undefined;row.state="transferring";
+        this.resumeChecks.add(row);row.code=undefined;row.state="transferring";
       }
       else fail("CONFLICT");
       row.updatedAt=Date.now();
-      return row;
+      return this.view(row);
     }
     return fail("BAD_REQUEST");
   }
@@ -178,15 +192,62 @@ export class Pulls {
       return [s.dev,s.ino,s.ctimeNs,s.mtimeNs,s.size].join(":");
     };
     const stamps=new Map<string,string>();
-    const offline=()=>{row.state="paused";row.code="OFFLINE";row.updatedAt=Date.now()};
+    const offline=()=>{if(row.state==="cancelling")fail("CANCELLED");row.state="paused";row.code="OFFLINE";row.updatedAt=Date.now()};
+    let sessionId:string|undefined;
+    let nextProbe=0;
+    const exchange=async(op:string,args:object={})=>{
+      const started=Date.now();
+      const value=await this.rpc(p,{op,sessionId,transferId:row.transferId,...args});
+      if(op==="start")sessionId=value.sessionId;
+      if(!sessionId||!Number.isFinite(value.sessionTtlMs)||!Number.isFinite(value.idleTtlMs))fail("SESSION_EXPIRED");
+      row.sessionUntil=started+value.sessionTtlMs;
+      row.idleUntil=started+value.idleTtlMs;
+      return value;
+    };
+    let current:{fd:number;filename:string;length:number;hash:ReturnType<typeof createHash>}|undefined;
+    const checkLocal=()=>{
+      for(const [name,stamp] of stamps)if(guardStamp(name)!==stamp)fail("HASH_MISMATCH");
+      if(!current)return;
+      const {fd,filename,length,hash}=current,stat=fs.fstatSync(fd,{bigint:true});
+      if(stat.size!==BigInt(length)||guardStamp(filename)!==[stat.dev,stat.ino,stat.ctimeNs,stat.mtimeNs,stat.size].join(":"))fail("HASH_MISMATCH");
+      const digest=createHash("sha256"),buf=Buffer.alloc(1048576);
+      for(let pos=0;pos<length;){
+        const got=fs.readSync(fd,buf,0,Math.min(buf.length,length-pos),pos);
+        if(!got)fail("HASH_MISMATCH");
+        digest.update(buf.subarray(0,got));pos+=got;
+      }
+      if(digest.digest("hex")!==hash.copy().digest("hex"))fail("HASH_MISMATCH");
+    };
+    const transient=(e:unknown)=>["OFFLINE","NO_REPLY"].includes((e as Error).message);
     const gate=async()=>{
-      if(row.state==="transferring"&&!this.binding(p.nodeId))offline();
-      while(row.state==="paused"&&Date.now()<p.expiresAt)await wait(80);
-      if(row.state==="cancelling")fail("CANCELLED");
-      if(Date.now()>=p.expiresAt)fail("PLAN_EXPIRED");
-      if(this.binding(p.nodeId)!==p.binding)fail("OFFLINE");
+      for(;;){
+        if(row.state==="cancelling")fail("CANCELLED");
+        const binding=this.binding(p.nodeId);
+        if(binding&&binding!==p.binding)fail("CHANNEL");
+        if(row.state==="transferring"&&!binding)offline();
+        if(row.state==="paused"){
+          const disconnectedLimit=Math.min(row.idleUntil??Infinity,row.sessionUntil??Infinity);
+          if(!binding&&Date.now()>=disconnectedLimit)fail("OFFLINE");
+          if(binding&&sessionId&&Date.now()>=nextProbe){
+            try{await exchange("probe")}
+            catch(e){if(!transient(e)||Date.now()>=disconnectedLimit)throw e}
+            nextProbe=Date.now()+1500;
+          }
+          await wait(80);continue;
+        }
+        if(!binding)fail("OFFLINE");
+        if(this.resumeChecks.delete(row)&&sessionId){
+          checkLocal();
+          try{await exchange("resume",{confirmed:row.bytesConfirmed})}
+          catch(e){if(!transient(e))throw e;offline()}
+          continue;
+        }
+        return;
+      }
     };
     try{
+      await exchange("start",{planId:p.planId});
+      await gate();
       fs.mkdirSync(this.dir,{recursive:true});
       if(path.relative(this.dir,fs.realpathSync(this.dir))||fs.existsSync(final))fail("UNSAFE_FOLDER");
       fs.mkdirSync(dir,{mode:0o700});staged=true;
@@ -194,7 +255,11 @@ export class Pulls {
         const rpc=async(op:string,offset=0)=>{
           for(;;){
             await gate();
-            try{return await this.rpc(p,{op,index,offset,planId:p.planId,transferId:row.transferId})}
+            try{
+              const value=await exchange(op,{index,offset});
+              if(op==="chunk"&&(row.state==="paused"||this.resumeChecks.has(row)))continue;
+              return value;
+            }
             catch(e){
               if(!["OFFLINE","NO_REPLY"].includes((e as Error).message)||row.state==="cancelling")throw e;
               // Retry only after an explicit resume at the durable offset.
@@ -205,6 +270,7 @@ export class Pulls {
         await gate();await rpc("check");await gate();
         const filename=path.join(dir,file.name);
         const fd=fs.openSync(filename,"wx+",0o600);
+        current={fd,filename,length:0,hash:createHash("sha256")};
         try{
           for(let pos=0;pos<file.bytes;){
             await gate();
@@ -214,7 +280,7 @@ export class Pulls {
             if(packet.offset!==pos||packet.index!==index||b.length!==Math.min(1048576,file.bytes-pos))fail("BAD_CHUNK");
             row.firstByteAt??=Date.now();
             if(fs.writeSync(fd,b,0,b.length,pos)!==b.length)fail("SHORT_WRITE");
-            fs.fsyncSync(fd);
+            fs.fsyncSync(fd);current.hash.update(b);current.length+=b.length;
             pos+=b.length;row.bytesConfirmed+=b.length;row.updatedAt=Date.now();
           }
           await gate();
@@ -228,12 +294,12 @@ export class Pulls {
             await wait(0);await gate();
           }
           if(fs.fstatSync(fd).size!==file.bytes||proof.sha256!==file.sha256||hash.digest("hex")!==file.sha256)fail("HASH_MISMATCH");
-        }finally{fs.closeSync(fd)}
+        }finally{current=undefined;fs.closeSync(fd)}
         stamps.set(filename,guardStamp(filename));
       }
       row.state="verifying";
       for(let index=0;index<p.files.length;index++){
-        await this.rpc(p,{op:"seal",planId:p.planId,index,transferId:row.transferId});await gate();
+        await exchange("seal",{index});await gate();
       }
       if(fs.readdirSync(dir).length!==stamps.size)fail("HASH_MISMATCH");
       for(const [name,stamp] of stamps)if(stamp!==guardStamp(name))fail("HASH_MISMATCH");
@@ -247,6 +313,9 @@ export class Pulls {
       row.state=published?"unverified":row.code==="CANCELLED"?"cancelled":"failed";
       if(staged&&!published)try{this.cleanup(row)}catch{row.state="failed";row.code="CLEANUP_FAILED"}
       row.updatedAt=Date.now();try{this.write()}catch{this.broken=true}
+    }finally{
+      this.resumeChecks.delete(row);
+      if(sessionId)await this.rpc(p,{op:"close",sessionId,transferId:row.transferId}).catch(()=>{});
     }
   }
 }

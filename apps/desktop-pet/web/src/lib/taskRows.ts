@@ -345,11 +345,17 @@ export function stageDurations(run:Record<string,unknown>){
     if(ms>=0)result.push({label,ms});
   }
   add("批准至启动","approvedAt","startedAt");
+  add("启动至首段输出","startedAt","firstOutputAt");
   add("会话初始化","startedAt","threadReadyAt");
   add("准备本轮","threadReadyAt","responseStartedAt");
   add("等待首条消息",Number.isFinite(time("responseStartedAt"))?"responseStartedAt":"startedAt","firstMessageAt");
   add("启动至首次工具","startedAt","firstToolAt");
   add("启动至后续工具成功","startedAt","recoveredAt");
+  if(Array.isArray(run.toolSpans)){
+    const gaps=run.toolSpans.filter(s=>s?.kind==="command"&&Number.isSafeInteger(s.gapMs)&&s.gapMs>=0);
+    if(gaps.length)result.push({label:"命令间等待",ms:gaps.reduce((n,s)=>n+s.gapMs,0)});
+  }
+  add("文件核验","endedAt","verifiedAt");
   add("CLI 收尾","turnEndedAt","processExitedAt");
   add("关闭输出流","processExitedAt","endedAt");
   return result;

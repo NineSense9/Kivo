@@ -25,7 +25,7 @@ test("file roots · snapshots, confinement, revocation and opaque refs",{skip:pr
   await assert.rejects(reg.add(path.join(target,"跳转"),secret));
   const rootId=await reg.add(target,secret);
   const src=new source.FileSource(config,()=>up);
-  const run=(op,args={})=>src.handle({op,rootId,...args});
+  const run=(op,args={})=>src.handle({op,rootId,nodeId:"B",transferId:"task-"+crypto.randomUUID(),...args});
   assert.deepEqual((await run("roots")).roots,[{label:"本地资料",rootId,canDownload:true}]);
   const args={query:"开题",extensions:["md"],limit:1};
   const page=await run("search",args);
@@ -39,14 +39,17 @@ test("file roots · snapshots, confinement, revocation and opaque refs",{skip:pr
   await assert.rejects(run("plan",{...select,fileRefs:[path.join(outside,"开题秘密.md")]}));
   const {planId,files}=await run("plan",select);
   assert.equal(files[0].sha256,createHash("sha256").update("开题新.MD").digest("hex"));
-  const read=()=>run("chunk",{planId,index:0,offset:0});
+  const transferId="task-"+crypto.randomUUID();
+  const {sessionId}=await run("start",{planId,transferId});
+  const read=()=>run("chunk",{sessionId,transferId,index:0,offset:0});
   assert.equal(Buffer.from((await read()).data,"base64").toString(),"开题新.MD");
   fs.writeFileSync(path.join(target,"开题新.MD"),"开题假.MD");
   await assert.rejects(read(),/FILE_CHANGED/);
   const page2=await run("search",args);
   const plan2=await run("plan",{searchId:page2.searchId,fileRefs:[page2.items[0].fileRef]});
+  const session2=await run("start",{planId:plan2.planId,transferId});
   fs.renameSync(path.join(target,"开题新.MD"),path.join(outside,"移出.md"));
-  await assert.rejects(run("chunk",{planId:plan2.planId,index:0,offset:0}),/FILE_CHANGED/);
+  await assert.rejects(run("chunk",{sessionId:session2.sessionId,transferId,index:0,offset:0}),/FILE_CHANGED/);
   up.cloudToken="changed";assert.equal((await run("roots")).roots.length,0);
   up.cloudToken="fixture";reg.remove(rootId);
   await assert.rejects(run("search"),/REVOKED/);

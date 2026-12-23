@@ -69,6 +69,7 @@ class ReadGuard {
       }
       using(var h=Open(Path.Combine(p,parts[parts.Length-1]),false,true,out x)){
         if(x.Stamp!=stamp)return 1;
+        if(op=="stat")return 0;
         using(var f=new FileStream(h,FileAccess.Read)){
           if(op=="hash"){
             using(var sha=SHA256.Create())Console.Write(BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant());

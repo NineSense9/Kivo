@@ -33,9 +33,26 @@ export function cleanExecution(value: unknown): ExecutionProof | undefined {
   // Optional timestamps can be absent on older nodes. Never discard a valid exit
   // just because an optional timestamp is malformed or outside the run.
   const times: Partial<ExecutionProof> = {};
+  const proof=value as ExecutionProof;
+  const verified=instant(proof.verifiedAt);
+  if(artifact&&verified&&verified>=endedAt)times.verifiedAt=verified;
+  if(startedAt&&Array.isArray(proof.toolSpans)){
+    const spans:NonNullable<ExecutionProof["toolSpans"]>=[];
+    let lastCommand=0;
+    for(const span of proof.toolSpans.slice(-128)){
+      const start=instant(span?.startedAt),end=instant(span?.endedAt);
+      if(!start||!end||start<startedAt||end<start||end>endedAt||
+         (span.kind!=="command"&&span.kind!=="tool"))continue;
+      const gap=span.kind==="command"&&lastCommand?Math.max(0,Date.parse(start)-lastCommand):undefined;
+      if(span.kind==="command")lastCommand=Math.max(lastCommand,Date.parse(end));
+      spans.push({kind:span.kind,startedAt:start,endedAt:end,...(span.failed===true?{failed:true}:{}),
+        ...(gap===undefined?{}:{gapMs:gap})});
+    }
+    if(spans.length)times.toolSpans=spans;
+  }
   const approval=instant((value as ExecutionProof).approvedAt);
   if(approval&&startedAt&&approval<=startedAt)times.approvedAt=approval;
-  for (const key of ["threadReadyAt","responseStartedAt","recoveredAt","firstMessageAt" ,"firstToolAt","turnEndedAt","processExitedAt"] as const) {
+  for (const key of ["firstOutputAt","threadReadyAt","responseStartedAt","recoveredAt","firstMessageAt" ,"firstToolAt","turnEndedAt","processExitedAt"] as const) {
     const at = instant((value as ExecutionProof)[key]);
     if (startedAt && at && at >= startedAt && at <= endedAt) times[key] = at;
   }
@@ -71,6 +88,7 @@ export function terminalSessions(nodeId: string, sessions: AgentSessionSnapshot[
       startedAt: agy ? m.turnStartedAt : s.startedAt,
       endedAt: m.endedAt,
       approvedAt:m.approvedAt, threadReadyAt:m.threadReadyAt,responseStartedAt:m.responseStartedAt,recoveredAt:m.recoveredAt,
+      firstOutputAt:m.firstOutputAt,verifiedAt:m.verifiedAt,toolSpans:m.toolSpans,
       firstMessageAt: m.firstMessageAt,
       firstToolAt: m.firstToolAt,
       turnEndedAt: m.turnEndedAt,

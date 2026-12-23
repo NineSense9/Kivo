@@ -257,6 +257,9 @@ export interface ArtifactProof {
   sha256?:string;
 }
 export interface ExecutionProof {
+  toolSpans?:{kind:"command"|"tool";startedAt:string;endedAt?:string;failed?:boolean;gapMs?:number}[];
+  verifiedAt?:string;
+  firstOutputAt?:string;
   approvedAt?:string;
   threadReadyAt?:string;
   responseStartedAt?:string;

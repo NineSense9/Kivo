@@ -10,6 +10,8 @@ type Root={rootId:string;dir:string;identity:string;binding:string;secret:string
 type Entry={rel:string;stamp:string;bytes:number;modifiedAt:string;fileRef:string};
 type Search={rootId:string;expiresAt:number;key:string;rows:Entry[];cursors:Map<string,number>};
 type Plan={rootId:string;expiresAt:number;rows:Entry[];hashes:string[]};
+type Session=Plan & {nodeId:string;transferId:string;idleUntil:number;sent:number;previous:number};
+const windowMs=180_000, lifetime=1_800_000, idle=600_000;
 const pin=(u:Uplink)=>u.cloudToken&&u.cloudUrl?createHash("sha256").update(JSON.stringify([u.cloudUrl,u.cloudToken])).digest("hex"):"";
 const plain=(s:string)=>!!s && !/[\\/:*?"<>|\x00-\x1f\u202a-\u202e\u2066-\u2069]|[. ]$/.test(s) &&
   !/^(?:\.|~\$|~|#|(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$))|(?:\.(?:tmp|temp|lock|lck|partial|part|crdownload|swp|download)|~)$/i.test(s);
@@ -54,34 +56,49 @@ export class FileRoots {
 const info=(e:Entry)=>({fileRef:e.fileRef,name:path.posix.basename(e.rel),relativeDir:path.posix.dirname(e.rel),bytes:e.bytes,modifiedAt:e.modifiedAt});
 export class FileSource {
   private seen=new Map<string,number>();
+  private challenges=new Map<string,{nodeId:string;until:number}>();
+  private sessions=new Map<string,Session>();
+  private wall=()=>Date.now();
   operations=0;
   busy=false;
   async receive(nodeId:string,packet:unknown){
     const key=this.key();
-    if(!key||this.busy)throw Error("CHANNEL");
+    if(!key)throw Error("CHANNEL");
+    const req=await openPull(key,packet), now=this.now();
+    for(const [id,t] of this.seen)if(now-t>120000)this.seen.delete(id);
+    for(const [id,t] of this.challenges)if(now>=t.until)this.challenges.delete(id);
+    if(req.nodeId!==nodeId||typeof req.nonce!=="string"||req.nonce.length!==36||
+       this.seen.has(req.nonce)||this.seen.size>=8192)throw Error("CHANNEL");
+    this.seen.set(req.nonce,now);
+    // An authenticated, nonce-bound time sample grants no file operation. Each
+    // challenge is single use, short-lived and volatile even across restarts.
+    const reply={kind:"result",nodeId,nonce:req.nonce};
+    if(req.kind==="clock"){
+      if(this.challenges.size>=64)throw Error("CHANNEL");
+      const challenge=randomUUID();
+      this.challenges.set(challenge,{nodeId,until:now+60000});
+      return sealPull(key,{...reply,challenge,ts:this.wall(),ttlMs:60000});
+    }
+    const issued=this.challenges.get(req.challenge);
+    this.challenges.delete(req.challenge);
+    if(!issued||issued.nodeId!==nodeId||req.kind!=="read"||!Number.isFinite(req.ts)||
+       Math.abs(req.ts-this.wall())>60000)throw Error("CHANNEL");
+    if(this.busy)return sealPull(key,{...reply,error:"BUSY"});
     this.busy=true;
     try{
-      const req=await openPull(key,packet);
-      for(const [id,t] of this.seen)if(Date.now()-t>120000)this.seen.delete(id);
-      if(req.nodeId!==nodeId||req.kind!=="read"||!Number.isFinite(req.ts)||Math.abs(req.ts-Date.now())>60000||
-        this.seen.has(req.nonce)||this.seen.size>=4096)throw Error("CHANNEL");
-      this.seen.set(req.nonce,Date.now());
       this.operations++;
-      const reply={kind:"result",nodeId,nonce:req.nonce};
-      try{
-        const result=await this.handle(req.args);
-        if(key!==this.key())throw Error("ROOT_REVOKED");
-        return await sealPull(key,{...reply,result});
-      }catch(e){
-        const message=(e as Error).message;
-        return await sealPull(key,{...reply,error:/^[A-Z_]+$/.test(message)?message:"READ_FAILED"});
-      }
+      const result=await this.handle({...req.args,nodeId});
+      if(key!==this.key())throw Error("ROOT_REVOKED");
+      return await sealPull(key,{...reply,result});
+    }catch(e){
+      const message=(e as Error).message;
+      return await sealPull(key,{...reply,error:/^[A-Z_]+$/.test(message)?message:"READ_FAILED"});
     }finally{this.busy=false}
   }
   private searches=new Map<string,Search>();
   private plans=new Map<string,Plan>();
   private roots:FileRoots;
-  constructor(config:string,private uplink:()=>Uplink){this.roots=new FileRoots(config)}
+  constructor(config:string,private uplink:()=>Uplink,private now=()=>Math.floor(performance.now())){this.roots=new FileRoots(config)}
   key(){return this.roots.active(this.uplink())[0]?.secret}
   private root(id:string){
     const r=this.roots.active(this.uplink()).find(r=>r.rootId===id);
@@ -89,8 +106,9 @@ export class FileSource {
     return r;
   }
   async handle(a:{op:string;rootId:string;cursor?:string;query?:string;extensions?:string[];limit?:number;
-    fileRefs?:string[];searchId?:string;planId?:string;index?:number;offset?:number}){
-    for(const cache of [this.plans,this.searches])for(const [id,row] of cache)if(row.expiresAt<=Date.now())cache.delete(id);
+    nodeId?:string;transferId?:string;sessionId?:string;confirmed?:number;fileRefs?:string[];searchId?:string;planId?:string;index?:number;offset?:number}){
+    for(const cache of [this.plans,this.searches])for(const [id,row] of cache)if(row.expiresAt<=this.now())cache.delete(id);
+    for(const [id,s] of this.sessions)if(this.now()>=Math.min(s.expiresAt,s.idleUntil))this.sessions.delete(id);
     if(a.op==="roots")return {roots:this.roots.active(this.uplink()).map(r=>({rootId:r.rootId,label:path.basename(r.dir),canDownload:true}))};
     const root=this.root(a.rootId),rootId=root.rootId;
     if(a.op==="search"){
@@ -113,12 +131,12 @@ export class FileSource {
         }).filter(e=>e.rel.split("/").every(plain)&&path.posix.basename(e.rel).toLowerCase().includes(query.trim().toLowerCase())&&
           (!exts.length||exts.includes(path.posix.extname(e.rel).slice(1).toLowerCase())))
           .sort((a,b)=>b.modifiedAt.localeCompare(a.modifiedAt)||a.rel.localeCompare(b.rel));
-        searchId=randomUUID();page={rootId,key,rows,cursors:new Map(),expiresAt:Date.now()+300000};
+        searchId=randomUUID();page={rootId,key,rows,cursors:new Map(),expiresAt:this.now()+300000};
         this.searches.set(searchId,page);
       }
       const nextCursor=from+limit<page.rows.length?randomUUID():undefined;
       if(nextCursor)page.cursors.set(nextCursor,from+limit);
-      return {searchId,expiresAt:page.expiresAt,items:page.rows.slice(from,from+limit).map(info),nextCursor};
+      return {searchId,ttlMs:page.expiresAt-this.now(),items:page.rows.slice(from,from+limit).map(info),nextCursor};
     }
     if(a.op==="plan"){
       const search=this.searches.get(a.searchId!),ids=a.fileRefs;
@@ -128,25 +146,70 @@ export class FileSource {
       if(rows.reduce((t,e)=>t+e.bytes,0)>1024**3)throw Error("TOO_LARGE");
       const hashes:string[]=[];
       for(const e of rows){hashes.push(await guard("hash",root,e));this.root(rootId)}
-      const planId=randomUUID(),expiresAt=Date.now()+180000;
+      const planId=randomUUID(),expiresAt=this.now()+windowMs;
       if(this.plans.size>=64)throw Error("PLAN_LIMIT");
       this.plans.set(planId,{rootId,rows,hashes,expiresAt});
-      return {planId,expiresAt,files:rows.map((e,i)=>({...info(e),sha256:hashes[i]}))};
+      return {planId,ttlMs:windowMs,files:rows.map((e,i)=>({...info(e),sha256:hashes[i]}))};
     }
-    const plan=this.plans.get(a.planId!),i=a.index!,offset=a.offset!;
-    if(!plan||plan.rootId!==rootId||!Number.isInteger(i)||!plan.rows[i])throw Error("PLAN_EXPIRED");
-    const row=plan.rows[i];
-    try{
-      if(a.op==="seal"||a.op==="check"){
-        const sha256=await guard("hash",root,row);
-        this.root(rootId);
-        if(sha256!==plan.hashes[i])throw Error("FILE_CHANGED");
-        return {sha256};
-      }
-      if(a.op!=="chunk"||!Number.isSafeInteger(offset)||offset<0||offset>=row.bytes)throw Error("BAD_OFFSET");
-      const data=await guard("chunk",root,row,offset);
+    const {transferId,nodeId,sessionId}=a;
+    if(a.op==="start"){
+      const plan=this.plans.get(a.planId!);
+      if(!plan||plan.rootId!==rootId)throw Error("PLAN_EXPIRED");
+      if(!nodeId||!transferId||!/^task-[a-f0-9-]{36}$/.test(transferId))throw Error("SESSION_BINDING");
+      if(this.sessions.size>=64)throw Error("BUSY");
+      this.plans.delete(a.planId!);
+      const id=randomUUID(),now=this.now();
+      this.sessions.set(id,{...plan,nodeId,transferId,expiresAt:now+lifetime,idleUntil:now+idle,sent:0,previous:-1});
+      return {sessionId:id,sessionTtlMs:lifetime,idleTtlMs:idle};
+    }
+    const session=sessionId&&this.sessions.get(sessionId);
+    if(!session)throw Error("SESSION_EXPIRED");
+    if(session.rootId!==rootId||session.nodeId!==nodeId||session.transferId!==transferId)throw Error("SESSION_BINDING");
+    const remaining=()=>{
       this.root(rootId);
-      return {offset,index:i,data};
-    }catch(e){this.plans.delete(a.planId!);throw e}
+      const now=this.now();
+      const sessionTtlMs=session.expiresAt-now,idleTtlMs=Math.min(sessionTtlMs,session.idleUntil-now);
+      if(idleTtlMs<=0)throw Error("SESSION_EXPIRED");
+      return {sessionTtlMs,idleTtlMs};
+    };
+    if(a.op==="close"){this.sessions.delete(sessionId);return {closed:true}}
+    const verify=async(i:number)=>{
+      const sha256=await guard("hash",root,session.rows[i]);
+      if(sha256!==session.hashes[i])throw Error("FILE_CHANGED");
+      return sha256;
+    };
+    try{
+      if(a.op==="probe"||a.op==="resume"){
+        if(a.op==="resume"&&(!Number.isSafeInteger(a.confirmed)||a.confirmed! < 0||
+           (a.confirmed!==session.sent&&a.confirmed!==session.previous)))
+          throw Error("BAD_OFFSET");
+        // Polling a paused transfer never renews it. Check identity under the
+        // native parent locks, and all full digests again before resuming.
+        for(const [i,row] of session.rows.entries()){
+          if(a.op==="resume")await verify(i);
+          else await guard("stat",root,row);
+          remaining();
+        }
+        return remaining();
+      }
+      const i=a.index!,offset=a.offset!,row=session.rows[i];
+      if(!Number.isInteger(i)||!row)throw Error("BAD_OFFSET");
+      if(a.op==="seal"||a.op==="check")return {sha256:await verify(i),...remaining()};
+      if(a.op!=="chunk"||!Number.isSafeInteger(offset)||offset<0||offset>=row.bytes)throw Error("BAD_OFFSET");
+      const pos=session.rows.slice(0,i).reduce((s,e)=>s+e.bytes,offset);
+      // A single in-flight chunk may be read again if its response was lost.
+      if(pos!==session.sent&&pos!==session.previous)throw Error("BAD_OFFSET");
+      const data=await guard("chunk",root,row,offset);
+      remaining();
+      if(pos===session.sent){
+        session.previous=pos;
+        session.sent+=Math.min(1048576,row.bytes-offset);
+        session.idleUntil=this.now()+idle;
+      }
+      return {offset,index:i,data,...remaining()};
+    }catch(e){
+      if((e as Error).message!=="BAD_OFFSET")this.sessions.delete(sessionId);
+      throw e;
+    }
   }
 }

@@ -397,7 +397,10 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
           <section><h3><Monitor/>总管工作台</h3>
             <select className="input" aria-label="切换本地对话" disabled={busy} value={threads[0].id} onChange={ev=>switchThread(ev.target.value)}>
             {threads.map((t,i)=><option key={t.id} value={t.id}>{(i?t.msgs:msgs).find(m=>m.role==="me")?.text.slice(0,26)||"新会话"}</option>)}</select>
-            <button onClick={onCall}><Phone/>发起语音通话</button>
+            <div className="manager-controls">
+              <PermissionMode/>
+              <button type="button" onClick={onCall} aria-label="发起语音通话"><Phone/>通话</button>
+            </div>
             <h3>在途任务 · {running.length}</h3>
             {running.slice(0,3).map(r=><button key={r.requestId} onClick={()=>navigate("/tasks?id="+encodeURIComponent(r.taskId))}><span className="truncate">{r.adapterType} · {r.targetNodeId}</span><small>{r.status==="approval"?"待审批":"跟踪中"}</small></button>)}
             {!running.length&&<p>当前没有待跟进的任务</p>}

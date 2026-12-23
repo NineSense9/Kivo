@@ -190,7 +190,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
                     <span className="agent-row-name truncate">{g.meta.name}</span>
                   </span>
                   <span className="agent-row-sub">
-                    
+
                     <span className="truncate" title={sub}>
                       {g.active.length > 0
                         ? STATE_META[g.state].label +

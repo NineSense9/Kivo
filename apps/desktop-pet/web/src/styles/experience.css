@@ -65,3 +65,21 @@
  .app .sidebar .agent-row{min-height:37px;padding-block:2px}
  .app .sidebar .sb-section{padding-block:5px 2px}
 }
+
+.chat-studio .manager-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  margin: 3px 0 16px;
+}
+.chat-studio .manager-controls button {
+  width: auto;
+  justify-content: center;
+  padding: 7px 9px;
+  min-height: 32px;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.chat-studio .manager-controls .mode-button.turbo svg { color: inherit }

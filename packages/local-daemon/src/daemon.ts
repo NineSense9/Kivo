@@ -1323,10 +1323,55 @@ export class KivoLocalDaemon {
                 ? await this.cua.inspectWindow(
                     String(msg.params.cua?.hwnd ?? ""),
                     Number(msg.params.cua?.pid ?? 0),
-                    Number(msg.params.cua?.maxNodes ?? 100),
+                    Number(msg.params.cua?.maxNodes ?? 200),
+                  )
+              : msg.method === "cua_capture"
+                ? await this.cua.captureWindow(
+                    String(msg.params.cua?.hwnd ?? ""),
+                    Number(msg.params.cua?.pid ?? 0),
+                    {
+                      maxNodes: Number(msg.params.cua?.maxNodes ?? 160),
+                      maxWidth: Number(msg.params.cua?.maxWidth ?? 1280),
+                      annotateSom: msg.params.cua?.annotateSom !== false,
+                      format: msg.params.cua?.format === "jpeg" ? "jpeg" : "png",
+                    },
                   )
               : msg.method === "cua_runs"
                 ? this.cua.listRuns()
+              : msg.method === "cua_begin_auto"
+                ? await (async () => {
+                    const evalRes = evaluatePolicy(this.policy, {
+                      nodeId: this.nodeId,
+                      adapterType: "cua",
+                      actionClass: "desktop_cua",
+                      command: String(msg.params.cua?.goal ?? ""),
+                    });
+                    if (evalRes.decision === "deny") throw Error(`CUA denied by local policy: ${evalRes.reason}`);
+                    return this.cua.beginAutonomousRun({
+                      hwnd: String(msg.params.cua?.hwnd ?? ""),
+                      pid: Number(msg.params.cua?.pid ?? 0),
+                      goal: String(msg.params.cua?.goal ?? "桌面操作"),
+                      maxSteps: Number(msg.params.cua?.maxSteps ?? 14),
+                      ttlSec: Number(msg.params.cua?.ttlSec ?? 240),
+                    });
+                  })()
+              : msg.method === "cua_step"
+                ? await this.cua.executeAutonomousStep(
+                    String(msg.params.cua?.runId ?? ""),
+                    (msg.params.cua?.step ?? {}) as unknown as import("@kivo/protocol").CuaActionStep,
+                    {
+                      autoCommit:
+                        typeof msg.params.cua?.autoCommit === "boolean"
+                          ? msg.params.cua.autoCommit
+                          : this.isTurboPolicy(),
+                    },
+                  )
+              : msg.method === "cua_finish_auto"
+                ? this.cua.completeAutonomousRun(
+                    String(msg.params.cua?.runId ?? ""),
+                    typeof msg.params.cua?.summary === "string" ? msg.params.cua.summary : undefined,
+                    Boolean(msg.params.cua?.failed),
+                  )
               : msg.method === "cua_start"
                 ? await (async () => {
                     const evalRes = evaluatePolicy(this.policy, {
@@ -1551,6 +1596,11 @@ export class KivoLocalDaemon {
           return;
         }
 
+        if (req.method === "GET" && url.pathname === "/api/cua/hud") {
+          sendJson(res, 200, this.cua.getActiveHudSnapshot());
+          return;
+        }
+
         if (req.method === "GET" && url.pathname === "/api/cua/windows") {
           const result = await this.cua.listWindows();
           sendJson(res, 200, result);
@@ -1559,7 +1609,21 @@ export class KivoLocalDaemon {
 
         if (req.method === "POST" && url.pathname === "/api/cua/inspect") {
           const body = (await readJsonBody(req)) as { hwnd?: string; pid?: number; maxNodes?: number };
-          const result = await this.cua.inspectWindow(String(body.hwnd ?? ""), Number(body.pid ?? 0), Number(body.maxNodes ?? 100));
+          const result = await this.cua.inspectWindow(String(body.hwnd ?? ""), Number(body.pid ?? 0), Number(body.maxNodes ?? 200));
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/cua/capture") {
+          const body = (await readJsonBody(req)) as {
+            hwnd?: string;
+            pid?: number;
+            maxNodes?: number;
+            maxWidth?: number;
+            annotateSom?: boolean;
+            format?: "png" | "jpeg";
+          };
+          const result = await this.cua.captureWindow(String(body.hwnd ?? ""), Number(body.pid ?? 0), body);
           sendJson(res, 200, result);
           return;
         }
@@ -1711,7 +1775,7 @@ export class KivoLocalDaemon {
 
   async stop(): Promise<void> {
     this.stopped = true;
-    this.cua.emergencyStopAll("本机节点停止");
+    this.cua.dispose();
     this.generation++;
     this.collectionEpoch=crypto.randomUUID();
     this.grants.clear();

@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld("kivoDesktop", {
   petDrag: (dx, dy) => ipcRenderer.send("kivo:pet-drag", { dx, dy }),
   petMenu: () => ipcRenderer.send("kivo:pet-menu"),
   setClickThrough: (through) => ipcRenderer.send("kivo:click-through", Boolean(through)),
+  setCuaOverlayVisible: (visible) => ipcRenderer.send("kivo:cua-overlay-visible", Boolean(visible)),
   openConsole: (route) => ipcRenderer.send("kivo:open-console", route || "/"),
   openCall: () => ipcRenderer.send("kivo:open-call"),
   hidePopover: () => ipcRenderer.send("kivo:hide-popover"),

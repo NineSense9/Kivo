@@ -24,6 +24,7 @@ export interface KivoDesktopBridge {
   petDrag(dx: number, dy: number): void;
   petMenu(): void;
   setClickThrough(through: boolean): void;
+  setCuaOverlayVisible?(visible: boolean): void;
   openConsole(route?: string): void;
   openCall(): void;
   hidePopover(): void;

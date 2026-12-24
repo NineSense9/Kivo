@@ -84,22 +84,23 @@ export const KIVO_REALTIME_TOOLS: RealtimeToolDeclaration[] = [
   {
     name: "start_cua_workflow",
     description:
-      "在指定电脑的已打开窗口中启动受控桌面操控工作流（如微信文件传输助手预填草稿、作品发布草稿预填、GUI报错定位）。任何发送/发布/删除等不可逆步骤都会自动停在确认闸口等待人工批准。",
+      "在指定电脑的已打开窗口中执行受控桌面自动化（支持任意软件的自由多步 UIA+视觉操作，也支持微信文件传输助手、作品发布、草稿预填等模板）。任何发送/发布/删除等不可逆步骤在非完全访问模式下都会自动停在确认闸口等待用户批准。",
     parameters: {
       type: "object",
       properties: {
         nodeId: { type: "string", description: "目标电脑名称或 nodeId" },
         templateId: {
           type: "string",
-          enum: ["wechat-file-transfer", "creator-publish-gate", "desktop-draft-fill", "gui-error-locator"],
-          description: "受控工作流模板",
+          enum: ["autonomous", "wechat-file-transfer", "creator-publish-gate", "desktop-draft-fill", "gui-error-locator"],
+          description: "可选工作流模板；任意自由操作请传 autonomous",
         },
+        goal: { type: "string", description: "自由多步桌面操作目标（例如：点击右上角星标按钮并在输入框填入三行清单）" },
         windowTitleHint: { type: "string", description: "目标窗口标题或进程关键字（如 微信、记事本、创作中心）" },
         draftText: { type: "string", description: "需要预填的文字草稿" },
         draftTitle: { type: "string", description: "可选的作品标题" },
         attachmentPath: { type: "string", description: "可选的本地附件绝对路径" },
       },
-      required: ["templateId", "windowTitleHint"],
+      required: ["windowTitleHint"],
     },
   },
   {

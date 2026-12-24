@@ -31,11 +31,13 @@ export interface CuaWindowListResult {
 
 export interface CuaControlNode {
   refId: string;
+  runtimeId?: string;
   controlType: string;
   name: string;
   automationId?: string;
   className?: string;
   bounds: CuaBounds;
+  relativeCenter?: { rx: number; ry: number };
   enabled: boolean;
   focused: boolean;
   isPassword?: boolean;
@@ -45,25 +47,39 @@ export interface CuaControlNode {
 }
 
 export interface CuaTreeSnapshot {
+  snapshotId?: string;
   hwnd: string;
   pid: number;
   processName: string;
   title: string;
+  windowBounds?: CuaBounds;
   desktopLocked: boolean;
   capturedAt: string;
   totalNodes: number;
   redactedPasswords: number;
   controls: CuaControlNode[];
+  imageBase64?: string;
+  imageMime?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+  capturedViaPrintWindow?: boolean;
+  elapsedMs?: number;
   error?: string;
 }
 
 export type CuaActionKind =
   | "focus"
+  | "show_background"
   | "read_text"
   | "scroll"
+  | "scroll_point"
   | "invoke"
   | "click_control"
+  | "click_point"
+  | "double_click_point"
+  | "right_click_point"
   | "set_value"
+  | "type_text"
   | "send_keys"
   | "attach_file";
 
@@ -71,10 +87,23 @@ export interface CuaActionStep {
   stepId: string;
   kind: CuaActionKind;
   label: string;
-  /** Target UIA control matcher (prefer automationId or exact/substring name; never blind coordinates) */
+  /** Short snapshot reference ID (e.g. "c-3") or exact Windows UIA RuntimeId (e.g. "42/131586/4") */
+  targetRefId?: string;
+  targetRuntimeId?: string;
+  /** Target UIA control matcher (prefer refId, automationId, or name) */
   targetName?: string;
   targetAutomationId?: string;
   targetControlType?: string;
+  /** Snapshot epoch ID to reject stale coordinate clicks if window resized */
+  snapshotId?: string;
+  /** Window-relative normalized thousandths (0..999) or screenshot pixel coordinates */
+  rx?: number;
+  ry?: number;
+  x?: number;
+  y?: number;
+  relative?: boolean;
+  /** Keep false by default so actions run via UIA / PostMessage without stealing physical mouse */
+  useSystemInput?: boolean;
   /** Draft text, file path, key chord, or scroll direction ("up" | "down" | "pageUp" | "pageDown") */
   value?: string;
   /** Explicit override forcing the irreversible commit gate before executing this step */
@@ -123,7 +152,10 @@ export interface CuaRunSnapshot {
   runId: string;
   nodeId: string;
   templateId?: string;
+  autonomous?: boolean;
+  goal?: string;
   title: string;
+  activeStepLabel?: string;
   route: CuaRouteTier;
   state: CuaRunState;
   grant: CuaWindowGrant;
@@ -141,6 +173,24 @@ export interface CuaRunSnapshot {
   updatedAt: string;
   endedAt?: string;
   stopReason?: string;
+}
+
+export interface CuaHudSnapshot {
+  active: boolean;
+  nodeId: string;
+  runId?: string;
+  state?: CuaRunState;
+  windowTitle?: string;
+  processName?: string;
+  goalOrTitle?: string;
+  stepLabel?: string;
+  stepNumber?: number;
+  pendingCommit?: {
+    approvalId: string;
+    label: string;
+    targetName?: string;
+    reason: string;
+  };
 }
 
 export interface CuaWorkflowTemplate {
@@ -252,7 +302,7 @@ export function classifyCuaRoute(
 
 // --- Action Risk & Irreversible Commit Gate Classifier ---
 
-const OBSERVE_KINDS = new Set<CuaActionKind>(["focus", "read_text", "scroll"]);
+const OBSERVE_KINDS = new Set<CuaActionKind>(["focus", "show_background", "read_text", "scroll", "scroll_point"]);
 
 const IRREVERSIBLE_LABEL_RE =
   /(?:发送|发布|投稿|提交|确认发布|确认发送|立即发布|发出|群发|支付|付款|下单|转账|打款|删除|清空|注销|卸载|格式化|授予|批准|同意授权|\bsend\b|\bpublish\b|\bsubmit\b|\bpost\b|\bpay\b|\bcheckout\b|\btransfer\b|\bdelete\b|\bremove\b|\bconfirm\b)/i;

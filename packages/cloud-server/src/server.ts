@@ -1,4 +1,5 @@
 import {Pulls} from "./pulls.js";
+import { runAutonomousCuaLoop, type CuaPlannerDecideFn } from "./cua-planner.js";
 import {cleanExecution,validateSandbox, artifactKey, collectionLimit, collectionWindow, FileReceiver} from "@kivo/protocol";
 import {
   compactContext,
@@ -149,6 +150,7 @@ export interface KivoCloudOptions {
   voiceConfig?: Partial<VoiceConfig>;
   alerts?: AlertChannelConfig;
   realtimeSocketFactory?: RealtimeSocketFactory;
+  cuaPlannerDecide?: CuaPlannerDecideFn;
 }
 
 function sha256Hex(input: string): string {
@@ -343,6 +345,7 @@ export class KivoCloudServer {
   private consoleWss?: WebSocketServer;
   private voiceWss?: WebSocketServer;
   private readonly realtimeSocketFactory?: RealtimeSocketFactory;
+  private readonly cuaPlannerDecide?: CuaPlannerDecideFn;
   private readonly activeVoiceBridges = new Set<VoiceCallBridge>();
   private readonly voiceNoticeListeners = new Set<(notice: BackgroundVoiceNotice) => void>();
   private readonly announcedVoiceEvents = new Set<string>();
@@ -351,6 +354,7 @@ export class KivoCloudServer {
     this.downloadDir=options.downloadDir ?? path.join(os.homedir(),"Downloads","Kivo");
     this.managed = !!options.managed;
     this.realtimeSocketFactory = options.realtimeSocketFactory;
+    this.cuaPlannerDecide = options.cuaPlannerDecide;
     this.port = options.port ?? Number(process.env.KIVO_CLOUD_PORT ?? 4730);
     this.authToken = options.authToken ?? process.env.KIVO_CLOUD_TOKEN ?? "";
     this.consoleToken = options.consoleToken ?? process.env.KIVO_CONSOLE_TOKEN ?? "";
@@ -1149,6 +1153,45 @@ export class KivoCloudServer {
         return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "denied", summary: msg } };
       }
       const isTurbo = this.policy.mode === "turbo" || this.policy.tier === "autopilot";
+      const goalText = typeof args.goal === "string" ? args.goal.trim() : "";
+      const useAutonomous =
+        templateId === "autonomous" ||
+        (goalText.length > 0 && !args.templateId);
+
+      if (useAutonomous) {
+        try {
+          const run = await this.runAutonomousNodeCua(
+            target.nodeId,
+            matched.hwnd,
+            matched.pid,
+            goalText || String(args.draftText ?? "完成指定桌面操作"),
+            10,
+            isTurbo,
+          );
+          const waiting = run.state === "waiting_commit_approval";
+          const approvalId = waiting ? `cua-${run.runId}` : undefined;
+          const okRun = run.state === "completed" || waiting;
+          const summary = waiting
+            ? `已在 ${target.displayName}「${matched.title}」完成前置步骤，正停在「${run.pendingCommitStep?.label ?? "最终提交"}」等待确认`
+            : run.state === "completed"
+              ? `已在 ${target.displayName}「${matched.title}」完成自由多步操作：${run.activeStepLabel ?? "已完成"}`
+              : `桌面操作中止：${run.stopReason ?? run.state}`;
+          return {
+            result: { ok: okRun, runId: run.runId, approvalId, state: run.state, nodeId: target.nodeId, windowTitle: matched.title, summary },
+            notice: {
+              type: "cua",
+              ok: okRun,
+              status: waiting ? "requires_approval" : okRun ? "dispatched" : "error",
+              summary,
+              approvalId,
+            },
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "自由多步桌面操控失败";
+          return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "error", summary: msg } };
+        }
+      }
+
       const startRpc = await this.requestNodeRpc(target.nodeId, "cua_start", {
         cua: {
           hwnd: matched.hwnd,
@@ -1184,6 +1227,45 @@ export class KivoCloudServer {
     }
 
     return { result: { ok: false, error: `Unknown voice tool: ${name}` } };
+  }
+
+  async runAutonomousNodeCua(
+    nodeId: string,
+    hwnd: string,
+    pid: number,
+    goal: string,
+    maxSteps = 10,
+    autoCommit = this.policy.mode === "turbo" || this.policy.tier === "autopilot",
+  ): Promise<import("@kivo/protocol").CuaRunSnapshot> {
+    return runAutonomousCuaLoop({
+      hwnd,
+      pid,
+      goal,
+      maxSteps,
+      autoCommit,
+      llm: this.voiceConfig.llm,
+      decideFn: this.cuaPlannerDecide,
+      beginRun: async (p) => {
+        const out = await this.requestNodeRpc(nodeId, "cua_begin_auto", { cua: p });
+        if (out.error || !out.result) throw new Error(out.error || "cua_begin_auto failed");
+        return out.result as import("@kivo/protocol").CuaRunSnapshot;
+      },
+      capture: async (p) => {
+        const out = await this.requestNodeRpc(nodeId, "cua_capture", { cua: { ...p, annotateSom: true } });
+        if (out.error || !out.result) throw new Error(out.error || "cua_capture failed");
+        return out.result as import("@kivo/protocol").CuaTreeSnapshot;
+      },
+      execStep: async (p) => {
+        const out = await this.requestNodeRpc(nodeId, "cua_step", { cua: p });
+        if (out.error || !out.result) throw new Error(out.error || "cua_step failed");
+        return out.result as import("@kivo/protocol").CuaRunSnapshot;
+      },
+      finishRun: async (p) => {
+        const out = await this.requestNodeRpc(nodeId, "cua_finish_auto", { cua: p });
+        if (out.error || !out.result) throw new Error(out.error || "cua_finish_auto failed");
+        return out.result as import("@kivo/protocol").CuaRunSnapshot;
+      },
+    });
   }
 
   async emergencyStopAllCua(reason = "全局一键急停"): Promise<{ totalStopped: number; perNode: Record<string, number> }> {
@@ -1867,7 +1949,7 @@ export class KivoCloudServer {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(requestId);
         resolve({ error: "Timed out waiting for node response" });
-      }, method==="existing_files"?60000:method==="collect_file"||method==="cua_start"||method==="cua_approve"||method==="cua_inspect"?25000:8000);
+      }, method==="existing_files"?60000:method==="collect_file"||method==="cua_start"||method==="cua_approve"||method==="cua_inspect"||method==="cua_capture"||method==="cua_step"||method==="cua_begin_auto"?25000:8000);
       this.pendingRpc.set(requestId, { socket: sock, resolve: (msg) => {
         clearTimeout(timer);
         resolve(msg);
@@ -2518,6 +2600,44 @@ export class KivoCloudServer {
           const out = await this.requestNodeRpc(decodeURIComponent(cuaInspectMatch[1]), "cua_inspect", { cua: body });
           if (out.error) sendJson(res, 502, { error: out.error });
           else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const cuaCaptureMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/cua\/capture$/);
+        if (req.method === "POST" && cuaCaptureMatch) {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const out = await this.requestNodeRpc(decodeURIComponent(cuaCaptureMatch[1]), "cua_capture", { cua: body });
+          if (out.error) sendJson(res, 502, { error: out.error });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const cuaAutoMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/cua\/autonomous$/);
+        if (req.method === "POST" && cuaAutoMatch) {
+          const nodeId = decodeURIComponent(cuaAutoMatch[1]);
+          const body = (await readJsonBody(req)) as { hwnd?: string; pid?: number; goal?: string; maxSteps?: number };
+          const evalRes = evaluatePolicy(this.policy, {
+            nodeId,
+            adapterType: "cua",
+            actionClass: "desktop_cua",
+            command: String(body.goal ?? ""),
+          });
+          if (evalRes.decision === "deny") {
+            sendJson(res, 403, { error: `桌面操控被权限策略拒绝：${evalRes.reason}` });
+            return;
+          }
+          try {
+            const run = await this.runAutonomousNodeCua(
+              nodeId,
+              String(body.hwnd ?? ""),
+              Number(body.pid ?? 0),
+              String(body.goal ?? "桌面操作"),
+              Number(body.maxSteps ?? 10),
+            );
+            sendJson(res, 200, { ok: true, run });
+          } catch (err) {
+            sendJson(res, 409, { error: err instanceof Error ? err.message : "autonomous cua failed" });
+          }
           return;
         }
 

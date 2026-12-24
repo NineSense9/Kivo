@@ -17,6 +17,7 @@ const MARGIN = 16;
 
 let petWin = null;
 let popWin = null;
+let cuaOverlayWin = null;
 let consoleWin = null;
 let tray = null;
 let popHiddenAt = 0;
@@ -205,6 +206,35 @@ function createPet() {
   }, 60);
 }
 
+function createCuaOverlay() {
+  if (cuaOverlayWin && !cuaOverlayWin.isDestroyed()) return;
+  const bounds = screen.getPrimaryDisplay().bounds;
+  cuaOverlayWin = new BrowserWindow({
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    show: false,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    hasShadow: false,
+    focusable: false,
+    title: "Kivo CUA Overlay",
+    backgroundColor: "#00000000",
+    webPreferences: { preload: PRELOAD, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+  });
+  cuaOverlayWin.setAlwaysOnTop(true, "screen-saver");
+  cuaOverlayWin.setIgnoreMouseEvents(true, { forward: true });
+  load(cuaOverlayWin, "/cua-overlay");
+  cuaOverlayWin.on("closed", () => {
+    cuaOverlayWin = null;
+  });
+}
+
 function createPopover() {
   popWin = new BrowserWindow({
     ...POPOVER_SIZE,
@@ -321,8 +351,21 @@ if (!app.requestSingleInstanceLock()) {
     createTray();
     createPet();
     createPopover();
+    createCuaOverlay();
     try {
       globalShortcut.register("Alt+K", () => togglePopover(false));
+    } catch {
+      /* ignore if hotkey is claimed by another app */
+    }
+    try {
+      globalShortcut.register("CommandOrControl+Alt+S", () => {
+        const port = Number(process.env.KIVO_DAEMON_PORT ?? 4720);
+        fetch(`http://127.0.0.1:${port}/api/cua/revoke`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason: "全局热键 Ctrl+Alt+S 急停" }),
+        }).catch(() => {});
+      });
     } catch {
       /* ignore if hotkey is claimed by another app */
     }
@@ -342,6 +385,21 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.on("kivo:click-through", (e, through) => {
       const win = BrowserWindow.fromWebContents(e.sender);
       win?.setIgnoreMouseEvents(Boolean(through), { forward: true });
+    });
+    ipcMain.on("kivo:cua-overlay-visible", (_e, visible) => {
+      if (!cuaOverlayWin || cuaOverlayWin.isDestroyed()) {
+        if (!visible) return;
+        createCuaOverlay();
+      }
+      if (visible) {
+        const bounds = screen.getPrimaryDisplay().bounds;
+        cuaOverlayWin.setBounds(bounds);
+        cuaOverlayWin.setAlwaysOnTop(true, "screen-saver");
+        if (!cuaOverlayWin.isVisible()) cuaOverlayWin.showInactive();
+      } else if (cuaOverlayWin.isVisible()) {
+        cuaOverlayWin.setIgnoreMouseEvents(true, { forward: true });
+        cuaOverlayWin.hide();
+      }
     });
     ipcMain.on("kivo:pet-drag", (_e, { dx, dy }) => {
       if (!petWin) return;

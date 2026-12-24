@@ -11,12 +11,14 @@ import { useHashRoute } from "./lib/router";
 import { ConsoleApp } from "./views/ConsoleApp";
 import { PetView } from "./views/PetView";
 import { PopoverView } from "./views/PopoverView";
+import { CuaOverlayView } from "./views/CuaOverlayView";
 import { SpriteSheet } from "./components/pixel/SpriteSheet";
 
 function App() {
   const [route, navigate] = useHashRoute();
   if (route[0] === "pet") return <PetView />;
   if (route[0] === "popover") return <PopoverView />;
+  if (route[0] === "cua-overlay") return <CuaOverlayView />;
   if (route[0] === "sprites") return <SpriteSheet />;
   return <ConsoleApp route={route} navigate={navigate} />;
 }

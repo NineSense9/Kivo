@@ -245,9 +245,9 @@ export function CuaStudio() {
     <div className="page-inner">
       <div className="page-head">
         <div>
-          <div className="page-title">桌面操控</div>
+          <div className="page-title">桌面无障碍诊断</div>
           <div className="page-desc">
-            单窗口临时授权、可逆草稿自动预填、发送/发布前强制人工确认，密码框自动屏蔽，随时可一键急停。
+            桌面操作已内置于 Kivo 对话与语音通话中（自动守护模式通过审批中心确认提交，完全访问模式免审直发）；此处仅用于查看窗口无障碍控件树与急停调试。
           </div>
         </div>
         <div className="page-actions">

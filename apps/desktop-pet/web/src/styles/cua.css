@@ -217,7 +217,8 @@
   color: #1e293b;
 }
 
-[data-surface="light"] .cua-grid .pill.warn {
+[data-surface="light"] .cua-grid .pill.warn,
+[data-surface="light"] .approvals .pill.warn {
   background: #fef3c7;
   color: #92400e;
   border: 1px solid #f59e0b55;

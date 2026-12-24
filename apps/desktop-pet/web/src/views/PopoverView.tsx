@@ -16,7 +16,10 @@ export function PopoverView() {
   const connected = source !== "offline";
   const mood = clusterMood(groups, connected);
   const working = groups.filter((g) => g.active.length > 0);
-  const approvals = groups.reduce((n, g) => n + g.approvals.length, 0);
+  const approvals = nodes.reduce(
+    (n, node) => n + node.pendingApprovals.filter((a) => a.status === "pending").length,
+    0,
+  );
 
   useEffect(() => {
     document.body.classList.add("is-transparent");

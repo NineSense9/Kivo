@@ -169,7 +169,7 @@ test("v0.8.0 Cloud cross-machine CUA control plane: inspect, commit gate, approv
     assert.equal(treeData.redactedPasswords, 1);
     assert.equal(treeData.controls.length, 3);
 
-    // 2. Remote start -> pauses at irreversible commit gate
+    // 2. Remote start -> pauses at irreversible commit gate & surfaces in unified 审批中心
     const startRes = await fetch(`${baseUrl}/api/nodes/win-theresa-win32/cua/run`, {
       method: "POST",
       headers,
@@ -187,15 +187,21 @@ test("v0.8.0 Cloud cross-machine CUA control plane: inspect, commit gate, approv
     assert.equal(startBody.run.state, "waiting_commit_approval");
     assert.equal(exec.executed.some((s) => s.targetName === "发送(S)"), false);
 
-    // 3. Remote approve -> executes 发送(S) once & completes
+    await waitFor(() =>
+      cloud
+        .getClusterSnapshot()
+        .nodes.some((n) => n.cuaActive && n.pendingApprovals.some((a) => a.approvalId === `cua-${startBody.run.runId}` && a.status === "pending")),
+    );
+
+    // 3. Approve directly via unified 审批中心 (/api/approvals/:nodeId/:id/resolve) -> executes 发送(S) once & completes
     const approveRes = await fetch(
-      `${baseUrl}/api/nodes/win-theresa-win32/cua/runs/${startBody.run.runId}/approve`,
+      `${baseUrl}/api/approvals/win-theresa-win32/cua-${startBody.run.runId}/resolve`,
       { method: "POST", headers, body: JSON.stringify({ allow: true }) },
     );
     assert.equal(approveRes.status, 200);
-    const approveBody = (await approveRes.json()) as { ok: boolean; run: CuaRunSnapshot };
-    assert.equal(approveBody.run.state, "completed");
+    await waitFor(() => daemon.cua.getRun(startBody.run.runId)?.state === "completed");
     assert.equal(exec.executed.filter((s) => s.targetName === "发送(S)").length, 1);
+    await waitFor(() => cloud.getClusterSnapshot().nodes.every((n) => !n.cuaActive));
 
     // 4. Remote global emergency stop halts waiting creator-publish run
     const pubRes = await fetch(`${baseUrl}/api/nodes/win-theresa-win32/cua/run`, {

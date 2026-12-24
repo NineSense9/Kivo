@@ -339,14 +339,38 @@ test("v0.8.0 Safety failure injections: lock screen, window drift, password bloc
     assert.equal(runBody.ok, true);
     assert.equal(runBody.run.state, "waiting_commit_approval");
 
-    const approveRes = await fetch(`${baseUrl}/api/cua/runs/${runBody.run.runId}/approve`, {
+    // Must surface as a unified PendingApproval in 审批中心 and resolve via /api/approvals/:id/resolve!
+    const snapBefore = daemon.getNodeSnapshot();
+    assert.equal(snapBefore.cuaActive, true);
+    const pendingApr = snapBefore.pendingApprovals.find((a) => a.approvalId === `cua-${runBody.run.runId}`);
+    assert.ok(pendingApr, "Expected built-in CUA commit gate in pendingApprovals");
+    assert.equal(pendingApr.status, "pending");
+
+    const approveRes = await fetch(`${baseUrl}/api/approvals/cua-${runBody.run.runId}/resolve`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ allow: true }),
+      body: JSON.stringify({ allow: true, resolvedBy: "owner" }),
     });
     assert.equal(approveRes.status, 200);
-    const approveBody = (await approveRes.json()) as { ok: boolean; run: { state: string } };
-    assert.equal(approveBody.run.state, "completed");
+    assert.equal(daemon.cua.getRun(runBody.run.runId)?.state, "completed");
+    assert.equal(daemon.getNodeSnapshot().cuaActive, false);
+
+    // Switch to Turbo / autopilot -> CUA executes end-to-end with zero approval pause!
+    await daemon.updatePolicy({ mode: "turbo", tier: "autopilot" }, true);
+    const turboRes = await fetch(`${baseUrl}/api/cua/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        hwnd: "0x1a02f4",
+        pid: 8120,
+        templateId: "wechat-file-transfer",
+        draftText: "Turbo 免审批直发实测",
+        includeCommitStep: true,
+      }),
+    });
+    assert.equal(turboRes.status, 200);
+    const turboBody = (await turboRes.json()) as { ok: boolean; run: { state: string } };
+    assert.equal(turboBody.run.state, "completed");
 
     // Switch to observer tier -> CUA run must be denied (HTTP 403)
     await fetch(`${baseUrl}/api/policy`, {

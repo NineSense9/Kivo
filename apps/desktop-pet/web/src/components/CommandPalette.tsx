@@ -98,6 +98,18 @@ export function CommandPalette({
         },
       },
       {
+        id: "act-cua-diag",
+        group: "快捷操作",
+        label: "桌面无障碍诊断",
+        sub: "查看内置桌面操作的窗口控件树、脱敏规则与急停调试",
+        keywords: "cua uia window desktop 桌面 窗口 无障碍 诊断 急停",
+        icon: <Cpu style={{ width: 16, height: 16, color: "#f59e0b" }} />,
+        run: () => {
+          onClose();
+          navigate("/cua");
+        },
+      },
+      {
         id: "act-mgr",
         group: "快捷操作",
         label: "管理显示的 Agent（开启 / 隐藏）",

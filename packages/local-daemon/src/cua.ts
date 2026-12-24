@@ -194,6 +194,7 @@ export interface StartCuaRunInput {
   draftTitle?: string;
   attachmentPath?: string;
   includeCommitStep?: boolean;
+  autoCommit?: boolean;
   steps?: CuaActionStep[];
   ttlSec?: number;
   maxSteps?: number;
@@ -303,7 +304,7 @@ export class LocalCuaController {
     this.runs.set(runId, run);
     this.onChange?.();
 
-    await this.advanceRun(run, false);
+    await this.advanceRun(run, Boolean(input.autoCommit), Boolean(input.autoCommit));
     return run;
   }
 
@@ -324,7 +325,7 @@ export class LocalCuaController {
     run.updatedAt = new Date().toISOString();
     this.onChange?.();
 
-    await this.advanceRun(run, true);
+    await this.advanceRun(run, true, false);
     return run;
   }
 
@@ -366,7 +367,11 @@ export class LocalCuaController {
     return count;
   }
 
-  private async advanceRun(run: CuaRunSnapshot, commitApprovedForCurrentStep: boolean): Promise<void> {
+  private async advanceRun(
+    run: CuaRunSnapshot,
+    commitApprovedForCurrentStep: boolean,
+    autoCommitAll = false,
+  ): Promise<void> {
     let allowCommitOnce = commitApprovedForCurrentStep;
 
     while (run.currentStepIndex < run.steps.length) {
@@ -390,8 +395,8 @@ export class LocalCuaController {
         return;
       }
 
-      // Hard Gate: Pause BEFORE executing any irreversible external commit unless explicitly approved
-      if (risk === "irreversible_commit" && !allowCommitOnce) {
+      // Hard Gate: Pause BEFORE executing any irreversible external commit unless approved or in Turbo mode
+      if (risk === "irreversible_commit" && !allowCommitOnce && !autoCommitAll) {
         const nowIso = new Date().toISOString();
         run.state = "waiting_commit_approval";
         run.pendingCommitStep = {

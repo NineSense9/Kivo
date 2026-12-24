@@ -203,6 +203,7 @@ export interface MachineNode {
   adapters: AgentDiscoveryResult[];
   sessions: AgentSessionSnapshot[];
   pendingApprovals: PendingApproval[];
+  cuaActive?: boolean;
 }
 
 export type ArtifactRule = { output: string; source?: string; collect?: true };
@@ -645,6 +646,7 @@ export type WireMessage =
       adapters: AgentDiscoveryResult[];
       sessions: AgentSessionSnapshot[];
       pendingApprovals: PendingApproval[];
+      cuaActive?: boolean;
     }
   | {
       type: "event";

@@ -1,7 +1,8 @@
 import {PermissionMode} from "../components/PermissionMode";
-import { ChevronRight, Minus, Phone, RefreshCw, Search, Square, X } from "lucide-react";
+import { ChevronRight, Minus, OctagonX, Phone, RefreshCw, Search, Square, X } from "lucide-react";
 import { desktop } from "../lib/desktop";
 import { fmtTps } from "../lib/format";
+import { useKivo } from "../lib/store";
 
 interface TopbarProps {
   crumbs: string[];
@@ -13,6 +14,8 @@ interface TopbarProps {
 }
 
 export function Topbar({ crumbs, workingCount, totalTps, onRefresh, onCall, onOpenSearch }: TopbarProps) {
+  const { nodes, cuaEmergencyStop } = useKivo();
+  const cuaActive = nodes.some((n) => n.cuaActive);
   return (
     <header className="topbar">
       <div className="crumbs">
@@ -24,6 +27,17 @@ export function Topbar({ crumbs, workingCount, totalTps, onRefresh, onCall, onOp
         ))}
       </div>
       <div className="spacer" />
+      {cuaActive && (
+        <button
+          type="button"
+          className="btn sm cua-stop-btn no-drag"
+          onClick={() => void cuaEmergencyStop("顶栏急停")}
+          title="立即停止当前桌面窗口操作并撤销授权 (Ctrl+Shift+Esc)"
+        >
+          <OctagonX />
+          急停桌面
+        </button>
+      )}
       <PermissionMode compact/><button type="button" className="topbar-search no-drag" onClick={onOpenSearch} title="快速搜索 Agent、会话与命令 (Ctrl+K)">
         <Search style={{ width: 13, height: 13 }} />
         <span>快速跳转…</span>

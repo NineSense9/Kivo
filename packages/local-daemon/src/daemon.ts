@@ -236,9 +236,43 @@ export class KivoLocalDaemon {
       nodeId: this.nodeId,
       executor: options.cuaExecutor,
       onChange: () => {
+        this.syncCuaApprovals();
         this.broadcastSnapshot();
+        this.syncToCloud();
       },
     });
+  }
+
+  private isTurboPolicy(): boolean {
+    return this.policy.mode === "turbo" || this.policy.tier === "autopilot";
+  }
+
+  private syncCuaApprovals(): void {
+    for (const run of this.cua.listRuns()) {
+      const approvalId = `cua-${run.runId}`;
+      const existing = this.pendingApprovals.get(approvalId);
+      if (run.state === "waiting_commit_approval" && run.pendingCommitStep) {
+        if (!existing || existing.status === "pending") {
+          this.pendingApprovals.set(approvalId, {
+            approvalId,
+            nodeId: this.nodeId,
+            adapterType: "cua",
+            sessionId: run.runId,
+            actionClass: "desktop_cua",
+            status: "pending",
+            title: `桌面外部提交 · ${run.pendingCommitStep.label}`,
+            targetPath: `${run.grant.title} (${run.grant.processName})`,
+            detail: `草稿已在「${run.grant.title}」预填完毕。批准后将触发不可逆提交控件「${run.pendingCommitStep.targetName ?? run.pendingCommitStep.label}」；拒绝将保留当前草稿并立即撤销窗口授权。`,
+            createdAt: existing?.createdAt ?? run.updatedAt,
+            expiresAt: run.grant.expiresAt,
+          });
+        }
+      } else if (existing && existing.status === "pending") {
+        existing.status = run.state === "completed" ? "approved" : "denied";
+        existing.resolvedAt = new Date().toISOString();
+        existing.resolvedBy = existing.resolvedBy ?? "kivo-cua";
+      }
+    }
   }
 
   registerAdapter(adapter: AgentAdapter): void {
@@ -301,6 +335,7 @@ export class KivoLocalDaemon {
         ? {...a,capabilities:{...a.capabilities,artifactCollect:true}} : a),
       sessions,
       pendingApprovals: [...this.pendingApprovals.values()],
+      cuaActive: this.cua.hasActiveRun(),
     };
   }
 
@@ -708,9 +743,32 @@ export class KivoLocalDaemon {
         } catch {allow=false;}
       }
     }
+    let cuaCommitRunId: string | undefined;
+    if (approvalId.startsWith("cua-")) {
+      const runId = approvalId.slice(4);
+      const run = this.cua.getRun(runId);
+      if (!run || run.state !== "waiting_commit_approval") {
+        allow = false;
+      } else {
+        if (allow) {
+          const evalRes = evaluatePolicy(this.policy, {
+            nodeId: this.nodeId,
+            adapterType: "cua",
+            actionClass: "desktop_cua",
+            command: run.title,
+          });
+          if (evalRes.decision === "deny") allow = false;
+        }
+        cuaCommitRunId = runId;
+      }
+    }
     approval.status = allow ? "approved" : "denied";
     approval.resolvedBy = resolvedBy;
     approval.resolvedAt = new Date().toISOString();
+
+    if (cuaCommitRunId) {
+      await this.cua.approveCommit(cuaCommitRunId, allow).catch(() => undefined);
+    }
 
     this.emitEvent({
       adapterType: approval.adapterType,
@@ -1037,6 +1095,7 @@ export class KivoLocalDaemon {
       adapters: node.adapters,
       sessions: node.sessions,
       pendingApprovals: node.pendingApprovals,
+      cuaActive: node.cuaActive,
     };
     this.cloudWs.send(JSON.stringify(msg));
   }
@@ -1277,7 +1336,11 @@ export class KivoLocalDaemon {
                       command: String(msg.params.cua?.draftText ?? msg.params.cua?.workflowTitle ?? ""),
                     });
                     if (evalRes.decision === "deny") throw Error(`CUA denied by local policy: ${evalRes.reason}`);
-                    return this.cua.startRun((msg.params.cua ?? {}) as unknown as StartCuaRunInput);
+                    const rawInput = (msg.params.cua ?? {}) as unknown as StartCuaRunInput;
+                    return this.cua.startRun({
+                      ...rawInput,
+                      autoCommit: rawInput.autoCommit ?? this.isTurboPolicy(),
+                    });
                   })()
               : msg.method === "cua_approve"
                 ? await this.cua.approveCommit(String(msg.params.cua?.runId ?? ""), Boolean(msg.params.cua?.allow))
@@ -1518,7 +1581,10 @@ export class KivoLocalDaemon {
             sendJson(res, 403, { error: `桌面操控被策略拒绝：${evalRes.reason}` });
             return;
           }
-          const run = await this.cua.startRun(body);
+          const run = await this.cua.startRun({
+            ...body,
+            autoCommit: body.autoCommit ?? this.isTurboPolicy(),
+          });
           sendJson(res, 200, { ok: true, run });
           return;
         }

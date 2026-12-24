@@ -51,7 +51,7 @@ const TITLES: Record<string, string> = {
   dispatch: "派发任务",
   approvals: "审批中心",
   chat: "对话与呼叫",
-  cua: "桌面操控",
+  cua: "桌面无障碍诊断",
   devices: "设备中心",
   models: "模型与语音接入",
   policy: "权限策略",
@@ -60,7 +60,7 @@ const TITLES: Record<string, string> = {
 };
 
 export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p: string) => void }) {
-  const { nodes, settings, refresh, source, link, authLocked } = useKivo();
+  const { nodes, settings, refresh, source, link, authLocked, cuaEmergencyStop } = useKivo();
   const [calling, setCalling] = useState(false);
   const [managingAgents, setManagingAgents] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -71,7 +71,10 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
     [allGroups, settings.hiddenAgents],
   );
   const hiddenCount = Math.max(0, allGroups.length - groups.length);
-  const approvals = groups.reduce((n, g) => n + g.approvals.length, 0);
+  const approvals = useMemo(
+    () => nodes.reduce((n, node) => n + node.pendingApprovals.filter((a) => a.status === "pending").length, 0),
+    [nodes],
+  );
   const working = groups.filter((g) => g.active.length > 0).length;
   const totalTps = groups.reduce((n, g) => n + g.tokPerSec, 0);
 
@@ -84,17 +87,20 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
     };
   }, [navigate]);
 
-  // Ctrl+K / Cmd+K opens quick command palette
+  // Ctrl+K / Cmd+K opens quick command palette; Ctrl+Shift+Esc triggers built-in CUA emergency stop from anywhere
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCmdOpen((v) => !v);
+      } else if (e.ctrlKey && e.shiftKey && e.key === "Escape") {
+        e.preventDefault();
+        void cuaEmergencyStop("全局快捷键 Ctrl+Shift+Esc 急停");
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [cuaEmergencyStop]);
 
   const page = route[0] ?? "";
   useEffect(() => {

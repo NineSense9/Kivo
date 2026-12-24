@@ -416,6 +416,7 @@ export function SettingsPage({ section, navigate }: { section: string; navigate:
           {go("权限策略", "policy", "审批规则和目录范围")}
           {go("告警通道", "alerts", "通知方式与投递记录")}
           {go("设备访问", "devices", "配对、撤销访问与密码锁")}
+          {go("桌面无障碍诊断", "cua", "内置桌面操作的窗口无障碍树、密码框脱敏与急停调试")}
         </div>
       )}
       {section === "data" && (

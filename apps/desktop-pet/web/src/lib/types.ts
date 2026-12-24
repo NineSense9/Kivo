@@ -123,6 +123,7 @@ export interface MachineNode {
   adapters: AgentDiscoveryResult[];
   sessions: AgentSessionSnapshot[];
   pendingApprovals: PendingApproval[];
+  cuaActive?: boolean;
 }
 
 export type PermissionTier = "observer" | "copilot" | "autopilot";
@@ -339,9 +340,9 @@ export interface VoiceStreamEvent {
 }
 
 export interface ChatActionOutcome {
-  type: "dispatch" | "resolve_approval";
+  type: "dispatch" | "resolve_approval" | "cua" | "cua_stop";
   ok: boolean;
-  status: "dispatched" | "queued" | "requires_approval" | "resolved" | "denied" | "error";
+  status: "dispatched" | "queued" | "requires_approval" | "resolved" | "denied" | "error" | "stopped";
   summary: string;
   detail?: string;
   approvalId?: string;

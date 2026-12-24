@@ -75,9 +75,9 @@ export interface AlertChannelConfig {
 }
 
 export interface ChatActionOutcome {
-  type: "dispatch" | "resolve_approval";
+  type: "dispatch" | "resolve_approval" | "cua" | "cua_stop";
   ok: boolean;
-  status: "dispatched" | "queued" | "requires_approval" | "resolved" | "denied" | "error";
+  status: "dispatched" | "queued" | "requires_approval" | "resolved" | "denied" | "error" | "stopped";
   summary: string;
   detail?: string;
   approvalId?: string;
@@ -876,8 +876,9 @@ export class KivoCloudServer {
     const memoBlock = formatMemoryForPrompt(this.memory);
     return [
       this.voiceConfig.llm.systemPrompt || DEFAULT_VOICE_SYSTEM_PROMPT,
-      "仅当用户本轮口头明确指定了派发目标设备、Agent 类型和具体任务内容时，才可调用工具或在句末追加 <kivo_action> 标签；普通查询状态或闲聊绝不派发任务。",
+      "仅当用户本轮口头明确指定了派发目标设备、Agent 类型和具体任务内容，或明确要求操作某台电脑的桌面窗口（如微信文件传输助手、创作者中心、弹窗）时，才可调用工具或在句末追加 <kivo_action> 标签；普通查询状态或闲聊绝不派发任务。",
       "若在级联模式派发任务，请在句末使用：<kivo_action>{\"type\":\"dispatch\",\"adapterType\":\"目标Agent类型\",\"prompt\":\"具体任务\",\"nodeId\":\"目标设备ID\"}</kivo_action>。",
+      "若在级联模式操作桌面窗口，请在句末使用：<kivo_action>{\"type\":\"cua\",\"nodeId\":\"目标设备ID或名称\",\"windowTitleHint\":\"窗口关键词如微信\",\"templateId\":\"wechat-file-transfer|creator-publish-gate|desktop-draft-fill|gui-error-locator\",\"draftText\":\"要预填的内容\"}</kivo_action>；若用户要求立刻停止桌面操作则使用：<kivo_action>{\"type\":\"cua_stop\"}</kivo_action>。",
       "你是调度总管，不直接编辑文件；所有敏感授权必须由用户通过审批中心确认。",
       memoBlock,
       "[当前实时集群状态]",
@@ -1147,6 +1148,7 @@ export class KivoCloudServer {
         const msg = `在 ${target.displayName} 上未找到包含「${args.windowTitleHint}」的已打开窗口`;
         return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "denied", summary: msg } };
       }
+      const isTurbo = this.policy.mode === "turbo" || this.policy.tier === "autopilot";
       const startRpc = await this.requestNodeRpc(target.nodeId, "cua_start", {
         cua: {
           hwnd: matched.hwnd,
@@ -1156,6 +1158,7 @@ export class KivoCloudServer {
           draftTitle: typeof args.draftTitle === "string" ? args.draftTitle : undefined,
           attachmentPath: typeof args.attachmentPath === "string" ? args.attachmentPath : undefined,
           includeCommitStep: true,
+          autoCommit: isTurbo,
         },
       });
       if (startRpc.error || !startRpc.result) {
@@ -1164,16 +1167,18 @@ export class KivoCloudServer {
       }
       const run = startRpc.result as { runId: string; state: string; pendingCommitStep?: { label: string } };
       const waiting = run.state === "waiting_commit_approval";
+      const approvalId = waiting ? `cua-${run.runId}` : undefined;
       const summary = waiting
-        ? `已在 ${target.displayName}「${matched.title}」完成草稿预填，正停在「${run.pendingCommitStep?.label ?? "最终提交"}」等待你在桌面操控台确认`
+        ? `已在 ${target.displayName}「${matched.title}」完成草稿预填，正停在「${run.pendingCommitStep?.label ?? "最终提交"}」等待你在审批中心确认`
         : `已在 ${target.displayName}「${matched.title}」完成受控桌面操作（状态：${run.state}）`;
       return {
-        result: { ok: true, runId: run.runId, state: run.state, nodeId: target.nodeId, windowTitle: matched.title, summary },
+        result: { ok: true, runId: run.runId, approvalId, state: run.state, nodeId: target.nodeId, windowTitle: matched.title, summary },
         notice: {
           type: "cua",
           ok: true,
           status: waiting ? "requires_approval" : "dispatched",
           summary,
+          approvalId,
         },
       };
     }
@@ -1203,6 +1208,8 @@ export class KivoCloudServer {
       "请结合下方实时多机集群数据，用自然、简洁、准确的中文回答用户问题。",
       "仅当用户本条指令明确包含派发、节点 ID、Agent 和任务原文时，请在回答末尾追加一行动作标签（普通问答、闲聊或查询状态时严禁输出标签）：",
       '- 派发任务：<kivo_action>{"type":"dispatch","adapterType":"设备上可派活的类型标识","prompt":"具体任务说明","workspacePath":"目标设备的绝对目录","nodeId":"目标设备ID"}</kivo_action>',
+      '- 受控桌面窗口操作（仅当用户明确要求操作微信文件传输助手、发布窗口或桌面应用时）：<kivo_action>{"type":"cua","nodeId":"目标设备ID或名称","windowTitleHint":"窗口关键词(如微信/Edge/记事本)","templateId":"wechat-file-transfer|creator-publish-gate|desktop-draft-fill|gui-error-locator","draftText":"要填入的文本","draftTitle":"可选作品标题"}</kivo_action>',
+      '- 急停桌面操作：<kivo_action>{"type":"cua_stop"}</kivo_action>',
       "所有授权、审批请引导到审批中心。",
       "有多个可能的目标时先询问用户。严格保留用户指定的设备与目录，不能猜测目录。",
       "输出动作标签前先简短说明即将提交什么操作（系统会自动执行并附带真实策略校验结果，切勿编造执行结果）。",
@@ -1222,6 +1229,15 @@ export class KivoCloudServer {
         if(!sent && a.type==="dispatch" && /^(?:请|帮我|请帮我)?(?:派发|派给|让.+执行|调度|dispatch\b)/i.test(message.trim())
           && [a.prompt,a.nodeId,a.adapterType].every(x=>typeof x==="string"&&x.trim()&&message.toLowerCase().includes(x.toLowerCase()))
           && (!a.workspacePath||message.includes(a.workspacePath))){
+          sent=true;
+          return "<kivo_action>"+JSON.stringify(a)+"</kivo_action>";
+        }
+        if(!sent && a.type==="cua" && typeof a.windowTitleHint==="string" && a.windowTitleHint.trim()
+          && /(?:微信|传输助手|发布|创作者|窗口|桌面|预填|填入|发到|发给|报错|弹窗)/i.test(message)){
+          sent=true;
+          return "<kivo_action>"+JSON.stringify(a)+"</kivo_action>";
+        }
+        if(!sent && a.type==="cua_stop" && /(?:急停|停下|停止桌面|撤销桌面|stop)/i.test(message)){
           sent=true;
           return "<kivo_action>"+JSON.stringify(a)+"</kivo_action>";
         }
@@ -1329,6 +1345,28 @@ export class KivoCloudServer {
           summary: `已${allow ? "批准" : "拒绝"}审批 ${approvalId}`,
           approvalId,
         });
+      } else if (parsed.type === "cua") {
+        const out = await this.executeVoiceTool("start_cua_workflow", parsed);
+        if (out.notice) {
+          actions.push({
+            type: "cua",
+            ok: out.notice.ok,
+            status: (out.notice.status as ChatActionOutcome["status"]) ?? "error",
+            summary: out.notice.summary,
+            detail: out.notice.detail,
+            approvalId: out.notice.approvalId,
+          });
+        }
+      } else if (parsed.type === "cua_stop") {
+        const out = await this.executeVoiceTool("emergency_stop_cua", parsed);
+        if (out.notice) {
+          actions.push({
+            type: "cua_stop",
+            ok: true,
+            status: "stopped",
+            summary: out.notice.summary,
+          });
+        }
       }
     }
 
@@ -3048,6 +3086,7 @@ export class KivoCloudServer {
               node.sessions = msg.sessions;
               this.usage.capture(boundNodeId,node.sessions);
               node.pendingApprovals = msg.pendingApprovals;
+              node.cuaActive = Boolean(msg.cuaActive);
               this.observeApprovals(boundNodeId);
               this.broadcastCluster();
               void this.hiveManager.tick();

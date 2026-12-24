@@ -1,5 +1,5 @@
 import { ChevronDown, Check, Clock3, FolderOpen, ShieldCheck, X } from "lucide-react";
-import { AgentBot, Empty, useToast } from "../components/ui";
+import { AgentBot, Empty, KivoAvatar, useToast } from "../components/ui";
 import { agentMeta } from "../lib/agents";
 import { fmtClock, relTime } from "../lib/format";
 import { hashQuery } from "../lib/router";
@@ -62,7 +62,11 @@ export function Approvals() {
             const remain = Math.max(0, (Date.parse(a.expiresAt) - Date.now()) / 1000);
             return (
               <div key={JSON.stringify([node.nodeId, a.approvalId])} className="card approval-pending">
-                <AgentBot type={a.adapterType} state="waiting_approval" size={60} shadow={false} />
+                {a.adapterType === "cua" ? (
+                  <KivoAvatar mood="waiting_approval" size={52} shadow={false} />
+                ) : (
+                  <AgentBot type={a.adapterType} state="waiting_approval" size={60} shadow={false} />
+                )}
                 <div style={{ minWidth: 0 }}>
                   <div className="hstack" style={{ gap: 8, flexWrap: "wrap" }}>
                     <span style={{ fontWeight: 800, fontSize: 15 }}>{/^Dispatch to /i.test(a.title) ? agentMeta(a.adapterType).name+" · "+(ACTION_LABEL[a.actionClass]??a.actionClass) : a.title}</span>
@@ -108,7 +112,11 @@ export function Approvals() {
             {history.map(({ a, node }) => (
               <details key={JSON.stringify([node.nodeId, a.approvalId])} className="approval-history">
                 <summary className="feed-item">
-                <AgentBot type={a.adapterType} state={a.status === "approved" ? "done" : "paused"} size={28} shadow={false} />
+                {a.adapterType === "cua" ? (
+                  <KivoAvatar mood={a.status === "approved" ? "done" : "idle"} size={26} shadow={false} />
+                ) : (
+                  <AgentBot type={a.adapterType} state={a.status === "approved" ? "done" : "paused"} size={28} shadow={false} />
+                )}
                 <div style={{ minWidth: 0 }}>
                   <div className="feed-title truncate">{/^Dispatch to /i.test(a.title) ? agentMeta(a.adapterType).name+" · "+(ACTION_LABEL[a.actionClass]??a.actionClass) : a.title}</div>
                   <div className="feed-sub truncate">

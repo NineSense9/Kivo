@@ -59,6 +59,14 @@ const KNOWN: Record<string, AgentMeta> = {
     accent: "#38bdf8",
     blurb: "AI 原生代码编辑器，支持多文件 Composer 与后台 Agent",
   },
+  cua: {
+    type: "cua",
+    name: "桌面操作",
+    short: "CUA",
+    vendor: "Kivo 内置",
+    accent: "#f59e0b",
+    blurb: "Kivo 内置的受控 Windows UIA 桌面操作能力",
+  },
 };
 
 export const AGENT_ORDER = ["antigravity", "dsh", "codex", "workbuddy"];

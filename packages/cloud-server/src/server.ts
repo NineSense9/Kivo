@@ -113,6 +113,7 @@ interface PersistedCloudConfig {
   preferences?: {
     hiddenAgents?: string[];
     sessionMeta?: Record<string, SessionCustomMeta>;
+    memory?: { version: number; updatedAt: number; anchor?: string; entries: Array<{id:string; category:string; text:string; enabled?:boolean; version?:number; updatedAt?:number}> };
   };
   auth?: PersistedAuthConfig;
 }
@@ -311,6 +312,7 @@ export class KivoCloudServer {
   private alerts: AlertChannelConfig;
   private hiddenAgents: string[] = [];
   private sessionMeta: Record<string, SessionCustomMeta> = {};
+  private memory?: PersistedCloudConfig["preferences"] extends infer P ? P extends { memory?: infer M } ? M : never : never;
   private adminPasswordHash?: string;
   private sessionSecret: string;
   private requirePairing = false;
@@ -377,6 +379,7 @@ export class KivoCloudServer {
       saved.preferences?.sessionMeta && typeof saved.preferences.sessionMeta === "object"
         ? { ...saved.preferences.sessionMeta }
         : {};
+    this.memory = saved.preferences?.memory;
     this.sessionSecret = saved.auth?.sessionSecret || crypto.randomBytes(32).toString("hex");
     const envAdminPwd = options.adminPassword ?? process.env.KIVO_ADMIN_PASSWORD;
     this.adminPasswordHash = saved.auth?.adminPasswordHash ?? (envAdminPwd ? hashPassword(envAdminPwd) : undefined);
@@ -472,6 +475,7 @@ export class KivoCloudServer {
         preferences: {
           hiddenAgents: this.hiddenAgents,
           sessionMeta: this.sessionMeta,
+          ...(this.memory ? { memory: this.memory } : {}),
         },
         auth: {
           adminPasswordHash: this.adminPasswordHash,
@@ -589,6 +593,7 @@ export class KivoCloudServer {
       preferences: {
         hiddenAgents: this.hiddenAgents,
         sessionMeta: this.sessionMeta,
+        ...(this.memory ? { memory: this.memory } : {}),
       },
       hives: this.hiveManager.listHives(),
       alertsConfigured: {
@@ -1691,11 +1696,21 @@ export class KivoCloudServer {
           const body = (await readJsonBody(req)) as {
             hiddenAgents?: unknown;
             sessionMeta?: Record<string, SessionCustomMeta>;
+            memory?: unknown;
           };
           if (Array.isArray(body.hiddenAgents)) {
             this.hiddenAgents = [
               ...new Set(body.hiddenAgents.filter((x): x is string => typeof x === "string" && x.trim().length > 0)),
             ];
+          }
+          if (body.memory && typeof body.memory === "object" && !Array.isArray(body.memory)) {
+            const m = body.memory as any;
+            const entries = Array.isArray(m.entries) ? m.entries.slice(0, 500).map((e:any) => ({
+              id: String(e?.id || "").slice(0,120), category: String(e?.category || "其他").slice(0,40),
+              text: String(e?.text || "").replace(/(?:api[_ -]?key|token|password|secret)\s*[:=]\s*[^\s,;]+/gi, "").slice(0,500),
+              enabled: e?.enabled !== false, version: Number(e?.version) || 1, updatedAt: Number(e?.updatedAt) || Date.now(),
+            })).filter((e:any) => e.id && e.text) : [];
+            this.memory = { version: Number(m.version) || 1, updatedAt: Number(m.updatedAt) || Date.now(), anchor: String(m.anchor || "").slice(0,1000), entries } as any;
           }
           if (body.sessionMeta && typeof body.sessionMeta === "object" && !Array.isArray(body.sessionMeta)) {
             const clean: Record<string, SessionCustomMeta> = {};
@@ -1711,7 +1726,7 @@ export class KivoCloudServer {
           }
           await this.persistConfig();
           this.broadcastCluster();
-          sendJson(res, 200, { ok: true, hiddenAgents: this.hiddenAgents, sessionMeta: this.sessionMeta });
+          sendJson(res, 200, { ok: true, hiddenAgents: this.hiddenAgents, sessionMeta: this.sessionMeta, memory: this.memory });
           return;
         }
 

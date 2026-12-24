@@ -4,6 +4,7 @@ import {
   Info,
   ArrowLeft,
   BookOpen,
+  Brain,
   ChartNoAxesCombined,
   ChevronsLeft,
   ChevronsRight,
@@ -239,7 +240,8 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
           </div>
           {item("sessions", "会话库", <History />)}
           {item("prompts", "提示词库", <BookOpen />)}
-          {item("extensions", "扩展管理", <Puzzle />)}
+          {item("memory", "用户备忘录", <Brain />)}
+          {item("extensions", "Skill Hub", <Puzzle />)}
           {item("accounts", "账号与额度", <KeyRound />)}
           {item("usage", "用量分析", <ChartNoAxesCombined />)}
         </div>

@@ -146,7 +146,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
       content = <Extensions groups={groups} navigate={navigate} />;
       break;
     case "memory":
-      content = <Memory />;
+      content = <Memory navigate={navigate} />;
       break;
     case "usage":
       content = <Usage groups={groups} navigate={navigate} />;

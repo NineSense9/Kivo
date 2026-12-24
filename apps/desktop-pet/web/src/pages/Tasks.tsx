@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Copy,
   Folder,
+  Hexagon,
   Inbox,
   Monitor,
   Plus,
@@ -420,6 +421,12 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
         >
           <RefreshCw />
         </button>
+        {!standalone && (
+          <button className="btn sm" onClick={() => navigate("/hive")}>
+            <Hexagon size={14} />
+            蜂巢协同
+          </button>
+        )}
         <button className="btn sm" onClick={() => navigate("/deliveries")}>
           派发记录与后台
         </button>

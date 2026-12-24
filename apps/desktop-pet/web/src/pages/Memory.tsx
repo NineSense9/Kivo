@@ -1,12 +1,449 @@
-import { useEffect, useState } from "react";
-import { Brain, Plus, Save, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  Brain,
+  Check,
+  Cloud,
+  Edit3,
+  MessageSquareText,
+  Plus,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
 import { Head } from "../components/Desk";
 import { desktop } from "../lib/desktop";
+import { relTime } from "../lib/format";
 import { useKivo } from "../lib/store";
-import { mergeMemoryDocument, type MemoryDocument } from "../../../../../packages/protocol/src/memory";
+import {
+  MEMORY_CATEGORIES,
+  mergeMemoryDocument,
+  sanitizeDocument,
+  type MemoryDocument,
+  type MemoryEntry,
+} from "../../../../../packages/protocol/src/memory";
 
-type Entry={id:string;category:string;text:string;enabled:boolean;version:number;updatedAt:number};
-export function Memory(){const {settings,link}=useKivo(); const [items,setItems]=useState<Entry[]>([]),[anchor,setAnchor]=useState(""),[message,setMessage]=useState(""),[busy,setBusy]=useState(false);
- useEffect(()=>{void (async()=>{const local=await desktop?.memory?.("get"); let doc=local as MemoryDocument|undefined; if(link.cloud==="online"&&settings.cloudToken){try{const r=await fetch(`${settings.cloudUrl.replace(/\/+$/,"")}/api/cluster`,{headers:{Authorization:`Bearer ${settings.cloudToken}`}}); const snap=await r.json(); if(snap?.preferences?.memory) doc=mergeMemoryDocument(doc||{version:1,updatedAt:0,entries:[]},snap.preferences.memory); }catch{ /* keep local */ }} if(doc){setItems(doc.entries||[]);setAnchor(doc.anchor||""); await desktop?.memory?.("save",doc)}})()},[link.cloud,settings.cloudUrl,settings.cloudToken]);
- const save=async()=>{setBusy(true);try{const d=await desktop?.memory?.("save",{version:1,anchor,entries:items});setItems(d?.entries||items); if(link.cloud==="online"&&settings.cloudToken){await fetch(`${settings.cloudUrl.replace(/\/+$/,"")}/api/preferences`,{method:"PUT",headers:{"Content-Type":"application/json",Authorization:`Bearer ${settings.cloudToken}`},body:JSON.stringify({memory:d})}).catch(()=>undefined)} setMessage("备忘录已保存，敏感内容会自动拦截，并已尝试同步控制面")}catch(e){setMessage(e instanceof Error?e.message:"保存失败")}finally{setBusy(false)}};
- return <div className="page-inner workdesk"><Head title="用户备忘录"><button className="btn" onClick={()=>setItems(v=>[...v,{id:crypto.randomUUID(),category:"偏好",text:"",enabled:true,version:1,updatedAt:Date.now()}])}><Plus/>添加条目</button><button className="btn primary" disabled={busy} onClick={()=>void save()}><Save/>保存备忘录</button></Head><div className="desk-meta">备忘录独立保存在 Kivo 本机，可编辑、停用和跨设备合并。API Key、Token、密码等敏感内容会在写入前拦截。</div>{message&&<p role="status" className="banner info">{message}</p>}<section className="card memory-panel"><div className="card-head"><div className="card-title"><Brain/>长期陪伴锚点</div><span className="card-sub">本地明文 · 请勿粘贴密钥</span></div><textarea className="textarea" rows={3} value={anchor} onChange={e=>setAnchor(e.target.value)} placeholder="当前目标、长期项目和需要持续记住的约束…"/></section><div className="pref-list">{items.map((x,i)=><div className="memory-row" key={x.id}><input className="input memory-category" value={x.category} onChange={e=>setItems(v=>v.map((y,j)=>j===i?{...y,category:e.target.value}:y))}/><textarea className="textarea" rows={2} value={x.text} onChange={e=>setItems(v=>v.map((y,j)=>j===i?{...y,text:e.target.value}:y))}/><button className={"switch "+(x.enabled?"on":"")} aria-label="启用备忘录条目" onClick={()=>setItems(v=>v.map((y,j)=>j===i?{...y,enabled:!y.enabled}:y))}/><button className="btn icon" aria-label="删除条目" onClick={()=>setItems(v=>v.filter((_,j)=>j!==i))}><Trash2/></button></div>)}</div></div>}
+const DEMO_MEMORY: MemoryDocument = {
+  version: 5,
+  updatedAt: Date.now() - 12 * 60_000,
+  anchor:
+    "PC 全能力优先打磨，手机端最后收官。Kivo 定位是多机多 Agent 总管，不直接替用户写代码；交付前必须经单测、双节点与深浅主题截图核验。",
+  entries: [
+    {
+      id: "demo-1",
+      category: "操作习惯与工作流",
+      text: "默认保留同一条长期陪伴主对话流；长任务完成后先给精炼结论和可点击文件路径，不堆砌冗长过程。",
+      enabled: true,
+      version: 2,
+      updatedAt: Date.now() - 40 * 60_000,
+    },
+    {
+      id: "demo-2",
+      category: "文档与代码规范",
+      text: "毕业设计与实验报告表格统一使用标准三线表规范，每次实验保留红测与复测原始记录。",
+      enabled: true,
+      version: 3,
+      updatedAt: Date.now() - 95 * 60_000,
+    },
+    {
+      id: "demo-3",
+      category: "常用设备与 Agent 分工",
+      text: "主力台式机（WIN-0U9MBD4ERIP）负责重编译与实验回归，笔记本 Theresa 负责便携巡检与远程验收。",
+      enabled: true,
+      version: 2,
+      updatedAt: Date.now() - 3 * 3600_000,
+    },
+    {
+      id: "demo-4",
+      category: "偏好与禁忌",
+      text: "Kivo 自有界面与字体预设名严禁出现第三方产品品牌名称；绝不向本机安装包捆绑低质臃肿本地语音模型。",
+      enabled: true,
+      version: 2,
+      updatedAt: Date.now() - 5 * 3600_000,
+    },
+  ],
+};
+
+const EMPTY_DOC: MemoryDocument = { version: 0, updatedAt: 0, anchor: "", entries: [] };
+const LOCAL_KEY = "kivo.memory.local.v1";
+
+function loadBrowserMemory(): MemoryDocument {
+  try {
+    const raw = localStorage.getItem(LOCAL_KEY);
+    if (raw) return sanitizeDocument(JSON.parse(raw));
+  } catch {
+    /* ignore */
+  }
+  return EMPTY_DOC;
+}
+
+function saveBrowserMemory(doc: MemoryDocument) {
+  try {
+    localStorage.setItem(LOCAL_KEY, JSON.stringify(doc));
+  } catch {
+    /* ignore */
+  }
+}
+
+function createEntry(category: string): MemoryEntry {
+  return {
+    id: crypto.randomUUID(),
+    category,
+    text: "",
+    enabled: true,
+    version: 1,
+    updatedAt: Date.now(),
+  };
+}
+
+export function Memory({ navigate }: { navigate?: (path: string) => void }) {
+  const { settings, link, isDemo, cloudMemory } = useKivo();
+  const [doc, setDoc] = useState<MemoryDocument>(() => (isDemo ? DEMO_MEMORY : loadBrowserMemory()));
+  const [filter, setFilter] = useState<string>("全部");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [syncState, setSyncState] = useState<"本机" | "同步中" | "已同步" | "离线">(() =>
+    isDemo ? "已同步" : link.cloud === "online" ? "已同步" : "本机",
+  );
+  const [candidates, setCandidates] = useState<MemoryEntry[]>([]);
+
+  async function pullAndMerge(manual = false) {
+    if (isDemo) {
+      if (manual) setMessage("演示模式下已展示跨设备合并后的长期备忘录");
+      return;
+    }
+    setBusy(true);
+    try {
+      const localRaw = desktop?.memory ? ((await desktop.memory("get")) as MemoryDocument | undefined) : loadBrowserMemory();
+      let merged = sanitizeDocument(localRaw ?? EMPTY_DOC);
+
+      if (link.cloud === "online" && settings.cloudToken) {
+        setSyncState("同步中");
+        try {
+          const res = await fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/cluster`, {
+            headers: { Authorization: `Bearer ${settings.cloudToken}` },
+          });
+          const snap = await res.json();
+          if (snap?.preferences?.memory) {
+            merged = mergeMemoryDocument(merged, snap.preferences.memory);
+          }
+          setSyncState("已同步");
+        } catch {
+          setSyncState("离线");
+        }
+      } else if (cloudMemory) {
+        merged = mergeMemoryDocument(merged, cloudMemory);
+      } else {
+        setSyncState("本机");
+      }
+
+      setDoc(merged);
+      setDirty(false);
+      saveBrowserMemory(merged);
+      if (desktop?.memory) await desktop.memory("save", merged);
+      if (manual) setMessage(`已从控制面拉取并按版本号合并备忘录（v${merged.version} · ${merged.entries.length} 条）`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    void pullAndMerge(false);
+    try {
+      const raw = sessionStorage.getItem("kivo.memory.candidate");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        setCandidates(Array.isArray(parsed) ? parsed : [parsed]);
+        sessionStorage.removeItem("kivo.memory.candidate");
+      }
+    } catch {
+      /* ignore */
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [link.cloud, settings.cloudUrl, settings.cloudToken, isDemo]);
+
+  // Real-time merge when another paired device updates memory over WebSocket
+  useEffect(() => {
+    if (isDemo || !cloudMemory || dirty) return;
+    setDoc((prev) => {
+      const merged = mergeMemoryDocument(prev, cloudMemory);
+      if (merged.version === prev.version && JSON.stringify(merged.entries) === JSON.stringify(prev.entries) && merged.anchor === prev.anchor) {
+        return prev;
+      }
+      saveBrowserMemory(merged);
+      void desktop?.memory?.("save", merged);
+      setSyncState("已同步");
+      return merged;
+    });
+  }, [cloudMemory, isDemo, dirty]);
+
+  const visible = useMemo(
+    () => doc.entries.filter((e) => filter === "全部" || e.category === filter),
+    [doc.entries, filter],
+  );
+  const enabledCount = useMemo(() => doc.entries.filter((e) => e.enabled).length, [doc.entries]);
+
+  function updateEntry(id: string, patch: Partial<MemoryEntry>) {
+    setDirty(true);
+    setDoc((prev) => ({
+      ...prev,
+      entries: prev.entries.map((e) =>
+        e.id === id ? { ...e, ...patch, version: (e.version || 0) + 1, updatedAt: Date.now() } : e,
+      ),
+    }));
+  }
+
+  function removeEntry(id: string) {
+    setDirty(true);
+    setDoc((prev) => ({
+      ...prev,
+      entries: prev.entries.filter((e) => e.id !== id),
+    }));
+  }
+
+  function addBlankEntry() {
+    setDirty(true);
+    const cat = filter === "全部" ? MEMORY_CATEGORIES[0] : filter;
+    setDoc((prev) => ({
+      ...prev,
+      entries: [createEntry(cat), ...prev.entries],
+    }));
+  }
+
+  function acceptCandidate(item: MemoryEntry) {
+    setDirty(true);
+    setDoc((prev) => ({
+      ...prev,
+      entries: [{ ...item, id: crypto.randomUUID(), version: 1, updatedAt: Date.now() }, ...prev.entries],
+    }));
+    setCandidates((list) => list.filter((x) => x.id !== item.id));
+    setMessage("已加入编辑区，点击「保存并同步」即可写入本地并同步至所有配对设备");
+  }
+
+  async function saveAll() {
+    setBusy(true);
+    setSyncState("同步中");
+    try {
+      const now = Date.now();
+      const next = sanitizeDocument({
+        ...doc,
+        version: (doc.version || 0) + 1,
+        updatedAt: now,
+      });
+      if (isDemo) {
+        setDoc(next);
+        setDirty(false);
+        setSyncState("已同步");
+        setMessage("已保存备忘录（演示），敏感凭证已自动拦截");
+        return;
+      }
+      const saved = desktop?.memory ? ((await desktop.memory("save", next)) as MemoryDocument) : next;
+      saveBrowserMemory(saved);
+      let finalDoc = saved;
+
+      if (link.cloud === "online" && settings.cloudToken) {
+        const res = await fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/preferences`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${settings.cloudToken}`,
+          },
+          body: JSON.stringify({ memory: saved }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.memory) {
+            finalDoc = mergeMemoryDocument(saved, data.memory);
+            saveBrowserMemory(finalDoc);
+            if (desktop?.memory) await desktop.memory("save", finalDoc);
+          }
+          setSyncState("已同步");
+        } else {
+          setSyncState("离线");
+        }
+      } else {
+        setSyncState("本机");
+      }
+
+      setDoc(finalDoc);
+      setDirty(false);
+      setMessage("备忘录已保存并按版本号安全合并；切换任何底层大模型 API 均不会丢失记忆");
+    } catch (error) {
+      setSyncState("离线");
+      setMessage(error instanceof Error ? error.message : "保存失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="page-inner workdesk memory-page">
+      <Head title="用户备忘录">
+        <span className={`pill sm ${syncState === "已同步" ? "ok" : syncState === "离线" ? "warn" : "run"}`}>
+          <Cloud size={13} />
+          {syncState}
+        </span>
+        {navigate && (
+          <button className="btn sm" onClick={() => navigate("/chat")}>
+            <MessageSquareText size={14} />
+            返回主对话
+          </button>
+        )}
+        <button className="btn sm" disabled={busy} onClick={() => void pullAndMerge(true)}>
+          <RefreshCw size={13} />
+          立即同步
+        </button>
+        <button className="btn sm" onClick={addBlankEntry}>
+          <Plus size={14} />
+          添加条目
+        </button>
+        <button className="btn primary sm" disabled={busy} onClick={() => void saveAll()}>
+          <Save size={14} />
+          {dirty ? "保存并同步 *" : "保存并同步"}
+        </button>
+      </Head>
+
+      <div className="desk-meta">
+        长期记忆独立存储在 Kivo 本机并通过控制面在关联设备间按版本合并同步；更换任何底层大模型 API 都不会失忆。
+        <span style={{ marginLeft: 8 }}>
+          <ShieldCheck size={13} style={{ verticalAlign: "-2px", marginRight: 3 }} />
+          API Key / Token / 密码会在本地与控制面双重拦截脱敏。
+        </span>
+      </div>
+
+      {message && (
+        <p role="status" className="banner info">
+          {message}
+        </p>
+      )}
+
+      {candidates.length > 0 && (
+        <section className="card memory-candidate-box">
+          <div className="card-head">
+            <div className="card-title">
+              <Brain size={15} />
+              从主对话提炼出 {candidates.length} 条候选记忆
+            </div>
+            <button className="btn sm ghost" onClick={() => setCandidates([])}>
+              全部忽略
+            </button>
+          </div>
+          <div className="memory-candidate-list">
+            {candidates.map((c) => (
+              <div key={c.id} className="memory-candidate-item">
+                <div>
+                  <span className="tag on">{c.category}</span>
+                  <p>{c.text}</p>
+                </div>
+                <div className="hstack" style={{ gap: 6 }}>
+                  <button className="btn primary sm" onClick={() => acceptCandidate(c)}>
+                    <Check size={13} />
+                    采纳
+                  </button>
+                  <button className="btn ghost sm" onClick={() => setCandidates((list) => list.filter((x) => x.id !== c.id))}>
+                    忽略
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section className="card memory-anchor-card">
+        <div className="card-head">
+          <div className="card-title">
+            <Brain size={16} />
+            长期陪伴锚点
+          </div>
+          <span className="card-sub num">
+            v{doc.version} · 已启用 {enabledCount}/{doc.entries.length} 条 · {doc.updatedAt ? `更新于 ${relTime(new Date(doc.updatedAt).toISOString())}` : "尚未保存"}
+          </span>
+        </div>
+        <div style={{ padding: "12px 18px 16px" }}>
+          <textarea
+            className="textarea"
+            rows={3}
+            value={doc.anchor || ""}
+            onChange={(e) => {
+              setDirty(true);
+              setDoc((d) => ({ ...d, anchor: e.target.value }));
+            }}
+            placeholder="记录你的长期主线目标、工作节奏与整体约束，每次进入主对话自动作为背景上下文…"
+          />
+        </div>
+      </section>
+
+      <div className="memory-filters">
+        {["全部", ...MEMORY_CATEGORIES].map((cat) => {
+          const count = cat === "全部" ? doc.entries.length : doc.entries.filter((e) => e.category === cat).length;
+          return (
+            <button key={cat} className={filter === cat ? "on" : ""} onClick={() => setFilter(cat)}>
+              <span>{cat}</span>
+              <small className="num">{count}</small>
+            </button>
+          );
+        })}
+      </div>
+
+      {visible.length === 0 ? (
+        <div className="card desk-empty">
+          <Brain />
+          <h2>当前分类暂无备忘录条目</h2>
+          <small>点击右上角「添加条目」，或在「对话与呼叫」中直接点击「提炼进备忘录」。</small>
+        </div>
+      ) : (
+        <div className="memory-list">
+          {visible.map((entry) => (
+            <article key={entry.id} className={`card memory-item${entry.enabled ? "" : " is-off"}`}>
+              <div className="memory-item-top">
+                <select
+                  className="select memory-cat-select"
+                  aria-label="备忘录分类"
+                  value={entry.category}
+                  onChange={(e) => updateEntry(entry.id, { category: e.target.value })}
+                >
+                  {MEMORY_CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+                <span className={`pill sm ${entry.enabled ? "ok" : "muted"}`}>
+                  <Edit3 size={11} />
+                  {entry.enabled ? "注入主对话" : "已停用"}
+                </span>
+                <span className="dim num" style={{ fontSize: 11.5, marginLeft: "auto" }}>
+                  v{entry.version || 1}
+                </span>
+                <button
+                  type="button"
+                  className={`switch${entry.enabled ? " on" : ""}`}
+                  aria-label={`启用备忘录条目 ${entry.category}`}
+                  aria-pressed={entry.enabled}
+                  onClick={() => updateEntry(entry.id, { enabled: !entry.enabled })}
+                />
+                <button
+                  type="button"
+                  className="btn icon sm ghost"
+                  aria-label="删除备忘录条目"
+                  onClick={() => removeEntry(entry.id)}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+              <textarea
+                className="textarea memory-item-text"
+                rows={2}
+                value={entry.text}
+                placeholder="写下你的工作习惯、文档规范、设备分工或明确禁忌…"
+                onChange={(e) => updateEntry(entry.id, { text: e.target.value })}
+              />
+            </article>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,14 +1,16 @@
 import {compactContext,memoryBudget,type Dialogue} from "../../../../../packages/protocol/src/compact";
+import {extractMemoryCandidates,mergeMemoryDocument,sanitizeDocument,type MemoryDocument} from "../../../../../packages/protocol/src/memory";
 import {PermissionMode} from "../components/PermissionMode";
 import { localAction, currentProjects, validProject } from "../lib/localActions";
 import { getDraft,clearDraft,transfer, type Draft } from "../lib/studio";
 import { agentMeta } from "../lib/agents";
 import { Head } from "../components/Desk";
-import { ArrowUpRight, FolderOpen, Keyboard, Monitor, Square } from "lucide-react";
+import { ArrowUpRight, FolderOpen, Keyboard, Monitor, Square, Brain } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ArrowUp, CheckCircle2, Cpu, Phone, RotateCcw, ShieldAlert, Sparkles, XCircle } from "lucide-react";
 import { KivoAvatar } from "../components/ui";
 import { useKivo } from "../lib/store";
+import { desktop } from "../lib/desktop";
 import { useModelProfiles, protocolLabel } from "../lib/models";
 import type { ChatActionOutcome } from "../lib/types";
 
@@ -35,7 +37,7 @@ export function Chat(props:{onCall:()=>void;navigate:(p:string)=>void}){
   const scope="kivo.conversations.v2.main";
   return authLocked?<p>解锁后查看会话</p>:<Conversation key={scope} {...props} scope={scope}/>;
 }
-interface Thread {id:string;msgs:Msg[];manual?:boolean}
+interface Thread {id:string;msgs:Msg[];manual?:boolean;updatedAt?:number}
 function restore(scope:string):Thread[]{
   try{
     let raw=localStorage.getItem(scope);
@@ -43,11 +45,17 @@ function restore(scope:string):Thread[]{
     const list=JSON.parse(raw||"[]");
     if(Array.isArray(list)&&list.length&&list.every(t=>typeof t?.id==="string"&&Array.isArray(t.msgs)&&t.msgs.every((m:Msg)=>typeof m?.text==="string")))return list;
   }catch{}
-  return [{id:crypto.randomUUID(),msgs:[WELCOME]}]
+  return [{id:crypto.randomUUID(),msgs:[WELCOME],updatedAt:0}]
+}
+function threadsUpdatedAt(scope: string): number {
+  const list = restore(scope);
+  return Number(list[0]?.updatedAt) || 0;
 }
 function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => void; navigate: (p: string) => void }) {
   const ctx = useKivo();
-  const { chatStream, resetChat, llmProfile, link } = ctx;
+  const { chatStream, resetChat, llmProfile, link, cloudMemory, cloudCompanion } = ctx;
+  const [memoryDoc, setMemoryDoc] = useState<MemoryDocument>({version:0,updatedAt:0,entries:[]});
+  const [syncedAt, setSyncedAt] = useState<number>(() => threadsUpdatedAt(scope));
   const projects = currentProjects(ctx);
   const field = useRef<HTMLTextAreaElement>(null);
   const newInput = (s: string) => {
@@ -83,15 +91,53 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
     setMsgs(selected.msgs);force(!!selected.manual);setInput("");
   }
   const [input, setInput] = useState(()=>getDraft()?.body??"");
-  useEffect(()=>{clearDraft()},[]);
   const [busy, setBusy] = useState(false);
+  const candidates = extractMemoryCandidates(turns, memoryDoc.entries);
+  const enabledMemoryCount = memoryDoc.entries.filter((e) => e.enabled).length;
+  useEffect(()=>{clearDraft()},[]);
+  useEffect(()=>{
+    void (async () => {
+      let local: MemoryDocument = { version: 0, updatedAt: 0, entries: [] };
+      try {
+        const raw = desktop?.memory ? await desktop.memory("get") : JSON.parse(localStorage.getItem("kivo.memory.local.v1") || "null");
+        if (raw) local = sanitizeDocument(raw);
+      } catch { /* ignore */ }
+      const merged = cloudMemory ? mergeMemoryDocument(local, cloudMemory) : local;
+      setMemoryDoc(merged);
+    })();
+  },[cloudMemory]);
+  // Merge synced main companion thread from another paired device when remote is newer
+  useEffect(()=>{
+    if(ctx.isDemo || !cloudCompanion || !cloudCompanion.recent.length || busy) return;
+    if(cloudCompanion.updatedAt <= syncedAt) return;
+    const hydrated: Msg[] = [
+      WELCOME,
+      ...cloudCompanion.recent.map((r, i) => ({
+        id: cloudCompanion.updatedAt + i + 1,
+        role: (r.role === "user" ? "me" : "kivo") as "me" | "kivo",
+        text: r.content,
+      })),
+    ];
+    setMsgs(hydrated);
+    setSyncedAt(cloudCompanion.updatedAt);
+  },[cloudCompanion, ctx.isDemo, busy, syncedAt]);
+  useEffect(()=>{
+    if(!busy && msgs.length>1 && !ctx.isDemo && link.cloud==="online" && ctx.settings.cloudToken) {
+      const now = Date.now();
+      const recent=msgs.filter(m=>m.id&&!m.local&&!m.pending).slice(-14).map(m=>({role:m.role==="me"?"user":"assistant" as const,content:m.text}));
+      if(recent.length) {
+        setSyncedAt(now);
+        void fetch(`${ctx.settings.cloudUrl.replace(/\/+$/,"")}/api/preferences`,{method:"PUT",headers:{"Content-Type":"application/json",Authorization:`Bearer ${ctx.settings.cloudToken}`},body:JSON.stringify({companion:{version:memoryDoc.version+1,updatedAt:now,anchor:memoryDoc.anchor||"",recent}})}).catch(()=>undefined);
+      }
+    }
+  },[busy,msgs.length]);
   const scroller = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(()=>{
     if(busy)return;
     try{
-      localStorage.setItem(scope,JSON.stringify([{...threads[0],msgs,manual},...threads.slice(1)].map(t=>({...t,
+      localStorage.setItem(scope,JSON.stringify([{...threads[0],msgs,manual,updatedAt:syncedAt},...threads.slice(1)].map(t=>({...t,
         msgs:t.msgs.map(({id,text,role,local,actions})=>({id,text,role,local,actions:actions?.map(a=>({...a,detail:undefined}))}))}))));
       warn(false);
     }catch{warn(true)}
@@ -183,7 +229,7 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
             );
           }
         },
-        controller.signal,memory.items,
+        controller.signal,memory.items,memoryDoc,
       );
     } catch (e) {
       if (!controller.signal.aborted) {
@@ -226,6 +272,7 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
           <Cpu />
           {modelName}
         </button>
+        <button className="btn" onClick={() => navigate("/memory")}><Brain />用户备忘录{enabledMemoryCount > 0 ? ` · ${enabledMemoryCount}` : ""}</button>
         <button className="btn primary" onClick={onCall}>
           <Phone />
           语音呼叫
@@ -387,6 +434,11 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
             )}
           </div>
           <div className="chat-hint"><PermissionMode/>
+            <button type="button" className="btn sm ghost" disabled={busy||turns.length===0} onClick={()=>{
+              const picked = candidates.length ? candidates : [{id:crypto.randomUUID(),category:"操作习惯与工作流",text:turns.slice(-1)[0].content,enabled:true,version:1,updatedAt:Date.now()}];
+              sessionStorage.setItem("kivo.memory.candidate",JSON.stringify(picked));
+              navigate("/memory");
+            }}><Brain size={14}/>{candidates.length ? `提炼进备忘录 (${candidates.length})` : "提炼进备忘录"}</button>
             <button type="button" className="btn sm ghost" title={memory.chars+" / "+memoryBudget+" 字符 · 上下文预算"} disabled={busy||turns.length<=6} onClick={()=>force(true)}>
               <i className="memory-ring" style={{background:"conic-gradient(#75a2ef "+ratio+"%,var(--line-2) 0)"}}/>{ratio}% · 压缩记忆</button>
             {failed&&"本地存储失败"} <div className="spacer" />

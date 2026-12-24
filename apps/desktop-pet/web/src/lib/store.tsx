@@ -69,7 +69,7 @@ interface CloudSnapshot {
   serverInfo?: { localOnly?:boolean; requiresNodeToken: boolean; requiresConsoleToken: boolean; uiHosted: boolean; lanUrls?: string[] };
   authInfo?: CloudAuthInfo;
   pairedDevices?: PairedDeviceInfo[];
-  preferences?: { hiddenAgents?: string[]; sessionMeta?: Record<string, SessionCustomMeta> };
+  preferences?: { hiddenAgents?: string[]; sessionMeta?: Record<string, SessionCustomMeta>; memory?: import("@kivo/protocol").MemoryDocument; companion?: { version:number; updatedAt:number; anchor?:string; recent: import("@kivo/protocol").Dialogue[] } };
   hives?: HiveSession[];
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
@@ -112,6 +112,8 @@ export interface KivoContextValue {
   authInfo?: CloudAuthInfo;
   pairedDevices: PairedDeviceInfo[];
   hives: HiveSession[];
+  cloudMemory?: import("@kivo/protocol").MemoryDocument;
+  cloudCompanion?: import("@kivo/protocol").CompanionContext;
   authLocked: boolean;
   alertsConfigured?: CloudSnapshot["alertsConfigured"];
   link: { local: LinkState; cloud: LinkState };
@@ -134,7 +136,7 @@ export interface KivoContextValue {
   savePolicy: (policy: PolicyConfig,confirmTurbo?:boolean,modeOnly?:boolean) => Promise<PolicySaveResult>;
   controllerPolicy?: PolicyConfig;
   chat: (message: string) => Promise<string>;
-  chatStream: (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal, history?:import("@kivo/protocol").Dialogue[]) => Promise<void>;
+  chatStream: (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal, history?:import("@kivo/protocol").Dialogue[], memory?: import("@kivo/protocol").MemoryDocument) => Promise<void>;
   resetChat: () => Promise<void>;
   voiceTurn: (text: string, onEvent: (ev: VoiceStreamEvent) => void, signal?: AbortSignal) => Promise<void>;
   voiceInterrupt: () => Promise<void>;
@@ -701,7 +703,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   );
 
   const chatStream = useCallback(
-    async (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal, history?:import("@kivo/protocol").Dialogue[]) => {
+    async (message: string, onEvent: (ev: ChatStreamEvent) => void, signal?: AbortSignal, history?:import("@kivo/protocol").Dialogue[], memory?: import("@kivo/protocol").MemoryDocument) => {
       if (isDemo) {
         onEvent({ type: "done", reply: "演示模式仅支持本机指令。请试试「汇总当前状态」。", actions: [] });
         return;
@@ -715,7 +717,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       const res = await fetch(`${settings.cloudUrl}/api/chat/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...cloudHeaders },
-        body: JSON.stringify({ message,history }),
+        body: JSON.stringify({ message,history,memory }),
         signal,
       });
       if (!res.ok) {
@@ -1195,6 +1197,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     authInfo: cloud?.authInfo,
     pairedDevices: cloud?.pairedDevices ?? [],
     hives: cloud?.hives ?? [],
+    cloudMemory: cloud?.preferences?.memory,
+    cloudCompanion: cloud?.preferences?.companion,
     authLocked,
     alertsConfigured: cloud?.alertsConfigured,
     link: { local: localLink, cloud: cloudLink },

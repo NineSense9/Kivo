@@ -16,3 +16,4 @@ data/
 target/
 release/
 deploy/.env
+apps/desktop-pet/public/fonts/

@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BatteryMedium, ChevronDown, ChevronUp, RefreshCw, Timer, Wallet } from "lucide-react";
 import { useKivo } from "../lib/store";
+import { relTime } from "../lib/format";
+import { unifyAgentQuotas, type StaleQuotaSnapshot } from "../lib/quotaUnify";
 import type { AgentGroup } from "../lib/aggregate";
 import type { AgentQuota, QuotaItem } from "../lib/types";
 
@@ -70,66 +72,22 @@ function QuotaRow({ item }: { item: QuotaItem }) {
   );
 }
 
-export function QuotaCard({ group, nodeId }: { group: AgentGroup; nodeId?: string }) {
-  const { fetchQuota } = useKivo();
-  const host = nodeId ? group.hosts.find(h => h.node.nodeId === nodeId)
-    : group.hosts.find(h => h.node.online) ?? group.hosts[0];
-  const hostNodeId = host?.node.nodeId;
-  const cacheKey = hostNodeId ? `${hostNodeId}:${group.type}` : "";
-
-  const [quota, setQuota] = useState<AgentQuota | null>(() => (cacheKey ? (quotaCache.get(cacheKey)?.quota ?? null) : null));
-  const [loading, setLoading] = useState(false);
-  const [initialPending, setInitialPending] = useState(() => Boolean(cacheKey && !quotaCache.has(cacheKey)));
+function QuotaCardSurface({
+  titleHost,
+  quota,
+  loading,
+  initialPending,
+  staleSnapshots = [],
+  unifiedCount = 1,
+}: {
+  titleHost: string;
+  quota: AgentQuota | null;
+  loading: boolean;
+  initialPending: boolean;
+  staleSnapshots?: StaleQuotaSnapshot[];
+  unifiedCount?: number;
+}) {
   const [expanded, setExpanded] = useState(false);
-
-  const fetchQuotaRef = useRef(fetchQuota);
-  fetchQuotaRef.current = fetchQuota;
-  const reqSeqRef = useRef(0);
-
-  const load = useCallback(
-    async (refresh = false, silent = false) => {
-      if (!hostNodeId) return;
-      const seq = ++reqSeqRef.current;
-      const key = `${hostNodeId}:${group.type}`;
-      if (!silent) setLoading(true);
-      const next = await fetchQuotaRef.current(hostNodeId, group.type, refresh);
-      if (seq !== reqSeqRef.current) return;
-      if (next) {
-        quotaCache.set(key, { at: Date.now(), quota: next });
-        setQuota(next);
-      } else if (!silent && !quotaCache.has(key)) {
-        setQuota(null);
-      }
-      setInitialPending(false);
-      if (!silent) setLoading(false);
-    },
-    [hostNodeId, group.type]
-  );
-
-  useEffect(() => {
-    if (!hostNodeId) return;
-    const key = `${hostNodeId}:${group.type}`;
-    const cached = quotaCache.get(key);
-    setExpanded(false);
-    if (cached) {
-      setQuota(cached.quota);
-      setInitialPending(false);
-      if (Date.now() - cached.at >= QUOTA_POLL_MS) {
-        void load(false, true);
-      }
-    } else {
-      setQuota(null);
-      setInitialPending(true);
-      void load(false, true);
-    }
-
-    const timer = setInterval(() => {
-      void load(false, true);
-    }, QUOTA_POLL_MS);
-    return () => clearInterval(timer);
-  }, [hostNodeId, group.type, load]);
-
-  if (!host) return null;
   const items = quota?.items ?? [];
   const shown = expanded ? items : items.slice(0, 6);
   const isBalance = items.length > 0 && items.every((i) => i.remainingFraction === undefined);
@@ -140,13 +98,22 @@ export function QuotaCard({ group, nodeId }: { group: AgentGroup; nodeId?: strin
         <div className="card-title">
           {isBalance ? <Wallet /> : <BatteryMedium />}
           剩余额度
-          <span className="card-sub">{host.node.displayName}</span>
+          <span className="card-sub">{titleHost}</span>
+          {unifiedCount > 1 && <span className="pill sm ok">已统一 {unifiedCount} 台设备</span>}
           {quota?.plan && <span className="pill sm ok">{quota.plan}</span>}
-          {quota?.account && <span className="card-sub" style={{ fontWeight: 600 }}>{quota.account}</span>}
+          {quota?.account && (
+            <span className="card-sub" style={{ fontWeight: 600 }}>
+              {quota.account}
+            </span>
+          )}
         </div>
         <div className="hstack" style={{ gap: 8 }}>
-          {quota && <span className="card-sub">来源 {quota.source}</span>}
-          {loading&&<RefreshCw size={13} className="spin"/>}
+          {quota && (
+            <span className="card-sub">
+              {quota.updatedAt ? `最新 ${relTime(quota.updatedAt)} · ` : ""}来源 {quota.source}
+            </span>
+          )}
+          {loading && <RefreshCw size={13} className="spin" />}
         </div>
       </div>
       <div style={{ padding: "12px 20px 16px" }}>
@@ -171,10 +138,175 @@ export function QuotaCard({ group, nodeId }: { group: AgentGroup; nodeId?: strin
                 {expanded ? "收起" : `展开全部 ${items.length} 项`}
               </button>
             )}
-            {quota.note && <div className="dim" style={{ fontSize: 12, marginTop: 10 }}>{quota.note}</div>}
+            {staleSnapshots.length > 0 && (
+              <details className="quota-stale-box" style={{ marginTop: 12 }}>
+                <summary>其他设备缓存快照（{staleSnapshots.length}）</summary>
+                <div className="quota-stale-list">
+                  {staleSnapshots.map((s) => (
+                    <span key={s.nodeId} className="quota-stale-row">
+                      <b>{s.displayName}</b>
+                      <span>{s.summary}</span>
+                      <small>{relTime(s.updatedAt)}（滞后缓存）</small>
+                    </span>
+                  ))}
+                </div>
+              </details>
+            )}
+            {quota.note && (
+              <div className="dim" style={{ fontSize: 12, marginTop: 10 }}>
+                {quota.note}
+              </div>
+            )}
           </>
         )}
       </div>
     </div>
+  );
+}
+
+export function UnifiedQuotaStrip({ group }: { group: AgentGroup }) {
+  const { fetchQuota } = useKivo();
+  const hostIds = group.hosts.map((h) => h.node.nodeId);
+  const sig = hostIds.join("|");
+  const [map, setMap] = useState<Record<string, AgentQuota | null>>(() => {
+    const init: Record<string, AgentQuota | null> = {};
+    for (const id of hostIds) {
+      const c = quotaCache.get(`${id}:${group.type}`);
+      if (c) init[id] = c.quota;
+    }
+    return init;
+  });
+  const [loading, setLoading] = useState(false);
+
+  const fetchRef = useRef(fetchQuota);
+  fetchRef.current = fetchQuota;
+
+  useEffect(() => {
+    let alive = true;
+    const loadAll = async (silent: boolean) => {
+      if (!silent) setLoading(true);
+      await Promise.all(
+        group.hosts.map(async (h) => {
+          const id = h.node.nodeId;
+          const q = await fetchRef.current(id, group.type, false).catch(() => null);
+          if (!alive) return;
+          if (q) quotaCache.set(`${id}:${group.type}`, { at: Date.now(), quota: q });
+          setMap((prev) => ({ ...prev, [id]: q ?? prev[id] ?? null }));
+        }),
+      );
+      if (alive && !silent) setLoading(false);
+    };
+    void loadAll(false);
+    const iv = setInterval(() => void loadAll(true), QUOTA_POLL_MS);
+    return () => {
+      alive = false;
+      clearInterval(iv);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sig, group.type]);
+
+  const validReadings = useMemo(
+    () =>
+      group.hosts
+        .filter((h) => map[h.node.nodeId]?.items?.length)
+        .map((h) => ({ type: group.type, node: h.node, quota: map[h.node.nodeId]! })),
+    [group.hosts, group.type, map],
+  );
+
+  const unified = useMemo(() => unifyAgentQuotas(validReadings), [validReadings]);
+
+  if (unified.length > 0) {
+    return (
+      <div className="compare-quota">
+        {unified.map((u) => (
+          <QuotaCardSurface
+            key={u.key}
+            titleHost={u.primaryNode.displayName}
+            quota={u.primaryQuota}
+            loading={loading}
+            initialPending={false}
+            staleSnapshots={u.staleSnapshots}
+            unifiedCount={u.allNodes.length}
+          />
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <div className="compare-quota">
+      {group.hosts.map((h) => (
+        <QuotaCard key={h.node.nodeId} group={group} nodeId={h.node.nodeId} />
+      ))}
+    </div>
+  );
+}
+
+export function QuotaCard({ group, nodeId }: { group: AgentGroup; nodeId?: string }) {
+  const { fetchQuota } = useKivo();
+  const host = nodeId
+    ? group.hosts.find((h) => h.node.nodeId === nodeId)
+    : group.hosts.find((h) => h.node.online) ?? group.hosts[0];
+  const hostNodeId = host?.node.nodeId;
+  const cacheKey = hostNodeId ? `${hostNodeId}:${group.type}` : "";
+
+  const [quota, setQuota] = useState<AgentQuota | null>(() => (cacheKey ? (quotaCache.get(cacheKey)?.quota ?? null) : null));
+  const [loading, setLoading] = useState(false);
+  const [initialPending, setInitialPending] = useState(() => Boolean(cacheKey && !quotaCache.has(cacheKey)));
+
+  const fetchQuotaRef = useRef(fetchQuota);
+  fetchQuotaRef.current = fetchQuota;
+  const reqSeqRef = useRef(0);
+
+  const load = useCallback(
+    async (refresh = false, silent = false) => {
+      if (!hostNodeId) return;
+      const seq = ++reqSeqRef.current;
+      const key = `${hostNodeId}:${group.type}`;
+      if (!silent) setLoading(true);
+      const next = await fetchQuotaRef.current(hostNodeId, group.type, refresh);
+      if (seq !== reqSeqRef.current) return;
+      if (next) {
+        quotaCache.set(key, { at: Date.now(), quota: next });
+        setQuota(next);
+      } else if (!silent && !quotaCache.has(key)) {
+        setQuota(null);
+      }
+      setInitialPending(false);
+      if (!silent) setLoading(false);
+    },
+    [hostNodeId, group.type],
+  );
+
+  useEffect(() => {
+    if (!hostNodeId) return;
+    const key = `${hostNodeId}:${group.type}`;
+    const cached = quotaCache.get(key);
+    if (cached) {
+      setQuota(cached.quota);
+      setInitialPending(false);
+      if (Date.now() - cached.at >= QUOTA_POLL_MS) {
+        void load(false, true);
+      }
+    } else {
+      setQuota(null);
+      setInitialPending(true);
+      void load(false, true);
+    }
+
+    const timer = setInterval(() => {
+      void load(false, true);
+    }, QUOTA_POLL_MS);
+    return () => clearInterval(timer);
+  }, [hostNodeId, group.type, load]);
+
+  if (!host) return null;
+  return (
+    <QuotaCardSurface
+      titleHost={host.node.displayName}
+      quota={quota}
+      loading={loading}
+      initialPending={initialPending}
+    />
   );
 }

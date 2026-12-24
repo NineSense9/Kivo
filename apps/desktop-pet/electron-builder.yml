@@ -21,6 +21,8 @@ extraResources:
     to: runtime/resident.cjs
   - from: public/index.html
     to: runtime/apps/desktop-pet/public/index.html
+  - from: public/fonts
+    to: runtime/apps/desktop-pet/public/fonts
   - from: ../../packages/cloud-server/dist
     to: runtime/packages/cloud-server/dist
   - from: ../../packages/cloud-server/package.json

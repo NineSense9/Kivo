@@ -1,8 +1,4 @@
-/* Workspace typography and shared reading rhythm */
-[data-font="modern"]{--font-ui:"Segoe UI Variable","Microsoft YaHei UI",sans-serif}
-[data-font="book"]{--font-ui:Georgia,"Songti SC",SimSun,serif;letter-spacing:.025em}
-[data-font="clear"]{--font-ui:"Manrope Variable","HarmonyOS Sans SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;letter-spacing:.015em}
-[data-font="mono"]{--font-ui:"Cascadia Mono","JetBrains Mono Variable",Consolas,"Microsoft YaHei",monospace}
+/* Workspace typography and shared reading rhythm (font families defined in app.css + ./fonts/kivo-fonts.css) */
 .app[data-font],.app [data-font],.app[data-font] :is(button,input,select,textarea,.agent-row-name,.page-title){font-family:var(--font-ui)}
 .app[data-font=book] :is(.msg-bubble,.snippet-body,.fc-reader,.textarea){line-height:1.95}
 .app[data-font=mono] :is(.msg-bubble,.snippet-body,.textarea){line-height:1.45}

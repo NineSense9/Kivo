@@ -298,8 +298,8 @@ export function SettingsPage({ section, navigate }: { section: string; navigate:
     <div className={"page-inner workdesk preferences " + (section === "pet" ? "pet-page" : "")}>
       <Head title={prefSections.find((t) => t[0] === section)?.[1] || "通用"} />
       {section==="fonts"&&<section className="font-studio">
-        <p>选择后立即应用到当前设备。缺少指定字体时使用系统字体。</p>
-        <div className="font-choices">{([["modern","现代无衬线","清晰紧凑，日常调度"],["book","书卷衬线","温润衬线，长文阅读"],["clear","清润人文","舒展字距，报表核对"],["mono","极客等宽风","对齐代码，调试排查"]] as const).map(([id,name,desc])=>
+        <p>已内置正版开源离线字体（SIL OFL 1.1），选择后立即应用到当前设备。</p>
+        <div className="font-choices">{([["modern","现代无衬线","清爽现代，日常高密度调度"],["book","书卷衬线","温润衬线，长文报告精读"],["clear","清润人文","柔和楷韵，舒展护眼阅读"],["mono","等宽极客","精准等宽，代码日志核对"]] as const).map(([id,name,desc])=>
         <button key={id} data-choice={id} data-font={id} aria-pressed={(s.fontStyle||"modern")===id} onClick={()=>change({fontStyle:id})}>
         <b>{name}</b><small>{desc}</small>
         <p>让设备各司其职。<br/>One studio, many agents.</p>

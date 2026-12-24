@@ -1,21 +1,88 @@
 import { useEffect, useState } from "react";
-import { CircleAlert, Clock3, Download, RotateCw } from "lucide-react";
+import {
+  CheckCircle2,
+  CircleAlert,
+  Clock3,
+  Download,
+  ExternalLink,
+  Minimize2,
+  RotateCw,
+  ShieldCheck,
+} from "lucide-react";
+import { KivoAvatar } from "./ui";
 import { desktop, type UpdateState } from "../lib/desktop";
+import { hashQuery } from "../lib/router";
+import { useKivo } from "../lib/store";
+import { version as currentVersion } from "../../../package.json";
 import "../styles/update.css";
 
 function mib(value = 0) {
   return (value / 1048576).toFixed(1);
 }
+
+function previewStateFromHash(isDemo: boolean): UpdateState | undefined {
+  if (!isDemo) return undefined;
+  const mode = hashQuery().get("updatePreview");
+  if (mode === "offer") {
+    return {
+      phase: "offer",
+      version: "0.6.3",
+      offerId: "demo-offer-063",
+      message: "发现新版本",
+      canDownload: true,
+      notes:
+        "• 全新 Kivo Skill Hub：支持多 Agent 目录与自选盘符扫描、SHA-256 去重、冲突比对与安全回滚\n• 长期用户备忘录：本地脱敏保存并跨设备按版本合并同步，切换底层大模型不失忆\n• 内置四套正版开源离线字体与高质感深浅双主题应用内弹窗",
+    };
+  }
+  if (mode === "downloading") {
+    return {
+      phase: "downloading",
+      version: "0.6.3",
+      message: "正在下载并校验更新包",
+      bytes: 78_643_200,
+      total: 126_877_696,
+      speed: 12_897_484,
+    };
+  }
+  if (mode === "waiting") {
+    return {
+      phase: "countdown",
+      version: "0.6.3",
+      message: "已完成 SHA-256 与数字签名校验，正在等待活跃任务结束",
+      seconds: 7,
+    };
+  }
+  return undefined;
+}
+
 export function UpdateStrip() {
-  const [current, set] = useState<UpdateState>();
+  const { isDemo, settings } = useKivo();
+  const [current, set] = useState<UpdateState | undefined>(() => previewStateFromHash(isDemo));
+  const [minimized, setMinimized] = useState(false);
   const [pending, wait] = useState(false);
   const [error, warn] = useState("");
+
   useEffect(() => {
+    const syncPreview = () => {
+      const preview = previewStateFromHash(isDemo);
+      if (preview) {
+        set(preview);
+        setMinimized(false);
+        return true;
+      }
+      return false;
+    };
+    if (isDemo) {
+      syncPreview();
+      window.addEventListener("hashchange", syncPreview);
+      return () => window.removeEventListener("hashchange", syncPreview);
+    }
     let fresh = true;
     const cleanup = desktop?.onUpdate?.((s) => {
       fresh = false;
       warn("");
       set(s);
+      if (s.phase === "offer" || s.phase === "failed") setMinimized(false);
     });
     void desktop
       ?.updates?.()
@@ -27,8 +94,10 @@ export function UpdateStrip() {
       fresh = false;
       cleanup?.();
     };
-  }, []);
+  }, [isDemo]);
+
   if (!current || current.phase === "idle") return null;
+
   const {
     phase,
     version,
@@ -38,108 +107,283 @@ export function UpdateStrip() {
     speed = 0,
     seconds = 0,
   } = current;
-  const offer = phase === "offer",
-    downloading = phase === "downloading",
-    countdown = phase === "countdown",
-    waiting = phase === "waiting",
-    failed = phase === "failed";
-  const Icon = failed
-    ? CircleAlert
-    : waiting
-      ? Clock3
-      : countdown || phase === "installing"
-        ? RotateCw
-        : Download;
-  async function action(value: "check" | "cancel" | "dismiss" | {offerId:string;decision:"update"|"later"|"skip"}) {
+
+  const offer = phase === "offer";
+  const downloading = phase === "downloading";
+  const countdown = phase === "countdown";
+  const waiting = phase === "waiting";
+  const installing = phase === "installing";
+  const failed = phase === "failed";
+
+  async function action(
+    value: "check" | "cancel" | "dismiss" | "release" | { offerId: string; decision: "update" | "later" | "skip" },
+  ) {
+    if (isDemo) {
+      if (value === "cancel" || value === "dismiss" || (typeof value === "object" && value.decision !== "update")) {
+        set(undefined);
+      } else if (typeof value === "object" && value.decision === "update") {
+        set({
+          phase: "downloading",
+          version: version || "0.6.3",
+          message: "正在下载并校验更新包",
+          bytes: 52_428_800,
+          total: 126_877_696,
+          speed: 11_500_000,
+        });
+      }
+      return;
+    }
     wait(true);
     try {
-      const r = await desktop?.updates?.(value);
-      if (value === "check" && r?.state?.phase === "idle" && r.message)
+      const r = await desktop?.updates?.(value as any);
+      if (value === "check" && r?.state?.phase === "idle" && r.message) {
         set({ phase: "failed", message: r.message });
+      }
     } catch {
       warn("操作未完成，请重试");
     } finally {
       wait(false);
     }
   }
+
   const ratio =
-    downloading && total ? bytes / total : countdown ? (10 - seconds) / 10 : 0;
-  const title = downloading
-    ? message + " · " + Math.floor(ratio * 100) + "%"
-    : waiting
-      ? "更新已就绪"
-      : countdown
-        ? seconds + " 秒后安装并重启 Kivo"
-        : failed
-          ? "更新未完成"
-          : message;
-  if (offer) {
-    const decide = (decision:"update"|"later"|"skip") => void action({offerId: current.offerId || "", decision});
-    return <div className="update-modal-backdrop" role="presentation"><section className="update-modal" role="dialog" aria-modal="true" aria-labelledby="update-title">
-      <div className="update-modal-brand"><Download size={18}/><span>Kivo 更新</span><span className="version-pill">{version}</span></div>
-      <h2 id="update-title">发现新的 Kivo 版本</h2>
-      <p className="update-modal-sub">保持控制台与执行节点的安全协议同步，更新包会在落盘前完成签名与 SHA-256 校验。</p>
-      <div className="update-highlights"><div><strong>{version}</strong><span>目标版本</span></div><div><strong>{current.canDownload ? "可下载" : "需查看发布页"}</strong><span>更新状态</span></div><div><strong>签名校验</strong><span>安装前完成</span></div></div>
-      <div className="update-notes">{current.notes || "暂无发布说明。"}</div>
-      <div className="update-actions"><button className="btn ghost" onClick={()=>decide("skip")}>跳过此版</button><button className="btn ghost" onClick={()=>decide("later")}>稍后提醒</button><button className="btn primary" onClick={()=>decide("update")}>{current.canDownload ? "立即更新并重启" : "打开发布页"}</button></div>
-    </section></div>;
+    downloading && total ? Math.min(1, Math.max(0, bytes / total)) : countdown ? Math.min(1, Math.max(0, (10 - seconds) / 10)) : 0;
+  const pct = Math.round(ratio * 100);
+
+  const showModal = offer || (!minimized && (downloading || waiting || countdown || installing || failed));
+
+  if (showModal) {
+    const decide = (decision: "update" | "later" | "skip") =>
+      void action({ offerId: current.offerId || "", decision });
+
+    return (
+      <div className="update-modal-backdrop" data-surface={settings.surface} role="presentation">
+        <section className="update-modal" role="dialog" aria-modal="true" aria-labelledby="update-title">
+          <div className="update-modal-brand">
+            <KivoAvatar size={36} shadow={false} mood={failed ? "error" : downloading || installing ? "thinking" : "idle"} />
+            <div className="update-brand-text">
+              <strong>Kivo 软件更新</strong>
+              <small>v{currentVersion} → v{version || currentVersion}</small>
+            </div>
+            <span className={`version-pill${failed ? " err" : ""}`}>
+              {failed ? "更新中断" : `v${version || currentVersion}`}
+            </span>
+          </div>
+
+          {offer && (
+            <>
+              <h2 id="update-title">发现 Kivo 新版本</h2>
+              <p className="update-modal-sub">
+                保持主控与执行节点的安全协议同步。更新包会在后台下载并完成数字签名与 SHA-256 核验，运行中任务不受打断。
+              </p>
+              <div className="update-highlights">
+                <div>
+                  <span className="uh-k">目标版本</span>
+                  <strong className="num">v{version}</strong>
+                </div>
+                <div>
+                  <span className="uh-k">安装方式</span>
+                  <strong>{current.canDownload ? "应用内静默核验" : "前往发布页"}</strong>
+                </div>
+                <div>
+                  <span className="uh-k">安全保障</span>
+                  <strong>
+                    <ShieldCheck size={13} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+                    签名 + SHA-256
+                  </strong>
+                </div>
+              </div>
+              <div className="update-notes" aria-label="更新说明">
+                {current.notes || "包含稳定性与体验优化，详见 GitHub Release 说明。"}
+              </div>
+              <div className="update-actions">
+                <button type="button" className="btn ghost" disabled={pending} onClick={() => decide("skip")}>
+                  跳过此版
+                </button>
+                <button type="button" className="btn ghost" disabled={pending} onClick={() => decide("later")}>
+                  稍后提醒
+                </button>
+                <button type="button" className="btn primary" disabled={pending} onClick={() => decide("update")}>
+                  {current.canDownload ? (
+                    <>
+                      <Download size={14} />
+                      立即更新并重启
+                    </>
+                  ) : (
+                    <>
+                      <ExternalLink size={14} />
+                      打开发布页
+                    </>
+                  )}
+                </button>
+              </div>
+            </>
+          )}
+
+          {downloading && (
+            <>
+              <h2 id="update-title">正在下载并核验更新包</h2>
+              <p className="update-modal-sub">
+                {message || "正在从发布源获取更新包，落盘前会自动核对 SHA-256 摘要与发行者签名。"}
+              </p>
+              <div className="update-progress-box">
+                <div className="update-progress-meta">
+                  <strong className="num">{pct}%</strong>
+                  <span className="num">
+                    {mib(bytes)} / {mib(total)} MB{speed > 0 ? ` · ${mib(speed)} MB/s` : ""}
+                  </span>
+                </div>
+                <div
+                  className="update-progress-bar"
+                  role="progressbar"
+                  aria-label="更新下载进度"
+                  aria-valuenow={pct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <i style={{ width: `${Math.max(4, pct)}%` }} />
+                </div>
+                <div className="update-progress-foot">
+                  <span>
+                    <ShieldCheck size={13} />
+                    待下载完成后执行 SHA-256 与签名校验
+                  </span>
+                </div>
+              </div>
+              <div className="update-actions">
+                <button type="button" className="btn ghost" disabled={pending} onClick={() => void action("cancel")}>
+                  取消更新
+                </button>
+                <button type="button" className="btn" onClick={() => setMinimized(true)}>
+                  <Minimize2 size={14} />
+                  后台继续下载
+                </button>
+              </div>
+            </>
+          )}
+
+          {(waiting || countdown || installing) && (
+            <>
+              <h2 id="update-title">
+                {installing
+                  ? "正在交接安装并重启 Kivo…"
+                  : countdown
+                    ? `${seconds} 秒后自动安装并重启`
+                    : "更新已就绪 · 等待活跃任务完成"}
+              </h2>
+              <p className="update-modal-sub">
+                {installing
+                  ? "后台服务已安全收尾，新版本马上启动。"
+                  : countdown
+                    ? "更新包已通过 SHA-256 与签名校验；若有新任务进入审批或运行，倒计时会自动暂停。"
+                    : message || "检测到当前仍有运行中的任务或待审批项，将在任务安全结束后自动开始安装。"}
+              </p>
+              <div className="update-progress-box">
+                <div className="update-progress-meta">
+                  <strong>
+                    {installing ? (
+                      <RotateCw size={14} className="spin" />
+                    ) : countdown ? (
+                      <CheckCircle2 size={14} style={{ color: "var(--ok)" }} />
+                    ) : (
+                      <Clock3 size={14} style={{ color: "var(--warn)" }} />
+                    )}
+                    <span style={{ marginLeft: 6 }}>
+                      {installing ? "正在启动更新器" : countdown ? "校验通过 · 准备重启" : "任务守护中 · 不中断执行"}
+                    </span>
+                  </strong>
+                  {countdown && <span className="num">{seconds}s</span>}
+                </div>
+                {countdown && (
+                  <div className="update-progress-bar" role="progressbar" aria-valuenow={pct}>
+                    <i style={{ width: `${Math.max(8, pct)}%` }} />
+                  </div>
+                )}
+              </div>
+              <div className="update-actions">
+                {waiting && (
+                  <a className="btn ghost" href="#/tasks" onClick={() => setMinimized(true)}>
+                    查看在途任务
+                  </a>
+                )}
+                {!installing && (
+                  <button type="button" className="btn ghost" disabled={pending} onClick={() => void action("cancel")}>
+                    取消更新
+                  </button>
+                )}
+                {!installing && (
+                  <button type="button" className="btn primary" onClick={() => setMinimized(true)}>
+                    任务完成后再装（后台等待）
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+
+          {failed && (
+            <>
+              <h2 id="update-title">本次更新未能完成</h2>
+              <p className="update-modal-sub">{error || message || "网络连接中断或校验失败，当前正在使用的版本未受任何影响。"}</p>
+              <div className="update-actions">
+                <button type="button" className="btn ghost" disabled={pending} onClick={() => void action("dismiss")}>
+                  关闭
+                </button>
+                <button type="button" className="btn" disabled={pending} onClick={() => void action("release")}>
+                  <ExternalLink size={14} />
+                  打开发布页
+                </button>
+                <button type="button" className="btn primary" disabled={pending} onClick={() => void action("check")}>
+                  <RotateCw size={14} />
+                  重新检查
+                </button>
+              </div>
+            </>
+          )}
+        </section>
+      </div>
+    );
   }
+
+  // Minimized bottom progress strip (when user chose "后台继续下载 / 后台等待")
+  const Icon = failed ? CircleAlert : waiting ? Clock3 : countdown || installing ? RotateCw : Download;
+  const title = downloading
+    ? `${message || "正在下载"} · ${pct}%`
+    : waiting
+      ? "更新已就绪 · 等待任务完成"
+      : countdown
+        ? `${seconds} 秒后安装并重启 Kivo`
+        : message;
+
   return (
-    <section className={"update-strip " + phase} aria-label="Kivo 软件更新">
+    <section className={`update-strip ${phase}`} aria-label="Kivo 软件更新">
       <Icon size={17} aria-hidden />
       <div className="update-info" role="status">
         <strong>
-          {version && "Kivo " + version + " · "}
+          {version && `Kivo v${version} · `}
           {title}
         </strong>
         <span>
           {error ||
             (downloading
-              ? mib(bytes) +
-                " / " +
-                mib(total) +
-                " MB" +
-                (speed > 0 ? " · " + mib(speed) + " MB/s" : "")
+              ? `${mib(bytes)} / ${mib(total)} MB${speed > 0 ? ` · ${mib(speed)} MB/s` : ""}`
               : waiting
-                ? message + "，空闲后自动更新"
-                : failed
-                  ? message
-                  : countdown
-                    ? "有新任务时将暂停倒计时"
-                    : "")}
+                ? `${message}，空闲后自动更新`
+                : countdown
+                  ? "有新任务时将暂停倒计时"
+                  : "")}
         </span>
       </div>
-      {waiting && (
-        <a className="btn sm" href="#/tasks">
-          查看任务
-        </a>
-      )}
-      {failed && (
-        <button
-          className="btn sm"
-          disabled={pending}
-          onClick={() => void action("check")}
-        >
-          重新检查
-        </button>
-      )}
+      <button className="btn sm" onClick={() => setMinimized(false)}>
+        展开详情
+      </button>
       {phase !== "installing" && (
-        <button
-          className="btn sm"
-          disabled={pending}
-          onClick={() => void action(failed ? "dismiss" : "cancel")}
-        >
-          {failed ? "关闭" : "取消更新"}
+        <button className="btn sm ghost" disabled={pending} onClick={() => void action(failed ? "dismiss" : "cancel")}>
+          {failed ? "关闭" : "取消"}
         </button>
       )}
       {(downloading || countdown) && (
-        <div
-          className="update-meter"
-          role="progressbar"
-          aria-label="更新进度"
-          aria-valuenow={Math.round(ratio * 100)}
-        >
-          <i style={{ transform: "scaleX(" + ratio + ")" }} />
+        <div className="update-meter" role="progressbar" aria-label="更新进度" aria-valuenow={pct}>
+          <i style={{ transform: `scaleX(${ratio})` }} />
         </div>
       )}
     </section>

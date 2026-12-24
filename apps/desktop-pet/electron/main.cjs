@@ -370,31 +370,29 @@ if (!app.requestSingleInstanceLock()) {
       if (action === "scan") {
         const jobId = require("node:crypto").randomUUID();
         const controller = new AbortController();
-        const promise = hub.scan(Array.isArray(payload?.roots) ? payload.roots : hub.defaults(), { signal: controller.signal });
-        skillJobs.set(jobId, { controller, promise });
-        promise.finally(() => setTimeout(() => skillJobs.delete(jobId), 30000).unref()).catch(() => {});
+        const job = { controller, done: false, progress: { scannedDirs: 0, discovered: 0, stage: "准备扫描" }, rows: null, error: null };
+        skillJobs.set(jobId, job);
+        hub.scan(Array.isArray(payload?.roots) ? payload.roots : hub.defaults(), { signal: controller.signal, progress: p => Object.assign(job.progress, p) })
+          .then(rows => { job.rows = rows; job.done = true; }, error => { job.error = error; job.done = true; });
         return { jobId };
       }
       if (action === "poll") {
         const job = skillJobs.get(payload?.jobId); if (!job) throw Error("扫描任务不存在或已过期");
-        try { const rows = await job.promise; skillJobs.delete(payload.jobId); return { done: true, rows }; }
-        catch (e) { skillJobs.delete(payload.jobId); throw e; }
+        if (!job.done) return { done: false, progress: job.progress };
+        skillJobs.delete(payload.jobId);
+        if (job.error) throw job.error;
+        return { done: true, rows: job.rows, progress: job.progress };
       }
       if (action === "cancel") { const job = skillJobs.get(payload?.jobId); job?.controller.abort(); return { ok: true }; }
+      if (action === "drives") return hub.listDrives();
       if (action === "catalog") return hub.catalog();
+      if (action === "targets") return hub.installed();
+      if (action === "last-receipt") return hub.lastReceipt();
       if (action === "adopt") return hub.adopt(payload);
+      if (action === "remove-managed") return hub.removeManaged(payload?.name);
       if (action === "plan") return hub.plan(payload);
       if (action === "sync") return hub.sync(payload);
-      if (action === "rollback") {
-        const rows = Array.isArray(payload?.backups) ? payload.backups : [];
-        for (const backup of rows) {
-          if (typeof backup !== "string" || !path.isAbsolute(backup) || !fs.existsSync(backup)) continue;
-          const target = backup.replace(/\.kivo-backup-\d+$/, "");
-          if (!target || fs.existsSync(target)) continue;
-          fs.renameSync(backup, target);
-        }
-        return { ok: true };
-      }
+      if (action === "rollback") return hub.rollback(payload?.receipt || payload || {});
       throw Error("无效 Skill 操作");
     });
     ipcMain.handle("kivo:memory", async (event, action, payload) => {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   Brain,
@@ -38,7 +38,8 @@ import {
   Zap,
 } from "lucide-react";
 import { AgentBot, AgentIcon, Empty, Sparkline, StateDot, StatePill, TpsChip, useToast } from "../components/ui";
-import { QuotaCard } from "../components/QuotaCard";
+import { UnifiedQuotaStrip } from "../components/QuotaCard";
+import { isTimelineScrollLocked, nextLockedScrollTop } from "../lib/timelineScroll";
 import { SubagentOffice } from "../components/SubagentOffice";
 import type { AgentGroup } from "../lib/aggregate";
 import { STATE_META } from "../lib/agents";
@@ -102,6 +103,7 @@ export function AgentDetail({ group, navigate }: Props) {
   const [busyAction, setBusyAction] = useState(false);
   const [toast, showToast] = useToast();
   const timelineRef = useRef<HTMLDivElement>(null);
+  const prevTimelineHeightRef = useRef(0);
   const [timelineLocked, setTimelineLocked] = useState(false);
   const [newActivity, setNewActivity] = useState(false);
   const seenStepCount = useRef(0);
@@ -157,8 +159,22 @@ export function AgentDetail({ group, navigate }: Props) {
     setFollowPrompt("");
     setFollowModel("");
     setDetail(null);
+    setTimelineLocked(false);
+    setNewActivity(false);
+    seenStepCount.current = 0;
+    prevTimelineHeightRef.current = 0;
     setFollowMode(currentCanResume ? "resume" : "new");
   }, [key, currentCanResume]);
+
+  useLayoutEffect(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    const prevHeight = prevTimelineHeightRef.current;
+    if (prevHeight > 0 && timelineLocked) {
+      el.scrollTop = nextLockedScrollTop(el.scrollTop, prevHeight, el.scrollHeight, true);
+    }
+    prevTimelineHeightRef.current = el.scrollHeight;
+  }, [detail, limit, tlFilter, timelineLocked]);
 
   useEffect(() => {
     if (!current) return;
@@ -324,7 +340,7 @@ export function AgentDetail({ group, navigate }: Props) {
         </div>
       </section>
 
-      {group.installed && <div className="compare-quota">{group.hosts.map(h=><QuotaCard key={h.node.nodeId} group={group} nodeId={h.node.nodeId}/>)}</div>}
+      {group.installed && <UnifiedQuotaStrip group={group} />}
 
       {sessions.length === 0 ? (
         <div className="card">
@@ -796,24 +812,51 @@ export function AgentDetail({ group, navigate }: Props) {
                 </div>
               ) : (
                 <>
-                  <div className={`timeline${tlExpanded ? " expanded" : ""}`} ref={timelineRef} onScroll={(e) => { const el=e.currentTarget; const locked=el.scrollHeight-el.scrollTop-el.clientHeight>48; setTimelineLocked(locked); if(!locked) setNewActivity(false); }}>
-                    {newActivity && <button className="timeline-new" onClick={() => { const el=timelineRef.current; if(el) el.scrollTo({top:el.scrollHeight,behavior:"smooth"}); setTimelineLocked(false); setNewActivity(false); }}>有新动态 · 回到最新</button>}
-                    {turns.map(({n,items},i)=><details className="turn-card" key={key+"-"+n+"-"+turns[0].n} open={i===0}>
-                     <summary>第 {n} 轮 <small>{items.length} 步</small></summary>
-                     {items.map((s) =>
-                      s.kind === "phase" ? (
-                        <div key={s.id} className="tl-phase-line">
-                          {s.title}
-                        </div>
-                      ) : (
-                        <TimelineRow
-                          key={s.id}
-                          step={s}
-                          expanded={Boolean(openRows[s.id])}
-                          onToggle={() => setOpenRows((prev) => ({ ...prev, [s.id]: !prev[s.id] }))}
-                        />
-                      )
-                    )}</details>)}
+                  <div
+                    className={`timeline${tlExpanded ? " expanded" : ""}`}
+                    ref={timelineRef}
+                    onScroll={(e) => {
+                      const el = e.currentTarget;
+                      const locked = isTimelineScrollLocked(el.scrollTop, 48);
+                      setTimelineLocked(locked);
+                      if (!locked) setNewActivity(false);
+                    }}
+                  >
+                    {newActivity && (
+                      <button
+                        type="button"
+                        className="timeline-new"
+                        onClick={() => {
+                          const el = timelineRef.current;
+                          if (el) el.scrollTo({ top: 0, behavior: settings.reduced ? "auto" : "smooth" });
+                          setTimelineLocked(false);
+                          setNewActivity(false);
+                        }}
+                      >
+                        有新动态 · 回到最新
+                      </button>
+                    )}
+                    {turns.map(({ n, items }, i) => (
+                      <details className="turn-card" key={`${key}-turn-${n}`} open={i === 0 ? true : undefined}>
+                        <summary>
+                          第 {n} 轮 <small>{items.length} 步</small>
+                        </summary>
+                        {items.map((s) =>
+                          s.kind === "phase" ? (
+                            <div key={s.id} className="tl-phase-line">
+                              {s.title}
+                            </div>
+                          ) : (
+                            <TimelineRow
+                              key={s.id}
+                              step={s}
+                              expanded={Boolean(openRows[s.id])}
+                              onToggle={() => setOpenRows((prev) => ({ ...prev, [s.id]: !prev[s.id] }))}
+                            />
+                          ),
+                        )}
+                      </details>
+                    ))}
                     {filteredSteps.length > limit && (
                       <div className="tl-more">
                         <button className="btn sm ghost" onClick={() => setLimit((n) => n + 30)}>

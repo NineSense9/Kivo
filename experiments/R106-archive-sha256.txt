@@ -1,1 +1,0 @@
-6dbc64731aeb0cfc424e61c99481503ec6aca255bb7672aac63a07f7ac7d248f  Kivo-v0.6.2-local-candidate-R102-R106.zip

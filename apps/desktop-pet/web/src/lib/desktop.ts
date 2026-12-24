@@ -31,7 +31,7 @@ export interface KivoDesktopBridge {
   pickDirectory?(defaultPath?: string): Promise<string | null>;
   consumedKey?(key:string):Promise<boolean>;
   roots?(action:"list"|"add"|"remove"|"copy",id?:string):Promise<Array<{rootId:string;dir:string}>>;
-  skills?(action:"scan"|"poll"|"cancel"|"catalog"|"adopt"|"plan"|"sync"|"rollback",payload?:unknown):Promise<any>;
+  skills?(action:"scan"|"poll"|"cancel"|"drives"|"catalog"|"targets"|"last-receipt"|"adopt"|"remove-managed"|"plan"|"sync"|"rollback",payload?:unknown):Promise<any>;
   memory?(action:"get"|"save"|"sync",payload?:unknown):Promise<any>;
   savedFile?(action:"open"|"read",entry:{taskId:string;name:string;bytes:number;sha256:string}):Promise<boolean|Uint8Array>;
   openSavedFolder?(taskId:string):Promise<boolean>;

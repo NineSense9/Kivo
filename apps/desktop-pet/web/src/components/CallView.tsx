@@ -3,7 +3,6 @@ import { transfer } from "../lib/studio";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
-  Brain,
   ChevronDown,
   Keyboard,
   Mic,
@@ -12,7 +11,6 @@ import {
   PhoneOff,
   Radio,
   Send,
-  ShieldCheck,
   Sparkles,
   Volume2,
   VolumeX,
@@ -32,7 +30,6 @@ import {
   type VoiceTurnMetrics,
 } from "../../../../../packages/protocol/src/voice";
 import type { VoiceEotProfile } from "../../../../../packages/protocol/src/types";
-import { extractMemoryCandidates } from "../../../../../packages/protocol/src/memory";
 
 type Phase = "ready" | "connecting" | "listening" | "hearing" | "transcribing" | "thinking" | "speaking" | "ended";
 
@@ -46,27 +43,21 @@ interface CallTranscriptItem {
 }
 
 const PHASE_LABEL: Record<Phase, string> = {
-  ready: "点击绿色按钮发起实时语音通话",
-  connecting: "正在建立双引擎语音通道…",
-  listening: "正在聆听…（直接开口说话即可）",
+  ready: "点击绿色按钮开始通话",
+  connecting: "正在建立语音通道…",
+  listening: "正在聆听…",
   hearing: "正在听你说话…",
-  transcribing: "云端识别语音中…",
-  thinking: "正在思考并核对设备状态…",
-  speaking: "正在说话（直接开口或点击画面可打断）",
+  transcribing: "识别语音中…",
+  thinking: "思考中…",
+  speaking: "正在说话…",
   ended: "通话已结束",
 };
 
-const EOT_LABELS: Array<{ id: VoiceEotProfile; label: string }> = [
-  { id: "fast", label: "极速" },
-  { id: "balanced", label: "平衡" },
-  { id: "patient", label: "从容" },
-];
-
 function providerShortLabel(engine: VoiceEngineKind, provider: string, model: string): string {
   if (engine === "realtime") {
-    if (provider === "qwen-omni-realtime") return `Realtime · Qwen-Omni`;
-    if (provider === "openai-realtime") return `Realtime · OpenAI`;
-    if (provider === "gemini-live") return `Realtime · Gemini Live`;
+    if (provider === "qwen-omni-realtime") return "Realtime · Qwen-Omni";
+    if (provider === "openai-realtime") return "Realtime · OpenAI";
+    if (provider === "gemini-live") return "Realtime · Gemini Live";
     return `Realtime · ${model || "自定义"}`;
   }
   return `云端级联 · ${model || provider}`;
@@ -107,18 +98,15 @@ export function CallView({
     llmProfile,
     voiceProfile,
     nodes,
-    deliveries,
-    cloudMemory,
     link,
   } = ctx;
 
+  const eotProfile: VoiceEotProfile = voiceProfile?.eotProfile ?? "balanced";
   const [phase, setPhase] = useState<Phase>("ready");
   const [seconds, setSeconds] = useState(0);
   const [muted, setMuted] = useState(false);
   const [speakerOn, setSpeakerOn] = useState(true);
   const [autoVad, setAutoVad] = useState(true);
-  const [bargeInEnabled, setBargeInEnabled] = useState(voiceProfile?.bargeInEnabled !== false);
-  const [eotProfile, setEotProfile] = useState<VoiceEotProfile>(voiceProfile?.eotProfile ?? "balanced");
   const [typing, setTyping] = useState(false);
   const [text, setText] = useState("");
   const [amp, setAmp] = useState(0);
@@ -139,7 +127,6 @@ export function CallView({
   );
   const [failoverNote, setFailoverNote] = useState<string | null>(null);
   const [lastMetrics, setLastMetrics] = useState<VoiceTurnMetrics | null>(null);
-  const [lastBargeInInfo, setLastBargeInInfo] = useState<string | null>(null);
   const [items, setItems] = useState<CallTranscriptItem[]>([]);
 
   const micRef = useRef<MicVadSession | null>(null);
@@ -149,7 +136,6 @@ export function CallView({
   const abortRef = useRef<AbortController | null>(null);
   const phaseRef = useRef<Phase>("ready");
   const speakerRef = useRef(speakerOn);
-  const bargeInRef = useRef(bargeInEnabled);
   const eotRef = useRef<VoiceEotProfile>(eotProfile);
   const activeEngineRef = useRef<VoiceEngineKind>(activeEngine);
   const micLevel = useRef(0);
@@ -163,33 +149,13 @@ export function CallView({
 
   phaseRef.current = phase;
   speakerRef.current = speakerOn;
-  bargeInRef.current = bargeInEnabled;
   eotRef.current = eotProfile;
   activeEngineRef.current = activeEngine;
-
-  // Background task & approval counts for the 3-way decoupling safety strip
-  const runningTasksCount = useMemo(() => {
-    const activeDeliveries = deliveries.filter(
-      (d) => !d.execution && ["sending", "approval", "accepted"].includes(d.status),
-    ).length;
-    const activeSessions = nodes
-      .flatMap((n) => n.sessions)
-      .filter((s) => s.state === "running" || s.state === "thinking").length;
-    return Math.max(activeDeliveries, activeSessions);
-  }, [deliveries, nodes]);
 
   const pendingApprovalsCount = useMemo(
     () => nodes.flatMap((n) => n.pendingApprovals).filter((a) => a.status === "pending").length,
     [nodes],
   );
-
-  // Extract long-term memory candidates from user utterances in this call
-  const memoryCandidates = useMemo(() => {
-    const turns = items
-      .filter((x) => x.kind === "user" || x.kind === "kivo")
-      .map((x) => ({ role: x.kind === "user" ? "user" : "assistant", content: x.text }));
-    return extractMemoryCandidates(turns, cloudMemory?.entries ?? []);
-  }, [items, cloudMemory?.entries]);
 
   // Keep transcript auto-scrolled
   useEffect(() => {
@@ -204,7 +170,7 @@ export function CallView({
     return () => clearInterval(iv);
   }, [phase]);
 
-  // Sync runtime audio controls
+  // Sync runtime audio controls (full-duplex barge-in is always on when mic is unmuted)
   useEffect(() => {
     micRef.current?.setMuted(muted);
   }, [muted]);
@@ -214,10 +180,6 @@ export function CallView({
   }, [autoVad]);
 
   useEffect(() => {
-    micRef.current?.setBargeInEnabled(bargeInEnabled);
-  }, [bargeInEnabled]);
-
-  useEffect(() => {
     micRef.current?.setEotProfile(eotProfile);
   }, [eotProfile]);
 
@@ -225,10 +187,8 @@ export function CallView({
     pcmPlayerRef.current?.setMuted(!speakerOn);
   }, [speakerOn]);
 
-  // Sync full-duplex playback flag into MicVadSession (keeps mic live for barge-in guard!)
   useEffect(() => {
-    const isSpeakingOrThinking = phase === "speaking";
-    micRef.current?.setPlaybackActive(isSpeakingOrThinking);
+    micRef.current?.setPlaybackActive(phase === "speaking");
   }, [phase]);
 
   // Smooth amplitude loop driving Kivo's puffball eyes & voice rings
@@ -239,9 +199,10 @@ export function CallView({
       if (p === "speaking") {
         const pcmAmp = pcmPlayerRef.current?.getAmplitude() ?? 0;
         speakingPulse.current *= 0.9;
-        const wave = pcmAmp > 0.02
-          ? Math.min(1, 0.22 + pcmAmp * 0.85)
-          : 0.34 + Math.abs(Math.sin(Date.now() / 90)) * 0.36 + speakingPulse.current;
+        const wave =
+          pcmAmp > 0.02
+            ? Math.min(1, 0.22 + pcmAmp * 0.85)
+            : 0.34 + Math.abs(Math.sin(Date.now() / 90)) * 0.36 + speakingPulse.current;
         setAmp(Math.min(1, wave));
       } else if (p === "listening" || p === "hearing") {
         setAmp(Math.min(1, micLevel.current * 6.5));
@@ -402,13 +363,12 @@ export function CallView({
   };
 
   /**
-   * 3-way decoupling barge-in:
+   * Always-on full-duplex barge-in:
    * Cancels ONLY the active spoken voice output (< 5 ms local flush) and notifies /ws/voice.
-   * NEVER cancels or touches any background Agent tasks!
+   * Background dispatched Agent tasks remain completely untouched.
    */
   const bargeIn = useCallback(() => {
     if (phaseRef.current !== "speaking" && phaseRef.current !== "thinking") return;
-    const t0 = performance.now();
     abortRef.current?.abort();
     stopPlayback();
     const sent = sendWs({ type: "barge_in", clientTs: Date.now() });
@@ -416,8 +376,6 @@ export function CallView({
     micRef.current?.setPlaybackActive(false);
     micRef.current?.setPaused(false);
     setPhase("listening");
-    const localFlushMs = Math.max(1, Math.round(performance.now() - t0));
-    setLastBargeInInfo(`已打断（本机清音 ${localFlushMs}ms · 后台任务不受影响）`);
   }, [stopPlayback, sendWs, voiceInterrupt]);
 
   const ask = useCallback(
@@ -425,7 +383,6 @@ export function CallView({
       const t = utterance.trim();
       if (!t || phaseRef.current === "ended") return;
 
-      // Semantic EoT backchannel guard: ignore brief "嗯嗯 / 好的" if Kivo is actively talking
       const eot = evaluateSemanticEot(t, 1000, eotRef.current);
       if (eot.ignoreAsBargeIn && phaseRef.current === "speaking") {
         return;
@@ -465,12 +422,10 @@ export function CallView({
 
       setPhase("thinking");
 
-      // Prefer full-duplex /ws/voice session when connected
       if (wsReadyRef.current && sendWs({ type: "text_turn", text: t, asrMs, asrProvider })) {
         return;
       }
 
-      // Graceful fallback to HTTP SSE /api/voice/turn if WS unavailable
       appendItem({ id: `u-${Date.now()}`, kind: "user", text: t });
       const controller = new AbortController();
       abortRef.current = controller;
@@ -527,7 +482,7 @@ export function CallView({
         appendItem({
           id: `asr-err-${Date.now()}`,
           kind: "notice",
-          text: res.error ?? "云端语音识别暂不可用，已开启键盘输入兜底。",
+          text: res.error ?? "语音识别暂不可用，已切换键盘输入。",
         });
         setTyping(true);
         setPhase("listening");
@@ -567,7 +522,7 @@ export function CallView({
         appendItem({
           id: `fo-${Date.now()}`,
           kind: "failover",
-          text: `Realtime 暂不可用，已无缝切至全云端级联：${msg.reason}`,
+          text: `Realtime 暂不可用，已自动切至全云端级联：${msg.reason}`,
         });
         return;
       }
@@ -611,13 +566,6 @@ export function CallView({
           approvalId: act.approvalId,
           ok: act.ok,
         });
-        return;
-      }
-
-      if (msg.type === "barge_in_ack") {
-        setLastBargeInInfo(
-          `已打断（${msg.cancelMs}ms · 后台 ${msg.backgroundTasksUntouched} 个任务继续运行）`,
-        );
         return;
       }
 
@@ -666,7 +614,7 @@ export function CallView({
         {
           id: "demo-hello",
           kind: "kivo",
-          text: "当前为演示模式，不开启麦克风；你可以直接用下方键盘试试本机语音调度体验。",
+          text: "演示模式下不开启麦克风，你可以直接用下方键盘体验。",
         },
       ]);
       return;
@@ -676,7 +624,6 @@ export function CallView({
     setItems([]);
     setFailoverNote(null);
     setLastMetrics(null);
-    setLastBargeInInfo(null);
     stopPlayback();
 
     if (!pcmPlayerRef.current) pcmPlayerRef.current = new PcmStreamPlayer();
@@ -695,7 +642,7 @@ export function CallView({
         void handleWavUtterance(wav);
       },
       onBargeIn: () => {
-        if (bargeInRef.current && (phaseRef.current === "speaking" || phaseRef.current === "thinking")) {
+        if (phaseRef.current === "speaking" || phaseRef.current === "thinking") {
           bargeIn();
         }
       },
@@ -715,14 +662,13 @@ export function CallView({
     });
     mic.setMuted(muted);
     mic.setAutoVad(autoVad);
-    mic.setBargeInEnabled(bargeInRef.current);
+    mic.setBargeInEnabled(true);
     mic.setEotProfile(eotRef.current);
     micRef.current = mic;
 
     const micOk = await mic.start();
     if (!micOk) setTyping(true);
 
-    // Connect full-duplex /ws/voice when cloud control plane is online
     wsReadyRef.current = false;
     if (link.cloud === "online") {
       try {
@@ -742,7 +688,7 @@ export function CallView({
           try {
             handleServerMessage(JSON.parse(String(ev.data)) as VoiceServerMessage);
           } catch {
-            /* ignore malformed frame */
+            /* ignore */
           }
         };
         ws.onerror = () => {
@@ -758,7 +704,7 @@ export function CallView({
     }
 
     const seq = turnSeqRef.current;
-    const hello = settings.userName ? `${settings.userName}，我在，直接说就好。` : "你好，我在，有什么需要随时说。";
+    const hello = settings.userName ? `${settings.userName}，我在，直接说就好。` : "你好，我在，直接说就好。";
     setPhase("speaking");
     appendItem({ id: `hello-${Date.now()}`, kind: "kivo", text: hello });
     enqueueSentence(hello, seq);
@@ -847,12 +793,11 @@ export function CallView({
             : "idle";
   const live = phase !== "ready" && phase !== "ended";
 
-  const engineBadgeClass =
-    failoverNote
-      ? "call-engine-pill is-failover"
-      : activeEngine === "realtime"
-        ? "call-engine-pill is-realtime"
-        : "call-engine-pill";
+  const engineBadgeClass = failoverNote
+    ? "call-engine-pill is-failover"
+    : activeEngine === "realtime"
+      ? "call-engine-pill is-realtime"
+      : "call-engine-pill";
 
   return (
     <div
@@ -861,7 +806,7 @@ export function CallView({
     >
       <div className="call-top">
         <div className="call-top-badges">
-          <span className={engineBadgeClass} title={failoverNote || "当前云端双引擎语音通道"}>
+          <span className={engineBadgeClass} title={failoverNote || "当前语音引擎"}>
             <Waves style={{ width: 13, height: 13, flexShrink: 0 }} />
             <span className="truncate">
               {link.cloud === "online" || ctx.isDemo
@@ -870,10 +815,19 @@ export function CallView({
             </span>
           </span>
           {lastMetrics && (
-            <span className="call-metric-pill" title="本轮端到端首声延迟（TTFA）">
+            <span className="call-metric-pill" title="本轮首声延迟（TTFA）">
               <Activity style={{ width: 11, height: 11 }} />
-              首声 {lastMetrics.ttfaMs}ms
+              {lastMetrics.ttfaMs}ms
             </span>
+          )}
+          {!compact && pendingApprovalsCount > 0 && onNavigate && (
+            <button
+              className="call-approval-pill"
+              onClick={() => onNavigate("/approvals")}
+              title="前往审批中心"
+            >
+              待审批 {pendingApprovalsCount}
+            </button>
           )}
         </div>
         {onClose && (
@@ -890,7 +844,7 @@ export function CallView({
         )}
       </div>
 
-      <div className="call-stage" onClick={bargeIn} title={phase === "speaking" ? "点击立即打断（不影响后台任务）" : undefined}>
+      <div className="call-stage" onClick={bargeIn} title={phase === "speaking" ? "点击或直接开口打断" : undefined}>
         <span className="call-ring" />
         <span className="call-ring" />
         <span className="call-ring" />
@@ -911,29 +865,10 @@ export function CallView({
               }`}
             />
           )}
-          {holdingPtt ? "按住说话中（松开发送）…" : PHASE_LABEL[phase]}
+          {holdingPtt ? "按住说话中…" : PHASE_LABEL[phase]}
         </div>
-        <div className="call-timer-row">
-          {phase !== "ready" && <span className="call-timer">{fmtClock(seconds)}</span>}
-          {lastBargeInInfo && <span className="call-metric-pill">{lastBargeInInfo}</span>}
-        </div>
+        {phase !== "ready" && <span className="call-timer">{fmtClock(seconds)}</span>}
       </div>
-
-      {!compact && (
-        <div className="call-safety-strip">
-          <span className="hstack" style={{ gap: 6, minWidth: 0 }}>
-            <ShieldCheck style={{ width: 13, height: 13, color: "var(--ok)", flexShrink: 0 }} />
-            <span className="truncate">
-              {runningTasksCount > 0
-                ? `${runningTasksCount} 个后台任务运行中 · 打断或挂断不影响任务`
-                : "全双工安全隔离 · 打断或挂断仅影响当前语音"}
-            </span>
-          </span>
-          {pendingApprovalsCount > 0 && onNavigate && (
-            <button onClick={() => onNavigate("/approvals")}>待审批 ({pendingApprovalsCount}) →</button>
-          )}
-        </div>
-      )}
 
       <div className="call-transcript" ref={transcriptBoxRef}>
         {items.length === 0 ? (
@@ -941,8 +876,8 @@ export function CallView({
             {phase === "ready"
               ? ctx.isDemo
                 ? "演示模式使用键盘输入，不开启麦克风。"
-                : "支持原生 Realtime 低延迟通话与全云端级联自动兜底；通话中随时可开口打断。"
-              : "直接开口说话，或按住空格键对讲…"}
+                : "像打电话一样直接开口说，随时可打断。"
+              : "直接开口说，或按住空格键对讲…"}
           </div>
         ) : (
           items.map((item) => {
@@ -991,46 +926,12 @@ export function CallView({
         )}
       </div>
 
-      {!compact && memoryCandidates.length > 0 && onNavigate && (
-        <button className="call-memory-pill" onClick={() => onNavigate("/memory")}>
-          <span className="hstack" style={{ gap: 6 }}>
-            <Brain style={{ width: 13, height: 13 }} />
-            检测到 {memoryCandidates.length} 条个人习惯可写入长期备忘录
-          </span>
-          <span>去整理 →</span>
-        </button>
-      )}
-
-      {!compact && live && (
-        <div className="call-tune-row">
-          <div className="call-seg" title="语义判停容忍度（防思考停顿被抢话）">
-            {EOT_LABELS.map((opt) => (
-              <button
-                key={opt.id}
-                className={eotProfile === opt.id ? "on" : ""}
-                onClick={() => setEotProfile(opt.id)}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-          <button
-            className={`call-toggle-pill${bargeInEnabled ? " on" : ""}`}
-            onClick={() => setBargeInEnabled((v) => !v)}
-            title="开启后，Kivo 说话时直接开口即可自然打断"
-          >
-            <Waves style={{ width: 12, height: 12 }} />
-            {bargeInEnabled ? "开口打断：开" : "开口打断：关"}
-          </button>
-        </div>
-      )}
-
       {typing && live && (
         <div className="call-input">
           <input
             className="input"
             autoFocus
-            placeholder={phase === "speaking" ? "输入并回车可直接打断插话…" : "输入要说的话，回车发送"}
+            placeholder={phase === "speaking" ? "输入并回车直接打断…" : "输入要说的话，回车发送"}
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
@@ -1088,7 +989,7 @@ export function CallView({
                     }
                   }
                 }}
-                title={autoVad ? "切换麦克风静音" : "按住说话"}
+                title={autoVad ? "静音 / 取消静音" : "按住说话"}
               >
                 {muted ? <MicOff /> : <Mic />}
               </button>
@@ -1098,11 +999,11 @@ export function CallView({
               <button
                 className={`call-btn${autoVad ? "" : " off"}`}
                 onClick={() => setAutoVad((v) => !v)}
-                title="自动检测开口与停顿"
+                title="免提 / 按住对讲"
               >
                 <Radio />
               </button>
-              <div className="call-label">{autoVad ? "免提VAD" : "对讲模式"}</div>
+              <div className="call-label">{autoVad ? "免提" : "对讲"}</div>
             </div>
             <div>
               <button className={`call-btn${typing ? " off" : ""}`} onClick={() => setTyping((t) => !t)} title="键盘输入">
@@ -1117,7 +1018,7 @@ export function CallView({
               <div className="call-label">扬声器</div>
             </div>
             <div>
-              <button className="call-btn hang" onClick={hangup} title="挂断通话（后台任务不受影响）">
+              <button className="call-btn hang" onClick={hangup} title="挂断">
                 <PhoneOff />
               </button>
               <div className="call-label">挂断</div>

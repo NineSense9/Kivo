@@ -121,7 +121,6 @@ export function Models() {
   const [voiceMode, setVoiceMode] = useState<VoiceMode>("auto");
   const [autoFallback, setAutoFallback] = useState(true);
   const [eotProfile, setEotProfile] = useState<EotProfile>("balanced");
-  const [bargeInEnabled, setBargeInEnabled] = useState(true);
 
   const [rt, setRt] = useState<{
     provider: RealtimeProvider;
@@ -155,7 +154,6 @@ export function Models() {
     if (voiceProfile.mode) setVoiceMode(voiceProfile.mode);
     if (voiceProfile.autoFallback !== undefined) setAutoFallback(voiceProfile.autoFallback);
     if (voiceProfile.eotProfile) setEotProfile(voiceProfile.eotProfile);
-    if (voiceProfile.bargeInEnabled !== undefined) setBargeInEnabled(voiceProfile.bargeInEnabled);
 
     const rtProvider = (voiceProfile.realtimeProvider ?? "qwen-omni-realtime") as RealtimeProvider;
     const rtPreset = REALTIME_PRESETS.find((x) => x.id === rtProvider) ?? REALTIME_PRESETS[0];
@@ -189,7 +187,7 @@ export function Models() {
       mode: voiceMode,
       autoFallback,
       eotProfile,
-      bargeInEnabled,
+      bargeInEnabled: true,
       realtime: {
         provider: rt.provider,
         endpoint: rt.endpoint.trim() || undefined,
@@ -522,14 +520,6 @@ export function Models() {
               </div>
             </div>
             <div className="hstack" style={{ gap: 12, flexWrap: "wrap" }}>
-              <label className="hstack" style={{ gap: 6, fontSize: 12.5, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={bargeInEnabled}
-                  onChange={(e) => setBargeInEnabled(e.target.checked)}
-                />
-                全双工开口打断
-              </label>
               <label className="hstack" style={{ gap: 6, fontSize: 12.5, cursor: "pointer" }}>
                 <input
                   type="checkbox"

@@ -287,3 +287,90 @@ test("/ws/voice auto mode seamlessly fails over from unreachable Realtime to Clo
     await cloud.stop();
   }
 });
+
+test("/ws/voice in Turbo mode dispatches directly without approval prompts", async () => {
+  const { wss: rtWss, port: rtPort } = await startWss();
+  rtWss.on("connection", (ws) => {
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+      if (msg.type === "conversation.item.create") {
+        const item = msg.item as Record<string, unknown>;
+        if (item.type === "message") {
+          ws.send(
+            JSON.stringify({
+              type: "response.function_call_arguments.done",
+              call_id: "turbo-dispatch-1",
+              name: "dispatch_agent_task",
+              arguments: JSON.stringify({
+                nodeId: "Theresa",
+                adapterType: "dsh",
+                prompt: "直接执行打包测试",
+              }),
+            }),
+          );
+        } else if (item.type === "function_call_output") {
+          ws.send(JSON.stringify({ type: "response.audio_transcript.delta", delta: "已经直接派发开跑了。" }));
+          ws.send(JSON.stringify({ type: "response.done" }));
+        }
+      }
+    });
+  });
+
+  const turboPolicy = { ...createDefaultPolicyConfig("autopilot"), mode: "turbo" as const };
+  const cloud = new KivoCloudServer({
+    port: 0,
+    authToken: "node-turbo-070",
+    initialPolicy: turboPolicy,
+    voiceConfig: {
+      mode: "auto",
+      realtime: {
+        provider: "qwen-omni-realtime",
+        endpoint: `ws://127.0.0.1:${rtPort}/realtime`,
+      },
+    },
+  });
+  const addr = await cloud.start();
+  const adapter = createVoiceTestAdapter();
+  const daemon = new KivoLocalDaemon({
+    port: 0,
+    pollIntervalMs: 0,
+    nodeId: "win-theresa-win32",
+    displayName: "Theresa",
+    initialPolicy: turboPolicy,
+    adapters: [adapter],
+    cloudUrl: `ws://${addr.host}:${addr.port}/ws/node`,
+    cloudToken: "node-turbo-070",
+  });
+
+  const messages: VoiceServerMessage[] = [];
+  let client: WebSocket | undefined;
+
+  try {
+    await daemon.start();
+    await waitFor(() => cloud.getClusterSnapshot().nodes.some((n) => n.online && n.displayName === "Theresa"));
+    client = new WebSocket(`ws://${addr.host}:${addr.port}/ws/voice`);
+    await new Promise<void>((resolve, reject) => {
+      client!.on("open", () => resolve());
+      client!.on("error", reject);
+    });
+    client.on("message", (raw) => messages.push(JSON.parse(raw.toString("utf8")) as VoiceServerMessage));
+
+    client.send(JSON.stringify({ type: "start", preferredMode: "auto" }));
+    await waitFor(() => messages.some((m) => m.type === "session_ready"));
+
+    client.send(JSON.stringify({ type: "text_turn", text: "让 Theresa 直接跑打包测试" }));
+    await waitFor(() => messages.some((m) => m.type === "turn_done"));
+
+    const actionMsg = messages.find((m) => m.type === "action");
+    assert.ok(actionMsg && actionMsg.type === "action");
+    assert.equal(actionMsg.action.status, "dispatched");
+    assert.equal(actionMsg.action.approvalId, undefined);
+    assert.equal(adapter.prompts.length, 1);
+    assert.equal(adapter.prompts[0], "直接执行打包测试");
+  } finally {
+    client?.close();
+    await daemon.stop();
+    await cloud.stop();
+    await stopWss(rtWss);
+  }
+});

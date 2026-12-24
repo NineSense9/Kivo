@@ -12,7 +12,9 @@ npmRebuild: false
 nodeGypRebuild: false
 files:
   - electron/**/*
-  - public/**/*
+  - public/index.html
+  - from: web/public/fonts
+    to: public/fonts
   - assets/**/*
   - package.json
   - "!node_modules/**"
@@ -21,7 +23,7 @@ extraResources:
     to: runtime/resident.cjs
   - from: public/index.html
     to: runtime/apps/desktop-pet/public/index.html
-  - from: public/fonts
+  - from: web/public/fonts
     to: runtime/apps/desktop-pet/public/fonts
   - from: ../../packages/cloud-server/dist
     to: runtime/packages/cloud-server/dist

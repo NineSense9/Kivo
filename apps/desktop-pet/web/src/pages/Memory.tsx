@@ -142,7 +142,10 @@ export function Memory({ navigate }: { navigate?: (path: string) => void }) {
       setDirty(false);
       saveBrowserMemory(merged);
       if (desktop?.memory) await desktop.memory("save", merged);
-      if (manual) setMessage(`已从控制面拉取并按版本号合并备忘录（v${merged.version} · ${merged.entries.length} 条）`);
+      if (manual) {
+        const liveCount = merged.entries.filter((e) => !e.deleted).length;
+        setMessage(`已从控制面拉取并按版本号合并备忘录（v${merged.version} · ${liveCount} 条）`);
+      }
     } finally {
       setBusy(false);
     }
@@ -178,11 +181,12 @@ export function Memory({ navigate }: { navigate?: (path: string) => void }) {
     });
   }, [cloudMemory, isDemo, dirty]);
 
+  const activeEntries = useMemo(() => doc.entries.filter((e) => !e.deleted), [doc.entries]);
   const visible = useMemo(
-    () => doc.entries.filter((e) => filter === "全部" || e.category === filter),
-    [doc.entries, filter],
+    () => activeEntries.filter((e) => filter === "全部" || e.category === filter),
+    [activeEntries, filter],
   );
-  const enabledCount = useMemo(() => doc.entries.filter((e) => e.enabled).length, [doc.entries]);
+  const enabledCount = useMemo(() => activeEntries.filter((e) => e.enabled).length, [activeEntries]);
 
   function updateEntry(id: string, patch: Partial<MemoryEntry>) {
     setDirty(true);
@@ -196,9 +200,25 @@ export function Memory({ navigate }: { navigate?: (path: string) => void }) {
 
   function removeEntry(id: string) {
     setDirty(true);
+    const now = Date.now();
     setDoc((prev) => ({
       ...prev,
-      entries: prev.entries.filter((e) => e.id !== id),
+      entries: prev.entries.flatMap((e) => {
+        if (e.id !== id) return [e];
+        // Unsaved brand-new blank entry can be dropped cleanly; synced/persisted entries emit a tombstone
+        if (!e.text.trim() && (e.version || 0) <= 1) return [];
+        return [
+          {
+            ...e,
+            text: "",
+            enabled: false,
+            deleted: true,
+            deletedAt: now,
+            version: (e.version || 0) + 1,
+            updatedAt: now,
+          },
+        ];
+      }),
     }));
   }
 
@@ -358,7 +378,7 @@ export function Memory({ navigate }: { navigate?: (path: string) => void }) {
             长期陪伴锚点
           </div>
           <span className="card-sub num">
-            v{doc.version} · 已启用 {enabledCount}/{doc.entries.length} 条 · {doc.updatedAt ? `更新于 ${relTime(new Date(doc.updatedAt).toISOString())}` : "尚未保存"}
+            v{doc.version} · 已启用 {enabledCount}/{activeEntries.length} 条 · {doc.updatedAt ? `更新于 ${relTime(new Date(doc.updatedAt).toISOString())}` : "尚未保存"}
           </span>
         </div>
         <div style={{ padding: "12px 18px 16px" }}>
@@ -377,7 +397,7 @@ export function Memory({ navigate }: { navigate?: (path: string) => void }) {
 
       <div className="memory-filters">
         {["全部", ...MEMORY_CATEGORIES].map((cat) => {
-          const count = cat === "全部" ? doc.entries.length : doc.entries.filter((e) => e.category === cat).length;
+          const count = cat === "全部" ? activeEntries.length : activeEntries.filter((e) => e.category === cat).length;
           return (
             <button key={cat} className={filter === cat ? "on" : ""} onClick={() => setFilter(cat)}>
               <span>{cat}</span>

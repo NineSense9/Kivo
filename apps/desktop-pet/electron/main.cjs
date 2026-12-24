@@ -91,7 +91,7 @@ async function serviceControl(e, action, keep) {
         const enable = action === "keep";
         const verb = enable ? "允许常驻" : action === "restart" ? "重启后台" : "停止后台";
         const {response} = await dialog.showMessageBox(consoleWin,{
-          type:"question", buttons:["取消",verb], defaultId:0,cancelId:0,
+          title:"Kivo", type:"question", buttons:["取消",verb], defaultId:0,cancelId:0,
           message: enable ? "允许退出 Kivo 后继续接收任务？" : verb + "将断开本机的托管服务。",
           detail: enable ? "仅在本次登录期间运行。后续退出也沿用此选项，审批和设备权限继续生效。" :
             "已启动的 Agent 可能继续工作，未确认的派发请先核实。其他程序启动的服务不受影响。",
@@ -412,7 +412,7 @@ if (!app.requestSingleInstanceLock()) {
         const picked=await dialog.showOpenDialog(consoleWin,{title:"选择允许主控只读取回的文件夹",properties:["openDirectory"]});
         if(!picked.canceled){
           const dir=picked.filePaths[0];
-          const decision=await dialog.showMessageBox(consoleWin,{type:"warning",buttons:["取消","允许读取"],defaultId:0,cancelId:0,
+          const decision=await dialog.showMessageBox(consoleWin,{title:"Kivo",type:"warning",buttons:["取消","允许读取"],defaultId:0,cancelId:0,
             message:"允许已配对主控搜索和取回此目录及子目录的文件？",detail:dir+"\n请仅选择需要共享的资料目录，切勿选择含凭据的文件夹。"});
           if(decision.response===1&&isConsole(event)){
             try{await roots.add(dir,roots.localKey()||require("node:crypto").randomBytes(32).toString("base64url"))}

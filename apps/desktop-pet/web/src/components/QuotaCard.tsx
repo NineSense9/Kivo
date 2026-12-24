@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BatteryMedium, ChevronDown, ChevronUp, RefreshCw, Timer, Wallet } from "lucide-react";
 import { useKivo } from "../lib/store";
 import { relTime } from "../lib/format";
+import { QUOTA_CACHE_TTL_MS, fetchSharedQuota, getCachedQuota, getCachedQuotaEntry, setCachedQuota } from "../lib/quotaCache";
 import { unifyAgentQuotas, type StaleQuotaSnapshot } from "../lib/quotaUnify";
 import type { AgentGroup } from "../lib/aggregate";
 import type { AgentQuota, QuotaItem } from "../lib/types";
 
-const QUOTA_POLL_MS = 60_000;
-const quotaCache = new Map<string, { at: number; quota: AgentQuota }>();
+const QUOTA_POLL_MS = QUOTA_CACHE_TTL_MS;
 
 function untilText(iso?: string): string | undefined {
   if (!iso) return undefined;
@@ -171,8 +171,8 @@ export function UnifiedQuotaStrip({ group }: { group: AgentGroup }) {
   const [map, setMap] = useState<Record<string, AgentQuota | null>>(() => {
     const init: Record<string, AgentQuota | null> = {};
     for (const id of hostIds) {
-      const c = quotaCache.get(`${id}:${group.type}`);
-      if (c) init[id] = c.quota;
+      const c = getCachedQuota(id, group.type);
+      if (c !== undefined) init[id] = c;
     }
     return init;
   });
@@ -183,14 +183,26 @@ export function UnifiedQuotaStrip({ group }: { group: AgentGroup }) {
 
   useEffect(() => {
     let alive = true;
+    // Immediately hydrate any shared cache values (e.g. already loaded in Accounts page)
+    setMap((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const h of group.hosts) {
+        const c = getCachedQuota(h.node.nodeId, group.type);
+        if (c !== undefined && next[h.node.nodeId] !== c) {
+          next[h.node.nodeId] = c;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
     const loadAll = async (silent: boolean) => {
       if (!silent) setLoading(true);
       await Promise.all(
         group.hosts.map(async (h) => {
           const id = h.node.nodeId;
-          const q = await fetchRef.current(id, group.type, false).catch(() => null);
+          const q = await fetchSharedQuota(fetchRef.current, id, group.type, false).catch(() => null);
           if (!alive) return;
-          if (q) quotaCache.set(`${id}:${group.type}`, { at: Date.now(), quota: q });
           setMap((prev) => ({ ...prev, [id]: q ?? prev[id] ?? null }));
         }),
       );
@@ -248,11 +260,10 @@ export function QuotaCard({ group, nodeId }: { group: AgentGroup; nodeId?: strin
     ? group.hosts.find((h) => h.node.nodeId === nodeId)
     : group.hosts.find((h) => h.node.online) ?? group.hosts[0];
   const hostNodeId = host?.node.nodeId;
-  const cacheKey = hostNodeId ? `${hostNodeId}:${group.type}` : "";
 
-  const [quota, setQuota] = useState<AgentQuota | null>(() => (cacheKey ? (quotaCache.get(cacheKey)?.quota ?? null) : null));
+  const [quota, setQuota] = useState<AgentQuota | null>(() => (hostNodeId ? (getCachedQuota(hostNodeId, group.type) ?? null) : null));
   const [loading, setLoading] = useState(false);
-  const [initialPending, setInitialPending] = useState(() => Boolean(cacheKey && !quotaCache.has(cacheKey)));
+  const [initialPending, setInitialPending] = useState(() => Boolean(hostNodeId && getCachedQuotaEntry(hostNodeId, group.type) === undefined));
 
   const fetchQuotaRef = useRef(fetchQuota);
   fetchQuotaRef.current = fetchQuota;
@@ -262,14 +273,13 @@ export function QuotaCard({ group, nodeId }: { group: AgentGroup; nodeId?: strin
     async (refresh = false, silent = false) => {
       if (!hostNodeId) return;
       const seq = ++reqSeqRef.current;
-      const key = `${hostNodeId}:${group.type}`;
       if (!silent) setLoading(true);
-      const next = await fetchQuotaRef.current(hostNodeId, group.type, refresh);
+      const next = await fetchSharedQuota(fetchQuotaRef.current, hostNodeId, group.type, refresh);
       if (seq !== reqSeqRef.current) return;
       if (next) {
-        quotaCache.set(key, { at: Date.now(), quota: next });
+        setCachedQuota(hostNodeId, group.type, next);
         setQuota(next);
-      } else if (!silent && !quotaCache.has(key)) {
+      } else if (!silent && getCachedQuotaEntry(hostNodeId, group.type) === undefined) {
         setQuota(null);
       }
       setInitialPending(false);
@@ -280,8 +290,7 @@ export function QuotaCard({ group, nodeId }: { group: AgentGroup; nodeId?: strin
 
   useEffect(() => {
     if (!hostNodeId) return;
-    const key = `${hostNodeId}:${group.type}`;
-    const cached = quotaCache.get(key);
+    const cached = getCachedQuotaEntry(hostNodeId, group.type);
     if (cached) {
       setQuota(cached.quota);
       setInitialPending(false);

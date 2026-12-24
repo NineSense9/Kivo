@@ -156,4 +156,71 @@ test("R103 cross-device memory & companion sync merges offline edits, strips sec
     assert.equal(sysPrompt.includes("这条已停用"), false, "disabled memo entry must NOT be injected");
     assert.equal(sysPrompt.includes("sk-supersecret"), false, "secret must never reach LLM prompt");
   }
+
+  // R108/v0.6.3: Cross-device deletion tombstone propagates cleanly and is NOT resurrected by stale device pushes!
+  const delRes = await fetch(`${base}/api/preferences`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({
+      memory: {
+        version: 4,
+        updatedAt: 5000,
+        entries: [
+          {
+            id: "rule-doc",
+            category: "文档与代码规范",
+            text: "",
+            enabled: false,
+            deleted: true,
+            deletedAt: 5000,
+            version: 2,
+            updatedAt: 5000,
+          },
+        ],
+      },
+    }),
+  });
+  assert.equal(delRes.status, 200);
+  const delBody = (await delRes.json()) as any;
+  const tomb = delBody.memory.entries.find((e: any) => e.id === "rule-doc");
+  assert.equal(tomb?.deleted, true);
+  assert.equal(tomb?.enabled, false);
+  assert.equal(tomb?.text, "");
+
+  // Simulate stale Device B (e.g. offline v0.6.2 client) pushing old v1 live copy of rule-doc -> tombstone MUST win!
+  const staleRes = await fetch(`${base}/api/preferences`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({
+      memory: {
+        version: 2,
+        updatedAt: 3000,
+        entries: [
+          {
+            id: "rule-doc",
+            category: "文档与代码规范",
+            text: "所有表格使用三线表规范，不要出现第三方产品名",
+            enabled: true,
+            version: 1,
+            updatedAt: 1000,
+          },
+        ],
+      },
+    }),
+  });
+  assert.equal(staleRes.status, 200);
+  const afterStale = (await staleRes.json()) as any;
+  const stillDeleted = afterStale.memory.entries.find((e: any) => e.id === "rule-doc");
+  assert.equal(stillDeleted?.deleted, true, "stale push must NEVER resurrect a deleted memo entry");
+
+  // Confirm deleted entry is excluded from LLM prompt injection
+  const chat3 = await fetch(`${base}/api/chat/stream`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ message: "再核对一下当前备忘录" }),
+  });
+  await chat3.text();
+  assert.equal(receivedPrompts.length, 3);
+  assert.equal(receivedPrompts[2].includes("所有表格使用三线表规范"), false, "deleted tombstone must NOT be injected");
+  assert.match(receivedPrompts[2], /主力台式机跑重任务/, "remaining active entries stay intact");
 });

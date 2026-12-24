@@ -5,6 +5,7 @@ import { Head, Filter } from "../components/Desk";
 import { agentMeta } from "../lib/agents";
 import { useKivo } from "../lib/store";
 import { relTime } from "../lib/format";
+import { fetchSharedQuota, getCachedQuota } from "../lib/quotaCache";
 import { unifyAgentQuotas } from "../lib/quotaUnify";
 import type { AgentQuota } from "../lib/types";
 import type { StudioProps } from "../lib/studio";
@@ -26,13 +27,25 @@ export function Accounts({ groups, navigate }: StudioProps) {
 
   const key = (r: (typeof rows)[number]) => JSON.stringify([r.type, r.node.nodeId]);
   const signature = JSON.stringify(rows.map((r) => [key(r), r.node.online]));
-  const [results, put] = useState<Record<string, AgentQuota | null>>({});
+  const [results, put] = useState<Record<string, AgentQuota | null>>(() => {
+    const init: Record<string, AgentQuota | null> = {};
+    for (const r of rows) {
+      const cached = getCachedQuota(r.node.nodeId, r.type);
+      if (cached !== undefined) init[key(r)] = cached;
+    }
+    return init;
+  });
 
   useEffect(() => {
     let active = true;
-    put({});
+    const seed: Record<string, AgentQuota | null> = {};
+    for (const r of rows) {
+      const cached = getCachedQuota(r.node.nodeId, r.type);
+      if (cached !== undefined) seed[key(r)] = cached;
+    }
+    put((old) => ({ ...seed, ...old }));
     for (const r of rows.filter((x) => x.node.online)) {
-      void fetchQuota(r.node.nodeId, r.type, refresh > 0)
+      void fetchSharedQuota(fetchQuota, r.node.nodeId, r.type, refresh > 0)
         .catch(() => null)
         .then((q) => {
           if (active) put((old) => ({ ...old, [key(r)]: q || null }));

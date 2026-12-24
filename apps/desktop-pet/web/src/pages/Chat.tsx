@@ -92,8 +92,9 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
   }
   const [input, setInput] = useState(()=>getDraft()?.body??"");
   const [busy, setBusy] = useState(false);
-  const candidates = extractMemoryCandidates(turns, memoryDoc.entries);
-  const enabledMemoryCount = memoryDoc.entries.filter((e) => e.enabled).length;
+  const activeMemoEntries = memoryDoc.entries.filter((e) => !e.deleted);
+  const candidates = extractMemoryCandidates(turns, activeMemoEntries);
+  const enabledMemoryCount = activeMemoEntries.filter((e) => e.enabled).length;
   useEffect(()=>{clearDraft()},[]);
   useEffect(()=>{
     void (async () => {

@@ -17,9 +17,17 @@ function sanitize(v) {
 function clean(e) {
   if (!e || typeof e !== 'object') return null;
   const id = String(e.id ?? '').trim().slice(0, 120);
+  if (!id) return null;
+  const version = Number.isSafeInteger(e.version) && e.version >= 0 ? e.version : 0;
+  const updatedAt = Number.isFinite(e.updatedAt) ? e.updatedAt : 0;
+  const category = String(e.category || '其他').trim().slice(0, 40) || '其他';
+  if (e.deleted === true) {
+    const deletedAt = Number.isFinite(e.deletedAt) ? e.deletedAt : updatedAt;
+    return { id, category, text: '', enabled: false, version, updatedAt: Math.max(updatedAt, deletedAt), deleted: true, deletedAt };
+  }
   const text = sanitize(e.text).slice(0, 500);
-  if (!id || !text || text === '（已省略敏感内容）') return null;
-  return { id, category: String(e.category || '其他').trim().slice(0, 40) || '其他', text, enabled: e.enabled !== false, version: Number.isSafeInteger(e.version) && e.version >= 0 ? e.version : 0, updatedAt: Number.isFinite(e.updatedAt) ? e.updatedAt : 0 };
+  if (!text || text === '（已省略敏感内容）') return null;
+  return { id, category, text, enabled: e.enabled !== false, version, updatedAt };
 }
 function merge(a, b) {
   const map = new Map();
@@ -27,7 +35,14 @@ function merge(a, b) {
     const e = clean(raw); if (!e) continue;
     const old = map.get(e.id);
     if (!old || e.version > old.version || (e.version === old.version && e.updatedAt > old.updatedAt)) map.set(e.id, e);
-    else if (old.version === e.version && old.updatedAt === e.updatedAt) map.set(e.id, { ...old, enabled: old.enabled && e.enabled });
+    else if (old.version === e.version && old.updatedAt === e.updatedAt) {
+      if (old.deleted || e.deleted) {
+        const deletedAt = Math.max(old.deletedAt || 0, e.deletedAt || 0, old.updatedAt);
+        map.set(e.id, { ...old, text: '', enabled: false, deleted: true, deletedAt, updatedAt: Math.max(old.updatedAt, deletedAt) });
+      } else {
+        map.set(e.id, { ...old, enabled: old.enabled && e.enabled });
+      }
+    }
   }
   return [...map.values()].sort((x, y) => x.category.localeCompare(y.category) || x.id.localeCompare(y.id));
 }

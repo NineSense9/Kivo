@@ -31,6 +31,7 @@ import { Sessions } from "../pages/Sessions";
 import { Prompts } from "../pages/Prompts";
 import { Accounts } from "../pages/Accounts";
 import { Extensions } from "../pages/Extensions";
+import { Memory } from "../pages/Memory";
 import { Usage } from "../pages/Usage";
 
 const TITLES: Record<string, string> = {
@@ -39,7 +40,8 @@ const TITLES: Record<string, string> = {
   sessions: "会话库",
   prompts: "提示词库",
   accounts: "账号与额度",
-  extensions: "扩展管理",
+  extensions: "Skill Hub",
+  memory: "用户备忘录",
   usage: "用量分析",
 
   hive: "蜂巢模式",
@@ -143,6 +145,9 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
     case "extensions":
       content = <Extensions groups={groups} navigate={navigate} />;
       break;
+    case "memory":
+      content = <Memory />;
+      break;
     case "usage":
       content = <Usage groups={groups} navigate={navigate} />;
       break;
@@ -229,6 +234,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
               "prompts",
               "accounts",
               "extensions",
+              "memory",
               "usage",
               "pilot",
               "tasks",

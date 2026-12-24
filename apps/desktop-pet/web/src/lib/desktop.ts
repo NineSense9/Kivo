@@ -1,11 +1,14 @@
 export interface UpdateState {
-  phase: "idle"|"checking"|"downloading"|"waiting"|"countdown"|"installing"|"failed";
+  phase: "idle"|"checking"|"offer"|"downloading"|"waiting"|"countdown"|"installing"|"failed";
   message:string;
   version?:string;
   total?:number;
   bytes?:number;
   speed?:number;
   seconds?:number;
+  offerId?:string;
+  notes?:string;
+  canDownload?:boolean;
 }
 export interface KivoDesktopBridge {
   isDesktop: true;
@@ -14,7 +17,7 @@ export interface KivoDesktopBridge {
     action: "info" | "scan" | "status" | "cancel" | "search" | "pin" | "read" | "clear",
     args?: Record<string, unknown>,
   ): Promise<T>;
-  updates?(action?: boolean | "check"|"release"|"cancel"|"dismiss"): Promise<{ enabled: boolean; last?: number; message: string; state?:UpdateState }>;
+  updates?(action?: boolean | "check"|"release"|"cancel"|"dismiss" | {offerId:string;decision:"update"|"later"|"skip"}): Promise<{ enabled: boolean; last?: number; message: string; state?:UpdateState }>;
   onUpdate?(cb:(state:UpdateState)=>void):()=>void;
   platform: string;
   petClick(): void;
@@ -28,6 +31,8 @@ export interface KivoDesktopBridge {
   pickDirectory?(defaultPath?: string): Promise<string | null>;
   consumedKey?(key:string):Promise<boolean>;
   roots?(action:"list"|"add"|"remove"|"copy",id?:string):Promise<Array<{rootId:string;dir:string}>>;
+  skills?(action:"scan"|"poll"|"cancel"|"catalog"|"adopt"|"plan"|"sync"|"rollback",payload?:unknown):Promise<any>;
+  memory?(action:"get"|"save"|"sync",payload?:unknown):Promise<any>;
   savedFile?(action:"open"|"read",entry:{taskId:string;name:string;bytes:number;sha256:string}):Promise<boolean|Uint8Array>;
   openSavedFolder?(taskId:string):Promise<boolean>;
   openPath?(targetPath: string): Promise<boolean>;

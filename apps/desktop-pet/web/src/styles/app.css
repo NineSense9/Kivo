@@ -1,5 +1,13 @@
 @import "@fontsource-variable/manrope";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/source-serif-4";
+@import "@fontsource-variable/noto-sans-sc";
 @import "@fontsource-variable/jetbrains-mono";
+@font-face{font-family:"Kivo Inter";src:url("../assets/fonts/Kivo-Inter-latin.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Kivo Inter";src:url("../assets/fonts/Kivo-Inter-latin-ext.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Kivo Source Serif";src:url("../assets/fonts/Kivo-SourceSerif-latin.woff2") format("woff2");font-weight:200 900;font-display:swap}
+@font-face{font-family:"Kivo Noto Sans SC";src:url("../assets/fonts/Kivo-NotoSansSC-4.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Kivo Noto Sans SC";src:url("../assets/fonts/Kivo-NotoSansSC-101.woff2") format("woff2");font-weight:100 900;font-display:swap}
 
 :root {
   --bg-0: #0a0d13;
@@ -33,7 +41,8 @@
   --r-xl: 22px;
   --shadow-1: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 10px 30px -18px rgba(0, 0, 0, 0.7);
   --shadow-pop: 0 30px 80px -20px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(148, 163, 184, 0.12);
-  --font-ui: "Manrope Variable", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-ui: "Kivo Inter", "Kivo Noto Sans SC", "Inter Variable", system-ui, sans-serif;
+  --font-book: "Kivo Source Serif", "Source Serif 4 Variable", serif;
   --font-mono: "JetBrains Mono Variable", "Cascadia Code", Consolas, monospace;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   color-scheme: dark;
@@ -4101,3 +4110,10 @@ svg.spin {
   border-top: 1px solid var(--line-1);
   background: rgba(10, 13, 20, 0.45);
 }
+
+[data-font="book"]{--font-ui:var(--font-book)}
+[data-font="clear"]{--font-ui:"Noto Sans SC Variable","Inter Variable",sans-serif}
+[data-font="mono"]{--font-ui:var(--font-mono)}
+
+.sb-section-toggle{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;color:inherit;font:inherit;padding:0;cursor:pointer}.sb-section-toggle svg{width:13px;height:13px}.guard-risk-head{display:flex;gap:12px;align-items:flex-start;margin-bottom:16px}.guard-risk-head>svg{color:var(--warn);flex:none;margin-top:3px}.guard-risk-head h3{margin:0 0 4px}.guard-risk-head p{margin:0;color:var(--text-2);line-height:1.6}.guard-risk-grid{display:grid;gap:8px}.guard-risk-grid>div{display:grid;grid-template-columns:28px 1fr;gap:2px 8px;padding:11px 12px;border:1px solid var(--line-2);border-radius:13px;background:color-mix(in srgb,var(--warn) 5%,transparent)}.guard-risk-icon{grid-row:span 2;color:var(--warn);font-weight:700}.guard-risk-grid strong{font-size:13px}.guard-risk-grid small{color:var(--text-3)}.guard-footnote{font-size:12px;color:var(--text-2);padding:10px 0;border-top:1px solid var(--line-2);margin-top:14px}.timeline-new{position:sticky;top:8px;z-index:2;margin:0 auto 8px;display:block;border:1px solid color-mix(in srgb,var(--sel) 35%,var(--line-2));background:color-mix(in srgb,var(--sel) 12%,var(--bg-1));color:var(--sel);border-radius:999px;padding:6px 12px;cursor:pointer}
+.quota-unified-card{padding:10px 12px;border:1px solid var(--line-2);border-radius:12px}.quota-unified-card>strong{display:flex;align-items:center;justify-content:space-between}.quota-unified-card>small{display:block;color:var(--text-3);margin:4px 0 8px}

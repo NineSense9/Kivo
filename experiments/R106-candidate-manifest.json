@@ -1,0 +1,10 @@
+{
+  "version": "0.6.2",
+  "branch": "dev/v0.6.2",
+  "baseline": "f73c564",
+  "experiments": ["R102", "R103", "R104", "R105", "R106"],
+  "scope": "local-isolated",
+  "githubRelease": false,
+  "uuRemote": false,
+  "entityDevicesTouched": false
+}

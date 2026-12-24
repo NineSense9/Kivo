@@ -15,6 +15,7 @@ test("confirmed release does not ask for a path, rejects untrusted signature and
     getURL: () => pathToFileURL(__filename).href,
     send: (_, s) => {
       if (s.phase === "failed") failed = s;
+      if (s.phase === "offer") setTimeout(() => void handle({ sender: contents, senderFrame: contents.mainFrame }, { offerId: s.offerId, decision: "update" }), 0);
     },
   };
   const win = {
@@ -46,11 +47,6 @@ test("confirmed release does not ask for a path, rejects untrusted signature and
       saved++;
       throw Error("save dialog unexpected");
     },
-    showMessageBox: async (_, v) => {
-      prompts++;
-      assert.equal(v.buttons[0], "更新并重启");
-      return { response: 0 };
-    },
   };
   register({
     app: { isPackaged: true, getPath: () => path.dirname(__filename) },
@@ -66,7 +62,7 @@ test("confirmed release does not ask for a path, rejects untrusted signature and
   await handle({ sender: contents, senderFrame: contents.mainFrame }, "check");
   for (let i = 0; i < 100 && !failed; i++)
     await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual([prompts, saved, quit, injected], [1, 0, 0, 2]);
+  assert.deepEqual([saved, quit, injected], [0, 0, 2]);
   assert.match(failed.message, /签名/);
 });
 test("helper handoff never accepts executable paths from update metadata", () => {

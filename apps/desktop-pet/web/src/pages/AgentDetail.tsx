@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   Brain,
@@ -101,6 +101,10 @@ export function AgentDetail({ group, navigate }: Props) {
   const [renameDraft, setRenameDraft] = useState("");
   const [busyAction, setBusyAction] = useState(false);
   const [toast, showToast] = useToast();
+  const timelineRef = useRef<HTMLDivElement>(null);
+  const [timelineLocked, setTimelineLocked] = useState(false);
+  const [newActivity, setNewActivity] = useState(false);
+  const seenStepCount = useRef(0);
 
   const [collapsed,collapse]=useState(false);
   const sessionMeta = settings.sessionMeta ?? {};
@@ -164,6 +168,8 @@ export function AgentDetail({ group, navigate }: Props) {
       const d = await fetchDetail(current.nodeId, current.adapterType, current.sessionId);
       if (!alive) return;
       setDetail(d);
+      if (!first && timelineLocked && (d?.steps?.length ?? 0) > seenStepCount.current) setNewActivity(true);
+      seenStepCount.current = d?.steps?.length ?? 0;
       setLoading(false);
     };
     void load(true);
@@ -790,7 +796,8 @@ export function AgentDetail({ group, navigate }: Props) {
                 </div>
               ) : (
                 <>
-                  <div className={`timeline${tlExpanded ? " expanded" : ""}`}>
+                  <div className={`timeline${tlExpanded ? " expanded" : ""}`} ref={timelineRef} onScroll={(e) => { const el=e.currentTarget; const locked=el.scrollHeight-el.scrollTop-el.clientHeight>48; setTimelineLocked(locked); if(!locked) setNewActivity(false); }}>
+                    {newActivity && <button className="timeline-new" onClick={() => { const el=timelineRef.current; if(el) el.scrollTo({top:el.scrollHeight,behavior:"smooth"}); setTimelineLocked(false); setNewActivity(false); }}>有新动态 · 回到最新</button>}
                     {turns.map(({n,items},i)=><details className="turn-card" key={key+"-"+n+"-"+turns[0].n} open={i===0}>
                      <summary>第 {n} 轮 <small>{items.length} 步</small></summary>
                      {items.map((s) =>

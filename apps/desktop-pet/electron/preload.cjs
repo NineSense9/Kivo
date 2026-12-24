@@ -24,6 +24,8 @@ contextBridge.exposeInMainWorld("kivoDesktop", {
   pickDirectory: (defaultPath) => ipcRenderer.invoke("kivo:pick-directory", defaultPath),
   consumedKey: key => ipcRenderer.invoke("kivo:consumed-key",key),
   roots: (action,id) => ipcRenderer.invoke("kivo:roots",action,id),
+  skills: (action,payload) => ipcRenderer.invoke("kivo:skills",action,payload),
+  memory: (action,payload) => ipcRenderer.invoke("kivo:memory",action,payload),
   savedFile: (action,entry) => ipcRenderer.invoke("kivo:saved-file",action,entry),
   openSavedFolder: (taskId) => ipcRenderer.invoke("kivo:saved-folder",taskId),
   openPath: (targetPath) => ipcRenderer.invoke("kivo:open-path", targetPath),

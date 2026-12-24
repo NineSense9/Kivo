@@ -36,6 +36,12 @@ export function Accounts({ groups, navigate }: StudioProps) {
   const present=rows.filter(r=>r.node.online&&results[key(r)]?.items?.length);
   const low=present.filter(r=>results[key(r)]?.items?.some(x=>x.remainingFraction!=null&&x.remainingFraction*100<settings.lowQuota));
   const absent=rows.filter(r=>!present.includes(r));
+  const unified = [...new Set(present.map(r=>r.type))].flatMap(type => {
+    const same=present.filter(r=>r.type===type);
+    const groups=new Map<string, typeof same>();
+    for(const r of same){const q=results[key(r)]!; const reset=q.items.map(x=>x.resetAt||"").filter(Boolean).sort().join("|"); const k=(q.account||"default")+"|"+reset; groups.set(k,[...(groups.get(k)||[]),r]);}
+    return [...groups.values()].map(list=>{const latest=[...list].sort((a,b)=>Date.parse(results[key(b)]!.updatedAt)-Date.parse(results[key(a)]!.updatedAt))[0]; return {type,node:list.map(x=>x.node.displayName).join(" · "),quota:results[key(latest)]!};});
+  });
   return (
     <div className="page-inner workdesk">
       <Head title="账号与额度">
@@ -59,23 +65,11 @@ export function Accounts({ groups, navigate }: StudioProps) {
           <div key={label}><small>{label}</small><b>{n}</b></div>)}
       </div>
       <section className="quota-bento">
-        {[...new Set(present.map(r=>r.type).sort((a,b)=>present.filter(r=>r.type===b).length-present.filter(r=>r.type===a).length))].map(type=><article className="desk-pane" key={type} data-multi={present.filter(r=>r.type===type).length>1}>
+        {[...new Set(unified.map(r=>r.type))].map(type=><article className="desk-pane" key={type} data-multi={unified.filter(r=>r.type===type).length>1}>
           <header><AgentIcon type={type} size={26}/><b>{agentMeta(type).name}</b></header>
-          <div className="balance-grid">{present.filter(r=>r.type===type).map(r=>{
-            const q=results[key(r)]!;
-            return <button key={key(r)} onClick={()=>navigate("/agent/"+encodeURIComponent(type)+"?node="+encodeURIComponent(r.node.nodeId))}>
-              <strong>{r.node.displayName}<ChevronRight size={14}/></strong>
-              <small>{q.plan||"当前套餐"} {q.account&&" · "+q.account[0]+"•••"} · {relTime(q.updatedAt)}</small>
-              {q.items.map((x,i)=>{
-                const n=x.remainingFraction==null?null:Math.min(100,Math.max(0,x.remainingFraction*100));
-                return <div key={i} className="balance-unit" data-low={n!=null&&n<settings.lowQuota}>
-                  <span>{x.label}</span>
-                  {n==null?<b>{x.remaining==null?"—":x.unit==="¥"||x.unit==="CNY"?"¥"+Number(x.remaining).toFixed(2):x.remaining+" "+(x.unit||"")}</b>:
-                    <><b>{Math.round(n)}% {n<settings.lowQuota&&" · 偏低"}</b><i><i style={{width:n+"%"}}/></i></>}
-                  {x.resetAt&&<small>{new Date(x.resetAt).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})} 重置</small>}
-                </div>
-              })}
-            </button>
+          <div className="balance-grid">{unified.filter(r=>r.type===type).map((r,i)=>{
+            const q=r.quota;
+            return <div key={type+i} className="quota-unified-card"><strong>{r.node}<ChevronRight size={14}/></strong><small>{q.plan||"当前套餐"} {q.account&&" · "+q.account[0]+"•••"} · 以最新上报为准</small>{q.items.map((x,j)=>{const n=x.remainingFraction==null?null:Math.min(100,Math.max(0,x.remainingFraction*100));return <div key={j} className="balance-unit" data-low={n!=null&&n<settings.lowQuota}><span>{x.label}</span>{n==null?<b>{x.remaining==null?"—":x.unit==="¥"||x.unit==="CNY"?"¥"+Number(x.remaining).toFixed(2):x.remaining+" "+(x.unit||"")}</b>:<><b>{Math.round(n)}% {n<settings.lowQuota&&" · 偏低"}</b><i><i style={{width:n+"%"}}/></i></>} {x.resetAt&&<small>{new Date(x.resetAt).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})} 重置</small>}</div>})}</div>;
           })}</div>
         </article>)}
       </section>

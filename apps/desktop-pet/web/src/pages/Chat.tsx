@@ -32,13 +32,15 @@ const QUICK = ["汇总当前状态", "打开本机历史", "打开提示词库",
 
 export function Chat(props:{onCall:()=>void;navigate:(p:string)=>void}){
   const {settings,isDemo,authLocked}=useKivo();
-  const scope="kivo.conversations.v1."+JSON.stringify([isDemo,settings.cloudUrl,settings.localUrl]);
+  const scope="kivo.conversations.v2.main";
   return authLocked?<p>解锁后查看会话</p>:<Conversation key={scope} {...props} scope={scope}/>;
 }
 interface Thread {id:string;msgs:Msg[];manual?:boolean}
 function restore(scope:string):Thread[]{
   try{
-    const list=JSON.parse(localStorage.getItem(scope)||"[]");
+    let raw=localStorage.getItem(scope);
+    if(!raw){ for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i)||""; if(k.startsWith("kivo.conversations.v1.")){raw=localStorage.getItem(k); if(raw) break;}} }
+    const list=JSON.parse(raw||"[]");
     if(Array.isArray(list)&&list.length&&list.every(t=>typeof t?.id==="string"&&Array.isArray(t.msgs)&&t.msgs.every((m:Msg)=>typeof m?.text==="string")))return list;
   }catch{}
   return [{id:crypto.randomUUID(),msgs:[WELCOME]}]

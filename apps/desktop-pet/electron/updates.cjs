@@ -369,7 +369,8 @@ function register({
   const save = (patch) => writeState({ updates: { ...prefs(), ...patch } });
   let busy = false,
     controller,
-    state = { phase: "idle", message: "" };
+    state = { phase: "idle", message: "" },
+    offerWaiters = new Map();
   const publish = (next) => {
     state = next;
     const win = window();
@@ -464,34 +465,25 @@ function register({
         process.platform,
         process.arch,
       );
-      const { response } = await dialog.showMessageBox(win, {
-        type: "info",
-        title: "Kivo 软件更新",
-        message: "发现新版本 Kivo " + update.version,
-        detail:
-          (update.notes || "请查看发布说明。") +
-          "\n\n" +
-          (canDownload
-            ? "将在后台下载并校验。等待任务和审批结束后，倒计时 10 秒自动安装并重启 Kivo。期间可取消。"
-            : "缺少适用的已签名更新，请查看发布说明。"),
-        buttons: [
-          canDownload ? "更新并重启" : "打开发布页",
-          "明天提醒",
-          "跳过此版本",
-        ],
-        defaultId: 0,
-        cancelId: 1,
+      const offerId = randomUUID();
+      publish({ phase: "offer", message: "发现新版本", version: update.version, offerId, notes: update.notes || "暂无发布说明", canDownload });
+      const decision = await new Promise((resolve) => {
+        offerWaiters.set(offerId, resolve);
+        setTimeout(() => { if (offerWaiters.has(offerId)) { offerWaiters.delete(offerId); resolve("later"); } }, 120000).unref();
       });
-      if (response === 1) {
+      if (decision === "later" || !decision) {
         save({ later: Date.now() + 86400000 });
+        publish({ phase: "idle", message: "已推迟一天" });
         return "已推迟一天";
       }
-      if (response === 2) {
+      if (decision === "skip") {
         save({ skip: update.version });
+        publish({ phase: "idle", message: "已跳过 " + update.version });
         return "已跳过 " + update.version;
       }
       if (!canDownload) {
         await shell.openExternal(repo + "/tag/" + update.tag);
+        publish({ phase: "idle", message: "已打开 GitHub 发布页" });
         return "已打开 GitHub 发布页";
       }
       void run(update);
@@ -515,6 +507,11 @@ function register({
     if(action==="release"){
       await shell.openExternal(repo+"/latest");
       return {enabled:prefs().enabled!==false,message:"已打开 GitHub 发布页"};
+    }
+    if (action && typeof action === "object" && action.decision && action.offerId) {
+      const resolve = offerWaiters.get(action.offerId);
+      if (resolve) { offerWaiters.delete(action.offerId); resolve(action.decision); }
+      return { enabled: prefs().enabled !== false, last: prefs().last, message: "", state };
     }
     if (typeof action === "boolean") save({ enabled: action });
     if (

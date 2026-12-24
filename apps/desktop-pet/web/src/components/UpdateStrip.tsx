@@ -38,7 +38,8 @@ export function UpdateStrip() {
     speed = 0,
     seconds = 0,
   } = current;
-  const downloading = phase === "downloading",
+  const offer = phase === "offer",
+    downloading = phase === "downloading",
     countdown = phase === "countdown",
     waiting = phase === "waiting",
     failed = phase === "failed";
@@ -49,7 +50,7 @@ export function UpdateStrip() {
       : countdown || phase === "installing"
         ? RotateCw
         : Download;
-  async function action(value: "check" | "cancel" | "dismiss") {
+  async function action(value: "check" | "cancel" | "dismiss" | {offerId:string;decision:"update"|"later"|"skip"}) {
     wait(true);
     try {
       const r = await desktop?.updates?.(value);
@@ -72,6 +73,17 @@ export function UpdateStrip() {
         : failed
           ? "更新未完成"
           : message;
+  if (offer) {
+    const decide = (decision:"update"|"later"|"skip") => void action({offerId: current.offerId || "", decision});
+    return <div className="update-modal-backdrop" role="presentation"><section className="update-modal" role="dialog" aria-modal="true" aria-labelledby="update-title">
+      <div className="update-modal-brand"><Download size={18}/><span>Kivo 更新</span><span className="version-pill">{version}</span></div>
+      <h2 id="update-title">发现新的 Kivo 版本</h2>
+      <p className="update-modal-sub">保持控制台与执行节点的安全协议同步，更新包会在落盘前完成签名与 SHA-256 校验。</p>
+      <div className="update-highlights"><div><strong>{version}</strong><span>目标版本</span></div><div><strong>{current.canDownload ? "可下载" : "需查看发布页"}</strong><span>更新状态</span></div><div><strong>签名校验</strong><span>安装前完成</span></div></div>
+      <div className="update-notes">{current.notes || "暂无发布说明。"}</div>
+      <div className="update-actions"><button className="btn ghost" onClick={()=>decide("skip")}>跳过此版</button><button className="btn ghost" onClick={()=>decide("later")}>稍后提醒</button><button className="btn primary" onClick={()=>decide("update")}>{current.canDownload ? "立即更新并重启" : "打开发布页"}</button></div>
+    </section></div>;
+  }
   return (
     <section className={"update-strip " + phase} aria-label="Kivo 软件更新">
       <Icon size={17} aria-hidden />

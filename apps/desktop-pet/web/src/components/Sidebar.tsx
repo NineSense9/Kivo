@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { ReactNode } from "react";
 import {
   Info,
@@ -23,6 +24,8 @@ import {
   ShieldCheck,
   ShieldHalf,
   SlidersHorizontal,
+  ChevronDown,
+  ChevronRight,
 } from "lucide-react";
 import { AgentBot, AgentIcon, GlowDot, KivoAvatar, StateDot } from "./ui";
 import type { AgentGroup } from "../lib/aggregate";
@@ -52,6 +55,7 @@ interface SidebarProps {
 
 export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onManageAgents }: SidebarProps) {
   const { settings, updateSettings, nodes, hives, deliveries, source, link } = useKivo();
+  const [agentsCollapsed, setAgentsCollapsed] = useState(() => localStorage.getItem("kivo.agents.collapsed") === "1");
   const page = route[0] ?? "";
   const activeAgent = page === "agent" ? route[1] : undefined;
   const working = groups.filter((g) => g.active.length > 0).length;
@@ -148,7 +152,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
             </span>,
           )}
           <div className="sb-section">
-            <span>Agents</span>
+            <button className="sb-section-toggle" type="button" onClick={() => { const next=!agentsCollapsed; setAgentsCollapsed(next); localStorage.setItem("kivo.agents.collapsed", next ? "1" : "0"); }} aria-label={agentsCollapsed ? "展开 Agents" : "折叠 Agents"}>{agentsCollapsed ? <ChevronRight/> : <ChevronDown/>}<span>Agents</span></button>
             <span className="hstack" style={{ gap: 6 }}>
               <span className="count">
                 {working}/{groups.filter((g) => g.installed).length}
@@ -164,7 +168,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
             </span>
           </div>
 
-          {groups.map((g) => {
+          {!agentsCollapsed && groups.map((g) => {
             const lead = g.lead;
             const sub =
               g.state === "waiting_approval"
@@ -222,13 +226,6 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
           <div className="sb-section">
             <span>工作台</span>
           </div>
-          {item(
-            "hive",
-            "蜂巢模式",
-            <Hexagon />,
-            buzzingWorkers > 0 ? <span className="nav-badge soft">{buzzingWorkers}</span> : undefined,
-          )}
-
           {item(
             "approvals",
             "审批中心",

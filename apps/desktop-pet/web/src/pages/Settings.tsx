@@ -299,7 +299,7 @@ export function SettingsPage({ section, navigate }: { section: string; navigate:
       <Head title={prefSections.find((t) => t[0] === section)?.[1] || "通用"} />
       {section==="fonts"&&<section className="font-studio">
         <p>选择后立即应用到当前设备。缺少指定字体时使用系统字体。</p>
-        <div className="font-choices">{([["modern","现代默认","清晰紧凑，日常调度"],["book","Claude 书卷风","温润衬线，长文阅读"],["clear","Kimi 清润风","舒展字距，报表核对"],["mono","极客等宽风","对齐代码，调试排查"]] as const).map(([id,name,desc])=>
+        <div className="font-choices">{([["modern","现代无衬线","清晰紧凑，日常调度"],["book","书卷衬线","温润衬线，长文阅读"],["clear","清润人文","舒展字距，报表核对"],["mono","极客等宽风","对齐代码，调试排查"]] as const).map(([id,name,desc])=>
         <button key={id} data-choice={id} data-font={id} aria-pressed={(s.fontStyle||"modern")===id} onClick={()=>change({fontStyle:id})}>
         <b>{name}</b><small>{desc}</small>
         <p>让设备各司其职。<br/>One studio, many agents.</p>
@@ -427,6 +427,7 @@ export function SettingsPage({ section, navigate }: { section: string; navigate:
                 管理本机历史
               </button>
             </Row>
+            {go("用户备忘录", "memory", "查看、编辑和停用长期陪伴记忆")}
             <Row
               name={"提示词库 · " + stored<Note>("notes").length + " 条"}
               hint="导出包含提示词正文的明文文件，请妥善保管。"

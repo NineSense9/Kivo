@@ -31,8 +31,10 @@ export function PermissionMode({compact=false}:{compact?:boolean}){
  onClick={()=>{warn(false);dialog.current?.showModal()}}>{turbo?<ShieldAlert/>:<ShieldCheck/>}{(!compact||turbo)&&(turbo?"完全访问":title)}<ChevronDown/></button>
  {createPortal(<dialog data-surface={settings.surface} ref={dialog} className="guard-dialog" onCancel={()=>warn(false)}>
  <h3>{risk?"确认开启完全访问？":"执行权限"}</h3>
- {risk?<><p>后续任务可跳过逐次审批并改写文件、运行命令或向外发送数据。只在可信环境启用。可在任务中心停止在途任务，切回请求批准限制后续任务。</p>
- <button className="btn turbo" disabled={busy} onClick={()=>choose("turbo")}>我了解风险，开启完全访问</button></>:
+ {risk?<><div className="guard-risk-head"><ShieldAlert size={24}/><div><h3>确认开启完全访问</h3><p>仅在可信环境中使用。开启后会减少逐项审批提示。</p></div></div>
+ <div className="guard-risk-grid"><div><span className="guard-risk-icon">▣</span><strong>文件与文件夹</strong><small>可能写入白名单目录</small></div><div><span className="guard-risk-icon">›_</span><strong>终端命令与 Agent 执行</strong><small>保留审计回执与急停</small></div><div><span className="guard-risk-icon">⇄</span><strong>跨设备与外部操作</strong><small>越界与高风险操作仍受保护</small></div></div>
+ <p className="guard-footnote">审计回执、文件核验和一键急停始终有效，随时可以切回请求批准。</p>
+ <button className="btn turbo" disabled={busy} onClick={()=>choose("turbo")}>我了解风险，确认开启</button></>:
  <>{(Object.keys(levels) as Mode[]).map(m=><button type="button" aria-pressed={m===mode} key={m} className={"guard-choice "+m}
  disabled={busy||!policy||policy.tier==="observer"||(!isDemo&&m==="turbo"&&(link.local!=="online"||link.cloud!=="online"||!settings.cloudToken||!/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/?$/i.test(settings.cloudUrl)))}
  onClick={()=>choose(m)}><strong>{levels[m][0]} {m==="smart"?"· 推荐":m==="turbo"?"· Turbo":""}</strong><small>{levels[m][1]}</small></button>)}

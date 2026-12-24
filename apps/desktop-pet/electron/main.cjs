@@ -23,6 +23,7 @@ let popHiddenAt = 0;
 let cursorTimer = null;
 let isQuitting = false;
 let services, forceStop = false, pendingQuit = false, commandPending = false;
+const skillJobs = new Map();
 const keeping = () => !!services && readState().keepServices === true;
 async function probeUpdate() {
   if (!services || pendingQuit || isQuitting || commandPending) return "等待后台服务就绪";
@@ -363,6 +364,47 @@ if (!app.requestSingleInstanceLock()) {
     });
     ipcMain.handle("kivo:consumed-key",(event,key)=>
       isConsole(event) && require("./file-clipboard.cjs")(require("electron").clipboard,key));
+    ipcMain.handle("kivo:skills", async (event, action, payload) => {
+      if (!isConsole(event)) throw Error("仅本机控制台可管理 Skill");
+      const hub = require("./skill-hub.cjs");
+      if (action === "scan") {
+        const jobId = require("node:crypto").randomUUID();
+        const controller = new AbortController();
+        const promise = hub.scan(Array.isArray(payload?.roots) ? payload.roots : hub.defaults(), { signal: controller.signal });
+        skillJobs.set(jobId, { controller, promise });
+        promise.finally(() => setTimeout(() => skillJobs.delete(jobId), 30000).unref()).catch(() => {});
+        return { jobId };
+      }
+      if (action === "poll") {
+        const job = skillJobs.get(payload?.jobId); if (!job) throw Error("扫描任务不存在或已过期");
+        try { const rows = await job.promise; skillJobs.delete(payload.jobId); return { done: true, rows }; }
+        catch (e) { skillJobs.delete(payload.jobId); throw e; }
+      }
+      if (action === "cancel") { const job = skillJobs.get(payload?.jobId); job?.controller.abort(); return { ok: true }; }
+      if (action === "catalog") return hub.catalog();
+      if (action === "adopt") return hub.adopt(payload);
+      if (action === "plan") return hub.plan(payload);
+      if (action === "sync") return hub.sync(payload);
+      if (action === "rollback") {
+        const rows = Array.isArray(payload?.backups) ? payload.backups : [];
+        for (const backup of rows) {
+          if (typeof backup !== "string" || !path.isAbsolute(backup) || !fs.existsSync(backup)) continue;
+          const target = backup.replace(/\.kivo-backup-\d+$/, "");
+          if (!target || fs.existsSync(target)) continue;
+          fs.renameSync(backup, target);
+        }
+        return { ok: true };
+      }
+      throw Error("无效 Skill 操作");
+    });
+    ipcMain.handle("kivo:memory", async (event, action, payload) => {
+      if (!isConsole(event)) throw Error("仅本机控制台可管理备忘录");
+      const store = require("./memory-store.cjs");
+      if (action === "get") return store.get();
+      if (action === "save") return store.save(payload);
+      if (action === "sync") return store.sync(payload);
+      throw Error("无效备忘录操作");
+    });
     ipcMain.handle("kivo:roots",async (event,action,id)=>{
       if(!isConsole(event))throw Error("仅本机桌面可管理授权");
       const {FileRoots}=await import(pathToFileURL(path.join(ROOT_DIR,"packages/local-daemon/dist/src/source-files.js")).href);

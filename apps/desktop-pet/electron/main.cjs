@@ -347,6 +347,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(async () => {
+    await require("./skill-hub.cjs").recover().catch(error => console.warn("Skill Hub 恢复待处理", error.message));
     await ensureBackendServices();
     createTray();
     createPet();
@@ -357,18 +358,47 @@ if (!app.requestSingleInstanceLock()) {
     } catch {
       /* ignore if hotkey is claimed by another app */
     }
+    let shortcut = false;
+    const localStops = new Map();
+    ipcMain.handle("kivo:cua-hotkey-local", (event, id) => {
+      const job = localStops.get(id);
+      if (!job || job.sender !== event.sender) return null;
+      job.claimed = true;
+      return job.receipt;
+    });
+    const feedback = body => {
+      if (Notification.isSupported()) new Notification({title:"Kivo · 桌面急停",body}).show();
+    };
+    ipcMain.on("kivo:cua-stop-feedback",(event,text)=>{
+      if ((event.sender===cuaOverlayWin?.webContents || event.sender===consoleWin?.webContents) && typeof text==="string")
+        feedback(text.slice(0,240));
+    });
+    ipcMain.handle("kivo:cua-shortcut",()=>shortcut);
     try {
-      globalShortcut.register("CommandOrControl+Alt+S", () => {
+      shortcut = globalShortcut.register("CommandOrControl+Alt+S", () => {
+        // Revoke locally immediately even when a renderer is blocked or has crashed.
         const port = Number(process.env.KIVO_DAEMON_PORT ?? 4720);
-        fetch(`http://127.0.0.1:${port}/api/cua/revoke`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reason: "全局热键 Ctrl+Alt+S 急停" }),
-        }).catch(() => {});
+        const receipt = fetch("http://127.0.0.1:"+port+"/api/cua/revoke", {
+          method:"POST", signal:AbortSignal.timeout(3500),
+          headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({reason:"全局热键 Ctrl+Alt+S 急停"}),
+        }).then(r => r.ok ? r.json() : null).catch(() => null);
+        const target = consoleWin && !consoleWin.isDestroyed() && !consoleWin.webContents.isCrashed()
+          ? consoleWin : cuaOverlayWin;
+        const id = require("node:crypto").randomUUID();
+        const job = { receipt, claimed: false, sender: target && !target.isDestroyed() ? target.webContents : null };
+        localStops.set(id, job);
+        if (job.sender && !job.sender.isCrashed()) job.sender.send("kivo:cua-hotkey-stop", id);
+        setTimeout(async () => {
+          localStops.delete(id);
+          if (job.claimed) return;
+          const result = await receipt;
+          const local = Number.isSafeInteger(result?.stopped) ? "本机已停止 " + result.stopped + " 项" : "本机撤权未确认";
+          feedback(local + "，主控未响应，远端急停未确认");
+        }, 4500);
       });
-    } catch {
-      /* ignore if hotkey is claimed by another app */
-    }
+    } catch { shortcut=false; }
+    if (!shortcut) console.warn("Ctrl+Alt+S 未注册，请使用 Kivo 顶栏急停");
     if (app.isPackaged || process.argv.includes("--console") || process.env.KIVO_OPEN_CONSOLE === "1") openConsole("/");
 
     require("./history.cjs").registerHistory({app,dialog,ipcMain,window:()=>consoleWin,ui:path.resolve(UI_FILE)});
@@ -386,7 +416,14 @@ if (!app.requestSingleInstanceLock()) {
       const win = BrowserWindow.fromWebContents(e.sender);
       win?.setIgnoreMouseEvents(Boolean(through), { forward: true });
     });
+    ipcMain.handle("kivo:cua-paint", async (event, id) => {
+      const win = cuaOverlayWin;
+      if (!win || win.isDestroyed() || event.sender !== win.webContents ||
+          !win.isVisible() || win.isMinimized() || !win.isAlwaysOnTop()) return false;
+      return services?.confirmCuaPaint(id).catch(() => false) ?? false;
+    });
     ipcMain.on("kivo:cua-overlay-visible", (_e, visible) => {
+      if (_e.sender !== cuaOverlayWin?.webContents) return;
       if (!cuaOverlayWin || cuaOverlayWin.isDestroyed()) {
         if (!visible) return;
         createCuaOverlay();
@@ -448,8 +485,14 @@ if (!app.requestSingleInstanceLock()) {
       if (action === "last-receipt") return hub.lastReceipt();
       if (action === "adopt") return hub.adopt(payload);
       if (action === "remove-managed") return hub.removeManaged(payload?.name);
-      if (action === "plan") return hub.plan(payload);
-      if (action === "sync") return hub.sync(payload);
+      if (action === "plan") {
+        if (!Array.isArray(payload?.skills) || !Array.isArray(payload?.bindings)) throw Error("请先选择 Skill 和目标");
+        return hub.plan({ skills: payload.skills, bindings: payload.bindings });
+      }
+      if (action === "sync") {
+        if (!payload?.id || !payload?.expiresAt) throw Error("请重新生成变更预览");
+        return hub.sync(payload);
+      }
       if (action === "rollback") return hub.rollback(payload?.receipt || payload || {});
       throw Error("无效 Skill 操作");
     });

@@ -39,7 +39,7 @@ export function CuaOverlayView() {
       });
       return;
     }
-    if (previewState === "confirm") {
+    if (previewState === "confirm" || previewState === "start") {
       setHud({
         active: true,
         nodeId: "preview",
@@ -51,6 +51,7 @@ export function CuaOverlayView() {
         stepLabel: "等待确认：发送给文件传输助手",
         stepNumber: 4,
         pendingCommit: {
+          phase: previewState === "start" ? "start" : "commit",
           approvalId: "cua-preview",
           label: "发送给文件传输助手",
           targetName: "发送(S)",
@@ -90,22 +91,36 @@ export function CuaOverlayView() {
     }
   }, [hud.active]);
 
+  // Only acknowledge a live, rendered overlay. The main process checks the actual window.
+  useEffect(() => {
+    const id = hud.paintId;
+    if (previewState || !id || !hud.active || !desktop?.confirmCuaPaint) return;
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        const box = document.querySelector(".cua-floating-hud")?.getBoundingClientRect();
+        if (document.visibilityState === "visible" && box && box.width && box.height &&
+            box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth)
+          void desktop?.confirmCuaPaint?.(id).catch(() => false);
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [hud.paintId, hud.active, previewState]);
+
   const handleStop = async () => {
     setBusy(true);
     try {
-      const base = settings.localUrl.replace(/\/+$/, "");
-      await fetch(`${base}/api/cua/revoke`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reason: "屏幕顶部悬浮胶囊急停" }),
-      }).catch(() => undefined);
-      await cuaEmergencyStop("屏幕顶部悬浮胶囊急停").catch(() => undefined);
+      const result = await cuaEmergencyStop("屏幕顶部悬浮胶囊急停");
+      if (!result.ok) desktop?.reportCuaStop?.(result.message);
       await fetchHud();
     } finally {
       setBusy(false);
       desktop?.setClickThrough(true);
     }
   };
+
+  useEffect(()=>desktop?.onCuaHotkey?.((id)=>{
+    void cuaEmergencyStop("全局热键 Ctrl+Alt+S", id).then(r=>desktop?.reportCuaStop?.(r.message));
+  }),[cuaEmergencyStop]);
 
   const handleDecision = async (allow: boolean) => {
     if (!hud.pendingCommit) return;
@@ -132,6 +147,7 @@ export function CuaOverlayView() {
     return <div className="cua-overlay-empty" />;
   }
 
+  const initial = hud.pendingCommit?.phase === "start";
   const isConfirm = hud.state === "waiting_commit_approval" && Boolean(hud.pendingCommit);
 
   return (
@@ -153,7 +169,7 @@ export function CuaOverlayView() {
           <div className="cua-hud-title-row">
             <span className={`cua-hud-pulse ${isConfirm ? "warn" : "run"}`} />
             <span className="cua-hud-headline">
-              {isConfirm ? "Kivo 等待你确认外部提交" : "Kivo 正在使用你的电脑"}
+              {initial ? "Kivo 等待窗口授权" : isConfirm ? "Kivo 等待你确认外部提交" : "Kivo 正在使用你的电脑"}
             </span>
             {hud.windowTitle && (
               <span className="cua-hud-win-pill">
@@ -163,7 +179,7 @@ export function CuaOverlayView() {
           </div>
           <div className="cua-hud-sub">
             {isConfirm && hud.pendingCommit
-              ? `草稿已填好，即将触发「${hud.pendingCommit.targetName || hud.pendingCommit.label}」`
+              ? initial ? "请先在审批中心核对范围与具体操作" : `即将触发「${hud.pendingCommit.targetName || hud.pendingCommit.label}」`
               : hud.stepLabel || "正在执行受控窗口操作…"}
           </div>
         </div>
@@ -184,10 +200,10 @@ export function CuaOverlayView() {
                 type="button"
                 className="cua-hud-btn confirm"
                 disabled={busy}
-                onClick={() => void handleDecision(true)}
+                onClick={() => desktop ? desktop.openConsole("/approvals") : location.hash="/approvals"}
               >
                 <Check style={{ width: 13, height: 13 }} />
-                确认执行
+                核对审批
               </button>
             </>
           ) : (
@@ -196,11 +212,11 @@ export function CuaOverlayView() {
               className="cua-hud-btn stop"
               disabled={busy}
               onClick={() => void handleStop()}
-              title="立即停止桌面操作并撤销窗口授权 (Ctrl+Alt+S)"
+              title="立即停止桌面操作并撤销窗口授权"
             >
               <OctagonX style={{ width: 13, height: 13 }} />
               停止
-              <kbd>Ctrl+Alt+S</kbd>
+
             </button>
           )}
         </div>

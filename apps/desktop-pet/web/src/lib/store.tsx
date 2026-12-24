@@ -1,3 +1,4 @@
+import {stopDesktop} from "./cuaStop";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { demoDetail, demoNodes, demoQuota } from "./demo";
 import { sessionMetaKey, useSettings, wsUrl, type KivoSettings } from "./settings";
@@ -205,9 +206,9 @@ export interface KivoContextValue {
   cuaInspect: (nodeId: string, hwnd: string, pid: number) => Promise<import("../../../../../packages/protocol/src/cua").CuaTreeSnapshot>;
   cuaRuns: (nodeId: string) => Promise<import("../../../../../packages/protocol/src/cua").CuaRunSnapshot[]>;
   cuaStartRun: (nodeId: string, payload: Record<string, unknown>) => Promise<{ ok: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>;
-  cuaApproveCommit: (nodeId: string, runId: string, allow: boolean) => Promise<{ ok: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>;
+  cuaApproveCommit: (nodeId: string, runId: string, allow: boolean, approvalId?:string) => Promise<{ ok: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>;
   cuaStopRun: (nodeId: string, runId: string, reason?: string) => Promise<{ ok: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>;
-  cuaEmergencyStop: (reason?: string) => Promise<{ ok: boolean; totalStopped: number }>;
+  cuaEmergencyStop: (reason?: string, hotkeyId?: string) => ReturnType<typeof stopDesktop>;
 }
 
 const Ctx = createContext<KivoContextValue | null>(null);
@@ -1356,14 +1357,14 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   );
 
   const cuaApproveCommit = useCallback(
-    async (nodeId: string, runId: string, allow: boolean) => {
+    async (nodeId: string, runId: string, allow: boolean, approvalId?:string) => {
       if (isDemo) return { ok: false, error: "演示模式不支持提交" };
       const enc = encodeURIComponent;
       try {
         if (isLocalNode(nodeId)) {
           const r = await jsonFetch<{ ok?: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>(
             `${settings.localUrl}/api/cua/runs/${enc(runId)}/approve`,
-            { method: "POST", body: JSON.stringify({ allow }) },
+            { method: "POST", body: JSON.stringify({ allow, approvalId }) },
             25000
           );
           return { ok: Boolean(r.ok && r.run), run: r.run, error: r.error };
@@ -1371,7 +1372,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
         if (cloudLink === "online") {
           const r = await jsonFetch<{ ok?: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>(
             `${settings.cloudUrl}/api/nodes/${enc(nodeId)}/cua/runs/${enc(runId)}/approve`,
-            { method: "POST", headers: cloudHeaders, body: JSON.stringify({ allow }) },
+            { method: "POST", headers: cloudHeaders, body: JSON.stringify({ allow, approvalId }) },
             28000
           );
           return { ok: Boolean(r.ok && r.run), run: r.run, error: r.error };
@@ -1414,20 +1415,21 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   );
 
   const cuaEmergencyStop = useCallback(
-    async (reason = "全局一键急停") => {
-      if (isDemo) return { ok: true, totalStopped: 0 };
-      let totalStopped = 0;
-      if (localLink === "online") {
-        const r = await jsonFetch<{ stopped?: number }>(`${settings.localUrl}/api/cua/revoke`, { method: "POST", body: JSON.stringify({ reason }) }, 8000).catch(() => ({ stopped: 0 }));
-        totalStopped += r.stopped ?? 0;
-      }
-      if (cloudLink === "online") {
-        const r = await jsonFetch<{ totalStopped?: number }>(`${settings.cloudUrl}/api/cua/emergency-stop`, { method: "POST", headers: cloudHeaders, body: JSON.stringify({ reason }) }, 10000).catch(() => ({ totalStopped: 0 }));
-        totalStopped = Math.max(totalStopped, r.totalStopped ?? 0);
-      }
-      return { ok: true, totalStopped };
+    async (reason = "全局一键急停", hotkeyId?: string) => {
+      if (isDemo) return {...await stopDesktop("演示"),message:"演示模式未连接真实设备"};
+      const request = { method:"POST", body:JSON.stringify({reason}) };
+      const expected = (cloud?.nodes || []).filter(n=>n.online || n.cuaActive).map(n=>n.nodeId);
+      if (localNodeId) expected.push(localNodeId);
+      const readStop = desktop?.localStopReceipt;
+      const localReceipt = hotkeyId && readStop
+        ? async () => await readStop(hotkeyId) ?? {}
+        : undefined;
+      return stopDesktop(localNodeId || "本机",
+        localReceipt ?? (localLink==="online" || localNodeId ? () => jsonFetch(settings.localUrl+"/api/cua/revoke",request,3500) : undefined),
+        cloudLink==="online" || cloud ? () => jsonFetch(settings.cloudUrl+"/api/cua/emergency-stop",{...request,headers:cloudHeaders},9500) : undefined,
+        expected);
     },
-    [isDemo, localLink, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
+    [isDemo, localLink, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders,localNodeId,cloud]
   );
 
   const value: KivoContextValue = {

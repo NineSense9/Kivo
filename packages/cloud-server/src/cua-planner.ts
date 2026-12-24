@@ -258,7 +258,8 @@ export async function runAutonomousCuaLoop(opts: {
   llm: VoiceConfig["llm"];
   decideFn?: CuaPlannerDecideFn;
   beginRun: (payload: { hwnd: string; pid: number; goal: string; maxSteps: number }) => Promise<CuaRunSnapshot>;
-  capture: (payload: { hwnd: string; pid: number }) => Promise<CuaTreeSnapshot>;
+  isStopped?: () => boolean;
+  capture: (payload: { hwnd: string; pid: number; runId:string }) => Promise<CuaTreeSnapshot>;
   execStep: (payload: { runId: string; step: CuaActionStep; autoCommit?: boolean }) => Promise<CuaRunSnapshot>;
   finishRun: (payload: { runId: string; summary?: string; failed?: boolean }) => Promise<CuaRunSnapshot>;
 }): Promise<CuaRunSnapshot> {
@@ -270,79 +271,55 @@ export async function runAutonomousCuaLoop(opts: {
     maxSteps: maxSteps + 2,
   });
 
-  const history: string[] = [];
-  const decide: CuaPlannerDecideFn =
-    opts.decideFn ?? ((ctx) => callLlmForCuaStep(opts.llm, ctx, true));
-
-  for (let i = 0; i < maxSteps; i++) {
-    if (run.state !== "running") return run;
-
-    const obs = await opts.capture({ hwnd: opts.hwnd, pid: opts.pid });
-    if (obs.desktopLocked || obs.error) {
-      return opts.finishRun({
-        runId: run.runId,
-        summary: obs.error || "目标桌面已锁屏或窗口不可访问",
-        failed: true,
-      });
+  const history = run.receipts.filter(r=>r.status==="done").map(r=>r.label+" · "+r.summary);
+  const decide = opts.decideFn ?? (ctx => callLlmForCuaStep(opts.llm, ctx, true));
+  const fail = (summary:string) => opts.finishRun({runId:run.runId, summary, failed:true});
+  const validCoord = (n:unknown) => typeof n==="number" && Number.isInteger(n) && n>=0 && n<=999;
+  if (run.state !== "running") return run;
+  try {
+    for (let i=run.steps.length; i<maxSteps; i++) {
+      if (opts.isStopped?.()) return fail("操作已取消");
+      const obs = await opts.capture({ hwnd:opts.hwnd, pid:opts.pid, runId:run.runId });
+      if (opts.isStopped?.() || run.state !== "running") return fail("操作已取消");
+      if (obs.desktopLocked || obs.error || obs.hwnd.toLowerCase() !== opts.hwnd.toLowerCase() ||
+          obs.pid !== opts.pid || (obs.imageBase64 && obs.capturedViaPrintWindow !== true)) {
+        return fail("无法确认截图范围或窗口身份，已停止");
+      }
+      const decision = await decide({goal:opts.goal, stepIndex:i, observation:obs, history});
+      if (opts.isStopped?.() || run.state !== "running") return fail("操作已取消");
+      if (decision.done === true && !decision.step && !decision.cannotCompleteReason) {
+        return opts.finishRun({runId:run.runId,summary:"模型判断已完成 · "+String(decision.summary || "请核对窗口结果").slice(0,240)});
+      }
+      const raw = decision.step;
+      if (decision.cannotCompleteReason || !raw || (decision.done !== undefined && decision.done !== false) ||
+          !ALLOWED_KINDS.has(raw.kind) || typeof raw.label!=="string" ||
+          [raw.targetName,raw.value,raw.targetRefId].some(x=>x!==undefined && typeof x!=="string") ||
+          (raw.irreversible!==undefined && typeof raw.irreversible!=="boolean")) {
+        return fail(String(decision.cannotCompleteReason || "规划动作不明确，未执行").slice(0,200));
+      }
+      const point = raw.kind.endsWith("_point");
+      if (point && (!validCoord(raw.rx) || !validCoord(raw.ry) || !obs.imageBase64 || !obs.snapshotId))
+        return fail("坐标或截图无效，请重新定位");
+      const matches = obs.controls.filter(c=>raw.targetRefId ? c.refId===raw.targetRefId : raw.targetName && c.name===raw.targetName);
+      if (raw.targetRefId || raw.targetName || ["invoke","click_control","set_value","type_text"].includes(raw.kind)) {
+        if (matches.length!==1 || matches[0].isPassword || !matches[0].enabled) return fail("目标控件不可用或不唯一");
+      }
+      if (["set_value","type_text","send_keys"].includes(raw.kind) && !raw.value) return fail("缺少输入内容");
+      if (raw.kind==="attach_file") return fail("文件仅允许由用户明确选择后附加");
+      const step:CuaActionStep = {
+        stepId:"auto-"+(i+1), kind:raw.kind, label:raw.label.slice(0,80),
+        targetName:matches[0]?.name || raw.targetName, targetRefId:matches[0]?.refId,
+        targetRuntimeId:matches[0]?.runtimeId, targetAutomationId:matches[0]?.automationId,
+        targetControlType:matches[0]?.controlType, snapshotId:obs.snapshotId, value:raw.value,
+        ...(point ? {rx:raw.rx,ry:raw.ry,relative:true} : {}),
+        irreversible:raw.irreversible || (point && raw.kind!=="scroll_point") || raw.kind==="send_keys",
+      };
+      run = await opts.execStep({runId:run.runId, step, autoCommit:opts.autoCommit});
+      if (run.state!=="running") return run;
+      history.push(step.label+" · "+(run.receipts.at(-1)?.summary || "待核实"));
     }
-
-    const decision = await decide({
-      goal: opts.goal,
-      stepIndex: i,
-      observation: obs,
-      history,
-    });
-
-    if (decision.done) {
-      return opts.finishRun({
-        runId: run.runId,
-        summary: decision.summary || "已完成目标窗口操作",
-        failed: false,
-      });
-    }
-    if (decision.cannotCompleteReason || !decision.step) {
-      return opts.finishRun({
-        runId: run.runId,
-        summary: decision.cannotCompleteReason || "未能定位下一步有效控件或视觉坐标",
-        failed: true,
-      });
-    }
-
-    const rawStep = decision.step;
-    const kind: CuaActionKind = ALLOWED_KINDS.has(rawStep.kind) ? rawStep.kind : "invoke";
-    const step: CuaActionStep = {
-      stepId: `auto-${i + 1}`,
-      kind,
-      label: (rawStep.label || `第 ${i + 1} 步操作`).slice(0, 80),
-      targetRefId: rawStep.targetRefId,
-      targetName: rawStep.targetName,
-      snapshotId: obs.snapshotId,
-      ...(typeof rawStep.rx === "number" ? { rx: Math.max(0, Math.min(999, Math.round(rawStep.rx))), relative: true } : {}),
-      ...(typeof rawStep.ry === "number" ? { ry: Math.max(0, Math.min(999, Math.round(rawStep.ry))), relative: true } : {}),
-      value: rawStep.value,
-      irreversible: rawStep.irreversible,
-    };
-
-    run = await opts.execStep({
-      runId: run.runId,
-      step,
-      autoCommit: opts.autoCommit,
-    });
-
-    // Hard pause at irreversible commit gate, emergency stop, or execution error -> stop loop immediately!
-    if (run.state !== "running") {
-      return run;
-    }
-
-    const lastReceipt = run.receipts[run.receipts.length - 1];
-    history.push(
-      `${i + 1}. [${step.kind}] ${step.label} -> ${lastReceipt?.summary ?? "已派发"}`,
-    );
+    return fail("已达步数上限，目标未核实，已停止");
+  } catch {
+    return fail("窗口观测、规划或执行中断，结果未核实");
   }
-
-  return opts.finishRun({
-    runId: run.runId,
-    summary: `已达到单次任务步数上限 (${maxSteps} 步)，已安全暂停`,
-    failed: false,
-  });
 }

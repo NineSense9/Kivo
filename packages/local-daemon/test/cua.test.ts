@@ -122,24 +122,8 @@ function createMockExecutor(opts?: {
   };
 }
 
-test("v0.8.0 NativeWindowsCuaExecutor enumerates real Windows desktop windows and rejects invalid hwnd", { skip: process.platform !== "win32" }, async () => {
+test("v0.8.0 NativeWindowsCuaExecutor rejects invalid hwnd without reading the desktop", { skip: process.platform !== "win32" }, async () => {
   const native = new NativeWindowsCuaExecutor();
-  const res = await native.listWindows();
-  assert.equal(typeof res.desktopLocked, "boolean");
-  assert.ok(Array.isArray(res.windows));
-  if (!res.desktopLocked && res.windows.length > 0) {
-    const first = res.windows[0];
-    assert.match(first.hwnd, /^0x[0-9a-f]+$/i);
-    assert.ok(first.pid > 0);
-    assert.ok(first.processName.length > 0);
-    assert.ok(first.title.length > 0);
-
-    const tree = await native.inspectTree(first.hwnd, first.pid, 32);
-    assert.equal(tree.hwnd.toLowerCase(), first.hwnd.toLowerCase());
-    assert.ok(Array.isArray(tree.controls));
-    assert.equal(typeof tree.redactedPasswords, "number");
-  }
-
   // Non-existent HWND must fail identity check cleanly without touching any real window
   const bad = await native.performAction("0x1", 9999999, {
     stepId: "bad-focus",
@@ -149,6 +133,7 @@ test("v0.8.0 NativeWindowsCuaExecutor enumerates real Windows desktop windows an
   assert.equal(bad.ok, false);
   assert.equal(bad.windowIdentityValid, false);
   assert.equal(bad.code, "WINDOW_CHANGED");
+  native.dispose();
 });
 
 test("v0.8.0 LocalCuaController pauses before irreversible commit and completes only after explicit approval", async () => {
@@ -339,6 +324,11 @@ test("v0.8.0 Safety failure injections: lock screen, window drift, password bloc
     assert.equal(runBody.ok, true);
     assert.equal(runBody.run.state, "waiting_commit_approval");
 
+    assert.equal(daemonExec.executed.length, 0);
+    const initial = daemon.getNodeSnapshot().pendingApprovals.find(a => a.status === "pending");
+    assert.equal(initial?.approvalId, "cua-" + runBody.run.runId + "-start");
+    await daemon.resolveApproval(initial!.approvalId, true);
+    assert.equal(daemonExec.executed.some(s => s.targetName === "发送(S)"), false);
     // Must surface as a unified PendingApproval in 审批中心 and resolve via /api/approvals/:id/resolve!
     const snapBefore = daemon.getNodeSnapshot();
     assert.equal(snapBefore.cuaActive, true);

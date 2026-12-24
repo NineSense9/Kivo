@@ -2,6 +2,7 @@ import type { MachineNode } from "./types.js";
 
 // Ignore unrelated foreground CLI sessions observed on the same computer.
 export function sessionBlocker(node: MachineNode): string | null {
+  if (node.cuaActive) return "等待桌面操作结束并核实回执";
   if (node.pendingApprovals.some((a) => a.status === "pending"))
     return "等待任务审批";
   for (const s of node.sessions) {

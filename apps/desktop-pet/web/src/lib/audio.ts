@@ -1,4 +1,4 @@
-import { EOT_SILENCE_MS } from "../../../../../packages/protocol/src/voice";
+import { EOT_SILENCE_MS, Pcm16Resampler, validVoiceRate, type VoiceTurnMetrics } from "../../../../../packages/protocol/src/voice";
 import type { VoiceEotProfile } from "../../../../../packages/protocol/src/types";
 
 /**
@@ -9,6 +9,80 @@ import type { VoiceEotProfile } from "../../../../../packages/protocol/src/types
  * - Streaming PCM16 base64 frames for Realtime API + 16 kHz WAV encoder for Cloud Cascade ASR
  * - Gapless PcmStreamPlayer with < 5 ms instant barge-in flush
  */
+
+export function captureSampleRate(msg: { provider: string; inputSampleRate?: number; sampleRate: number }): number {
+  if (validVoiceRate(msg.inputSampleRate)) return msg.inputSampleRate;
+  // Older servers only sent output rate, even when the model accepts 16 kHz input.
+  if (msg.provider === "qwen-omni-realtime" || msg.provider === "gemini-live") return 16000;
+  return validVoiceRate(msg.sampleRate) ? msg.sampleRate : 16000;
+}
+
+export function voiceMetricLabel(metrics: VoiceTurnMetrics): string | undefined {
+  if (metrics.playbackMs !== undefined) return `播放 ${metrics.playbackMs} ms`;
+  if (metrics.firstAudioPacketMs !== undefined) return `首包 ${metrics.firstAudioPacketMs} ms`;
+  if (metrics.llmTtftMs !== undefined) return `首字 ${metrics.llmTtftMs} ms`;
+  return undefined;
+}
+
+export function voiceMetricDetail(metrics: VoiceTurnMetrics): string {
+  const origin = metrics.timingOrigin === "speech_stopped" ? "上游检测到语音结束"
+    : metrics.timingOrigin === "audio_commit" ? "服务端收到音频提交" : "服务端收到文本";
+  const local = metrics.playbackOrigin === "text_send" ? "发送文本"
+    : metrics.playbackOrigin === "ptt_release" ? "松开对讲" : "最后一帧语音";
+  const ms = (value?: number) => value === undefined ? "未测" : `${value} ms`;
+  return [
+    metrics.timingOrigin ? `从${origin}计时` : "服务端计时起点未上报",
+    `首字 ${ms(metrics.llmTtftMs)} · 音频首包 ${ms(metrics.firstAudioPacketMs)}`,
+    metrics.playbackOrigin ? `本机从${local}到播放开始 ${ms(metrics.playbackMs)}` : "本机播放未测",
+  ].join("\n");
+}
+
+type PlaybackMetrics = Pick<VoiceTurnMetrics, "playbackOrigin" | "playbackMs">;
+
+/** Local monotonic clock only. A server turn may finish before its first audio is played. */
+export class VoicePlaybackTiming {
+  private origin?: PlaybackMetrics["playbackOrigin"];
+  private startedAt = 0;
+  private turnId?: string;
+  private playbackMs?: number;
+
+  reset(): void {
+    this.origin = undefined;
+    this.turnId = undefined;
+    this.playbackMs = undefined;
+  }
+
+  begin(origin: NonNullable<PlaybackMetrics["playbackOrigin"]>, at: number): void {
+    this.reset();
+    this.origin = origin;
+    this.startedAt = at;
+  }
+
+  bind(turnId: string): void {
+    if (this.turnId && this.turnId !== turnId) this.reset();
+    this.turnId = turnId;
+  }
+
+  isBound(turnId: string): boolean {
+    return this.turnId === turnId;
+  }
+
+  awaitingPlayback(turnId: string): boolean {
+    return this.turnId === turnId && !!this.origin && this.playbackMs === undefined;
+  }
+
+  played(turnId: string, at: number): boolean {
+    if (turnId !== this.turnId || !this.origin || this.playbackMs !== undefined || !Number.isFinite(at) || at < this.startedAt) return false;
+    this.playbackMs = Math.round(at - this.startedAt);
+    return true;
+  }
+
+  metrics(turnId: string): PlaybackMetrics {
+    return turnId === this.turnId && this.playbackMs !== undefined
+      ? { playbackOrigin: this.origin, playbackMs: this.playbackMs }
+      : {};
+  }
+}
 
 export function downsampleToRate(samples: Float32Array, inputRate: number, targetRate: number): Int16Array {
   if (inputRate <= 0 || targetRate <= 0 || samples.length === 0) return new Int16Array(0);
@@ -124,6 +198,32 @@ export class PcmStreamPlayer {
   private lastRms = 0;
   private muted = false;
   private idleWaiters: Array<() => void> = [];
+  private outputPoll?: ReturnType<typeof setTimeout>;
+
+  private cancelOutputPoll(): void {
+    clearTimeout(this.outputPoll);
+    this.outputPoll = undefined;
+  }
+
+  private observeOutput(ctx: AudioContext, startAt: number, onPlayback: (at: number) => void): void {
+    if (this.muted || this.outputPoll !== undefined || typeof ctx.getOutputTimestamp !== "function") return;
+    // Scheduling (and even onended) can precede device output. Wait for an output-clock
+    // observation, then publish the observation time. A missing clock leaves timing blank.
+    const deadline = performance.now() + 5000;
+    const poll = () => {
+      this.outputPoll = undefined;
+      if (this.ctx !== ctx || this.muted || ctx.state === "closed" || performance.now() >= deadline) return;
+      if (ctx.state === "running") {
+        const stamp = ctx.getOutputTimestamp();
+        if (stamp.contextTime !== undefined && stamp.contextTime >= startAt && stamp.performanceTime !== undefined) {
+          onPlayback(stamp.performanceTime);
+          return;
+        }
+      }
+      this.outputPoll = setTimeout(poll, 8);
+    };
+    this.outputPoll = setTimeout(poll, 8);
+  }
 
   private ensureContext(): AudioContext {
     if (!this.ctx || this.ctx.state === "closed") {
@@ -141,13 +241,14 @@ export class PcmStreamPlayer {
 
   setMuted(muted: boolean): void {
     this.muted = muted;
+    if (muted) this.cancelOutputPoll();
     if (this.gain && this.ctx) {
       this.gain.gain.setValueAtTime(muted ? 0 : 1, this.ctx.currentTime);
     }
   }
 
-  enqueueBase64(pcm16Base64: string, sampleRate = 24000): void {
-    if (!pcm16Base64) return;
+  enqueueBase64(pcm16Base64: string, sampleRate = 24000, onPlayback?: (at: number) => void): void {
+    if (!pcm16Base64 || !validVoiceRate(sampleRate)) return;
     let samples: Float32Array;
     try {
       samples = base64ToFloat32(pcm16Base64);
@@ -182,6 +283,7 @@ export class PcmStreamPlayer {
 
     try {
       src.start(startAt);
+      if (onPlayback) this.observeOutput(ctx, startAt, onPlayback);
     } catch {
       this.activeSources.delete(src);
     }
@@ -202,6 +304,7 @@ export class PcmStreamPlayer {
 
   /** Instant (< 5ms) playback flush for voice barge-in. */
   flush(): void {
+    this.cancelOutputPoll();
     for (const src of this.activeSources) {
       try {
         src.onended = null;
@@ -259,7 +362,9 @@ registerProcessor('kivo-mic-capture', KivoMicProcessor);
 export interface MicVadCallbacks {
   onLevel: (rms: number) => void;
   onSpeechStart: () => void;
-  onUtterance: (wav: Blob) => void;
+  onUtterance: (wav: Blob, speechEndAt: number, origin: "speech_end" | "ptt_release") => void;
+  onVoicedFrame?: (at: number) => void;
+  onRealtimeCommit?: (at: number) => void;
   onBargeIn?: () => void;
   onPcm16Chunk?: (pcm16Base64: string, sampleRate: number) => void;
   onError?: (err: string) => void;
@@ -281,6 +386,8 @@ export class MicVadSession {
   private manualActive = false;
   private realtimeStreaming = false;
   private realtimeTargetRate = 16000;
+  private resampler?: Pcm16Resampler;
+  private captureVersion = 0;
 
   private speaking = false;
   private speechStartMs = 0;
@@ -298,6 +405,7 @@ export class MicVadSession {
   constructor(private readonly cb: MicVadCallbacks) {}
 
   async start(): Promise<boolean> {
+    const version = ++this.captureVersion;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -307,6 +415,10 @@ export class MicVadSession {
           channelCount: 1,
         },
       });
+      if (version !== this.captureVersion) {
+        stream.getTracks().forEach(track => track.stop());
+        return false;
+      }
       this.stream = stream;
       const ctx = new AudioContext();
       this.ctx = ctx;
@@ -326,9 +438,10 @@ export class MicVadSession {
         const blobUrl = URL.createObjectURL(new Blob([WORKLET_CODE], { type: "application/javascript" }));
         try {
           await ctx.audioWorklet.addModule(blobUrl);
+          if (version !== this.captureVersion) return false;
           const node = new AudioWorkletNode(ctx, "kivo-mic-capture");
           node.port.onmessage = (ev) => {
-            if (ev.data instanceof Float32Array) this.handleFrame(ev.data);
+            if (version === this.captureVersion && ev.data instanceof Float32Array) this.handleFrame(ev.data);
           };
           source.connect(node);
           node.connect(muteGain);
@@ -341,10 +454,12 @@ export class MicVadSession {
         }
       }
 
+      if (version !== this.captureVersion) return false;
       if (!workletReady) {
         const processor = ctx.createScriptProcessor(2048, 1, 1);
         this.processor = processor;
         processor.onaudioprocess = (ev) => {
+          if (version !== this.captureVersion) return;
           const input = ev.inputBuffer.getChannelData(0);
           const copy = new Float32Array(input.length);
           copy.set(input);
@@ -356,6 +471,8 @@ export class MicVadSession {
 
       return true;
     } catch (err) {
+      if (version !== this.captureVersion) return false;
+      this.stop();
       this.cb.onError?.(err instanceof Error ? err.message : "无法打开麦克风");
       return false;
     }
@@ -366,7 +483,7 @@ export class MicVadSession {
     for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i];
     const rms = Math.sqrt(sum / Math.max(1, frame.length));
     const frameMs = (frame.length / Math.max(8000, this.sampleRate)) * 1000;
-    const now = Date.now();
+    const now = performance.now();
 
     if (this.muted) {
       this.cb.onLevel(0);
@@ -401,8 +518,9 @@ export class MicVadSession {
 
     // Stream raw PCM16 continuously when Realtime engine is active
     if (this.realtimeStreaming && (this.autoVad || this.manualActive)) {
-      const pcm = downsampleToRate(frame, this.sampleRate, this.realtimeTargetRate);
-      this.cb.onPcm16Chunk?.(int16ToBase64(pcm), this.realtimeTargetRate);
+      this.resampler ??= new Pcm16Resampler(this.sampleRate, this.realtimeTargetRate);
+      const pcm = this.resampler.push(downsampleToRate(frame, this.sampleRate, this.sampleRate));
+      if (pcm.length) this.cb.onPcm16Chunk?.(int16ToBase64(pcm), this.realtimeTargetRate);
       if (!this.speaking && rms >= Math.max(0.022, this.noiseFloor * 2.5)) {
         this.speaking = true;
         this.lastVoiceMs = now;
@@ -412,6 +530,7 @@ export class MicVadSession {
       } else if (this.speaking && now - this.lastVoiceMs >= this.silenceHangMs) {
         this.speaking = false;
       }
+      if (this.speaking && this.lastVoiceMs === now && !this.manualActive) this.cb.onVoicedFrame?.(now);
       return;
     }
 
@@ -453,7 +572,7 @@ export class MicVadSession {
         this.captured = [];
         this.speaking = false;
         if (elapsed >= this.minSpeechMs && chunks.length > 0) {
-          this.cb.onUtterance(encodeWav16k(chunks, this.sampleRate));
+          this.cb.onUtterance(encodeWav16k(chunks, this.sampleRate), this.lastVoiceMs, "speech_end");
         }
       }
     }
@@ -485,7 +604,7 @@ export class MicVadSession {
 
   setRealtimeStreaming(enabled: boolean, targetSampleRate = 16000): void {
     this.realtimeStreaming = enabled;
-    this.realtimeTargetRate = targetSampleRate;
+    this.realtimeTargetRate = validVoiceRate(targetSampleRate) ? targetSampleRate : 16000;
     this.resetCapture();
   }
 
@@ -504,7 +623,7 @@ export class MicVadSession {
     this.paused = false;
     this.manualActive = true;
     this.speaking = true;
-    this.speechStartMs = Date.now();
+    this.speechStartMs = performance.now();
     this.captured = [...this.preRoll];
     this.preRoll = [];
     this.cb.onSpeechStart();
@@ -514,15 +633,21 @@ export class MicVadSession {
     if (!this.manualActive) return;
     this.manualActive = false;
     this.speaking = false;
-    if (this.realtimeStreaming) return;
+    const now = performance.now();
+    if (this.realtimeStreaming) {
+      this.cb.onRealtimeCommit?.(now);
+      this.resampler = undefined;
+      return;
+    }
     const chunks = this.captured;
     this.captured = [];
-    if (Date.now() - this.speechStartMs >= 200 && chunks.length > 0) {
-      this.cb.onUtterance(encodeWav16k(chunks, this.sampleRate));
+    if (now - this.speechStartMs >= 200 && chunks.length > 0) {
+      this.cb.onUtterance(encodeWav16k(chunks, this.sampleRate), now, "ptt_release");
     }
   }
 
   private resetCapture(): void {
+    this.resampler = undefined;
     this.speaking = false;
     this.manualActive = false;
     this.captured = [];
@@ -531,6 +656,7 @@ export class MicVadSession {
   }
 
   stop(): void {
+    this.captureVersion++;
     this.resetCapture();
     try {
       this.workletNode?.disconnect();

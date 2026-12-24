@@ -104,6 +104,8 @@ export interface CuaActionStep {
   relative?: boolean;
   /** Keep false by default so actions run via UIA / PostMessage without stealing physical mouse */
   useSystemInput?: boolean;
+  /** For controlled native readback. Never returned in the receipt. */
+  expectedValue?: string;
   /** Draft text, file path, key chord, or scroll direction ("up" | "down" | "pageUp" | "pageDown") */
   value?: string;
   /** Explicit override forcing the irreversible commit gate before executing this step */
@@ -162,7 +164,9 @@ export interface CuaRunSnapshot {
   steps: CuaActionStep[];
   receipts: CuaStepReceipt[];
   currentStepIndex: number;
+  approvalId?: string;
   pendingCommitStep?: {
+    phase?: "start" | "commit";
     stepId: string;
     label: string;
     targetName?: string;
@@ -176,6 +180,7 @@ export interface CuaRunSnapshot {
 }
 
 export interface CuaHudSnapshot {
+  paintId?: string;
   active: boolean;
   nodeId: string;
   runId?: string;
@@ -186,6 +191,7 @@ export interface CuaHudSnapshot {
   stepLabel?: string;
   stepNumber?: number;
   pendingCommit?: {
+    phase?: "start" | "commit";
     approvalId: string;
     label: string;
     targetName?: string;
@@ -208,11 +214,11 @@ export const CUA_WORKFLOW_TEMPLATES: CuaWorkflowTemplate[] = [
   {
     id: "wechat-file-transfer",
     name: "微信文件传输助手",
-    tagline: "定位微信「文件传输助手」→ 自动预填消息或附带文件草稿 → 在「发送」前停住等待人工确认",
+    tagline: "定位微信「文件传输助手」→ 自动预填文字草稿 → 在「发送」前停住等待人工确认",
     route: "uia_native",
     windowHintPatterns: ["微信", "wechat", "weixin"],
     requiresDraftText: true,
-    supportsAttachment: true,
+    supportsAttachment: false,
     hasIrreversibleCommit: true,
   },
   {
@@ -222,7 +228,7 @@ export const CUA_WORKFLOW_TEMPLATES: CuaWorkflowTemplate[] = [
     route: "browser_dom",
     windowHintPatterns: ["创作", "发布", "bilibili", "小红书", "视频号", "公众号", "chrome", "edge"],
     requiresDraftText: true,
-    supportsAttachment: true,
+    supportsAttachment: false,
     hasIrreversibleCommit: true,
   },
   {
@@ -441,10 +447,10 @@ export function buildCuaWorkflowPlan(input: {
 
   if (input.templateId === "wechat-file-transfer") {
     const steps: CuaActionStep[] = [
-      { stepId: "s1", kind: "focus", label: "聚焦微信授权窗口", settleMs: 250 },
+      { stepId: "s1", kind: "show_background", label: "后台检查微信授权窗口", settleMs: 250 },
       { stepId: "s2", kind: "click_control", label: "定位搜索框", targetName: "搜索", targetControlType: "Edit", settleMs: 200 },
       { stepId: "s3", kind: "set_value", label: "搜索「文件传输助手」", targetName: "搜索", targetControlType: "Edit", value: "文件传输助手", settleMs: 350 },
-      { stepId: "s4", kind: "click_control", label: "切换至「文件传输助手」会话", targetName: "文件传输助手", settleMs: 300 },
+      { stepId: "s4", kind: "click_control", label: "切换至「文件传输助手」会话", targetName: "文件传输助手", targetControlType: "ListItem", settleMs: 300 },
     ];
     if (attachment) {
       steps.push({
@@ -467,7 +473,7 @@ export function buildCuaWorkflowPlan(input: {
         settleMs: 250,
       });
     }
-    if (withCommit) {
+    if (withCommit && (draft || attachment)) {
       steps.push({
         stepId: `s${steps.length + 1}`,
         kind: "click_control",
@@ -483,7 +489,7 @@ export function buildCuaWorkflowPlan(input: {
 
   if (input.templateId === "creator-publish-gate") {
     const steps: CuaActionStep[] = [
-      { stepId: "s1", kind: "focus", label: "聚焦创作发布窗口", settleMs: 250 },
+      { stepId: "s1", kind: "show_background", label: "后台检查创作发布窗口", settleMs: 250 },
     ];
     if (titleText) {
       steps.push({
@@ -517,7 +523,7 @@ export function buildCuaWorkflowPlan(input: {
         settleMs: 350,
       });
     }
-    if (withCommit) {
+    if (withCommit && (draft || titleText || attachment)) {
       steps.push({
         stepId: `s${steps.length + 1}`,
         kind: "click_control",
@@ -533,7 +539,7 @@ export function buildCuaWorkflowPlan(input: {
 
   if (input.templateId === "desktop-draft-fill") {
     const steps: CuaActionStep[] = [
-      { stepId: "s1", kind: "focus", label: "聚焦已授权目标窗口", settleMs: 200 },
+      { stepId: "s1", kind: "show_background", label: "后台检查已授权目标窗口", settleMs: 200 },
       {
         stepId: "s2",
         kind: "set_value",
@@ -542,7 +548,7 @@ export function buildCuaWorkflowPlan(input: {
         value: draft || "（空草稿）",
         settleMs: 200,
       },
-      { stepId: "s3", kind: "read_text", label: "回读核验已填入内容", settleMs: 150 },
+      { stepId: "s3", kind: "read_text", label: "回读核验已填入内容", targetControlType: "Edit", expectedValue: draft || "（空草稿）", settleMs: 150 },
     ];
     return { title: "通用窗口草稿预填", steps };
   }
@@ -551,7 +557,7 @@ export function buildCuaWorkflowPlan(input: {
   return {
     title: "GUI 窗口状态与报错定位",
     steps: [
-      { stepId: "s1", kind: "focus", label: "聚焦目标窗口", settleMs: 200 },
+      { stepId: "s1", kind: "show_background", label: "后台检查目标窗口", settleMs: 200 },
       { stepId: "s2", kind: "read_text", label: "读取窗口无障碍文本", settleMs: 150 },
       { stepId: "s3", kind: "scroll", label: "向下滚动检查日志尾部", value: "down", settleMs: 200 },
       { stepId: "s4", kind: "read_text", label: "复核滚动后状态文本", settleMs: 150 },

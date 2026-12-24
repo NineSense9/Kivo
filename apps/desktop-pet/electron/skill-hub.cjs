@@ -2,6 +2,8 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const os = require("node:os");
+const { isDeepStrictEqual } = require("node:util");
+const { directory, snapshot, readJson, writeJson, transactions } = require("./skill-transactions.cjs");
 
 const SKIP_DIRS = new Set([
   "windows",
@@ -67,7 +69,7 @@ function receiptPath(home = os.homedir()) {
 
 function targetDir(agent, home = os.homedir()) {
   const canonical = canonicalAgent(agent);
-  const resolver = CANONICAL_TARGETS[canonical];
+  const resolver = Object.hasOwn(CANONICAL_TARGETS, canonical) && CANONICAL_TARGETS[canonical];
   if (!resolver) throw Error(`不支持的目标 Agent：${agent}`);
   return path.resolve(resolver(home));
 }
@@ -364,7 +366,7 @@ async function copyTree(src, dst) {
   if (!st.isDirectory() || st.isSymbolicLink()) throw Error("Skill 源路径必须是普通目录");
   await fs.mkdir(dst, { recursive: true });
   for (const entry of await fs.readdir(src, { withFileTypes: true })) {
-    if (entry.name === "node_modules" || entry.name === ".git" || entry.name.startsWith("~$") || entry.isSymbolicLink()) {
+    if (entry.name === "node_modules" || entry.name === ".git" || entry.name.startsWith("~$") || entry.name.endsWith(".tmp") || entry.isSymbolicLink()) {
       continue;
     }
     const from = path.join(src, entry.name);
@@ -374,40 +376,37 @@ async function copyTree(src, dst) {
   }
 }
 
-async function catalog(home = os.homedir()) {
-  try {
-    const raw = JSON.parse(await fs.readFile(path.join(rootDir(home), "catalog.json"), "utf8"));
-    return Array.isArray(raw) ? raw : [];
-  } catch {
-    return [];
-  }
+const tx = transactions({ rootDir, backupsDir, receiptPath, targetDir, safeSkillSlug });
+const previews = new Map();
+
+async function catalog(home) {
+  const rows = await readJson(path.join(rootDir(home), "catalog.json"));
+  if (rows === null) return [];
+  if (!Array.isArray(rows)) throw Error("Skill 托管目录清单已损坏");
+  return rows;
 }
 
-async function saveCatalog(rows, home = os.homedir()) {
+async function saveCatalog(rows, home) {
   await fs.mkdir(rootDir(home), { recursive: true });
-  await fs.writeFile(path.join(rootDir(home), "catalog.json"), JSON.stringify(rows, null, 2), "utf8");
+  await writeJson(path.join(rootDir(home), "catalog.json"), rows);
+  previews.delete(home);
 }
 
-async function lastReceipt(home = os.homedir()) {
-  try {
-    return JSON.parse(await fs.readFile(receiptPath(home), "utf8"));
-  } catch {
-    return null;
-  }
+function managedPath(name, sha256, home) {
+  if (!/^[a-f0-9]{64}$/.test(sha256)) throw Error("Skill 内容摘要无效");
+  return path.join(rootDir(home), "managed", safeSkillSlug(name) + "-" + sha256.slice(0, 12));
 }
 
-async function saveReceipt(receipt, home = os.homedir()) {
-  await fs.mkdir(rootDir(home), { recursive: true });
-  if (!receipt) {
-    await fs.rm(receiptPath(home), { force: true }).catch(() => {});
-    return;
-  }
-  await fs.writeFile(receiptPath(home), JSON.stringify(receipt, null, 2), "utf8");
+async function checkBundle(dir, expected) {
+  const actual = await digestDirectory(dir);
+  if (actual.sha256 !== expected) throw Error("Skill 内容摘要已变化，请重新扫描并预览：" + dir);
+  return actual;
 }
 
-async function adopt(rows, home = os.homedir()) {
+async function adopt(rows, home) {
   const existing = await catalog(home);
   const managedBase = path.join(rootDir(home), "managed");
+  await directory(home, managedBase);
   await fs.mkdir(managedBase, { recursive: true });
   const adopted = [];
 
@@ -417,11 +416,22 @@ async function adopt(rows, home = os.homedir()) {
     if (!row?.sha256 || !sourceDir || !path.isAbsolute(sourceDir)) {
       throw Error("所选 Skill 缺少有效目录或内容摘要");
     }
-    const target = path.join(managedBase, `${finalName}-${String(row.sha256).slice(0, 12)}`);
-    if (!isWithin(managedBase, target)) throw Error("纳管目标路径超出托管仓边界");
-    await fs.rm(target, { recursive: true, force: true });
-    await copyTree(sourceDir, target);
-    const digest = await digestDirectory(target);
+    if (isWithin(sourceDir, managedBase) || path.resolve(sourceDir) === managedBase) {
+      throw Error("Skill 源目录不能包含托管仓");
+    }
+    const target = managedPath(finalName, row.sha256, home);
+    await checkBundle(sourceDir, row.sha256);
+    if (!await directory(home, target)) {
+      const temp = await fs.mkdtemp(path.join(managedBase, ".adopt-"));
+      try {
+        await copyTree(sourceDir, temp);
+        await checkBundle(temp, row.sha256);
+        await fs.rename(temp, target);
+      } finally {
+        await fs.rm(temp, { recursive: true, force: true });
+      }
+    }
+    const digest = await checkBundle(target, row.sha256);
     adopted.push({
       name: finalName,
       originalName: row.name,
@@ -452,10 +462,13 @@ async function removeManaged(name, home = os.homedir()) {
   const existing = await catalog(home);
   const target = existing.find((x) => x.name === name);
   const next = existing.filter((x) => x.name !== name);
-  if (target?.managedPath && isWithin(rootDir(home), target.managedPath)) {
-    await fs.rm(target.managedPath, { recursive: true, force: true }).catch(() => {});
+  if (target && target.managedPath !== managedPath(target.name, target.sha256, home)) {
+    throw Error("托管目录路径不匹配");
   }
+  const exists = target && await directory(home, target.managedPath);
+  if (exists) await checkBundle(target.managedPath, target.sha256);
   await saveCatalog(next, home);
+  if (exists) await fs.rm(target.managedPath, { recursive: true, force: true });
   return next;
 }
 
@@ -465,6 +478,7 @@ async function installed(home = os.homedir()) {
     const dir = targetDir(agent, home);
     let entries;
     try {
+      if (!await directory(home, dir)) continue;
       entries = await fs.readdir(dir, { withFileTypes: true });
     } catch {
       continue;
@@ -473,7 +487,7 @@ async function installed(home = os.homedir()) {
       if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.includes(".kivo-backup-")) continue;
       const skillDir = path.join(dir, entry.name);
       const md = path.join(skillDir, "SKILL.md");
-      const hasMd = await fs.stat(md).then((s) => s.isFile()).catch(() => false);
+      const hasMd = await fs.lstat(md).then((s) => s.isFile()).catch(() => false);
       if (!hasMd) continue;
       try {
         const raw = await fs.readFile(md, "utf8");
@@ -496,175 +510,125 @@ async function installed(home = os.homedir()) {
   return rows;
 }
 
-async function plan({ skills = [], bindings = [], current, home = os.homedir() } = {}) {
-  const currentInstalled = Array.isArray(current) ? current : await installed(home);
-  const managedSkills = skills.filter((s) => s?.name && (s.managedPath || s.skillDir || s.sources?.[0]?.skillDir));
-  const managedNames = new Set(managedSkills.map((s) => safeSkillSlug(s.name)));
-  const desiredKeys = new Set();
+async function plan({ skills, bindings = [] }, home) {
+  previews.delete(home);
+  // Renderer state can be stale. It can select names but cannot supply paths,
+  // authorize removal outside the catalog or attest to the installed state.
+  const rows = await catalog(home);
+  const managed = Array.isArray(skills) ? skills.map(s => {
+    const row = rows.find(r => r.name === s.name && r.sha256 === s.sha256);
+    if (!row) throw Error("托管仓已变更，请刷新后重新预览");
+    return row;
+  }) : rows;
+  const current = await installed(home);
+  const wanted = new Set();
   const changes = [];
-
+  async function change(skill, agent, action, old) {
+    const slug = safeSkillSlug(skill.name);
+    const to = path.join(targetDir(agent, home), slug);
+    const before = await snapshot(home, to);
+    if (Boolean(before) !== Boolean(old)) throw Error("目标目录已存在或发生冲突：" + to);
+    if (old) await checkBundle(to, old.sha256);
+    const source = managedPath(skill.name, skill.sha256, home);
+    if (skill.managedPath !== source || !await directory(home, source)) throw Error("托管源目录已变更：" + source);
+    await checkBundle(source, skill.sha256);
+    const from = action === "remove" ? "" : source;
+    changes.push({
+      id: crypto.randomUUID(), skill: skill.name, slug, agent, agentLabel: AGENT_LABELS[agent],
+      sha256: from ? skill.sha256 : old.sha256, managedDigest: skill.sha256, from, to, action, hasExisting: Boolean(old), before,
+    });
+  }
   for (const b of bindings) {
     const agent = canonicalAgent(b.agent);
-    if (!CANONICAL_TARGETS[agent]) continue;
-    const skillObj = managedSkills.find(
-      (s) => s.name === b.skill || `${s.name}\0${s.sha256}` === b.skill || safeSkillSlug(s.name) === b.skill,
-    );
-    if (!skillObj) continue;
-    const slug = safeSkillSlug(skillObj.name);
-    const agentRoot = targetDir(agent, home);
-    const to = path.join(agentRoot, slug);
-    if (!isWithin(agentRoot, to)) throw Error(`同步路径越界：${to}`);
-    const from = skillObj.managedPath || skillObj.skillDir || skillObj.sources?.[0]?.skillDir;
-    if (!from || !path.isAbsolute(from)) throw Error(`缺少有效托管源目录：${skillObj.name}`);
-    desiredKeys.add(`${slug}\0${agent}`);
-    const old = currentInstalled.find((x) => canonicalAgent(x.agent) === agent && (x.to === to || x.slug === slug || x.skill === skillObj.name));
-    if (old && old.sha256 === skillObj.sha256) continue;
-    changes.push({
-      id: crypto.randomUUID(),
-      skill: skillObj.name,
-      slug,
-      sha256: skillObj.sha256,
-      agent,
-      agentLabel: AGENT_LABELS[agent] || agent,
-      from: path.resolve(from),
-      to: path.resolve(to),
-      action: old ? "update" : "add",
-      hasExisting: Boolean(old),
-    });
+    const skill = managed.find(s => s.name === b.skill || s.name + "\0" + s.sha256 === b.skill);
+    if (!Object.hasOwn(CANONICAL_TARGETS, agent) || !skill) throw Error("分发绑定已变更，请刷新后重新预览");
+    const key = skill.name + "\0" + agent;
+    if (wanted.has(key)) continue;
+    wanted.add(key);
+    const old = current.find(x => x.agent === agent && x.dirName === skill.name);
+    if (old?.sha256 !== skill.sha256) await change(skill, agent, old ? "update" : "add", old);
   }
-
-  // Only propose removal for skills managed in Kivo's catalog (never touch unmanaged Agent skills!)
-  for (const old of currentInstalled) {
-    const agent = canonicalAgent(old.agent);
-    const slug = safeSkillSlug(old.dirName || old.slug || old.skill);
-    if (!managedNames.has(slug)) continue;
-    if (!desiredKeys.has(`${slug}\0${agent}`)) {
-      const agentRoot = targetDir(agent, home);
-      const to = path.resolve(old.to || path.join(agentRoot, slug));
-      if (!isWithin(agentRoot, to)) continue;
-      changes.push({
-        id: crypto.randomUUID(),
-        skill: old.skill || slug,
-        slug,
-        sha256: old.sha256,
-        agent,
-        agentLabel: AGENT_LABELS[agent] || agent,
-        from: "",
-        to,
-        action: "remove",
-        hasExisting: true,
-      });
-    }
+  for (const old of current) {
+    const skill = managed.find(s => s.name === old.dirName);
+    if (skill && !wanted.has(skill.name + "\0" + old.agent)) await change(skill, old.agent, "remove", old);
   }
-
-  return {
+  const now = Date.now();
+  const preview = {
     id: crypto.randomUUID(),
-    createdAt: new Date().toISOString(),
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 3 * 60 * 1000).toISOString(),
     changes,
     summary: {
-      add: changes.filter((c) => c.action === "add").length,
-      update: changes.filter((c) => c.action === "update").length,
-      remove: changes.filter((c) => c.action === "remove").length,
+      add: changes.filter(c => c.action === "add").length,
+      update: changes.filter(c => c.action === "update").length,
+      remove: changes.filter(c => c.action === "remove").length,
     },
-    expiresAt: new Date(Date.now() + 3 * 60 * 1000).toISOString(),
   };
+  previews.set(home, structuredClone(preview));
+  return preview;
 }
 
-async function sync(payload = {}, home = os.homedir()) {
-  if (!payload.confirmed || !Array.isArray(payload.changes)) {
+function consumePreview(payload, home) {
+  if (payload?.confirmed !== true || !Array.isArray(payload.changes) || !payload.changes.length) {
     throw Error("请先核对变更预览再确认同步");
   }
-  const backupBase = backupsDir(home);
-  await fs.mkdir(backupBase, { recursive: true });
-  const operations = [];
-
-  for (const c of payload.changes) {
-    const agent = canonicalAgent(c.agent);
-    const agentRoot = targetDir(agent, home);
-    const to = path.resolve(c.to);
-    if (!isWithin(agentRoot, to)) throw Error(`拒绝越界写入：${to}`);
-
-    const existingStat = await fs.lstat(to).catch(() => null);
-    if (existingStat?.isSymbolicLink()) throw Error(`拒绝覆盖符号链接目录：${to}`);
-    const existed = Boolean(existingStat?.isDirectory());
-    let backup = null;
-
-    if (existed) {
-      backup = path.join(backupBase, `${agent}-${safeSkillSlug(c.slug || c.skill)}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`);
-      await copyTree(to, backup);
-      await fs.rm(to, { recursive: true, force: true });
-    }
-
-    if (c.action === "remove") {
-      operations.push({
-        skill: c.skill,
-        agent,
-        action: "remove",
-        target: to,
-        backup,
-        existed,
-      });
-      continue;
-    }
-
-    if (!c.from || !path.isAbsolute(c.from)) throw Error(`缺少有效源目录：${c.skill}`);
-    await fs.mkdir(path.dirname(to), { recursive: true });
-    await copyTree(c.from, to);
-    operations.push({
-      skill: c.skill,
-      agent,
-      action: c.action,
-      target: to,
-      backup,
-      existed,
-    });
+  for (const change of payload.changes) {
+    if (!isWithin(targetDir(change.agent, home), change.to)) throw Error("拒绝越界写入：" + change.to);
   }
-
-  const receipt = {
-    id: crypto.randomUUID(),
-    syncedAt: new Date().toISOString(),
-    operations,
-    home,
-  };
-  await saveReceipt(receipt, home);
-  return {
-    ok: true,
-    receipt,
-    operations,
-    changes: payload.changes,
-  };
+  const expected = previews.get(home);
+  // R102 callers only sent changes. Every operation must match the full
+  // live preview, including its random per-item id, in the original order.
+  if (!expected || Date.now() >= Date.parse(expected.expiresAt) ||
+      ["id", "createdAt", "expiresAt", "summary", "changes"].some(key =>
+        Object.hasOwn(payload, key) && !isDeepStrictEqual(expected[key], payload[key]))) {
+    throw Error("预览已过期或内容不匹配，请重新生成变更预览");
+  }
+  previews.delete(home);
+  return expected.changes;
 }
 
-async function rollback(input, home = os.homedir()) {
-  const receipt = input?.operations ? input : await lastReceipt(home);
-  if (!receipt || !Array.isArray(receipt.operations) || receipt.operations.length === 0) {
-    return { ok: true, restored: 0 };
-  }
-  const effectiveHome = receipt.home || home;
-  let restored = 0;
-
-  for (const op of [...receipt.operations].reverse()) {
-    const agentRoot = targetDir(op.agent, effectiveHome);
-    const target = path.resolve(op.target || op.to);
-    if (!isWithin(agentRoot, target)) continue;
-
-    await fs.rm(target, { recursive: true, force: true }).catch(() => {});
-    if (op.backup) {
-      const b = path.resolve(op.backup);
-      if (isWithin(backupsDir(effectiveHome), b)) {
-        const exists = await fs.stat(b).then((s) => s.isDirectory()).catch(() => false);
-        if (exists) {
-          await fs.mkdir(path.dirname(target), { recursive: true });
-          await copyTree(b, target);
-          await fs.rm(b, { recursive: true, force: true }).catch(() => {});
-        }
+async function sync(payload, home) {
+  const changes = consumePreview(payload, home);
+  await tx.lastReceipt(home);
+  const id = crypto.randomUUID();
+  const operations = [];
+  const moves = [];
+  const stages = [];
+  const rows = await catalog(home);
+  await directory(home, backupsDir(home));
+  await fs.mkdir(backupsDir(home), { recursive: true });
+  try {
+    for (const [index, c] of changes.entries()) {
+      const row = rows.find(s => s.name === c.skill);
+      if (!row || row.sha256 !== c.managedDigest || row.managedPath !== managedPath(c.skill, c.managedDigest, home)) {
+        throw Error("托管目录已变更，请重新预览");
       }
+      if (!await directory(home, row.managedPath)) throw Error("托管源目录已缺失：" + row.managedPath);
+      await checkBundle(row.managedPath, c.managedDigest);
+      const { skill, agent, action, to: target, before } = c;
+      if (await snapshot(home, target) !== before) throw Error("目标目录已变更，请重新预览：" + target);
+      const backup = before ? tx.archive(home, id, index) : null;
+      let incoming = null;
+      let after = null;
+      if (c.from) {
+        incoming = await fs.mkdtemp(path.join(backupsDir(home), ".stage-"));
+        stages.push(incoming);
+        await copyTree(c.from, incoming);
+        await checkBundle(incoming, c.sha256);
+        after = await snapshot(home, incoming);
+      }
+      operations.push({ skill, agent, action, target, backup, existed: Boolean(before), before, after });
+      moves.push({ agent, target, incoming, outgoing: backup, before, after });
     }
-    restored++;
+  } catch (error) {
+    // Only our unpublished copies can exist here. Recovery owns all paths
+    // after apply starts, including any changed or partially swapped trees.
+    for (const stage of stages) await fs.rm(stage, { recursive: true, force: true }).catch(() => {});
+    throw error;
   }
-
-  await saveReceipt(null, effectiveHome);
-  return { ok: true, restored };
+  const receipt = { version: 2, id, syncedAt: new Date().toISOString(), operations, home };
+  await tx.apply(home, moves, receipt);
+  return { ok: true, receipt, operations, changes };
 }
 
 module.exports = {
@@ -681,12 +645,16 @@ module.exports = {
   listDrives,
   digestDirectory,
   scan,
-  catalog,
-  adopt,
-  removeManaged,
-  installed,
-  plan,
-  sync,
-  rollback,
-  lastReceipt,
+  catalog: (home = os.homedir()) => tx.run(home, catalog),
+  adopt: (rows, home = os.homedir()) => tx.run(home, key => adopt(rows, key)),
+  removeManaged: (name, home = os.homedir()) => tx.run(home, key => removeManaged(name, key)),
+  installed: (home = os.homedir()) => tx.run(home, installed),
+  plan: (input = {}) => tx.run(input.home || os.homedir(), key => plan(input, key)),
+  sync: (payload, home = os.homedir()) => tx.run(home, key => sync(payload, key)),
+  recover: (home = os.homedir()) => tx.run(home, () => {}),
+  rollback: (input, home = os.homedir()) => tx.run(home, key => {
+    previews.delete(key);
+    return tx.rollback(input, key);
+  }),
+  lastReceipt: (home = os.homedir()) => tx.run(home, tx.lastReceipt),
 };

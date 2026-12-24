@@ -26,7 +26,10 @@ async function main(): Promise<void> {
   };
   if (process.send && process.env.KIVO_MANAGED === "1") {
     bindUpdateGuard(daemon);
-    process.on("message", msg => { if (msg === "kivo:stop") void shutdown(); });
+    process.on("message", msg => {
+      if (msg === "kivo:stop") void shutdown();
+      if (typeof msg === "string" && msg.startsWith("hud:")) daemon.cua.confirmPaint(msg.slice(4));
+    });
     process.once("disconnect", shutdown);
     if (!process.connected) await shutdown();
   }

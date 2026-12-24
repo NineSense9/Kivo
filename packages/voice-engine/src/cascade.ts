@@ -123,25 +123,25 @@ export class CascadeVoiceSession {
     let inActionTag = false;
     let ttftMs: number | undefined;
 
-    const needsKey = this.config.llm.protocol !== "ollama-native";
-    if (needsKey && !this.config.llm.apiKey) {
-      const fallback = contextNote
-        ? `我已收到你的指令。当前集群状态：${contextNote.slice(0, 140)}。如需自然语音深聊，请先添加任意模型 API 与协议配置。`
-        : "我已收到，请先在语音设置中添加你自己的模型 API、选择协议后，即可开始实时语音对话。";
-      for (const sentence of [...chunker.push(fallback), ...chunker.flush()]) {
-        yield { type: "sentence", text: sentence };
-      }
-      this.history.push({ role: "assistant", content: fallback });
-      yield { type: "done", fullText: fallback, ttftMs: Date.now() - startedAt };
-      return;
-    }
-
     const systemMessage: LlmStreamMessage = {
       role: "system",
       content: options?.systemPromptOverride || this.history[0].content,
     };
 
     try {
+      if (this.config.llm.protocol !== "ollama-native" && !this.config.llm.apiKey) {
+        const fallback = contextNote
+          ? `我已收到你的指令。当前集群状态：${contextNote.slice(0, 140)}。如需自然语音深聊，请先添加任意模型 API 与协议配置。`
+          : "我已收到，请先在语音设置中添加你自己的模型 API、选择协议后，即可开始实时语音对话。";
+        for (const sentence of [...chunker.push(fallback), ...chunker.flush()]) {
+          yield { type: "sentence", text: sentence };
+          controller.signal.throwIfAborted();
+        }
+        this.history.push({ role: "assistant", content: fallback });
+        yield { type: "done", fullText: fallback };
+        return;
+      }
+
       const tokenStream = streamLlmTokens({
         protocol: this.config.llm.protocol,
         baseUrl: this.config.llm.baseUrl,
@@ -153,6 +153,7 @@ export class CascadeVoiceSession {
       });
 
       for await (const token of tokenStream) {
+        controller.signal.throwIfAborted();
         if (ttftMs === undefined) ttftMs = Date.now() - startedAt;
         rawFullText += token;
         if (inActionTag) continue;
@@ -186,6 +187,7 @@ export class CascadeVoiceSession {
         }
       }
 
+      controller.signal.throwIfAborted();
       if (!inActionTag && pendingBuf) {
         spokenText += pendingBuf;
         yield { type: "token", text: pendingBuf, ttftMs };
@@ -195,17 +197,22 @@ export class CascadeVoiceSession {
       }
 
       for (const tail of chunker.flush()) {
+        controller.signal.throwIfAborted();
         yield { type: "sentence", text: tail, ttftMs };
       }
 
+      controller.signal.throwIfAborted();
       let actions: VoiceActionOutcome[] = [];
       let finalReply = spokenText.trim();
       if (options?.actionHandler && rawFullText.includes(ACTION_TAG_OPEN)) {
         const executed = await options.actionHandler(rawFullText, userUtterance);
+        controller.signal.throwIfAborted();
         actions = executed.actions;
         if (executed.cleanReply) finalReply = executed.cleanReply;
         for (const act of actions) {
+          controller.signal.throwIfAborted();
           yield { type: "action", action: act };
+          controller.signal.throwIfAborted();
           if (act.summary) {
             const spokenNotice = act.summary.endsWith("。") ? act.summary : `${act.summary}。`;
             finalReply = finalReply ? `${finalReply} ${spokenNotice}` : spokenNotice;
@@ -214,6 +221,7 @@ export class CascadeVoiceSession {
         }
       }
 
+      controller.signal.throwIfAborted();
       this.history.push({ role: "assistant", content: finalReply || rawFullText });
       yield { type: "done", fullText: finalReply || rawFullText, ttftMs, actions };
     } catch (err) {

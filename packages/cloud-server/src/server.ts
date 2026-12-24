@@ -345,6 +345,7 @@ export class KivoCloudServer {
   private consoleWss?: WebSocketServer;
   private voiceWss?: WebSocketServer;
   private readonly realtimeSocketFactory?: RealtimeSocketFactory;
+  private cuaEpoch = 0;
   private readonly cuaPlannerDecide?: CuaPlannerDecideFn;
   private readonly activeVoiceBridges = new Set<VoiceCallBridge>();
   private readonly voiceNoticeListeners = new Set<(notice: BackgroundVoiceNotice) => void>();
@@ -931,17 +932,16 @@ export class KivoCloudServer {
     const a = assistantText.trim();
     if (!u || !a) return;
     const prev = sanitizeCompanionContext(this.companion);
-    const next = sanitizeCompanionContext({
+    const turn = crypto.randomUUID();
+    const createdAt = Math.max(Date.now(), prev.updatedAt + 1);
+    this.companion = mergeCompanionContext(prev, {
       version: prev.version + 1,
-      updatedAt: Date.now(),
-      anchor: prev.anchor,
+      updatedAt: createdAt,
       recent: [
-        ...prev.recent,
-        { role: "user" as const, content: u },
-        { role: "assistant" as const, content: a },
-      ].slice(-16),
+        { id: turn + "-0", createdAt, role: "user", content: u },
+        { id: turn + "-1", createdAt, role: "assistant", content: a },
+      ],
     });
-    this.companion = next;
     await this.persistConfig();
     this.broadcastCluster();
   }
@@ -1056,13 +1056,12 @@ export class KivoCloudServer {
 
     if (name === "emergency_stop_cua") {
       const stopped = await this.emergencyStopAllCua(String(args.reason ?? "用户语音口头急停"));
-      const summary =
-        stopped.totalStopped > 0
-          ? `已立即急停 ${stopped.totalStopped} 个桌面操控任务并撤销窗口授权`
-          : "已向全部在线电脑广播桌面操控急停与撤权";
+      const ok = Object.keys(stopped.perNode).length>0 && !stopped.unconfirmed.length;
+      const summary = ok ? "已确认停止 " + stopped.totalStopped + " 个桌面任务"
+        : "部分设备未确认急停，请在设备端核对 · " + stopped.unconfirmed.join("、");
       return {
-        result: { ok: true, ...stopped, summary },
-        notice: { type: "cua_stop", ok: true, status: "stopped", summary },
+        result: { ok, ...stopped, summary },
+        notice: { type: "cua_stop", ok, status: ok ? "stopped" : "error", summary },
       };
     }
 
@@ -1136,23 +1135,36 @@ export class KivoCloudServer {
         return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "denied", summary: msg } };
       }
 
+      const epoch = this.cuaEpoch;
       const winRpc = await this.requestNodeRpc(target.nodeId, "cua_windows", {});
+      if (epoch !== this.cuaEpoch) return {result:{ok:false,error:"CUA_STOPPED"},notice:{type:"cua",ok:false,status:"stopped",summary:"已取消窗口选择"}};
       if (winRpc.error) {
-        return { result: { ok: false, error: winRpc.error } };
+        return { result: { ok: false, error: winRpc.error }, notice:{type:"cua",ok:false,status:"error",summary:"无法获取目标窗口，请检查设备连接"} };
       }
       const winData = winRpc.result as { desktopLocked?: boolean; windows?: Array<{ hwnd: string; pid: number; processName: string; title: string }> };
       if (winData?.desktopLocked) {
         const msg = `${target.displayName} 当前处于锁屏状态，无法执行桌面操控`;
         return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "denied", summary: msg } };
       }
-      const matched = (winData?.windows ?? []).find(
+      const matches = (winData?.windows ?? []).filter(
         (w) => w.title.toLowerCase().includes(hint) || w.processName.toLowerCase().includes(hint),
       );
+      const candidates = matches;
+      if (!hint || candidates.length > 1) {
+        const msg = !hint ? "请指定目标窗口的完整标题" : "有多个匹配窗口，请提供唯一关键词或在桌面诊断中选择窗口：" +
+          candidates.slice(0,4).map(w=> w.title.slice(0,70)).join("、");
+        return { result:{ok:false,error:msg}, notice:{type:"cua",ok:false,status:"denied",summary:msg} };
+      }
+      const matched = candidates[0];
       if (!matched) {
         const msg = `在 ${target.displayName} 上未找到包含「${args.windowTitleHint}」的已打开窗口`;
         return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "denied", summary: msg } };
       }
-      const isTurbo = this.policy.mode === "turbo" || this.policy.tier === "autopilot";
+      if (!["wechat-file-transfer","creator-publish-gate","desktop-draft-fill","gui-error-locator","autonomous"].includes(templateId) || args.attachmentPath) {
+        const msg = args.attachmentPath ? "请在目标应用手动核对并添加附件，本次未操作" : "无法识别窗口操作类型";
+        return {result:{ok:false,error:msg},notice:{type:"cua",ok:false,status:"denied",summary:msg}};
+      }
+      const isTurbo = evalRes.decision === "allow" && (this.policy.mode ? this.policy.mode === "turbo" : this.policy.tier === "autopilot");
       const goalText = typeof args.goal === "string" ? args.goal.trim() : "";
       const useAutonomous =
         templateId === "autonomous" ||
@@ -1169,9 +1181,9 @@ export class KivoCloudServer {
             isTurbo,
           );
           const waiting = run.state === "waiting_commit_approval";
-          const approvalId = waiting ? `cua-${run.runId}` : undefined;
+          const approvalId = waiting ? run.approvalId : undefined;
           const okRun = run.state === "completed" || waiting;
-          const summary = waiting
+          const summary = run.pendingCommitStep?.phase === "start" ? "请在审批中心核对截图范围与模型处理授权" : waiting
             ? `已在 ${target.displayName}「${matched.title}」完成前置步骤，正停在「${run.pendingCommitStep?.label ?? "最终提交"}」等待确认`
             : run.state === "completed"
               ? `已在 ${target.displayName}「${matched.title}」完成自由多步操作：${run.activeStepLabel ?? "已完成"}`
@@ -1196,37 +1208,57 @@ export class KivoCloudServer {
         cua: {
           hwnd: matched.hwnd,
           pid: matched.pid,
+          title: matched.title,
+          processName: matched.processName,
           templateId,
           draftText: typeof args.draftText === "string" ? args.draftText : undefined,
           draftTitle: typeof args.draftTitle === "string" ? args.draftTitle : undefined,
           attachmentPath: typeof args.attachmentPath === "string" ? args.attachmentPath : undefined,
           includeCommitStep: true,
           autoCommit: isTurbo,
+          requireStartApproval: evalRes.decision === "require_approval",
         },
       });
       if (startRpc.error || !startRpc.result) {
         const msg = startRpc.error || "桌面操控启动失败";
         return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "error", summary: msg } };
       }
-      const run = startRpc.result as { runId: string; state: string; pendingCommitStep?: { label: string } };
+      const run = startRpc.result as import("@kivo/protocol").CuaRunSnapshot;
       const waiting = run.state === "waiting_commit_approval";
-      const approvalId = waiting ? `cua-${run.runId}` : undefined;
+      const approvalId = waiting ? run.approvalId : undefined;
+      const ok = waiting || run.state === "completed";
       const summary = waiting
-        ? `已在 ${target.displayName}「${matched.title}」完成草稿预填，正停在「${run.pendingCommitStep?.label ?? "最终提交"}」等待你在审批中心确认`
-        : `已在 ${target.displayName}「${matched.title}」完成受控桌面操作（状态：${run.state}）`;
+        ? "请在审批中心核对「"+matched.title+"」· "+(run.pendingCommitStep?.label || "窗口操作")
+        : ok ? "已完成窗口操作 · "+matched.title+"。外部结果请以目标应用为准。"
+        : (run.state === "stopped" ? "操作已停止" : "操作未完成") + " · " + (run.stopReason || run.state);
       return {
-        result: { ok: true, runId: run.runId, approvalId, state: run.state, nodeId: target.nodeId, windowTitle: matched.title, summary },
-        notice: {
-          type: "cua",
-          ok: true,
-          status: waiting ? "requires_approval" : "dispatched",
-          summary,
-          approvalId,
-        },
+        result: { ok, runId:run.runId, approvalId, state:run.state, nodeId:target.nodeId, windowTitle:matched.title, summary },
+        notice: { type:"cua", ok, status: waiting ? "requires_approval" : ok ? "dispatched" : run.state === "stopped" ? "stopped":"error", summary, approvalId },
       };
     }
 
     return { result: { ok: false, error: `Unknown voice tool: ${name}` } };
+  }
+
+  // Keep a continuation only for an approval we actually issued, never after reconnect.
+  private readonly cuaContinuations = new Map<string, {nodeId:string; resume:()=>void; timer:NodeJS.Timeout}>();
+
+  private dropContinuations(nodeId?:string) {
+    for (const [id, item] of this.cuaContinuations) {
+      if (nodeId && item.nodeId !== nodeId) continue;
+      clearTimeout(item.timer);
+      this.cuaContinuations.delete(id);
+    }
+  }
+
+  private observeCuaApprovals(node:MachineNode) {
+    for (const a of node.pendingApprovals) {
+      const item = this.cuaContinuations.get(a.approvalId);
+      if (!item || item.nodeId !== node.nodeId || a.status==="pending") continue;
+      clearTimeout(item.timer);
+      this.cuaContinuations.delete(a.approvalId);
+      if (a.status==="approved") item.resume();
+    }
   }
 
   async runAutonomousNodeCua(
@@ -1235,52 +1267,101 @@ export class KivoCloudServer {
     pid: number,
     goal: string,
     maxSteps = 10,
-    autoCommit = this.policy.mode === "turbo" || this.policy.tier === "autopilot",
+    autoCommit = this.policy.mode ? this.policy.mode === "turbo" : this.policy.tier === "autopilot",
   ): Promise<import("@kivo/protocol").CuaRunSnapshot> {
-    return runAutonomousCuaLoop({
-      hwnd,
-      pid,
-      goal,
-      maxSteps,
-      autoCommit,
-      llm: this.voiceConfig.llm,
-      decideFn: this.cuaPlannerDecide,
-      beginRun: async (p) => {
-        const out = await this.requestNodeRpc(nodeId, "cua_begin_auto", { cua: p });
-        if (out.error || !out.result) throw new Error(out.error || "cua_begin_auto failed");
-        return out.result as import("@kivo/protocol").CuaRunSnapshot;
-      },
-      capture: async (p) => {
-        const out = await this.requestNodeRpc(nodeId, "cua_capture", { cua: { ...p, annotateSom: true } });
-        if (out.error || !out.result) throw new Error(out.error || "cua_capture failed");
-        return out.result as import("@kivo/protocol").CuaTreeSnapshot;
-      },
-      execStep: async (p) => {
-        const out = await this.requestNodeRpc(nodeId, "cua_step", { cua: p });
-        if (out.error || !out.result) throw new Error(out.error || "cua_step failed");
-        return out.result as import("@kivo/protocol").CuaRunSnapshot;
-      },
-      finishRun: async (p) => {
-        const out = await this.requestNodeRpc(nodeId, "cua_finish_auto", { cua: p });
-        if (out.error || !out.result) throw new Error(out.error || "cua_finish_auto failed");
-        return out.result as import("@kivo/protocol").CuaRunSnapshot;
-      },
-    });
+    const epoch = this.cuaEpoch;
+    const socket = this.nodeSockets.get(nodeId);
+    const stopped = () => epoch !== this.cuaEpoch || this.nodeSockets.get(nodeId) !== socket;
+    const canCommit = () => autoCommit && (this.policy.mode ? this.policy.mode === "turbo" : this.policy.tier === "autopilot") &&
+      evaluatePolicy(this.policy,{nodeId,adapterType:"cua",actionClass:"desktop_cua",command:goal}).decision === "allow";
+    const execute = async (approved?:import("@kivo/protocol").CuaRunSnapshot) => {
+      const snapshot = await runAutonomousCuaLoop({
+        isStopped: stopped,
+        hwnd,
+        pid,
+        goal,
+        maxSteps,
+        autoCommit,
+        llm: this.voiceConfig.llm,
+        decideFn: this.cuaPlannerDecide,
+        beginRun: async (p) => {
+          if (approved) return approved;
+          const out = await this.requestNodeRpc(nodeId, "cua_begin_auto", { cua: p });
+          if (out.error || !out.result) throw new Error(out.error || "cua_begin_auto failed");
+          return out.result as import("@kivo/protocol").CuaRunSnapshot;
+        },
+        capture: async (p) => {
+          const out = await this.requestNodeRpc(nodeId, "cua_capture", { cua: { ...p, annotateSom: true } });
+          if (out.error || !out.result) throw new Error(out.error || "cua_capture failed");
+          return out.result as import("@kivo/protocol").CuaTreeSnapshot;
+        },
+        execStep: async (p) => {
+          const out = await this.requestNodeRpc(nodeId, "cua_step", { cua: { ...p, autoCommit:canCommit() } });
+          if (out.error || !out.result) throw new Error(out.error || "cua_step failed");
+          return out.result as import("@kivo/protocol").CuaRunSnapshot;
+        },
+        finishRun: async (p) => {
+          const out = await this.requestNodeRpc(nodeId, "cua_finish_auto", { cua: p });
+          if (out.error || !out.result) throw new Error(out.error || "cua_finish_auto failed");
+          return out.result as import("@kivo/protocol").CuaRunSnapshot;
+        },
+      });
+      if (snapshot.state === "waiting_commit_approval" && snapshot.pendingCommitStep && snapshot.approvalId && !stopped()) {
+        const id=snapshot.approvalId;
+        const timer=setTimeout(()=>this.cuaContinuations.delete(id), 250000);
+        timer.unref();
+        this.cuaContinuations.set(id,{nodeId,timer,resume:()=>{
+          if (stopped()) return;
+          const current = evaluatePolicy(this.policy,{nodeId,adapterType:"cua",actionClass:"desktop_cua",command:goal});
+          const stop = () => this.requestNodeRpc(nodeId,"cua_stop",{cua:{runId:snapshot.runId,reason:"无法安全继续窗口规划"}}).catch(()=>undefined);
+          if (current.decision==="deny") {void stop();return;}
+          // Approval can arrive before the UIA callback. Never plan the next action on a stale receipt.
+          const resume = async () => {
+            const deadline = Date.now() + 20000;
+            while (!stopped() && Date.now() < deadline) {
+              const out = await this.requestNodeRpc(nodeId, "cua_runs", {});
+              if (stopped()) return;
+              const live = (out.result as import("@kivo/protocol").CuaRunSnapshot[] | undefined)
+                ?.find(r => r.runId === snapshot.runId && r.grant.grantId === snapshot.grant.grantId);
+              if (!live || live.approvalId !== id) return stop();
+              if (live.endedAt || live.grant.revoked) return;
+              const done = snapshot.pendingCommitStep?.phase === "start" ||
+                live.receipts.some(r=>r.stepId === snapshot.pendingCommitStep?.stepId && r.status==="done");
+              if (live.state==="running" && done) return execute(live);
+              await new Promise(resolve=>setTimeout(resolve,80));
+            }
+            if (!stopped()) await stop();
+          };
+          void resume().catch(stop);
+        }});
+        const n=this.nodes.get(nodeId);
+        if(n) this.observeCuaApprovals(n);
+      }
+      return snapshot;
+    };
+    return execute();
   }
 
-  async emergencyStopAllCua(reason = "全局一键急停"): Promise<{ totalStopped: number; perNode: Record<string, number> }> {
-    const perNode: Record<string, number> = {};
-    let totalStopped = 0;
-    const onlineIds = [...this.nodeSockets.keys()];
-    await Promise.all(
-      onlineIds.map(async (nodeId) => {
+  async emergencyStopAllCua(reason = "全局一键急停") {
+    this.cuaEpoch = (this.cuaEpoch ?? 0) + 1;
+    for (const item of this.cuaContinuations?.values() ?? []) clearTimeout(item.timer);
+    this.cuaContinuations?.clear();
+    const perNode: Record<string, number> = Object.create(null);
+    const unconfirmed: string[] = [];
+    const ids = new Set([...this.nodeSockets.keys(), ...[...this.nodes.values()].filter(n=>n.online||n.cuaActive).map(n=>n.nodeId)]);
+    if (!ids.size) unconfirmed.push("无在线节点");
+    await Promise.all([...ids].map(async nodeId => {
+      try {
         const out = await this.requestNodeRpc(nodeId, "cua_revoke", { cua: { reason } });
-        const count = Number((out.result as { stopped?: number } | undefined)?.stopped ?? 0);
-        perNode[nodeId] = count;
-        totalStopped += count;
-      }),
-    );
-    return { totalStopped, perNode };
+        const count = (out.result as {stopped?:number}|undefined)?.stopped;
+        if (!out.error && typeof count === "number" && Number.isSafeInteger(count) && count >= 0) {
+          perNode[nodeId] = count;
+          return;
+        }
+      } catch { /* no acknowledgement */ }
+      unconfirmed.push(nodeId);
+    }));
+    return { totalStopped:Object.values(perNode).reduce((a,b)=>a+b,0), perNode, unconfirmed };
   }
 
   private buildChatSystemPrompt(): string {
@@ -1315,7 +1396,15 @@ export class KivoCloudServer {
           return "<kivo_action>"+JSON.stringify(a)+"</kivo_action>";
         }
         if(!sent && a.type==="cua" && typeof a.windowTitleHint==="string" && a.windowTitleHint.trim()
-          && /(?:微信|传输助手|发布|创作者|窗口|桌面|预填|填入|发到|发给|报错|弹窗)/i.test(message)){
+          && !/(?:不要|不许|不得|禁止|别发|别动|暂不|请勿|无需|怎么|如何|[?？])/i.test(message)
+          && !a.attachmentPath && !a.goal && !a.steps
+          && [a.windowTitleHint,a.nodeId,a.draftText,a.draftTitle].every(x=>x===undefined ||
+            typeof x==="string" && message.toLowerCase().includes(x.toLowerCase()))
+          && (a.templateId==="gui-error-locator" ? /(?:查看|定位|检查|读取)/.test(message)
+            : typeof a.draftText==="string" && a.draftText.trim() &&
+              (a.templateId==="wechat-file-transfer" ? /文件传输助手/.test(message) && /(?:发送|发给|发到)/.test(message)
+              : a.templateId==="creator-publish-gate" ? /发布/.test(message)
+              : a.templateId==="desktop-draft-fill" && /(?:预填|填入|输入)/.test(message)))){
           sent=true;
           return "<kivo_action>"+JSON.stringify(a)+"</kivo_action>";
         }
@@ -1444,8 +1533,8 @@ export class KivoCloudServer {
         if (out.notice) {
           actions.push({
             type: "cua_stop",
-            ok: true,
-            status: "stopped",
+            ok: out.notice.ok,
+            status: out.notice.ok ? "stopped":"error",
             summary: out.notice.summary,
           });
         }
@@ -1940,6 +2029,8 @@ export class KivoCloudServer {
     method: Extract<WireMessage,{type:"rpc_request"}>["method"],
     params: Extract<WireMessage,{type:"rpc_request"}>["params"]
   ): Promise<{ result?: unknown; error?: string }> {
+    if (method.startsWith("cua_") && !["cua_stop","cua_revoke","cua_runs"].includes(method) &&
+        (this.stopping || this.updateHeld)) return Promise.resolve({error:"正在更新或停止，暂不可执行桌面操作"});
     const sock = this.nodeSockets.get(nodeId);
     if (!sock || sock.readyState !== WebSocket.OPEN) {
       return Promise.resolve({ error: `Node ${nodeId} is offline` });
@@ -2027,7 +2118,8 @@ export class KivoCloudServer {
     this.stopping = false;
     this.server = http.createServer(async (req, res) => {
       const mutation = req.method !== "GET" && req.method !== "OPTIONS" && req.method !== "HEAD";
-      if (mutation && this.updateHeld) {
+      const stopRequest = req.method==="POST" && /^\/api\/(?:cua\/emergency-stop|nodes\/[^/]+\/cua\/runs\/[^/]+\/stop)(?:\?|$)/.test(req.url || "");
+      if (mutation && this.updateHeld && !stopRequest) {
         sendJson(res, 503, {error:"Kivo 正在更新，请稍后重试"});
         return;
       }
@@ -2329,6 +2421,7 @@ export class KivoCloudServer {
               } catch {
                 /* ignore */
               }
+              this.dropContinuations(nodeId);
               this.nodeSockets.delete(nodeId);
             }
             if (liveNode) liveNode.online = false;
@@ -2349,6 +2442,7 @@ export class KivoCloudServer {
             } catch {
               /* ignore */
             }
+            this.dropContinuations(nodeId);
             this.nodeSockets.delete(nodeId);
           }
           this.deliveries.cancelNode(nodeId);
@@ -2582,7 +2676,7 @@ export class KivoCloudServer {
         if (req.method === "POST" && url.pathname === "/api/cua/emergency-stop") {
           const body = (await readJsonBody(req)) as { reason?: string };
           const result = await this.emergencyStopAllCua(body?.reason || "控制台全局一键急停");
-          sendJson(res, 200, { ok: true, ...result });
+          sendJson(res, 200, { ok: !result.unconfirmed.length, ...result });
           return;
         }
 
@@ -2606,6 +2700,7 @@ export class KivoCloudServer {
         const cuaCaptureMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/cua\/capture$/);
         if (req.method === "POST" && cuaCaptureMatch) {
           const body = (await readJsonBody(req)) as Record<string, unknown>;
+          if (!body.runId) { sendJson(res,403,{error:"截图需要已批准的窗口任务"}); return; }
           const out = await this.requestNodeRpc(decodeURIComponent(cuaCaptureMatch[1]), "cua_capture", { cua: body });
           if (out.error) sendJson(res, 502, { error: out.error });
           else sendJson(res, 200, out.result);
@@ -2634,7 +2729,7 @@ export class KivoCloudServer {
               String(body.goal ?? "桌面操作"),
               Number(body.maxSteps ?? 10),
             );
-            sendJson(res, 200, { ok: true, run });
+            sendJson(res, 200, { ok: run.state !== "failed" && run.state !== "stopped", run, error:run.stopReason });
           } catch (err) {
             sendJson(res, 409, { error: err instanceof Error ? err.message : "autonomous cua failed" });
           }
@@ -2663,9 +2758,12 @@ export class KivoCloudServer {
             sendJson(res, 403, { error: `桌面操控被权限策略拒绝：${evalRes.reason}` });
             return;
           }
-          const out = await this.requestNodeRpc(nodeId, "cua_start", { cua: body });
+          const out = await this.requestNodeRpc(nodeId, "cua_start", { cua: {
+            ...body, requireStartApproval:evalRes.decision==="require_approval" || body.requireStartApproval===true,
+            autoCommit:evalRes.decision==="allow" && body.autoCommit !== false && (this.policy.mode?this.policy.mode==="turbo":this.policy.tier==="autopilot")
+          } });
           if (out.error) sendJson(res, 409, { error: out.error });
-          else sendJson(res, 200, { ok: true, run: out.result });
+          else { const run=out.result as import("@kivo/protocol").CuaRunSnapshot; sendJson(res,200,{ok:run.state!=="failed"&&run.state!=="stopped",run,error:run.stopReason}); }
           return;
         }
 
@@ -2679,7 +2777,11 @@ export class KivoCloudServer {
             cua: { ...body, runId },
           });
           if (out.error) sendJson(res, 409, { error: out.error });
-          else sendJson(res, 200, { ok: true, run: out.result });
+          else {
+            const run = out.result as import("@kivo/protocol").CuaRunSnapshot;
+            const ok = act === "stop" ? run.state === "stopped" : run.state !== "failed" && (body.allow === false || run.state !== "stopped");
+            sendJson(res, 200, { ok, run, error:ok ? undefined : run.stopReason });
+          }
           return;
         }
 
@@ -3207,6 +3309,7 @@ export class KivoCloudServer {
               this.usage.capture(boundNodeId,node.sessions);
               node.pendingApprovals = msg.pendingApprovals;
               node.cuaActive = Boolean(msg.cuaActive);
+              this.observeCuaApprovals(node);
               this.observeApprovals(boundNodeId);
               this.broadcastCluster();
               void this.hiveManager.tick();
@@ -3264,6 +3367,7 @@ export class KivoCloudServer {
             this.pendingRpc.delete(key);p.resolve({error:"设备已断开"});
           }
           if (this.nodeSockets.get(boundNodeId) !== ws) return;
+          this.dropContinuations(boundNodeId);
           this.nodeSockets.delete(boundNodeId);
           const node = this.nodes.get(boundNodeId);
           if (node) {
@@ -3285,6 +3389,8 @@ export class KivoCloudServer {
 
   async stop(): Promise<void> {
     this.stopping=true;
+    this.cuaEpoch++;
+    this.dropContinuations();
     await this.pulls.stop();
     clearInterval(this.monitor);
     await this.hiveManager.stop();
@@ -3302,4 +3408,3 @@ export class KivoCloudServer {
     this.usage.close();
   }
 }
-

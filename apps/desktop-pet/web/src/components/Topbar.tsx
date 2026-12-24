@@ -1,3 +1,5 @@
+import {useState,useEffect} from "react";
+import {useToast} from "./ui";
 import {PermissionMode} from "../components/PermissionMode";
 import { ChevronRight, Minus, OctagonX, Phone, RefreshCw, Search, Square, X } from "lucide-react";
 import { desktop } from "../lib/desktop";
@@ -15,6 +17,9 @@ interface TopbarProps {
 
 export function Topbar({ crumbs, workingCount, totalTps, onRefresh, onCall, onOpenSearch }: TopbarProps) {
   const { nodes, cuaEmergencyStop } = useKivo();
+  const [toast,showStop]=useToast();
+  const [hotkey,setHotkey]=useState(false);
+  useEffect(()=>{void desktop?.cuaShortcut?.().then(setHotkey).catch(()=>setHotkey(false))},[]);
   const cuaActive = nodes.some((n) => n.cuaActive);
   return (
     <header className="topbar">
@@ -27,12 +32,13 @@ export function Topbar({ crumbs, workingCount, totalTps, onRefresh, onCall, onOp
         ))}
       </div>
       <div className="spacer" />
+      {toast}
       {cuaActive && (
         <button
           type="button"
           className="btn sm cua-stop-btn no-drag"
-          onClick={() => void cuaEmergencyStop("顶栏急停")}
-          title="立即停止当前桌面窗口操作并撤销授权 (Ctrl+Shift+Esc)"
+          onClick={() => void cuaEmergencyStop("顶栏急停").then(r=>showStop(r.message))}
+          title={hotkey ? "停止所有节点桌面操作 · Ctrl+Alt+S" : "全局热键未启用 · 点击停止桌面操作"}
         >
           <OctagonX />
           急停桌面

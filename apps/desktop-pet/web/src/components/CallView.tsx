@@ -18,7 +18,9 @@ import {
 } from "lucide-react";
 import { type BotMood } from "./KivoBot";
 import { KivoAvatar } from "./ui";
-import { MicVadSession, PcmStreamPlayer } from "../lib/audio";
+import {
+  captureSampleRate, MicVadSession, PcmStreamPlayer, VoicePlaybackTiming, voiceMetricDetail, voiceMetricLabel,
+} from "../lib/audio";
 import { fmtClock } from "../lib/format";
 import { useKivo } from "../lib/store";
 import {
@@ -140,7 +142,10 @@ export function CallView({
   const activeEngineRef = useRef<VoiceEngineKind>(activeEngine);
   const micLevel = useRef(0);
   const speakingPulse = useRef(0);
-  const audioQueueRef = useRef<Array<{ sentence: string; blobPromise: Promise<Blob | null> }>>([]);
+  const audioQueueRef = useRef<Array<{ sentence: string; blobPromise: Promise<Blob | null>; turnId?: string }>>([]);
+  const playbackTiming = useRef(new VoicePlaybackTiming());
+  const waitingForBargeAck = useRef(false);
+  const cancelledTurns = useRef(new Set<string>());
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const playingLoopRef = useRef(false);
   const playIdleWaiters = useRef<Array<() => void>>([]);
@@ -245,6 +250,7 @@ export function CallView({
 
   const stopPlayback = useCallback(() => {
     turnSeqRef.current += 1;
+    playbackTiming.current.reset();
     audioQueueRef.current = [];
     pcmPlayerRef.current?.flush();
     if (activeAudioRef.current) {
@@ -261,8 +267,15 @@ export function CallView({
     for (const resolve of playIdleWaiters.current.splice(0)) resolve();
   }, []);
 
+  const notePlayback = useCallback((seq: number, turnId: string | undefined, at: number) => {
+    if (seq !== turnSeqRef.current || !turnId || !speakerRef.current) return;
+    if (!playbackTiming.current.played(turnId, at)) return;
+    const measured = playbackTiming.current.metrics(turnId);
+    setLastMetrics(prev => prev?.turnId === turnId ? { ...prev, ...measured } : prev);
+  }, []);
+
   const speakBrowser = useCallback(
-    (sentence: string, seq: number): Promise<void> =>
+    (sentence: string, seq: number, turnId?: string): Promise<void> =>
       new Promise((resolve) => {
         if (!speakerRef.current || !("speechSynthesis" in window) || turnSeqRef.current !== seq) {
           resolve();
@@ -273,17 +286,18 @@ export function CallView({
         if (voice) u.voice = voice;
         u.lang = "zh-CN";
         u.rate = voiceProfile?.ttsSpeed ?? 1.06;
+        u.onstart = () => notePlayback(seq, turnId, performance.now());
         u.onboundary = () => {
-          speakingPulse.current = 0.36;
+          if (turnSeqRef.current === seq) speakingPulse.current = 0.36;
         };
         u.onend = () => resolve();
         u.onerror = () => resolve();
         window.speechSynthesis.speak(u);
       }),
-    [voiceProfile?.ttsSpeed],
+    [voiceProfile?.ttsSpeed, notePlayback],
   );
 
-  const playBlobAudio = useCallback((blob: Blob, seq: number): Promise<boolean> => {
+  const playBlobAudio = useCallback((blob: Blob, seq: number, turnId?: string): Promise<boolean> => {
     return new Promise((resolve) => {
       if (!speakerRef.current || turnSeqRef.current !== seq) {
         resolve(true);
@@ -299,12 +313,14 @@ export function CallView({
       };
       audio.onended = () => cleanup(true);
       audio.onerror = () => cleanup(false);
-      audio.onplay = () => {
+      audio.onplaying = () => {
+        if (activeAudioRef.current !== audio || turnSeqRef.current !== seq) return;
+        notePlayback(seq, turnId, performance.now());
         speakingPulse.current = 0.42;
       };
       audio.play().catch(() => cleanup(false));
     });
-  }, []);
+  }, [notePlayback]);
 
   const pumpQueue = useCallback(
     async (seq: number) => {
@@ -316,18 +332,20 @@ export function CallView({
           const blob = await item.blobPromise;
           if (turnSeqRef.current !== seq) break;
           if (blob && blob.size > 64) {
-            const ok = await playBlobAudio(blob, seq);
+            const ok = await playBlobAudio(blob, seq, item.turnId);
             if (!ok && turnSeqRef.current === seq) {
-              await speakBrowser(item.sentence, seq);
+              await speakBrowser(item.sentence, seq, item.turnId);
             }
           } else {
-            await speakBrowser(item.sentence, seq);
+            await speakBrowser(item.sentence, seq, item.turnId);
           }
         }
       } finally {
-        playingLoopRef.current = false;
-        if (audioQueueRef.current.length === 0) {
-          for (const resolve of playIdleWaiters.current.splice(0)) resolve();
+        if (turnSeqRef.current === seq) {
+          playingLoopRef.current = false;
+          if (audioQueueRef.current.length === 0) {
+            for (const resolve of playIdleWaiters.current.splice(0)) resolve();
+          }
         }
       }
     },
@@ -335,7 +353,7 @@ export function CallView({
   );
 
   const enqueueSentence = useCallback(
-    (sentence: string, seq: number, signal?: AbortSignal) => {
+    (sentence: string, seq: number, signal?: AbortSignal, turnId?: string) => {
       if (!speakerRef.current || turnSeqRef.current !== seq) return;
       const useNeuralTts = Boolean(
         voiceProfile &&
@@ -343,7 +361,7 @@ export function CallView({
           (voiceProfile.ttsEndpoint || voiceProfile.ttsProvider === "dashscope-tts"),
       );
       const blobPromise = useNeuralTts ? fetchTtsAudio(sentence, signal) : Promise.resolve(null);
-      audioQueueRef.current.push({ sentence, blobPromise });
+      audioQueueRef.current.push({ sentence, blobPromise, turnId });
       void pumpQueue(seq);
     },
     [voiceProfile, fetchTtsAudio, pumpQueue],
@@ -372,6 +390,7 @@ export function CallView({
     abortRef.current?.abort();
     stopPlayback();
     const sent = sendWs({ type: "barge_in", clientTs: Date.now() });
+    waitingForBargeAck.current = sent;
     if (!sent) void voiceInterrupt();
     micRef.current?.setPlaybackActive(false);
     micRef.current?.setPaused(false);
@@ -379,7 +398,8 @@ export function CallView({
   }, [stopPlayback, sendWs, voiceInterrupt]);
 
   const ask = useCallback(
-    async (utterance: string, asrMs?: number, asrProvider?: string) => {
+    async (utterance: string, asrMs?: number, asrProvider?: string,
+      speech?: { origin: "speech_end" | "ptt_release"; at: number }) => {
       const t = utterance.trim();
       if (!t || phaseRef.current === "ended") return;
 
@@ -388,8 +408,12 @@ export function CallView({
         return;
       }
 
-      abortRef.current?.abort();
-      stopPlayback();
+      if (phaseRef.current === "speaking" || phaseRef.current === "thinking") bargeIn();
+      else {
+        abortRef.current?.abort();
+        stopPlayback();
+      }
+      micRef.current?.setPaused(false);
       const seq = turnSeqRef.current;
 
       const { ctx: current, onNavigate: open } = ctxRef.current;
@@ -422,6 +446,7 @@ export function CallView({
 
       setPhase("thinking");
 
+      playbackTiming.current.begin(speech?.origin ?? "text_send", speech?.at ?? performance.now());
       if (wsReadyRef.current && sendWs({ type: "text_turn", text: t, asrMs, asrProvider })) {
         return;
       }
@@ -467,16 +492,17 @@ export function CallView({
         setPhase("listening");
       }
     },
-    [stopPlayback, appendItem, appendAssistantDelta, sendWs, voiceTurn, enqueueSentence],
+    [stopPlayback, appendItem, appendAssistantDelta, sendWs, voiceTurn, enqueueSentence, bargeIn],
   );
 
   const handleWavUtterance = useCallback(
-    async (wav: Blob) => {
+    async (wav: Blob, at: number, origin: "speech_end" | "ptt_release") => {
       if (phaseRef.current === "ended") return;
+      const seq = turnSeqRef.current;
       micRef.current?.setPaused(true);
       setPhase("transcribing");
       const res = await transcribeWav(wav);
-      if ((phaseRef.current as Phase) === "ended") return;
+      if ((phaseRef.current as Phase) === "ended" || seq !== turnSeqRef.current) return;
       micRef.current?.setPaused(false);
       if (!res.ok) {
         appendItem({
@@ -493,7 +519,7 @@ export function CallView({
         setPhase("listening");
         return;
       }
-      await ask(recognized, res.ms, res.provider);
+      await ask(recognized, res.ms, res.provider, { origin, at });
     },
     [transcribeWav, appendItem, ask],
   );
@@ -504,11 +530,12 @@ export function CallView({
 
       if (msg.type === "session_ready") {
         wsReadyRef.current = true;
+        activeEngineRef.current = msg.activeEngine;
         setActiveEngine(msg.activeEngine);
         setActiveProvider(msg.provider);
         setActiveModel(msg.model);
         if (msg.failoverReason) setFailoverNote(msg.failoverReason);
-        micRef.current?.setRealtimeStreaming(msg.activeEngine === "realtime", msg.sampleRate === 24000 ? 24000 : 16000);
+        micRef.current?.setRealtimeStreaming(msg.activeEngine === "realtime", captureSampleRate(msg));
         if (phaseRef.current === "connecting") {
           setPhase("listening");
         }
@@ -516,6 +543,9 @@ export function CallView({
       }
 
       if (msg.type === "failover") {
+        stopPlayback();
+        waitingForBargeAck.current = false;
+        setPhase("listening");
         setFailoverNote(msg.reason);
         setActiveEngine(msg.to);
         micRef.current?.setRealtimeStreaming(false);
@@ -525,6 +555,24 @@ export function CallView({
           text: `Realtime 暂不可用，已自动切至全云端级联：${msg.reason}`,
         });
         return;
+      }
+
+      if (msg.type === "barge_in_ack" || msg.type === "turn_interrupted") {
+        if (msg.type === "barge_in_ack") waitingForBargeAck.current = false;
+        else if (playbackTiming.current.isBound(msg.turnId)) {
+          stopPlayback();
+          setPhase("listening");
+        }
+        if (msg.turnId) {
+          const ids = cancelledTurns.current;
+          ids.add(msg.turnId);
+          if (ids.size > 32) ids.delete(ids.values().next().value!);
+        }
+        return;
+      }
+      if ("turnId" in msg) {
+        if (waitingForBargeAck.current || cancelledTurns.current.has(msg.turnId)) return;
+        playbackTiming.current.bind(msg.turnId);
       }
 
       if (msg.type === "user_transcript") {
@@ -544,7 +592,7 @@ export function CallView({
       if (msg.type === "assistant_sentence") {
         if (phaseRef.current !== "speaking") setPhase("speaking");
         appendAssistantDelta(msg.turnId, msg.text);
-        enqueueSentence(msg.text, turnSeqRef.current);
+        enqueueSentence(msg.text, turnSeqRef.current, undefined, msg.turnId);
         return;
       }
 
@@ -552,7 +600,9 @@ export function CallView({
         if (phaseRef.current !== "speaking") setPhase("speaking");
         if (!pcmPlayerRef.current) pcmPlayerRef.current = new PcmStreamPlayer();
         pcmPlayerRef.current.setMuted(!speakerRef.current);
-        pcmPlayerRef.current.enqueueBase64(msg.pcm16Base64, msg.sampleRate);
+        const seq = turnSeqRef.current;
+        pcmPlayerRef.current.enqueueBase64(msg.pcm16Base64, msg.sampleRate,
+          playbackTiming.current.awaitingPlayback(msg.turnId) ? at => notePlayback(seq, msg.turnId, at) : undefined);
         return;
       }
 
@@ -582,7 +632,7 @@ export function CallView({
       }
 
       if (msg.type === "turn_done") {
-        setLastMetrics(msg.metrics);
+        setLastMetrics({ ...msg.metrics, ...playbackTiming.current.metrics(msg.turnId) });
         const seq = turnSeqRef.current;
         void waitPlaybackIdle().then(() => {
           if (phaseRef.current !== "ended" && turnSeqRef.current === seq) {
@@ -603,7 +653,7 @@ export function CallView({
         }
       }
     },
-    [appendItem, appendAssistantDelta, enqueueSentence],
+    [appendItem, appendAssistantDelta, enqueueSentence, notePlayback, stopPlayback],
   );
 
   const start = useCallback(async () => {
@@ -624,6 +674,8 @@ export function CallView({
     setItems([]);
     setFailoverNote(null);
     setLastMetrics(null);
+    waitingForBargeAck.current = false;
+    cancelledTurns.current.clear();
     stopPlayback();
 
     if (!pcmPlayerRef.current) pcmPlayerRef.current = new PcmStreamPlayer();
@@ -638,8 +690,14 @@ export function CallView({
       onSpeechStart: () => {
         if (phaseRef.current === "listening") setPhase("hearing");
       },
-      onUtterance: (wav) => {
-        void handleWavUtterance(wav);
+      onUtterance: (wav, at, origin) => {
+        void handleWavUtterance(wav, at, origin);
+      },
+      onVoicedFrame: at => playbackTiming.current.begin("speech_end", at),
+      onRealtimeCommit: at => {
+        if (!wsReadyRef.current || activeEngineRef.current !== "realtime") return;
+        playbackTiming.current.begin("ptt_release", at);
+        sendWs({ type: "audio_commit" });
       },
       onBargeIn: () => {
         if (phaseRef.current === "speaking" || phaseRef.current === "thinking") {
@@ -667,6 +725,7 @@ export function CallView({
     micRef.current = mic;
 
     const micOk = await mic.start();
+    if (micRef.current !== mic) return;
     if (!micOk) setTyping(true);
 
     wsReadyRef.current = false;
@@ -685,6 +744,7 @@ export function CallView({
           );
         };
         ws.onmessage = (ev) => {
+          if (wsRef.current !== ws) return;
           try {
             handleServerMessage(JSON.parse(String(ev.data)) as VoiceServerMessage);
           } catch {
@@ -692,11 +752,13 @@ export function CallView({
           }
         };
         ws.onerror = () => {
+          if (wsRef.current !== ws) return;
           wsReadyRef.current = false;
         };
         ws.onclose = () => {
+          if (wsRef.current !== ws) return;
           wsReadyRef.current = false;
-          if (wsRef.current === ws) wsRef.current = null;
+          wsRef.current = null;
         };
         return;
       } catch {
@@ -770,9 +832,6 @@ export function CallView({
       if (e.code !== "Space" || !holdingPtt) return;
       setHoldingPtt(false);
       micRef.current?.stopManual();
-      if (activeEngineRef.current === "realtime" && wsReadyRef.current) {
-        sendWs({ type: "audio_commit" });
-      }
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
@@ -780,7 +839,7 @@ export function CallView({
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [bargeIn, holdingPtt, sendWs]);
+  }, [bargeIn, holdingPtt]);
 
   const mood: BotMood =
     phase === "speaking"
@@ -794,6 +853,7 @@ export function CallView({
             : "idle";
   const live = phase !== "ready" && phase !== "ended";
 
+  const metricLabel = lastMetrics && voiceMetricLabel(lastMetrics);
   const engineBadgeClass = failoverNote
     ? "call-engine-pill is-failover"
     : activeEngine === "realtime"
@@ -815,10 +875,10 @@ export function CallView({
                 : "未连接云端"}
             </span>
           </span>
-          {lastMetrics && (
-            <span className="call-metric-pill" title="本轮首声延迟（TTFA）">
+          {lastMetrics && metricLabel && (
+            <span className="call-metric-pill" title={voiceMetricDetail(lastMetrics)}>
               <Activity style={{ width: 11, height: 11 }} />
-              {lastMetrics.ttfaMs}ms
+              {metricLabel}
             </span>
           )}
           {!compact && pendingApprovalsCount > 0 && onNavigate && (
@@ -985,9 +1045,6 @@ export function CallView({
                   if (holdingPtt) {
                     setHoldingPtt(false);
                     micRef.current?.stopManual();
-                    if (activeEngineRef.current === "realtime" && wsReadyRef.current) {
-                      sendWs({ type: "audio_commit" });
-                    }
                   }
                 }}
                 title={autoVad ? "静音 / 取消静音" : "按住说话"}

@@ -10,9 +10,16 @@ export interface VoiceTurnMetrics {
   asrMs?: number;
   llmTtftMs?: number;
   ttsTtfaMs?: number;
-  ttfaMs: number;
+  /** All server durations share this observed origin. Omitted for unsolicited output. */
+  timingOrigin?: "text_turn" | "audio_commit" | "speech_stopped";
+  firstAudioPacketMs?: number;
+  /** Legacy wire alias for firstAudioPacketMs only. Never a playback measurement. */
+  ttfaMs?: number;
+  /** Client-only elapsed time, measured entirely on the client's monotonic clock. */
+  playbackOrigin?: "speech_end" | "text_send" | "ptt_release";
+  playbackMs?: number;
   bargeInCancelMs?: number;
-  totalMs: number;
+  totalMs?: number;
   interrupted: boolean;
   actionsCount: number;
 }
@@ -60,6 +67,9 @@ export type VoiceServerMessage =
       activeEngine: VoiceEngineKind;
       provider: string;
       model: string;
+      inputSampleRate?: number;
+      outputSampleRate?: number;
+      /** Legacy output rate. */
       sampleRate: number;
       failoverReason?: string;
     }
@@ -98,6 +108,10 @@ export type VoiceServerMessage =
       turnId: string;
     }
   | {
+      type: "turn_interrupted";
+      turnId: string;
+    }
+  | {
       type: "barge_in_ack";
       turnId?: string;
       cancelMs: number;
@@ -120,6 +134,40 @@ export type VoiceServerMessage =
       message: string;
       recoverable: boolean;
     };
+
+export function validVoiceRate(rate: unknown): rate is number {
+  return typeof rate === "number" && Number.isInteger(rate) && rate >= 8000 && rate <= 192000;
+}
+
+/** Integrate sample intervals using integer ticks. Partial windows survive frame boundaries. */
+export class Pcm16Resampler {
+  private ticks = 0;
+  private sum = 0;
+
+  constructor(readonly inputRate: number, readonly outputRate: number) {
+    if (!validVoiceRate(inputRate) || !validVoiceRate(outputRate)) throw new RangeError("Invalid PCM rate");
+  }
+
+  push(input: Int16Array): Int16Array {
+    if (this.inputRate === this.outputRate) return input;
+    const out = new Int16Array(Math.floor((this.ticks + input.length * this.outputRate) / this.inputRate));
+    let index = 0;
+    for (const sample of input) {
+      let remaining = this.outputRate;
+      while (remaining > 0) {
+        const take = Math.min(remaining, this.inputRate - this.ticks);
+        this.sum += take * sample;
+        this.ticks += take;
+        remaining -= take;
+        if (this.ticks === this.inputRate) {
+          out[index++] = Math.round(this.sum / this.inputRate);
+          this.ticks = this.sum = 0;
+        }
+      }
+    }
+    return out;
+  }
+}
 
 // --- Semantic End-of-Turn (EoT) & Backchannel Classifier ---
 

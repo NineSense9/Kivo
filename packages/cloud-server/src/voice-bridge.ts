@@ -70,6 +70,8 @@ export class VoiceCallBridge {
 
   private activeTurnId: string | null = null;
   private turnStartedAt = 0;
+  private timingOrigin?: VoiceTurnMetrics["timingOrigin"];
+  private sessionVersion = 0;
   private firstTokenAt: number | null = null;
   private firstAudioAt: number | null = null;
   private lastUserTranscript = "";
@@ -119,15 +121,16 @@ export class VoiceCallBridge {
     }
   }
 
-  private beginTurn(userText?: string, asrMs?: number): string {
+  private beginTurn(userText?: string, asrMs?: number, origin?: VoiceTurnMetrics["timingOrigin"]): string {
     const turnId = `vt-${crypto.randomUUID().slice(0, 8)}`;
     this.activeTurnId = turnId;
     this.turnStartedAt = Date.now();
+    this.timingOrigin = origin;
     this.firstTokenAt = null;
     this.firstAudioAt = null;
     this.turnActionsCount = 0;
     this.pendingAsrMs = asrMs;
-    if (userText !== undefined) this.lastUserTranscript = userText;
+    this.lastUserTranscript = userText ?? "";
     this.controlState = reduceVoiceControl(this.controlState, { type: "TURN_START", turnId });
     return turnId;
   }
@@ -151,7 +154,11 @@ export class VoiceCallBridge {
       }
     } else if (msg.type === "audio_commit") {
       if (this.activeEngine === "realtime" && this.realtimeBridge) {
-        if (!this.activeTurnId) this.beginTurn();
+        if (!this.activeTurnId) this.beginTurn(undefined, undefined, "audio_commit");
+        else if (!this.timingOrigin) {
+          this.timingOrigin = "audio_commit";
+          this.turnStartedAt = Date.now();
+        }
         this.realtimeBridge.commitAudio();
       }
     } else if (msg.type === "text_turn") {
@@ -168,6 +175,9 @@ export class VoiceCallBridge {
     eotProfile?: VoiceEotProfile,
   ): Promise<void> {
     const cfg = this.host.getVoiceConfig();
+    const version = ++this.sessionVersion;
+    this.activeTurnId = null;
+    this.cascadeSession.interrupt();
     this.cascadeSession = new CascadeVoiceSession(cfg);
     this.eotProfile = eotProfile ?? cfg.eotProfile ?? "balanced";
     this.controlState = reduceVoiceControl(this.controlState, { type: "CALL_START" });
@@ -193,11 +203,15 @@ export class VoiceCallBridge {
           instructions: this.host.getVoiceSystemPrompt(),
           eotProfile: this.eotProfile,
           tools: KIVO_REALTIME_TOOLS,
-          onEvent: (ev) => this.handleRealtimeEvent(ev, spec.provider),
+          onEvent: (ev) => {
+            if (version === this.sessionVersion && this.realtimeBridge === bridge) {
+              this.handleRealtimeEvent(ev, spec.provider);
+            }
+          },
           socketFactory: this.host.socketFactory,
         });
         await bridge.connect(7000);
-        if (this.closed) {
+        if (this.closed || version !== this.sessionVersion) {
           bridge.close("already_closed");
           return;
         }
@@ -211,9 +225,12 @@ export class VoiceCallBridge {
           provider: spec.provider,
           model: spec.model,
           sampleRate: spec.outputSampleRate,
+          inputSampleRate: spec.inputSampleRate,
+          outputSampleRate: spec.outputSampleRate,
         });
         return;
       } catch (err) {
+        if (this.closed || version !== this.sessionVersion) return;
         const reason = err instanceof Error ? err.message : "Realtime 连接不可用";
         if (mode === "realtime" && !allowFallback) {
           this.send({ type: "error", message: reason, recoverable: true });
@@ -251,6 +268,7 @@ export class VoiceCallBridge {
       provider: cfg.llm.protocol,
       model: cfg.llm.model,
       sampleRate: 24000,
+      inputSampleRate: 16000,
       ...(failoverReason ? { failoverReason } : {}),
     });
   }
@@ -258,8 +276,18 @@ export class VoiceCallBridge {
   private handleRealtimeEvent(ev: RealtimeBridgeEvent, provider: string): void {
     if (this.closed) return;
 
-    if (ev.type === "user_speech_started") {
+    if (ev.type === "user_speech_stopped") {
+      if (!this.activeTurnId) this.beginTurn(undefined, undefined, "speech_stopped");
+      else if (!this.timingOrigin) {
+        this.timingOrigin = "speech_stopped";
+        this.turnStartedAt = Date.now();
+      }
+      return;
+    }
+
+    if (ev.type === "user_speech_started" || ev.type === "interrupted") {
       if (this.activeTurnId) {
+        this.send({ type: "turn_interrupted", turnId: this.activeTurnId });
         this.activeTurnId = null;
         this.controlState = reduceVoiceControl(this.controlState, { type: "BARGE_IN" });
       }
@@ -275,7 +303,7 @@ export class VoiceCallBridge {
 
     if (ev.type === "assistant_text_delta") {
       const turnId = this.activeTurnId ?? this.beginTurn();
-      if (this.firstTokenAt === null) this.firstTokenAt = Date.now();
+      if (this.firstTokenAt === null && ev.text.trim()) this.firstTokenAt = Date.now();
       this.send({ type: "assistant_text_delta", text: ev.text, turnId });
       return;
     }
@@ -302,13 +330,11 @@ export class VoiceCallBridge {
     if (ev.type === "response_done") {
       const turnId = this.activeTurnId;
       if (!turnId) return;
-      const now = Date.now();
-      const totalMs = Math.max(0, now - this.turnStartedAt);
-      const llmTtftMs = this.firstTokenAt !== null ? Math.max(0, this.firstTokenAt - this.turnStartedAt) : undefined;
-      const ttfaMs =
-        this.firstAudioAt !== null
-          ? Math.max(0, this.firstAudioAt - this.turnStartedAt)
-          : llmTtftMs ?? totalMs;
+      const elapsed = (at: number | null) =>
+        this.timingOrigin && at !== null && at >= this.turnStartedAt ? at - this.turnStartedAt : undefined;
+      const totalMs = elapsed(Date.now());
+      const llmTtftMs = elapsed(this.firstTokenAt);
+      const firstAudioPacketMs = elapsed(this.firstAudioAt);
 
       const metrics: VoiceTurnMetrics = {
         turnId,
@@ -317,8 +343,8 @@ export class VoiceCallBridge {
         ...(this.failoverFrom ? { failoverFrom: this.failoverFrom } : {}),
         ...(this.pendingAsrMs !== undefined ? { asrMs: this.pendingAsrMs } : {}),
         ...(llmTtftMs !== undefined ? { llmTtftMs } : {}),
-        ttfaMs,
-        totalMs,
+        ...(firstAudioPacketMs !== undefined ? { firstAudioPacketMs, ttfaMs: firstAudioPacketMs } : {}),
+        ...(this.timingOrigin ? { timingOrigin: this.timingOrigin, totalMs } : {}),
         interrupted: false,
         actionsCount: this.turnActionsCount,
       };
@@ -359,14 +385,14 @@ export class VoiceCallBridge {
   ): Promise<void> {
     try {
       const { result, notice } = await this.host.executeVoiceTool(name, args);
-      if (this.closed) return;
+      if (this.closed || this.activeTurnId !== turnId) return;
       if (notice) {
         this.turnActionsCount++;
         this.send({ type: "action", action: notice, turnId });
       }
       this.realtimeBridge?.sendToolResult(callId, name, result);
     } catch (err) {
-      if (this.closed) return;
+      if (this.closed || this.activeTurnId !== turnId) return;
       this.realtimeBridge?.sendToolResult(callId, name, {
         ok: false,
         error: err instanceof Error ? err.message : "工具执行失败",
@@ -378,7 +404,8 @@ export class VoiceCallBridge {
     const text = String(rawText ?? "").trim();
     if (!text) return;
 
-    const turnId = this.beginTurn(text, asrMs);
+    if (this.activeTurnId && this.realtimeBridge) this.realtimeBridge.cancelResponse();
+    const turnId = this.beginTurn(text, asrMs, "text_turn");
     this.send({ type: "user_transcript", text, final: true, turnId });
 
     if (this.activeEngine === "realtime" && this.realtimeBridge) {
@@ -401,10 +428,10 @@ export class VoiceCallBridge {
           break;
         }
         if (ev.type === "token" && ev.text) {
-          if (llmTtftMs === undefined) llmTtftMs = ev.ttftMs ?? Date.now() - this.turnStartedAt;
+          if (llmTtftMs === undefined && ev.text.trim()) llmTtftMs = Date.now() - this.turnStartedAt;
           this.send({ type: "assistant_text_delta", text: ev.text, turnId });
         } else if (ev.type === "sentence" && ev.text) {
-          if (llmTtftMs === undefined) llmTtftMs = ev.ttftMs ?? Date.now() - this.turnStartedAt;
+          if (llmTtftMs === undefined && ev.text.trim()) llmTtftMs = Date.now() - this.turnStartedAt;
           this.controlState = reduceVoiceControl(this.controlState, { type: "SPEECH_STATE", speechState: "speaking" });
           this.send({
             type: "assistant_sentence",
@@ -423,7 +450,6 @@ export class VoiceCallBridge {
           break;
         } else if (ev.type === "done") {
           finalFullText = ev.fullText ?? "";
-          if (llmTtftMs === undefined && ev.ttftMs !== undefined) llmTtftMs = ev.ttftMs;
         }
       }
     } catch (err) {
@@ -446,7 +472,7 @@ export class VoiceCallBridge {
       ...(this.failoverFrom ? { failoverFrom: this.failoverFrom } : {}),
       ...(asrMs !== undefined ? { asrMs } : {}),
       ...(llmTtftMs !== undefined ? { llmTtftMs } : {}),
-      ttfaMs: llmTtftMs ?? totalMs,
+      timingOrigin: "text_turn",
       totalMs,
       interrupted: false,
       actionsCount: this.turnActionsCount,

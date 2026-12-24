@@ -2,7 +2,7 @@ import {compactContext,memoryBudget,type Dialogue} from "../../../../../packages
 import {extractMemoryCandidates,mergeMemoryDocument,sanitizeDocument,type MemoryDocument} from "../../../../../packages/protocol/src/memory";
 import {PermissionMode} from "../components/PermissionMode";
 import { localAction, currentProjects, validProject } from "../lib/localActions";
-import { getDraft,clearDraft,transfer, type Draft } from "../lib/studio";
+import { getDraft,clearDraft,transfer } from "../lib/studio";
 import { agentMeta } from "../lib/agents";
 import { Head } from "../components/Desk";
 import { ArrowUpRight, FolderOpen, Keyboard, Monitor, Square, Brain } from "lucide-react";
@@ -12,50 +12,28 @@ import { KivoAvatar } from "../components/ui";
 import { useKivo } from "../lib/store";
 import { desktop } from "../lib/desktop";
 import { useModelProfiles, protocolLabel } from "../lib/models";
-import type { ChatActionOutcome } from "../lib/types";
-
-interface Msg {
-  id: number;
-  role: "me" | "kivo";
-  text: string;
-  pending?: boolean;
-  local?: boolean;
-  draft?: Draft;
-  label?: string;
-  actions?: ChatActionOutcome[];
-}
-
-const WELCOME: Msg = {
-  id: 0,
-  role: "kivo",
-  text: "你好，今天想处理什么？",
-};
+import {
+  clearThread, queueCompanion, receiveCompanion, restoreHistory, saveHistory, switchThread as selectThread,
+  withCompanionAnchor, newChatId, type Msg, type Thread,
+} from "../lib/chatHistory";
 const QUICK = ["汇总当前状态", "打开本机历史", "打开提示词库", "去审批中心"];
 
 export function Chat(props:{onCall:()=>void;navigate:(p:string)=>void}){
-  const {settings,isDemo,authLocked}=useKivo();
+  const {authLocked}=useKivo();
   const scope="kivo.conversations.v2.main";
   return authLocked?<p>解锁后查看会话</p>:<Conversation key={scope} {...props} scope={scope}/>;
-}
-interface Thread {id:string;msgs:Msg[];manual?:boolean;updatedAt?:number}
-function restore(scope:string):Thread[]{
-  try{
-    let raw=localStorage.getItem(scope);
-    if(!raw){ for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i)||""; if(k.startsWith("kivo.conversations.v1.")){raw=localStorage.getItem(k); if(raw) break;}} }
-    const list=JSON.parse(raw||"[]");
-    if(Array.isArray(list)&&list.length&&list.every(t=>typeof t?.id==="string"&&Array.isArray(t.msgs)&&t.msgs.every((m:Msg)=>typeof m?.text==="string")))return list;
-  }catch{}
-  return [{id:crypto.randomUUID(),msgs:[WELCOME],updatedAt:0}]
-}
-function threadsUpdatedAt(scope: string): number {
-  const list = restore(scope);
-  return Number(list[0]?.updatedAt) || 0;
 }
 function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => void; navigate: (p: string) => void }) {
   const ctx = useKivo();
   const { chatStream, resetChat, llmProfile, link, cloudMemory, cloudCompanion } = ctx;
   const [memoryDoc, setMemoryDoc] = useState<MemoryDocument>({version:0,updatedAt:0,entries:[]});
-  const [syncedAt, setSyncedAt] = useState<number>(() => threadsUpdatedAt(scope));
+  const [storage] = useState(() => restoreHistory(scope));
+  const [threads, save] = useState<Thread[]>(storage.threads);
+  const current = threads[0];
+  const { msgs, manual } = current;
+  const updateCurrent = (fn: (t: Thread) => Thread) => save(list => [fn(list[0]), ...list.slice(1)]);
+  const setMsgs = (fn: (rows: Msg[]) => Msg[]) => updateCurrent(t => ({ ...t, msgs: fn(t.msgs) }));
+  const outbox = threads.find(t => t.main)?.outbox;
   const projects = currentProjects(ctx);
   const field = useRef<HTMLTextAreaElement>(null);
   const newInput = (s: string) => {
@@ -75,9 +53,6 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
     );
   };
   const { active } = useModelProfiles();
-  const [threads,save]=useState(()=>restore(scope));
-  const [msgs, setMsgs] = useState<Msg[]>(threads[0].msgs);
-  const [manual,force]=useState(!!threads[0].manual);
   const [failed,warn]=useState(false);
   const remote=msgs.filter(m=>m.id&&!m.local&&!m.pending);
   const turns:Dialogue[]=remote.map(m=>({role:m.role==="me"?"user":"assistant",content:[m.text,...(m.actions??[]).map(a=>a.summary)].join("\n")}));
@@ -86,9 +61,8 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
   const running=ctx.deliveries.filter(d=>!d.execution&&["sending","queued","approval","accepted"].includes(d.status));
   function switchThread(id?:string){
     if(busy)return;
-    const selected=threads.find(t=>t.id===id)??{id:crypto.randomUUID(),msgs:[WELCOME]};
-    save([selected,{...threads[0],msgs,manual},...threads.slice(1)].filter((t,i,all)=>i===0||(t.msgs.length>1&&all.findIndex(x=>x.id===t.id)===i)));
-    setMsgs(selected.msgs);force(!!selected.manual);setInput("");
+    save(list => selectThread(list, id));
+    setInput("");
   }
   const [input, setInput] = useState(()=>getDraft()?.body??"");
   const [busy, setBusy] = useState(false);
@@ -107,42 +81,42 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
       setMemoryDoc(merged);
     })();
   },[cloudMemory]);
-  // Merge synced main companion thread from another paired device when remote is newer
-  useEffect(()=>{
-    if(ctx.isDemo || !cloudCompanion || !cloudCompanion.recent.length || busy) return;
-    if(cloudCompanion.updatedAt <= syncedAt) return;
-    const hydrated: Msg[] = [
-      WELCOME,
-      ...cloudCompanion.recent.map((r, i) => ({
-        id: cloudCompanion.updatedAt + i + 1,
-        role: (r.role === "user" ? "me" : "kivo") as "me" | "kivo",
-        text: r.content,
-      })),
-    ];
-    setMsgs(hydrated);
-    setSyncedAt(cloudCompanion.updatedAt);
-  },[cloudCompanion, ctx.isDemo, busy, syncedAt]);
-  useEffect(()=>{
-    if(!busy && msgs.length>1 && !ctx.isDemo && link.cloud==="online" && ctx.settings.cloudToken) {
-      const now = Date.now();
-      const recent=msgs.filter(m=>m.id&&!m.local&&!m.pending).slice(-14).map(m=>({role:m.role==="me"?"user":"assistant" as const,content:m.text}));
-      if(recent.length) {
-        setSyncedAt(now);
-        void fetch(`${ctx.settings.cloudUrl.replace(/\/+$/,"")}/api/preferences`,{method:"PUT",headers:{"Content-Type":"application/json",Authorization:`Bearer ${ctx.settings.cloudToken}`},body:JSON.stringify({companion:{version:memoryDoc.version+1,updatedAt:now,anchor:memoryDoc.anchor||"",recent}})}).catch(()=>undefined);
-      }
-    }
-  },[busy,msgs.length]);
+  useEffect(() => {
+    if (ctx.isDemo || !cloudCompanion || busy) return;
+    save(list => {
+      const main = list.find(t => t.main);
+      if (!main) return list;
+      const merged = receiveCompanion(main, cloudCompanion);
+      return main === merged ? list : list.map(t => t === main ? merged : t);
+    });
+  }, [cloudCompanion, ctx.isDemo, busy]);
+
+  const { cloudToken, cloudUrl } = ctx.settings;
+  useEffect(() => {
+    if (ctx.isDemo || !cloudToken || link.cloud !== "online" || !outbox) return;
+    const controller = new AbortController();
+    void fetch(cloudUrl.replace(/\/+$/, "") + "/api/preferences", {
+      method: "PUT",
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + cloudToken },
+      body: JSON.stringify({ companion: outbox }),
+    }).then(response => {
+      if (!response.ok || controller.signal.aborted) return;
+      // Never acknowledge a later local edit on behalf of this request.
+      save(list => list.map(t => t.outbox === outbox ? { ...t, outbox: undefined } : t));
+    }).catch(() => { /* Keep the same IDs queued for the next connection. */ });
+    return () => controller.abort();
+  }, [ctx.isDemo, link.cloud, cloudUrl, cloudToken, outbox]);
   const scroller = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  useEffect(()=>{
-    if(busy)return;
-    try{
-      localStorage.setItem(scope,JSON.stringify([{...threads[0],msgs,manual,updatedAt:syncedAt},...threads.slice(1)].map(t=>({...t,
-        msgs:t.msgs.map(({id,text,role,local,actions})=>({id,text,role,local,actions:actions?.map(a=>({...a,detail:undefined}))}))}))));
+  useEffect(() => {
+    if (busy) return;
+    try {
+      saveHistory(scope, storage, threads);
       warn(false);
-    }catch{warn(true)}
-  },[msgs,threads,busy,manual,scope]);
+    } catch { warn(true); }
+  }, [threads, busy, scope, storage]);
   useEffect(() => {
     scroller.current?.scrollTo({
       top: scroller.current.scrollHeight,
@@ -156,8 +130,8 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
     const remote = msgs.some((m) => m.role === "me" && !m.local);
     abortRef.current?.abort();
     setBusy(false);
-    setMsgs([WELCOME]);force(false);
-    if (remote) await resetChat();
+    updateCurrent(clearThread);
+    if (remote && current.main) await resetChat();
   };
 
   const send = async (text: string) => {
@@ -170,24 +144,28 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
         navigate("/" + local.page);
         return;
       }
-      const key = Date.now();
+      const key = newChatId();
+      const createdAt = Date.now();
       setMsgs((m) => [
         ...m.map((x) =>
           local.draft && x.draft ? { ...x, draft: undefined, text: "草稿已替换，未发送。" } : x,
         ),
-        { role: "me", id: key, text: t, local: true },
-        { role: "kivo", id: key + 1, ...local, local: true },
+        { role: "me", id: key + "-0", createdAt, text: t, local: true },
+        { role: "kivo", id: key + "-1", createdAt, ...local, local: true },
       ]);
       return;
     }
     setBusy(true);
-    const id = Date.now();
-    const replyId = id + 1;
+    const turn = newChatId();
+    const id = turn + "-0";
+    const replyId = turn + "-1";
+    const createdAt = Date.now();
     setMsgs((m) => [
       ...m,
-      { id, role: "me", text: t },
-      { id: replyId, role: "kivo", text: "", pending: true, actions: [] },
+      { id, createdAt, role: "me", text: t, local: ctx.isDemo || undefined },
+      { id: replyId, createdAt, role: "kivo", text: "", pending: true, actions: [], local: ctx.isDemo || undefined },
     ]);
+    let completed = false;
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -208,6 +186,7 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
               ),
             );
           } else if (ev.type === "done") {
+            completed = true;
             setMsgs((m) =>
               m.map((x) =>
                 x.id === replyId
@@ -230,7 +209,7 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
             );
           }
         },
-        controller.signal,memory.items,memoryDoc,
+        controller.signal, withCompanionAnchor(current, memory.items), memoryDoc,
       );
     } catch (e) {
       if (!controller.signal.aborted) {
@@ -245,13 +224,12 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
     } finally {
       if (abortRef.current === controller) {
         setBusy(false);
-        setMsgs((rows) =>
-          rows.map((x) =>
-            x.id === replyId && x.pending
-              ? { ...x, pending: false, text: "回复中断，请先核对任务状态。" }
-              : x,
-          ),
-        );
+        const finishedAt = Date.now();
+        updateCurrent(thread => {
+          const finished = { ...thread, msgs: thread.msgs.map(x => x.id === replyId && x.pending
+            ? { ...x, pending: false, text: "回复中断，请先核对任务状态。" } : x) };
+          return ctx.isDemo || !completed ? finished : queueCompanion(finished, [id, replyId], finishedAt);
+        });
       }
     }
   };
@@ -436,11 +414,17 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
           </div>
           <div className="chat-hint"><PermissionMode/>
             <button type="button" className="btn sm ghost" disabled={busy||turns.length===0} onClick={()=>{
-              const picked = candidates.length ? candidates : [{id:crypto.randomUUID(),category:"操作习惯与工作流",text:turns.slice(-1)[0].content,enabled:true,version:1,updatedAt:Date.now()}];
+              const picked = candidates.length ? candidates : [{id:newChatId(),category:"操作习惯与工作流",text:turns.slice(-1)[0].content,enabled:true,version:1,updatedAt:Date.now()}];
               sessionStorage.setItem("kivo.memory.candidate",JSON.stringify(picked));
               navigate("/memory");
             }}><Brain size={14}/>{candidates.length ? `提炼进备忘录 (${candidates.length})` : "提炼进备忘录"}</button>
-            <button type="button" className="btn sm ghost" title={memory.chars+" / "+memoryBudget+" 字符 · 上下文预算"} disabled={busy||turns.length<=6} onClick={()=>force(true)}>
+            <button type="button" className="btn sm ghost" title={memory.chars+" / "+memoryBudget+" 字符 · 上下文预算"} disabled={busy||turns.length<=6} onClick={() => {
+              const now = Date.now();
+              updateCurrent(t => {
+                const compressed = { ...t, manual: true };
+                return ctx.isDemo ? compressed : queueCompanion(compressed, [], now);
+              });
+            }}>
               <i className="memory-ring" style={{background:"conic-gradient(#75a2ef "+ratio+"%,var(--line-2) 0)"}}/>{ratio}% · 压缩记忆</button>
             {failed&&"本地存储失败"} <div className="spacer" />
             {!ctx.isDemo && link.cloud === "online" && modelReady

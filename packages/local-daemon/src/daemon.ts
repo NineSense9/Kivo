@@ -244,12 +244,19 @@ export class KivoLocalDaemon {
   }
 
   private isTurboPolicy(): boolean {
-    return this.policy.mode === "turbo" || this.policy.tier === "autopilot";
+    return this.policy.mode ? this.policy.mode === "turbo" : this.policy.tier === "autopilot";
+  }
+
+  private async approveCua(runId:string, allow:boolean, id?:unknown) {
+    const run = this.cua.getRun(runId);
+    if (!run?.approvalId || run.approvalId !== (id ?? "cua-"+runId)) throw Error("审批已变更，请重新核对");
+    await this.resolveApproval(run.approvalId,allow);
+    return run;
   }
 
   private syncCuaApprovals(): void {
     for (const run of this.cua.listRuns()) {
-      const approvalId = `cua-${run.runId}`;
+      const approvalId = run.approvalId ?? `cua-${run.runId}`;
       const existing = this.pendingApprovals.get(approvalId);
       if (run.state === "waiting_commit_approval" && run.pendingCommitStep) {
         if (!existing || existing.status === "pending") {
@@ -260,15 +267,18 @@ export class KivoLocalDaemon {
             sessionId: run.runId,
             actionClass: "desktop_cua",
             status: "pending",
-            title: `桌面外部提交 · ${run.pendingCommitStep.label}`,
+            title: run.pendingCommitStep.phase === "start" ? run.pendingCommitStep.label : `桌面外部提交 · ${run.pendingCommitStep.label}`,
             targetPath: `${run.grant.title} (${run.grant.processName})`,
-            detail: `草稿已在「${run.grant.title}」预填完毕。批准后将触发不可逆提交控件「${run.pendingCommitStep.targetName ?? run.pendingCommitStep.label}」；拒绝将保留当前草稿并立即撤销窗口授权。`,
+            detail: run.pendingCommitStep.phase === "start"
+              ? [run.pendingCommitStep.reason, run.goal || run.title, ...run.steps.map(s => s.label+" "+(s.value || ""))].join("\n")
+              : [run.pendingCommitStep.reason, "目标窗口 · "+run.grant.title, "操作 · "+(run.pendingCommitStep.targetName || run.pendingCommitStep.label),
+                 ...run.steps.filter(s=>s.value).map(s=>s.label+" "+s.value)].join("\n"),
             createdAt: existing?.createdAt ?? run.updatedAt,
             expiresAt: run.grant.expiresAt,
           });
         }
       } else if (existing && existing.status === "pending") {
-        existing.status = run.state === "completed" ? "approved" : "denied";
+        existing.status = Date.parse(existing.expiresAt)<=Date.now() ? "expired" : run.state === "completed" ? "approved" : "denied";
         existing.resolvedAt = new Date().toISOString();
         existing.resolvedBy = existing.resolvedBy ?? "kivo-cua";
       }
@@ -387,6 +397,7 @@ export class KivoLocalDaemon {
       if (approval.status === "pending" && Date.parse(approval.expiresAt) <= nowMs) {
         this.closeHeld(approval.approvalId);
         approval.status = "expired";
+      if (approval.adapterType === "cua" && approval.sessionId) this.cua.expire(approval.sessionId);
         this.emitEvent({
           adapterType: approval.adapterType,
           kind: "major_event",
@@ -717,6 +728,7 @@ export class KivoLocalDaemon {
     if (Date.parse(approval.expiresAt) <= Date.now()) {
       this.closeHeld(approvalId);
       approval.status = "expired";
+      if (approval.adapterType === "cua" && approval.sessionId) this.cua.expire(approval.sessionId);
       this.broadcastSnapshot();
       this.syncToCloud();
       return { approval };
@@ -745,9 +757,9 @@ export class KivoLocalDaemon {
     }
     let cuaCommitRunId: string | undefined;
     if (approvalId.startsWith("cua-")) {
-      const runId = approvalId.slice(4);
+      const runId = approval.sessionId || "";
       const run = this.cua.getRun(runId);
-      if (!run || run.state !== "waiting_commit_approval") {
+      if (!run || run.approvalId !== approvalId || run.state !== "waiting_commit_approval") {
         allow = false;
       } else {
         if (allow) {
@@ -767,7 +779,7 @@ export class KivoLocalDaemon {
     approval.resolvedAt = new Date().toISOString();
 
     if (cuaCommitRunId) {
-      await this.cua.approveCommit(cuaCommitRunId, allow).catch(() => undefined);
+      await this.cua.approveCommit(cuaCommitRunId, allow);
     }
 
     this.emitEvent({
@@ -1306,6 +1318,10 @@ export class KivoLocalDaemon {
         } else if (msg.type === "rpc_request") {
           let reply: WireMessage;
           try {
+            if (msg.method.startsWith("cua_") && !["cua_stop","cua_revoke","cua_runs"].includes(msg.method)) {
+              if (this.updateHeld || this.stopped) throw Error("正在更新或停止，暂不可执行桌面操作");
+              if (msg.method==="cua_capture" && !msg.params.cua?.runId) throw Error("CUA_NOT_AUTHORIZED");
+            }
             const result =
               msg.method === "existing_files" ? await (async()=>{
                 if(ws!==this.cloudWs||!this.fileSource||this.updateHeld||this.stopped||!this.cloudToken)throw Error("CHANNEL");
@@ -1330,6 +1346,7 @@ export class KivoLocalDaemon {
                     String(msg.params.cua?.hwnd ?? ""),
                     Number(msg.params.cua?.pid ?? 0),
                     {
+                      runId: typeof msg.params.cua?.runId === "string" ? msg.params.cua.runId : undefined,
                       maxNodes: Number(msg.params.cua?.maxNodes ?? 160),
                       maxWidth: Number(msg.params.cua?.maxWidth ?? 1280),
                       annotateSom: msg.params.cua?.annotateSom !== false,
@@ -1348,6 +1365,7 @@ export class KivoLocalDaemon {
                     });
                     if (evalRes.decision === "deny") throw Error(`CUA denied by local policy: ${evalRes.reason}`);
                     return this.cua.beginAutonomousRun({
+                      requireStartApproval: true,
                       hwnd: String(msg.params.cua?.hwnd ?? ""),
                       pid: Number(msg.params.cua?.pid ?? 0),
                       goal: String(msg.params.cua?.goal ?? "桌面操作"),
@@ -1360,10 +1378,10 @@ export class KivoLocalDaemon {
                     String(msg.params.cua?.runId ?? ""),
                     (msg.params.cua?.step ?? {}) as unknown as import("@kivo/protocol").CuaActionStep,
                     {
-                      autoCommit:
-                        typeof msg.params.cua?.autoCommit === "boolean"
-                          ? msg.params.cua.autoCommit
-                          : this.isTurboPolicy(),
+                      requireSnapshot: true,
+                      autoCommit: msg.params.cua?.autoCommit === true && this.isTurboPolicy() && evaluatePolicy(this.policy, {
+                        nodeId:this.nodeId, adapterType:"cua", actionClass:"desktop_cua", command:"桌面操作",
+                      }).decision === "allow",
                     },
                   )
               : msg.method === "cua_finish_auto"
@@ -1384,11 +1402,12 @@ export class KivoLocalDaemon {
                     const rawInput = (msg.params.cua ?? {}) as unknown as StartCuaRunInput;
                     return this.cua.startRun({
                       ...rawInput,
-                      autoCommit: rawInput.autoCommit ?? this.isTurboPolicy(),
+                      requireStartApproval: evalRes.decision === "require_approval" || !!rawInput.requireStartApproval,
+                      autoCommit: evalRes.decision === "allow" && this.isTurboPolicy() && rawInput.autoCommit === true,
                     });
                   })()
               : msg.method === "cua_approve"
-                ? await this.cua.approveCommit(String(msg.params.cua?.runId ?? ""), Boolean(msg.params.cua?.allow))
+                ? await this.approveCua(String(msg.params.cua?.runId ?? ""), msg.params.cua?.allow === true, msg.params.cua?.approvalId)
               : msg.method === "cua_stop"
                 ? this.cua.stopRun(String(msg.params.cua?.runId ?? ""), String(msg.params.cua?.reason ?? "云端急停"))
               : msg.method === "cua_revoke"
@@ -1463,7 +1482,8 @@ export class KivoLocalDaemon {
 
     this.server = http.createServer(async (req, res) => {
       const mutation = req.method !== "GET" && req.method !== "OPTIONS" && req.method !== "HEAD";
-      if (mutation && this.updateHeld) {
+      const stopRequest = req.method==="POST" && /^\/api\/cua\/(?:revoke|runs\/[^/]+\/stop)(?:\?|$)/.test(req.url || "");
+      if (mutation && this.updateHeld && !stopRequest) {
         sendJson(res, 503, {error:"Kivo 正在更新，请稍后重试"});
         return;
       }
@@ -1622,7 +1642,12 @@ export class KivoLocalDaemon {
             maxWidth?: number;
             annotateSom?: boolean;
             format?: "png" | "jpeg";
+            runId?: string;
           };
+          if (!body.runId || !this.cua.getRun(body.runId)?.autonomous) {
+            sendJson(res,403,{error:"窗口截图须先完成本次授权"});
+            return;
+          }
           const result = await this.cua.captureWindow(String(body.hwnd ?? ""), Number(body.pid ?? 0), body);
           sendJson(res, 200, result);
           return;
@@ -1647,17 +1672,19 @@ export class KivoLocalDaemon {
           }
           const run = await this.cua.startRun({
             ...body,
-            autoCommit: body.autoCommit ?? this.isTurboPolicy(),
+            requireStartApproval: evalRes.decision === "require_approval" || body.requireStartApproval===true,
+            autoCommit: evalRes.decision === "allow" && this.isTurboPolicy() && body.autoCommit !== false,
           });
-          sendJson(res, 200, { ok: true, run });
+          sendJson(res, 200, { ok: run.state !== "failed" && run.state !== "stopped", run, error:run.stopReason });
           return;
         }
 
         const cuaApproveMatch = url.pathname.match(/^\/api\/cua\/runs\/([^/]+)\/approve$/);
         if (req.method === "POST" && cuaApproveMatch) {
           const body = (await readJsonBody(req)) as { allow?: boolean };
-          const run = await this.cua.approveCommit(decodeURIComponent(cuaApproveMatch[1]), Boolean(body.allow));
-          sendJson(res, 200, { ok: true, run });
+          const run = await this.approveCua(decodeURIComponent(cuaApproveMatch[1]), body.allow === true, (body as {approvalId?:string}).approvalId);
+          const ok = run.state !== "failed" && (body.allow === false || run.state !== "stopped");
+          sendJson(res, 200, { ok, run, error: ok ? undefined : run.stopReason });
           return;
         }
 

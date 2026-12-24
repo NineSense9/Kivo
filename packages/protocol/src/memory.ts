@@ -18,11 +18,16 @@ export interface MemoryDocument {
   anchor?: string;
 }
 
+// Older clients only sent role and content. New messages carry an immutable
+// per-turn ID (including the speaker suffix) and their original timestamp.
+export type CompanionMessage = Dialogue & { id?: string; createdAt?: number };
 export interface CompanionContext {
+  threadId?: string;
   version: number;
   updatedAt: number;
   anchor?: string;
-  recent: Dialogue[];
+  anchorVersion?: number;
+  recent: CompanionMessage[];
 }
 
 export const MEMORY_CATEGORIES = [
@@ -141,41 +146,87 @@ export function mergeMemoryDocument(
   };
 }
 
-export function sanitizeCompanionContext(input: Partial<CompanionContext> | undefined): CompanionContext {
-  const recent = Array.isArray(input?.recent)
-    ? input!.recent
-        .filter((x): x is Dialogue => Boolean(x && (x.role === "user" || x.role === "assistant") && typeof x.content === "string"))
-        .slice(-16)
-        .map((x) => ({
-          role: x.role,
-          content: sanitizeMemory(x.content).slice(0, 4000),
-        }))
-        .filter((x) => x.content && x.content !== "（已省略敏感内容）")
-    : [];
+const companionLimit = 16;
+type StoredTurn = Required<CompanionMessage>;
+const natural = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : 0;
+
+export function cleanCompanionText(text: string): string {
+  const clean = sanitizeMemory(text.replace(/<kivo_action>[\s\S]*?(?:<\/kivo_action>|$)/gi, ""));
+  return clean === "（已省略敏感内容）" ? "" : clean;
+}
+
+// Legacy rolling windows lack an event ID. Match equal sanitized turns by
+// occurrence within that window. Never deduplicate modern turns by text.
+function legacyId(text: string, occurrence: number) {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+  return "legacy-" + (hash >>> 0).toString(36) + "-" + occurrence;
+}
+
+type TurnPosition = Pick<StoredTurn, "id" | "createdAt">;
+
+export function compareCompanionTurns(a: TurnPosition, b: TurnPosition) {
+  return a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+function windowOf(rows: StoredTurn[]): StoredTurn[] {
+  const turns = new Map<string, StoredTurn>();
+  for (const row of rows) {
+    const old = turns.get(row.id);
+    if (!old || compareCompanionTurns(row, old) < 0 ||
+        (row.createdAt === old.createdAt && (row.role + row.content) < (old.role + old.content))) {
+      turns.set(row.id, row);
+    }
+  }
+  return [...turns.values()].sort(compareCompanionTurns).slice(-companionLimit);
+}
+
+export function sanitizeCompanionContext(input: Partial<CompanionContext> | undefined) {
+  if (input?.threadId !== undefined && input.threadId !== "main") input = undefined;
+  const version = natural(input?.version);
+  const updatedAt = natural(input?.updatedAt);
+  const anchor = typeof input?.anchor === "string" ? cleanCompanionText(input.anchor).slice(0, 2000) : "";
+  const seen = new Map<string, number>();
+  const recent: StoredTurn[] = [];
+  const rows = Array.isArray(input?.recent) ? input.recent : [];
+  for (const [i, row] of rows.entries()) {
+    if (!row || (row.role !== "user" && row.role !== "assistant") || typeof row.content !== "string" ||
+        ("local" in row && row.local) || ("pending" in row && row.pending)) continue;
+    const content = cleanCompanionText(row.content).slice(0, 4000);
+    if (!content) continue;
+    const key = row.role + ":" + content;
+    const occurrence = (seen.get(key) ?? 0) + 1;
+    seen.set(key, occurrence);
+    const id = typeof row.id === "string" && /^[\w.:-]{1,120}$/.test(row.id) && sanitizeMemory(row.id) === row.id
+      ? row.id : legacyId(key, occurrence);
+    const createdAt = Number.isSafeInteger(row.createdAt) && Number(row.createdAt) >= 0
+      ? Number(row.createdAt) : Math.max(updatedAt, rows.length) - rows.length + i + 1;
+    recent.push({ id, createdAt, role: row.role, content });
+  }
   return {
-    version: Number.isSafeInteger(input?.version) && Number(input!.version) >= 0 ? Number(input!.version) : 0,
-    updatedAt: Number.isFinite(input?.updatedAt) ? Number(input!.updatedAt) : 0,
-    anchor: sanitizeMemory(String(input?.anchor ?? "")).slice(0, 2000),
-    recent,
+    threadId: "main",
+    version, updatedAt, anchor,
+    anchorVersion: input?.anchorVersion === undefined && anchor ? version : natural(input?.anchorVersion),
+    recent: windowOf(recent),
   };
 }
 
 export function mergeCompanionContext(
   localInput: Partial<CompanionContext> | undefined,
   remoteInput: Partial<CompanionContext> | undefined,
-): CompanionContext {
+) {
   const local = sanitizeCompanionContext(localInput);
   const remote = sanitizeCompanionContext(remoteInput);
-  const takeRemote =
-    remote.updatedAt > local.updatedAt ||
-    (remote.updatedAt === local.updatedAt && remote.version > local.version) ||
-    (local.recent.length === 0 && remote.recent.length > 0);
-  const chosen = takeRemote ? remote : local;
+  // Message clocks and voice appends must not advance or replace a summary.
+  const summary = remote.anchorVersion > local.anchorVersion ||
+    (remote.anchorVersion === local.anchorVersion && remote.anchor > local.anchor) ? remote : local;
   return {
+    threadId: "main",
     version: Math.max(local.version, remote.version),
     updatedAt: Math.max(local.updatedAt, remote.updatedAt),
-    anchor: chosen.anchor || (takeRemote ? local.anchor : remote.anchor),
-    recent: chosen.recent,
+    anchor: summary.anchor,
+    anchorVersion: summary.anchorVersion,
+    recent: windowOf([...local.recent, ...remote.recent]),
   };
 }
 

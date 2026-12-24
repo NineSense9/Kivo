@@ -117,6 +117,11 @@ function createServices(options) {
         launch = null;
       }));
     },
+    async confirmCuaPaint(id) {
+      if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id)) return false;
+      const response = await send(channel(profile), "hud:" + id);
+      return response?.queued === true;
+    },
     async updateGuard(commit = false) {
       if (launch) return "后台正在启动";
       const state = await status();
@@ -341,7 +346,14 @@ async function supervise({ profile, root, version, execPath, cloud, node }) {
     sock.setTimeout(2000, () => sock.destroy());
     const nonce = randomBytes(16).toString("hex");
     line(sock, ({ action, mac }) => {
-      if (!["status", "stop","update-probe","update-stop"].includes(action) || mac !== sign(nonce + action)) return sock.destroy();
+      if (typeof action !== "string" || mac !== sign(nonce + action)) return sock.destroy();
+      if (/^hud:[a-f0-9-]{36}$/.test(action)) {
+        const child = local.child;
+        if (stopping || !child?.connected) return sock.destroy();
+        child.send(action, error => sock.end(JSON.stringify({ queued: !error }) + "\n"));
+        return;
+      }
+      if (!["status", "stop","update-probe","update-stop"].includes(action)) return sock.destroy();
       if (action === "status") return sock.end(JSON.stringify(snapshot()) + "\n");
       if (stopping) return sock.destroy();
       sock.setTimeout(0);

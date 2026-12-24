@@ -54,6 +54,7 @@ function createCloudMockExecutor(): CuaBridgeExecutor & { executed: CuaActionSte
         title: win?.title ?? "",
         desktopLocked: false,
         capturedAt: new Date().toISOString(),
+        snapshotId: 'test-snapshot',
         totalNodes: 3,
         redactedPasswords: 1,
         controls: [
@@ -187,12 +188,19 @@ test("v0.8.0 Cloud cross-machine CUA control plane: inspect, commit gate, approv
     assert.equal(startBody.run.state, "waiting_commit_approval");
     assert.equal(exec.executed.some((s) => s.targetName === "发送(S)"), false);
 
+    assert.equal(exec.executed.length, 0);
+    assert.equal(startBody.run.pendingCommitStep?.phase, "start");
+    const startApproval = await fetch(baseUrl + "/api/approvals/win-theresa-win32/" + startBody.run.approvalId + "/resolve",
+      { method: "POST", headers, body: JSON.stringify({ allow:true }) });
+    assert.equal(startApproval.status, 200);
     await waitFor(() =>
       cloud
         .getClusterSnapshot()
         .nodes.some((n) => n.cuaActive && n.pendingApprovals.some((a) => a.approvalId === `cua-${startBody.run.runId}` && a.status === "pending")),
     );
 
+    assert.equal(exec.executed.length, 5);
+    assert.equal(exec.executed.some(s => s.targetName === "发送(S)"), false);
     // 3. Approve directly via unified 审批中心 (/api/approvals/:nodeId/:id/resolve) -> executes 发送(S) once & completes
     const approveRes = await fetch(
       `${baseUrl}/api/approvals/win-theresa-win32/cua-${startBody.run.runId}/resolve`,
@@ -393,4 +401,43 @@ test("v0.8.0 Voice Studio native CUA tools: start_cua_workflow pauses at commit 
     await cloud.stop();
     await stopWss(rtWss);
   }
+});
+
+test("R115 autonomous approvals resume only after the approved action is acknowledged", async () => {
+  const exec = createCloudMockExecutor();
+  let observations = 0;
+  const cloud = new KivoCloudServer({
+    port:0, authToken:"fixture", consoleToken:"console", initialPolicy:createDefaultPolicyConfig("copilot"),
+    cuaPlannerDecide: async ({stepIndex}) => {
+      observations++;
+      assert.equal(exec.executed.length, stepIndex);
+      return stepIndex===2 ? {done:true,summary:"review"} :
+        {step:{kind:"invoke",label:"confirm",targetRefId:"c-3",irreversible:true}};
+    },
+  });
+  const addr = await cloud.start();
+  const daemon = new KivoLocalDaemon({port:0,pollIntervalMs:0,nodeId:"fixture",displayName:"test",
+    initialPolicy:createDefaultPolicyConfig("copilot"),cloudUrl:"ws://"+addr.host+":"+addr.port+"/ws/node",
+    cloudToken:"fixture", cuaExecutor:exec});
+  await daemon.start();
+  try {
+    await waitFor(()=>cloud.getClusterSnapshot().nodes.some(n=>n.online));
+    const r=await cloud.runAutonomousNodeCua("fixture","0x1a02f4",8120,"synthetic",5,true);
+    assert.equal(observations,0);
+    assert.equal(r.pendingCommitStep?.phase,"start");
+    const seen = new Set<string>();
+    for(let i=0;i<3;i++) {
+      await waitFor(()=>daemon.getNodeSnapshot().pendingApprovals.some(a=>a.status==="pending"));
+      const a=daemon.getNodeSnapshot().pendingApprovals.find(a=>a.status==="pending")!;
+      assert.ok(!seen.has(a.approvalId));
+      seen.add(a.approvalId);
+      assert.equal(observations,i);
+      assert.equal(exec.executed.length, Math.max(0,i-1));
+      await daemon.resolveApproval(a.approvalId,true);
+    }
+    await waitFor(()=>daemon.cua.getRun(r.runId)?.state==="completed");
+    assert.equal(exec.executed.length,2);
+    assert.equal(observations,3);
+    assert.equal(daemon.cua.hasActiveRun(),false);
+  } finally {await daemon.stop();await cloud.stop()}
 });

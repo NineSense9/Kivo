@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -33,7 +33,7 @@ const ROUTE_LABEL: Record<string, string> = {
 
 const RUN_STATE_LABEL: Record<string, { label: string; tone: string }> = {
   running: { label: "执行中", tone: "run" },
-  waiting_commit_approval: { label: "停在不可逆确认闸口", tone: "warn" },
+  waiting_commit_approval: { label: "等待本步确认", tone: "warn" },
   completed: { label: "已完成", tone: "ok" },
   stopped: { label: "已急停撤权", tone: "muted" },
   failed: { label: "已安全中止", tone: "err" },
@@ -67,7 +67,14 @@ export function CuaStudio() {
   const [templateId, setTemplateId] = useState<string>(CUA_WORKFLOW_TEMPLATES[0].id);
   const [draftTitle, setDraftTitle] = useState("");
   const [draftText, setDraftText] = useState("");
-  const [attachmentPath, setAttachmentPath] = useState("");
+  const windowQuery = useRef(0);
+  const treeQuery = useRef(0);
+  const changeNode = (id:string) => {
+    windowQuery.current++;
+    treeQuery.current++;
+    setWindows([]); setSelectedWin(null); setTree(null); setRuns([]);
+    setSelectedNodeId(id);
+  };
 
   const [runs, setRuns] = useState<CuaRunSnapshot[]>([]);
   const [busyRun, setBusyRun] = useState(false);
@@ -78,26 +85,28 @@ export function CuaStudio() {
     if (selectedNodeId && onlineNodes.some((n) => n.nodeId === selectedNodeId)) return;
     const preferred =
       onlineNodes.find((n) => n.nodeId === localNodeId)?.nodeId ?? onlineNodes[0]?.nodeId ?? "";
-    if (preferred) setSelectedNodeId(preferred);
+    if (preferred!==selectedNodeId) changeNode(preferred);
   }, [onlineNodes, localNodeId, selectedNodeId]);
 
   const loadWindows = useCallback(
     async (nodeId: string) => {
       if (!nodeId) return;
+      const request=++windowQuery.current;
       setLoadingWin(true);
       setWinError(null);
       try {
         const [winRes, runList] = await Promise.all([cuaWindows(nodeId), cuaRuns(nodeId)]);
+        if(request!==windowQuery.current) return;
         setDesktopLocked(Boolean(winRes.desktopLocked));
         setWindows(winRes.windows ?? []);
         setRuns(runList);
         if (winRes.error) setWinError(winRes.error);
         setSelectedWin((cur) => {
-          if (cur && winRes.windows?.some((w) => w.hwnd === cur.hwnd && w.pid === cur.pid)) return cur;
-          return winRes.windows?.[0] ?? null;
+          if (cur && winRes.windows?.some((w) => w.hwnd === cur.hwnd && w.pid === cur.pid && w.title === cur.title && w.processName === cur.processName)) return cur;
+          return null;
         });
       } finally {
-        setLoadingWin(false);
+        if(request===windowQuery.current) setLoadingWin(false);
       }
     },
     [cuaWindows, cuaRuns],
@@ -113,12 +122,14 @@ export function CuaStudio() {
         setTree(null);
         return;
       }
+      const request=++treeQuery.current;
+      setTree(null);
       setInspecting(true);
       try {
         const snap = await cuaInspect(nodeId, win.hwnd, win.pid);
-        setTree(snap);
+        if(request===treeQuery.current) setTree(snap);
       } finally {
-        setInspecting(false);
+        if(request===treeQuery.current) setInspecting(false);
       }
     },
     [cuaInspect],
@@ -135,23 +146,21 @@ export function CuaStudio() {
   // Global keyboard emergency stop shortcut: Ctrl+Shift+Escape
   const triggerEmergencyStop = useCallback(async () => {
     const res = await cuaEmergencyStop("快捷键 / 顶部全局急停");
-    showToast(res.totalStopped > 0 ? `已急停 ${res.totalStopped} 个桌面操控并撤权` : "已向全部在线设备发送急停与撤权");
+    showToast(res.message);
     if (selectedNodeId) {
       const updated = await cuaRuns(selectedNodeId);
       setRuns(updated);
     }
   }, [cuaEmergencyStop, showToast, selectedNodeId, cuaRuns]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.shiftKey && e.key === "Escape") {
-        e.preventDefault();
-        void triggerEmergencyStop();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [triggerEmergencyStop]);
+  useEffect(()=>{
+    if(!selectedNodeId) return;
+    let cancelled=false;
+    const timer=setInterval(()=>void cuaRuns(selectedNodeId).then(items=>{
+      if(!cancelled && items.length) setRuns(items);
+    }),1400);
+    return ()=>{cancelled=true;clearInterval(timer)};
+  },[selectedNodeId,cuaRuns]);
 
   const filteredWindows = useMemo(() => {
     const q = winFilter.trim().toLowerCase();
@@ -172,10 +181,9 @@ export function CuaStudio() {
         templateId,
         draftTitle: draftTitle || undefined,
         draftText: draftText || (activeTemplate.requiresDraftText ? "（请填写草稿内容）" : undefined),
-        attachmentPath: attachmentPath || undefined,
         includeCommitStep: true,
       }),
-    [templateId, draftTitle, draftText, attachmentPath, activeTemplate.requiresDraftText],
+    [templateId, draftTitle, draftText, activeTemplate.requiresDraftText],
   );
 
   const routeRec = useMemo(
@@ -197,10 +205,11 @@ export function CuaStudio() {
       const res = await cuaStartRun(selectedNodeId, {
         hwnd: selectedWin.hwnd,
         pid: selectedWin.pid,
+        title: selectedWin.title, processName:selectedWin.processName,
+        autoCommit:false, requireStartApproval:true,
         templateId,
         draftTitle: draftTitle.trim() || undefined,
         draftText: draftText.trim() || undefined,
-        attachmentPath: attachmentPath.trim() || undefined,
         includeCommitStep: true,
       });
       if (!res.ok || !res.run) {
@@ -210,7 +219,7 @@ export function CuaStudio() {
       setRuns((prev) => [res.run!, ...prev.filter((r) => r.runId !== res.run!.runId)]);
       showToast(
         res.run.state === "waiting_commit_approval"
-          ? "可逆草稿已预填，已停在不可逆提交闸口等你确认"
+          ? res.run.pendingCommitStep?.phase === "start" ? "等待授权，尚未操作窗口" : "请核对即将执行的提交"
           : res.run.state === "completed"
             ? "受控桌面操作已完成"
             : res.run.stopReason || "操作已中止",
@@ -223,11 +232,13 @@ export function CuaStudio() {
   const handleCommitDecision = async (run: CuaRunSnapshot, allow: boolean) => {
     setBusyRun(true);
     try {
-      const res = await cuaApproveCommit(run.nodeId, run.runId, allow);
+      const res = await cuaApproveCommit(run.nodeId, run.runId, allow, run.approvalId);
       if (res.run) {
         setRuns((prev) => [res.run!, ...prev.filter((r) => r.runId !== res.run!.runId)]);
       }
-      showToast(allow ? (res.ok ? "已执行最终提交并记录审计回执" : res.error || "提交失败") : "已拒绝提交并撤销窗口授权");
+      showToast(!res.ok ? res.error || "未核实操作结果" : !allow ? "已拒绝并撤权"
+        : res.run?.state==="waiting_commit_approval" ? "等待下一步确认"
+        : res.run?.state==="running" ? "已批准，正在继续" : "窗口步骤已结束，请核对应用结果");
     } finally {
       setBusyRun(false);
     }
@@ -238,7 +249,7 @@ export function CuaStudio() {
     if (res.run) {
       setRuns((prev) => [res.run!, ...prev.filter((r) => r.runId !== res.run!.runId)]);
     }
-    showToast("已立即急停并撤销窗口授权");
+    showToast(res.ok && res.run?.state==="stopped" ? "已停止并撤权" : "未确认停止，请核对设备");
   };
 
   return (
@@ -247,7 +258,7 @@ export function CuaStudio() {
         <div>
           <div className="page-title">桌面无障碍诊断</div>
           <div className="page-desc">
-            桌面操作已内置于 Kivo 对话与语音通话中（自动守护模式通过审批中心确认提交，完全访问模式免审直发）；此处仅用于查看窗口无障碍控件树与急停调试。
+            桌面操作已内置于 Kivo 对话与语音通话中（请在审批中心核对授权范围和提交内容，自主规划需授权截图）；此处仅用于查看窗口无障碍控件树与急停调试。
           </div>
         </div>
         <div className="page-actions">
@@ -256,7 +267,7 @@ export function CuaStudio() {
               className="select"
               style={{ width: "auto", minWidth: 150 }}
               value={selectedNodeId}
-              onChange={(e) => setSelectedNodeId(e.target.value)}
+              onChange={(e) => changeNode(e.target.value)}
             >
               {onlineNodes.map((n) => (
                 <option key={n.nodeId} value={n.nodeId}>
@@ -277,7 +288,7 @@ export function CuaStudio() {
           <button
             className="btn cua-stop-btn"
             onClick={() => void triggerEmergencyStop()}
-            title="立即急停全部设备的桌面操控并撤销窗口授权（快捷键 Ctrl+Shift+Esc）"
+            title="立即急停全部设备的桌面操控并撤销窗口授权（窗口内 Ctrl+Shift+Esc）"
           >
             <OctagonX />
             一键急停
@@ -335,7 +346,7 @@ export function CuaStudio() {
                       <button
                         key={`${w.hwnd}-${w.pid}`}
                         className={`cua-win-item${active ? " on" : ""}`}
-                        onClick={() => setSelectedWin(w)}
+                        onClick={() => {if(!active){setTree(null);setSelectedWin(w)}}}
                       >
                         <div className="hstack" style={{ justifyContent: "space-between", gap: 6 }}>
                           <span className="cua-win-title truncate">{w.title}</span>
@@ -354,6 +365,7 @@ export function CuaStudio() {
                 )}
               </div>
 
+              {!selectedWin && <p className="muted">请选择窗口，确认后才读取其控件树。</p>}
               {selectedWin && (
                 <div className="cua-tree-box">
                   <div className="hstack" style={{ justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
@@ -447,13 +459,8 @@ export function CuaStudio() {
                   />
                 )}
 
-                {activeTemplate.supportsAttachment && (
-                  <input
-                    className="input mono"
-                    placeholder="可选：要附带的本地文件绝对路径（如 E:\Kivo-Dev\report.md）"
-                    value={attachmentPath}
-                    onChange={(e) => setAttachmentPath(e.target.value)}
-                  />
+                {activeTemplate.hasIrreversibleCommit && (
+                  <p className="muted">附件请在目标应用中手动添加并核对收件人。此处只处理文字草稿。</p>
                 )}
 
                 <div className="stack" style={{ gap: 6 }}>
@@ -484,9 +491,9 @@ export function CuaStudio() {
                     className="btn primary"
                     disabled={
                       busyRun ||
-                      !selectedWin ||
+                      !selectedWin || loadingWin || inspecting || !tree || !!tree.error ||
                       desktopLocked ||
-                      (activeTemplate.requiresDraftText && !draftText.trim() && !attachmentPath.trim())
+                      (activeTemplate.requiresDraftText && !draftText.trim())
                     }
                     onClick={() => void startWorkflow()}
                   >
@@ -522,13 +529,13 @@ export function CuaStudio() {
                     <div className="cua-gate-card">
                       <div className="cua-gate-head">
                         <ShieldAlert style={{ width: 17, height: 17 }} />
-                        不可逆提交确认闸口
+                        {activeRun.pendingCommitStep.phase === "start" ? "授权本次窗口操作" : "核对提交内容"}
                       </div>
                       <div style={{ fontSize: 13, lineHeight: 1.6 }}>
-                        草稿已在 <b>{activeRun.grant.title}</b>（{activeRun.grant.processName}）预填完毕。
-                        下一步将触发外部提交：<b>{activeRun.pendingCommitStep.label}</b>
-                        {activeRun.pendingCommitStep.targetName ? `（目标控件：${activeRun.pendingCommitStep.targetName}）` : ""}。
-                        请先目视核对窗口内容无误后再放行。
+                        <b>{activeRun.grant.title}</b> · {activeRun.grant.processName}
+                        <p>{activeRun.pendingCommitStep.reason}</p>
+                        <b>{activeRun.goal || activeRun.pendingCommitStep.label}</b>
+                        {activeRun.steps.filter(s=>s.value).map(s=><div key={s.stepId} style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{s.label} · {s.value}</div>)}
                       </div>
                       <div className="hstack" style={{ gap: 8, justifyContent: "flex-end" }}>
                         <button
@@ -544,7 +551,7 @@ export function CuaStudio() {
                           onClick={() => void handleCommitDecision(activeRun, true)}
                         >
                           <CheckCircle2 />
-                          确认执行提交
+                          {activeRun.pendingCommitStep.phase === "start" ? "授权并开始" : "确认执行提交"}
                         </button>
                       </div>
                     </div>

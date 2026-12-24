@@ -1,5 +1,5 @@
 import type { RealtimeVoiceProvider, VoiceConfig, VoiceEotProfile } from "@kivo/protocol";
-import { EOT_SILENCE_MS } from "@kivo/protocol";
+import { EOT_SILENCE_MS, Pcm16Resampler, validVoiceRate } from "@kivo/protocol";
 import WebSocket from "ws";
 
 export type RealtimeWireFlavor = "openai" | "gemini";
@@ -24,6 +24,7 @@ export interface RealtimeToolDeclaration {
 export type RealtimeBridgeEvent =
   | { type: "ready"; provider: RealtimeVoiceProvider; model: string; outputSampleRate: number }
   | { type: "user_speech_started" }
+  | { type: "user_speech_stopped" }
   | { type: "user_transcript"; text: string; final: boolean }
   | { type: "assistant_text_delta"; text: string }
   | { type: "assistant_audio_delta"; pcm16Base64: string; sampleRate: number }
@@ -194,9 +195,17 @@ export function buildRealtimeConnectionSpec(config: VoiceConfig["realtime"] | un
     headers,
     model,
     voice,
-    inputSampleRate: config.inputSampleRate ?? (flavor === "gemini" || provider === "qwen-omni-realtime" ? 16000 : 24000),
+    inputSampleRate: validVoiceRate(config.inputSampleRate)
+      ? config.inputSampleRate
+      : flavor === "gemini" || provider === "qwen-omni-realtime" ? 16000 : 24000,
     outputSampleRate: 24000,
   };
+}
+
+function validPcm16(data: string): boolean {
+  if (typeof data !== "string" || !data || data.length % 4 || !/^[a-zA-Z0-9+/]+={0,2}$/.test(data)) return false;
+  const bytes = Buffer.byteLength(data, "base64");
+  return bytes > 0 && bytes % 2 === 0;
 }
 
 export interface SocketLike {
@@ -236,6 +245,11 @@ export class RealtimeVoiceBridge {
   private sessionSetupSent = false;
   private sessionFallbackTried = false;
   private assistantTextBuf = "";
+  private inputResampler?: Pcm16Resampler;
+  private responseId?: string;
+  private inputItemId?: string;
+  private readonly cancelledIds = new Set<string>();
+  private awaitingInput = false;
   private readonly spec: RealtimeConnectionSpec;
   private readonly instructions: string;
   private readonly eotProfile: VoiceEotProfile;
@@ -326,6 +340,7 @@ export class RealtimeVoiceBridge {
       });
 
       ws.on("message", (raw) => {
+        if (this.closed) return;
         const text = typeof raw === "string" ? raw : Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
         let msg: Record<string, unknown>;
         try {
@@ -449,8 +464,8 @@ export class RealtimeVoiceBridge {
           ...(isQwen35Or38
             ? {
                 audio: {
-                  input: { format: { type: "pcm", sample_rate: 16000 } },
-                  output: { format: { type: "pcm", sample_rate: 24000 } },
+                  input: { format: { type: "pcm", sample_rate: this.spec.inputSampleRate } },
+                  output: { format: { type: "pcm", sample_rate: this.spec.outputSampleRate } },
                 },
               }
             : {}),
@@ -518,8 +533,10 @@ export class RealtimeVoiceBridge {
 
   appendAudio(pcm16Base64: string, sampleRate?: number): void {
     if (!pcm16Base64 || this.closed) return;
+    const rate = sampleRate === undefined ? this.spec.inputSampleRate : sampleRate;
+    if (!validVoiceRate(rate) || !validPcm16(pcm16Base64)) return;
     if (this.spec.flavor === "gemini") {
-      const rate = sampleRate ?? this.spec.inputSampleRate;
+      this.awaitingInput = false;
       this.sendJson({
         realtimeInput: {
           mediaChunks: [
@@ -532,6 +549,18 @@ export class RealtimeVoiceBridge {
       });
       return;
     }
+    // OpenAI-style append carries no rate. Convert legacy clients before sending it.
+    if (rate !== this.spec.inputSampleRate) {
+      if (this.inputResampler?.inputRate !== rate) {
+        this.inputResampler = new Pcm16Resampler(rate, this.spec.inputSampleRate);
+      }
+      const bytes = Buffer.from(pcm16Base64, "base64");
+      const pcm = this.inputResampler.push(new Int16Array(bytes.buffer, bytes.byteOffset, bytes.length / 2));
+      if (!pcm.length) return;
+      pcm16Base64 = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength).toString("base64");
+    } else {
+      this.inputResampler = undefined;
+    }
     this.sendJson({
       type: "input_audio_buffer.append",
       audio: pcm16Base64,
@@ -540,6 +569,8 @@ export class RealtimeVoiceBridge {
 
   commitAudio(): void {
     if (this.closed) return;
+    this.inputResampler = undefined;
+    this.awaitingInput = false;
     if (this.spec.flavor === "gemini") {
       this.sendJson({ clientContent: { turnComplete: true } });
       return;
@@ -551,6 +582,7 @@ export class RealtimeVoiceBridge {
   sendText(text: string): void {
     const clean = text.trim();
     if (!clean || this.closed) return;
+    this.awaitingInput = false;
     if (this.spec.flavor === "gemini") {
       this.sendJson({
         clientContent: {
@@ -577,7 +609,8 @@ export class RealtimeVoiceBridge {
    */
   cancelResponse(): void {
     if (this.closed) return;
-    this.assistantTextBuf = "";
+    this.discardResponse();
+    this.inputResampler = undefined;
     if (this.spec.flavor === "openai") {
       this.sendJson({ type: "response.cancel" });
       this.sendJson({ type: "output_audio_buffer.clear" });
@@ -626,20 +659,62 @@ export class RealtimeVoiceBridge {
     this.ws = null;
   }
 
+  private discardResponse(): void {
+    for (const id of [this.responseId, this.inputItemId]) {
+      if (!id) continue;
+      this.cancelledIds.add(id);
+      if (this.cancelledIds.size > 64) this.cancelledIds.delete(this.cancelledIds.values().next().value!);
+    }
+    this.responseId = undefined;
+    this.inputItemId = undefined;
+    this.assistantTextBuf = "";
+    this.awaitingInput = true;
+  }
+
   private handleOpenAiMessage(msg: Record<string, unknown>): void {
     const type = String(msg.type ?? "");
+    const itemId = typeof msg.item_id === "string" ? msg.item_id : undefined;
+    if (itemId && this.cancelledIds.has(itemId)) return;
     if (type === "input_audio_buffer.speech_started") {
+      this.discardResponse();
+      this.inputItemId = itemId;
       this.onEvent({ type: "user_speech_started" });
       return;
     }
-    if (type === "conversation.item.input_audio_transcription.completed") {
-      const transcript = String(msg.transcript ?? "").trim();
-      if (transcript) this.onEvent({ type: "user_transcript", text: transcript, final: true });
+    if (type === "input_audio_buffer.speech_stopped") {
+      this.inputItemId = itemId ?? this.inputItemId;
+      this.awaitingInput = false;
+      this.onEvent({ type: "user_speech_stopped" });
       return;
+    }
+    if (type === "input_audio_buffer.committed") {
+      this.inputItemId = itemId ?? this.inputItemId;
+      this.awaitingInput = false;
+      return;
+    }
+    if (type === "conversation.item.input_audio_transcription.completed") {
+      if ((this.awaitingInput && !this.inputItemId) || (this.inputItemId && itemId && itemId !== this.inputItemId)) return;
+      this.inputItemId = itemId ?? this.inputItemId;
+      const transcript = String(msg.transcript ?? "").trim();
+      if (transcript) {
+        this.awaitingInput = false;
+        this.onEvent({ type: "user_transcript", text: transcript, final: true });
+      }
+      return;
+    }
+    if (type.startsWith("response.")) {
+      const response = msg.response as { id?: string; status?: string } | undefined;
+      const id = String(msg.response_id ?? response?.id ?? "");
+      if (this.awaitingInput || (id && this.cancelledIds.has(id))) return;
+      if (type === "response.done" && response?.status === "cancelled") {
+        if (!id || id === this.responseId) this.assistantTextBuf = "";
+        return;
+      }
+      if (id) this.responseId = id;
     }
     if (type === "response.audio.delta" || type === "response.output_audio.delta") {
       const delta = String(msg.delta ?? "");
-      if (delta) {
+      if (validPcm16(delta)) {
         this.onEvent({
           type: "assistant_audio_delta",
           pcm16Base64: delta,
@@ -675,12 +750,12 @@ export class RealtimeVoiceBridge {
       return;
     }
     if (type === "response.done") {
+      this.responseId = undefined;
       const respObj = msg.response as { output?: Array<{ type?: string }> } | undefined;
       const outputs = Array.isArray(respObj?.output) ? respObj!.output : [];
-      const isToolOnlyTurn =
-        outputs.length > 0 && outputs.every((item) => item?.type === "function_call");
-      if (isToolOnlyTurn && !this.assistantTextBuf.trim()) {
-        // Tool-call emission finished; spoken response will arrive after sendToolResult().
+      if (outputs.some((item) => item?.type === "function_call")) {
+        // A spoken preamble and tool call may be part of the same intermediate response.
+        // Keep the turn alive until sendToolResult() elicits the final answer.
         return;
       }
       const fullText = this.assistantTextBuf.trim();
@@ -699,13 +774,16 @@ export class RealtimeVoiceBridge {
 
   private handleGeminiMessage(msg: Record<string, unknown>): void {
     const serverContent = msg.serverContent as Record<string, unknown> | undefined;
+    if (this.awaitingInput && !serverContent?.inputTranscription) return;
     if (serverContent) {
       if (serverContent.interrupted) {
         this.assistantTextBuf = "";
         this.onEvent({ type: "interrupted" });
+        return;
       }
       const inTx = serverContent.inputTranscription as { text?: string } | undefined;
       if (inTx?.text?.trim()) {
+        this.awaitingInput = false;
         this.onEvent({ type: "user_transcript", text: inTx.text.trim(), final: true });
       }
       const outTx = serverContent.outputTranscription as { text?: string } | undefined;
@@ -721,7 +799,7 @@ export class RealtimeVoiceBridge {
             this.onEvent({ type: "assistant_text_delta", text: part.text });
           }
           const inline = part.inlineData as { mimeType?: string; data?: string } | undefined;
-          if (inline?.data && (!inline.mimeType || inline.mimeType.startsWith("audio/"))) {
+          if (inline?.data && validPcm16(inline.data) && (!inline.mimeType || inline.mimeType.startsWith("audio/"))) {
             const rateMatch = inline.mimeType?.match(/rate=(\d+)/);
             this.onEvent({
               type: "assistant_audio_delta",

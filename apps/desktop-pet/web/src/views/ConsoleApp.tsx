@@ -1,3 +1,4 @@
+import {useToast} from "../components/ui";
 import { UpdateStrip } from "../components/UpdateStrip";
 import { Tasks } from "../pages/Tasks";
 import { Deliveries } from "../pages/Deliveries";
@@ -61,6 +62,7 @@ const TITLES: Record<string, string> = {
 
 export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p: string) => void }) {
   const { nodes, settings, refresh, source, link, authLocked, cuaEmergencyStop } = useKivo();
+  const [stopToast, showStop] = useToast();
   const [calling, setCalling] = useState(false);
   const [managingAgents, setManagingAgents] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -87,7 +89,14 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
     };
   }, [navigate]);
 
-  // Ctrl+K / Cmd+K opens quick command palette; Ctrl+Shift+Esc triggers built-in CUA emergency stop from anywhere
+  useEffect(()=>desktop?.onCuaHotkey?.((id)=>{
+    void cuaEmergencyStop("全局热键 Ctrl+Alt+S", id).then(result=>{
+      showStop(result.message);
+      if(!result.ok || document.hidden) desktop?.reportCuaStop?.(result.message);
+    });
+  }),[cuaEmergencyStop,showStop]);
+
+  // The OS may intercept Ctrl+Shift+Esc before it reaches this window.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -95,12 +104,12 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
         setCmdOpen((v) => !v);
       } else if (e.ctrlKey && e.shiftKey && e.key === "Escape") {
         e.preventDefault();
-        void cuaEmergencyStop("全局快捷键 Ctrl+Shift+Esc 急停");
+        void cuaEmergencyStop("窗口内 Ctrl+Shift+Esc 急停").then(r=>showStop(r.message));
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [cuaEmergencyStop]);
+  }, [cuaEmergencyStop,showStop]);
 
   const page = route[0] ?? "";
   useEffect(() => {
@@ -288,6 +297,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
           onClose={() => setCmdOpen(false)}
         />
       )}
+      {stopToast}
       {authLocked && <LockScreen />}
     </div>
   );

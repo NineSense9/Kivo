@@ -23,6 +23,7 @@ export interface CuaActionExecResult {
   ok: boolean;
   code?: string;
   changed?: boolean;
+  verified?: boolean;
   routeUsed?: string;
   systemPointerMoved?: boolean;
   windowIdentityValid?: boolean;
@@ -32,6 +33,7 @@ export interface CuaActionExecResult {
 }
 
 export interface CuaCaptureOptions {
+  runId?: string;
   maxNodes?: number;
   maxDepth?: number;
   maxWidth?: number;
@@ -39,11 +41,13 @@ export interface CuaCaptureOptions {
   format?: "png" | "jpeg";
 }
 
+type ActionCheck = { expectedTitle:string; preconditions?:{name:string;runtimeId:string;aid:string;value:string}[] };
+
 export interface CuaBridgeExecutor {
   listWindows(): Promise<CuaWindowListResult>;
   inspectTree(hwnd: string, pid: number, maxNodes?: number): Promise<CuaTreeSnapshot>;
   captureWindow?(hwnd: string, pid: number, opts?: CuaCaptureOptions): Promise<CuaTreeSnapshot>;
-  performAction(hwnd: string, pid: number, step: CuaActionStep): Promise<CuaActionExecResult>;
+  performAction(hwnd: string, pid: number, step: CuaActionStep, check?:ActionCheck): Promise<CuaActionExecResult>;
   abortActive?(): void;
   dispose?(): void;
 }
@@ -69,9 +73,9 @@ interface PendingDaemonCall {
 
 /**
  * Persistent NDJSON CuaBridge.exe --daemon client:
- * - Keeps .NET + Windows UIA COM warm in memory (~3-20 ms per step instead of ~220 ms cold start)
+ * - Keeps .NET + Windows UIA COM warm in memory
  * - Auto-retires idle worker after idleTimeoutMs (and unrefs timer) so tests/CLI exit cleanly
- * - Instant process termination on abortActive() (< 2 ms) with 0 trailing OS actions
+ * - Instant process termination on abortActive()
  */
 export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
   private daemonChild: ChildProcess | null = null;
@@ -82,7 +86,7 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
   private readonly idleTimeoutMs: number;
 
   constructor(opts?: { idleTimeoutMs?: number }) {
-    this.idleTimeoutMs = opts?.idleTimeoutMs ?? 8_000;
+    this.idleTimeoutMs = opts?.idleTimeoutMs ?? 65_000;
   }
 
   private resetIdleTimer(): void {
@@ -116,8 +120,10 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
     this.daemonChild = child;
     this.stdoutBuf = "";
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      this.stdoutBuf += chunk.toString("utf8");
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (this.daemonChild !== child) return;
+      this.stdoutBuf += chunk;
       let nl: number;
       while ((nl = this.stdoutBuf.indexOf("\n")) >= 0) {
         const line = this.stdoutBuf.slice(0, nl).trim();
@@ -141,9 +147,8 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
     });
 
     const failAll = (reason: string) => {
-      if (this.daemonChild === child) {
-        this.daemonChild = null;
-      }
+      if (this.daemonChild !== child) return;
+      this.daemonChild = null;
       for (const [id, entry] of this.pending) {
         clearTimeout(entry.timer);
         entry.reject(new Error(reason));
@@ -260,9 +265,10 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
     return this.normalizeTreeSnapshot(hwnd, pid, raw);
   }
 
-  async performAction(hwnd: string, pid: number, step: CuaActionStep): Promise<CuaActionExecResult> {
+  async performAction(hwnd: string, pid: number, step: CuaActionStep, check?:ActionCheck): Promise<CuaActionExecResult> {
     const raw = await this.runBridge<CuaActionExecResult>({
       command: "perform_action",
+      ...check,
       hwnd,
       pid,
       kind: step.kind,
@@ -278,12 +284,14 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
       ...(typeof step.y === "number" ? { y: step.y } : {}),
       ...(typeof step.relative === "boolean" ? { relative: step.relative } : {}),
       ...(typeof step.useSystemInput === "boolean" ? { useSystemInput: step.useSystemInput } : {}),
+      expectedValue: step.expectedValue,
       value: step.value || "",
     });
     return {
       ok: Boolean(raw.ok),
       code: raw.code,
       changed: raw.changed,
+      verified: raw.verified,
       routeUsed: raw.routeUsed,
       systemPointerMoved: raw.systemPointerMoved,
       windowIdentityValid: raw.windowIdentityValid,
@@ -351,6 +359,7 @@ export interface StartCuaRunInput {
   includeCommitStep?: boolean;
   autoCommit?: boolean;
   steps?: CuaActionStep[];
+  requireStartApproval?: boolean;
   ttlSec?: number;
   maxSteps?: number;
 }
@@ -359,6 +368,7 @@ export interface BeginAutonomousCuaInput {
   hwnd: string;
   pid: number;
   goal: string;
+  requireStartApproval?: boolean;
   ttlSec?: number;
   maxSteps?: number;
 }
@@ -368,12 +378,20 @@ export class LocalCuaController {
   private readonly executor: CuaBridgeExecutor;
   private readonly onChange?: () => void;
   private readonly runs = new Map<string, CuaRunSnapshot>();
+  private stopEpoch = 0;
+  private readonly hudTimeoutMs?: number;
+  private paint?: { runId: string; id: string; finish: (ok: boolean) => void };
+  private starting = 0;
+  private readonly deadlines = new Map<string, NodeJS.Timeout>();
+  private readonly observations = new Map<string, string>();
   private readonly abortedRuns = new Set<string>();
 
-  constructor(opts: { nodeId: string; executor?: CuaBridgeExecutor; onChange?: () => void }) {
+  constructor(opts: { nodeId: string; hudTimeoutMs?: number; executor?: CuaBridgeExecutor; onChange?: () => void }) {
     this.nodeId = opts.nodeId;
     this.executor = opts.executor ?? new NativeWindowsCuaExecutor();
     this.onChange = opts.onChange;
+    // Native control needs a connected desktop. Test doubles can opt into this handshake.
+    this.hudTimeoutMs = this.executor instanceof NativeWindowsCuaExecutor ? 4200 : opts.hudTimeoutMs;
   }
 
   dispose(): void {
@@ -382,10 +400,38 @@ export class LocalCuaController {
   }
 
   hasActiveRun(): boolean {
+    if (this.starting) return true;
     for (const run of this.runs.values()) {
       if (run.state === "running" || run.state === "waiting_commit_approval") return true;
     }
     return false;
+  }
+
+  confirmPaint(id: string): boolean {
+    const pending = this.paint;
+    if (!pending || pending.id !== id) return false;
+    pending.finish(true);
+    return true;
+  }
+
+  private async waitForPaint(run: CuaRunSnapshot): Promise<boolean> {
+    if (this.hudTimeoutMs === undefined) return true;
+    if (this.paint || run.state !== "running" || run.grant.revoked) return false;
+    const shown = await new Promise<boolean>(resolve => {
+      const id = crypto.randomUUID();
+      const finish = (ok: boolean) => {
+        if (this.paint?.id !== id) return;
+        this.paint = undefined;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), this.hudTimeoutMs);
+      this.paint = { runId: run.runId, id, finish };
+    });
+    if (run.state !== "running" || run.grant.revoked) return false;
+    if (!shown) this.stopRun(run.runId, "未确认悬浮提示已显示，已停止。请打开执行端 Kivo 后重试");
+    else if (Date.parse(run.grant.expiresAt) <= Date.now()) this.expire(run.runId);
+    return shown && !run.grant.revoked;
   }
 
   getActiveHudSnapshot(): CuaHudSnapshot {
@@ -393,6 +439,7 @@ export class LocalCuaController {
       if (run.state === "running" || run.state === "waiting_commit_approval") {
         return {
           active: true,
+          paintId: this.paint?.runId === run.runId ? this.paint.id : undefined,
           nodeId: this.nodeId,
           runId: run.runId,
           state: run.state,
@@ -407,7 +454,8 @@ export class LocalCuaController {
           ...(run.state === "waiting_commit_approval" && run.pendingCommitStep
             ? {
                 pendingCommit: {
-                  approvalId: `cua-${run.runId}`,
+                  phase:run.pendingCommitStep.phase ?? "commit",
+                  approvalId: run.approvalId ?? `cua-${run.runId}`,
                   label: run.pendingCommitStep.label,
                   targetName: run.pendingCommitStep.targetName,
                   reason: run.pendingCommitStep.reason,
@@ -423,7 +471,7 @@ export class LocalCuaController {
   listRuns(): CuaRunSnapshot[] {
     return [...this.runs.values()]
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
-      .slice(0, 30);
+      .slice(0, 40);
   }
 
   getRun(runId: string): CuaRunSnapshot | undefined {
@@ -440,14 +488,39 @@ export class LocalCuaController {
   }
 
   async captureWindow(hwnd: string, pid: number, opts?: CuaCaptureOptions): Promise<CuaTreeSnapshot> {
-    if (this.executor.captureWindow) {
-      return this.executor.captureWindow(hwnd, pid, opts);
+    const id = opts?.runId;
+    const check = () => {
+      if (!id) throw Error("CUA_NOT_AUTHORIZED");
+      const r = this.runs.get(id);
+      if (!r?.autonomous || r.state !== "running" || r.grant.revoked ||
+          r.grant.hwnd.toLowerCase() !== hwnd.toLowerCase() || r.grant.pid !== pid ||
+          Date.parse(r.grant.expiresAt) <= Date.now()) throw Error("CUA_NOT_AUTHORIZED");
+      return r;
+    };
+    const current = check();
+    if (this.hudTimeoutMs !== undefined && !await this.waitForPaint(current)) throw Error("HUD_UNAVAILABLE");
+    check();
+    const obs = await (this.executor.captureWindow?.(hwnd, pid, opts) ??
+      this.executor.inspectTree(hwnd, pid, opts?.maxNodes ?? 160));
+    const run = check();
+    if (run) {
+      if (obs.error || obs.desktopLocked || obs.hwnd.toLowerCase() !== hwnd.toLowerCase() ||
+          obs.pid !== pid || obs.title.slice(0,140) !== run.grant.title ||
+          obs.processName.toLowerCase() !== run.grant.processName.toLowerCase() || !obs.snapshotId ||
+          (obs.imageBase64 && !obs.capturedViaPrintWindow)) throw Error("WINDOW_CHANGED");
+      this.observations.set(run.runId, obs.snapshotId);
     }
-    return this.executor.inspectTree(hwnd, pid, opts?.maxNodes ?? 160);
+    return obs;
   }
 
   private async verifyAndGrantWindow(hwnd: string, pid: number, ttlSec: number, maxSteps: number) {
-    const live = await this.executor.listWindows();
+    if (this.hudTimeoutMs !== undefined && this.hasActiveRun()) throw Error("CUA_BUSY");
+    const epoch = this.stopEpoch;
+    this.starting++;
+    let live: CuaWindowListResult;
+    try { live = await this.executor.listWindows(); }
+    finally { if (epoch === this.stopEpoch) this.starting--; }
+    if (epoch !== this.stopEpoch) throw Error("CUA_STOPPED");
     if (live.desktopLocked) throw new Error("DESKTOP_LOCKED");
     const targetWin: CuaWindowInfo | undefined = live.windows.find(
       (w) => w.hwnd.toLowerCase() === String(hwnd).toLowerCase() && w.pid === Number(pid),
@@ -460,11 +533,60 @@ export class LocalCuaController {
       ttlSec,
       maxSteps,
     });
-    return { targetWin, grant };
+    return { targetWin, grant, epoch };
+  }
+
+  private register(run: CuaRunSnapshot, epoch: number, review?: boolean) {
+    if (epoch !== this.stopEpoch) throw Error("CUA_STOPPED");
+    if (this.hudTimeoutMs !== undefined && this.hasActiveRun()) throw Error("CUA_BUSY");
+    if (this.runs.size >= 40) {
+      const old = [...this.runs.values()].find(x => x.endedAt);
+      if (!old) throw Error("CUA_BUSY");
+      this.runs.delete(old.runId);
+      this.abortedRuns.delete(old.runId);
+    }
+    this.runs.set(run.runId, run);
+    const timer = setTimeout(() => this.expire(run.runId), Math.max(0, Date.parse(run.grant.expiresAt) - Date.now()));
+    timer.unref();
+    this.deadlines.set(run.runId, timer);
+    if (review) {
+      const label = run.autonomous ? "授权窗口截图与模型规划" : "授权本次窗口操作";
+      run.state = "waiting_commit_approval";
+      run.activeStepLabel = label;
+      run.approvalId = "cua-" + run.runId + "-start";
+      run.pendingCommitStep = { phase:"start", stepId:"authorize", kind:"focus", label,
+        targetName:run.grant.title, reason:run.autonomous
+          ? "批准后将向所配置的模型发送窗口截图及控件文本。请先关闭敏感内容。"
+          : "批准后开始操作此窗口，外部提交需单独确认。" };
+    }
+    this.onChange?.();
+  }
+
+  expire(id:string) {
+    const r = this.runs.get(id);
+    if (r && !r.endedAt) this.stopRun(id, "窗口授权已到期，请重新核对");
+  }
+
+  private terminal(run:CuaRunSnapshot) {
+    if (this.paint?.runId === run.runId) this.paint.finish(false);
+    run.grant.revoked = true;
+    clearTimeout(this.deadlines.get(run.runId));
+    this.deadlines.delete(run.runId);
+    this.observations.delete(run.runId);
+    for (const receipt of run.receipts) if (receipt.status === "waiting_commit_approval") {
+      receipt.status = run.state === "failed" ? "failed" : "stopped";
+      receipt.endedAt = run.endedAt;
+      receipt.summary = run.stopReason || "操作已终止";
+    }
+  }
+
+  private nextApproval(run:CuaRunSnapshot) {
+    const n = run.receipts.filter(r => r.risk === "irreversible_commit" && r.status === "done").length;
+    run.approvalId = "cua-" + run.runId + (n ? "-" + (n+1) : "");
   }
 
   async beginAutonomousRun(input: BeginAutonomousCuaInput): Promise<CuaRunSnapshot> {
-    const { targetWin, grant } = await this.verifyAndGrantWindow(
+    const { targetWin, grant, epoch } = await this.verifyAndGrantWindow(
       input.hwnd,
       input.pid,
       input.ttlSec ?? 240,
@@ -489,29 +611,23 @@ export class LocalCuaController {
       createdAt: nowIso,
       updatedAt: nowIso,
     };
-    if (this.runs.size >= 40) {
-      const oldest = [...this.runs.keys()][0];
-      if (oldest) this.runs.delete(oldest);
-    }
-    this.runs.set(runId, run);
-    this.onChange?.();
+    this.register(run, epoch, input.requireStartApproval);
     return run;
   }
 
   async executeAutonomousStep(
     runId: string,
     stepInput: CuaActionStep,
-    opts?: { autoCommit?: boolean },
+    opts?: { autoCommit?: boolean; requireSnapshot?: boolean },
   ): Promise<CuaRunSnapshot> {
     const run = this.runs.get(runId);
     if (!run) throw new Error("RUN_NOT_FOUND");
-    if (this.abortedRuns.has(runId) || run.grant.revoked || run.state === "stopped") {
-      this.markStopped(run, run.stopReason || "已触发急停或撤权");
-      return run;
+    if (!run.autonomous) throw Error("RUN_NOT_AUTONOMOUS");
+    if (run.state !== "running" || run.grant.revoked) return run;
+    if (opts?.requireSnapshot && (!stepInput.snapshotId || this.observations.get(runId) !== stepInput.snapshotId)) {
+      return this.stopRun(runId,"窗口快照已失效，请重新核对");
     }
-    if (run.state !== "running") {
-      return run;
-    }
+    this.observations.delete(runId);
     const step: CuaActionStep = {
       ...stepInput,
       stepId: stepInput.stepId || `auto-${run.steps.length + 1}`,
@@ -536,6 +652,7 @@ export class LocalCuaController {
     if (risk === "irreversible_commit" && !opts?.autoCommit) {
       const nowIso = new Date().toISOString();
       run.state = "waiting_commit_approval";
+      this.nextApproval(run);
       run.pendingCommitStep = {
         stepId: step.stepId,
         label: step.label,
@@ -564,19 +681,23 @@ export class LocalCuaController {
   completeAutonomousRun(runId: string, summary?: string, failed = false): CuaRunSnapshot {
     const run = this.runs.get(runId);
     if (!run) throw new Error("RUN_NOT_FOUND");
-    if (run.state === "stopped" || run.state === "failed") return run;
+    if (!run.autonomous) throw Error("RUN_NOT_AUTONOMOUS");
+    if (run.state !== "running" || run.grant.revoked) return run;
     const nowIso = new Date().toISOString();
     run.state = failed ? "failed" : "completed";
     run.activeStepLabel = summary || (failed ? "操作未能完成" : "已完成桌面操作");
     if (failed && summary) run.stopReason = summary;
     run.pendingCommitStep = undefined;
     run.endedAt = nowIso;
+    this.terminal(run);
     run.updatedAt = nowIso;
     this.onChange?.();
     return run;
   }
 
   async startRun(input: StartCuaRunInput): Promise<CuaRunSnapshot> {
+    if (input.attachmentPath || input.steps?.some(s=>s.kind==="attach_file"))
+      throw Error("附件状态无法核实，请手动核对文件及收件人");
     const plan =
       Array.isArray(input.steps) && input.steps.length > 0
         ? { title: input.workflowTitle?.trim() || "受控窗口操作", steps: input.steps.slice(0, 20) }
@@ -588,13 +709,15 @@ export class LocalCuaController {
             includeCommitStep: input.includeCommitStep,
           });
 
-    const { targetWin, grant } = await this.verifyAndGrantWindow(
+    const { targetWin, grant, epoch } = await this.verifyAndGrantWindow(
       input.hwnd,
       input.pid,
       input.ttlSec ?? 180,
       Math.max(plan.steps.length + 2, input.maxSteps ?? 12),
     );
 
+    if ((input.title && input.title!==targetWin.title) || (input.processName && input.processName!==targetWin.processName))
+      throw Error("窗口已变化，请重新选择");
     const routeRec = classifyCuaRoute(plan.title, targetWin);
     const runId = `cua-${crypto.randomUUID().slice(0, 8)}`;
     const nowIso = new Date().toISOString();
@@ -615,14 +738,9 @@ export class LocalCuaController {
       updatedAt: nowIso,
     };
 
-    if (this.runs.size >= 40) {
-      const oldest = [...this.runs.keys()][0];
-      if (oldest) this.runs.delete(oldest);
-    }
-    this.runs.set(runId, run);
-    this.onChange?.();
+    this.register(run, epoch, input.requireStartApproval);
 
-    await this.advanceRun(run, Boolean(input.autoCommit), Boolean(input.autoCommit));
+    if (run.state === "running") await this.advanceRun(run, false, Boolean(input.autoCommit));
     return run;
   }
 
@@ -633,23 +751,35 @@ export class LocalCuaController {
       throw new Error("NO_PENDING_COMMIT");
     }
     if (!allow) {
-      return this.stopRun(runId, "用户拒绝执行不可逆提交，已保留当前草稿并撤权");
+      return this.stopRun(runId, run.pendingCommitStep.phase==="start" ? "已拒绝窗口授权，未开始操作" : "已拒绝提交并撤权");
     }
     if (this.abortedRuns.has(runId) || run.grant.revoked) {
       throw new Error("GRANT_REVOKED");
     }
+    if (Date.parse(run.grant.expiresAt) <= Date.now()) {
+      this.expire(runId);
+      return run;
+    }
+    const starting = run.pendingCommitStep.phase === "start";
     run.pendingCommitStep = undefined;
+    run.activeStepLabel = starting ? "已授权，准备操作" : "执行已批准的步骤";
     run.state = "running";
     run.updatedAt = new Date().toISOString();
     this.onChange?.();
 
-    await this.advanceRun(run, true, false);
+    if (run.autonomous) {
+      if (!starting) {
+        const step = run.steps[run.currentStepIndex];
+        await this.performSingleVerifiedStep(run,step,"irreversible_commit");
+      }
+    } else await this.advanceRun(run, !starting, false);
     return run;
   }
 
   stopRun(runId: string, reason = "用户触发急停"): CuaRunSnapshot {
     const run = this.runs.get(runId);
     if (!run) throw new Error("RUN_NOT_FOUND");
+    if (run.endedAt) return run;
     this.abortedRuns.add(runId);
     run.grant.revoked = true;
     run.pendingCommitStep = undefined;
@@ -660,6 +790,7 @@ export class LocalCuaController {
       run.activeStepLabel = reason;
       run.stopReason = reason;
       run.endedAt = nowIso;
+      this.terminal(run);
       run.updatedAt = nowIso;
     }
     this.onChange?.();
@@ -667,7 +798,9 @@ export class LocalCuaController {
   }
 
   emergencyStopAll(reason = "全局一键急停"): number {
-    let count = 0;
+    this.stopEpoch++;
+    let count = this.starting;
+    this.starting = 0;
     this.executor.abortActive?.();
     for (const run of this.runs.values()) {
       run.grant.revoked = true;
@@ -679,6 +812,7 @@ export class LocalCuaController {
         run.pendingCommitStep = undefined;
         run.stopReason = reason;
         run.endedAt = nowIso;
+        this.terminal(run);
         run.updatedAt = nowIso;
         count++;
       }
@@ -696,7 +830,29 @@ export class LocalCuaController {
     const startedAt = new Date().toISOString();
     let res: CuaActionExecResult;
     try {
-      res = await this.executor.performAction(run.grant.hwnd, run.grant.pid, step);
+      const live = await this.executor.listWindows();
+      if (run.grant.revoked || run.endedAt) return false;
+      const win = live.windows.find(w=>w.hwnd.toLowerCase()===run.grant.hwnd.toLowerCase() && w.pid===run.grant.pid);
+      if (live.desktopLocked || !win || win.title.slice(0,140)!==run.grant.title ||
+          !validateCuaGrant(run.grant, {...win,stepRisk:risk}).ok) {
+        this.markFailed(run,step,risk,live.desktopLocked?"DESKTOP_LOCKED":"WINDOW_CHANGED","窗口身份、标题或授权已变更，已停止");
+        return false;
+      }
+      const previous = run.steps.slice(0, run.currentStepIndex);
+      if (risk === "irreversible_commit" && previous.some(s => s.kind === "type_text")) {
+        this.markFailed(run, step, risk, "DRAFT_UNVERIFIED", "追加输入后的完整草稿无法复核，请手动确认提交");
+        return false;
+      }
+      if (this.hudTimeoutMs !== undefined && !await this.waitForPaint(run)) return false;
+      if (run.grant.revoked || run.endedAt) return false;
+      const writes = previous.filter(s => s.kind==="set_value" &&
+        !(run.templateId==="wechat-file-transfer" && s.targetName==="搜索"));
+      const preconditions = writes.filter((s,i) => !writes.slice(i+1).some(t =>
+        t.targetName===s.targetName && t.targetRuntimeId===s.targetRuntimeId && t.targetAutomationId===s.targetAutomationId))
+        .map(s => ({name:s.targetName || "",runtimeId:s.targetRuntimeId || "",aid:s.targetAutomationId || "",value:s.value || ""}));
+      res = await this.executor.performAction(run.grant.hwnd, run.grant.pid, step, {
+        expectedTitle:run.grant.title, ...(risk==="irreversible_commit" ? {preconditions} : {}),
+      });
     } catch (err) {
       if (this.abortedRuns.has(run.runId) || run.grant.revoked) {
         this.markStopped(run, run.stopReason || "执行中被急停中断");
@@ -714,7 +870,12 @@ export class LocalCuaController {
     run.grant.stepsUsed += 1;
     const endedAt = new Date().toISOString();
 
-    if (!res.ok || res.windowIdentityValid === false) {
+    if (res.ok && (res.verified === false || (step.expectedValue !== undefined && res.verified !== true) ||
+        (risk !== "observe" && res.changed !== true))) {
+      this.markFailed(run,step,risk,"NOT_VERIFIED","未核实操作结果，已停止",startedAt);
+      return false;
+    }
+    if (!res.ok || res.windowIdentityValid !== true) {
       const code = res.code || (res.windowIdentityValid === false ? "WINDOW_CHANGED" : "ACTION_FAILED");
       const errText = res.error || (code === "WINDOW_CHANGED" ? "目标窗口身份或桌面状态已变化，已中止操控" : "动作未生效");
       this.markFailed(run, step, risk, code, errText, startedAt);
@@ -777,6 +938,7 @@ export class LocalCuaController {
       if (risk === "irreversible_commit" && !allowCommitOnce && !autoCommitAll) {
         const nowIso = new Date().toISOString();
         run.state = "waiting_commit_approval";
+        this.nextApproval(run);
         run.pendingCommitStep = {
           stepId: step.stepId,
           label: step.label,
@@ -808,11 +970,13 @@ export class LocalCuaController {
       }
     }
 
+    if (run.grant.revoked) return;
     const doneIso = new Date().toISOString();
     run.state = "completed";
     run.activeStepLabel = "已完成桌面操作";
     run.pendingCommitStep = undefined;
     run.endedAt = doneIso;
+    this.terminal(run);
     run.updatedAt = doneIso;
     this.onChange?.();
   }
@@ -825,6 +989,7 @@ export class LocalCuaController {
     run.pendingCommitStep = undefined;
     run.stopReason = reason;
     run.endedAt = nowIso;
+    this.terminal(run);
     run.updatedAt = nowIso;
     this.onChange?.();
   }
@@ -843,6 +1008,8 @@ export class LocalCuaController {
     run.activeStepLabel = message;
     run.pendingCommitStep = undefined;
     run.stopReason = message;
+    const pending = run.receipts.findIndex(r=>r.stepId===step.stepId && r.status==="waiting_commit_approval");
+    if (pending >= 0) run.receipts.splice(pending,1);
     run.receipts.push({
       stepId: step.stepId,
       kind: step.kind,
@@ -856,6 +1023,7 @@ export class LocalCuaController {
       errorCode: code,
     });
     run.endedAt = nowIso;
+    this.terminal(run);
     run.updatedAt = nowIso;
     this.onChange?.();
   }

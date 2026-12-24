@@ -31,6 +31,8 @@ class CuaBridge {
   [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
   [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder name, int cap);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr hWnd);
@@ -42,11 +44,7 @@ class CuaBridge {
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
   [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr hDesktop);
-  [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT lpPoint);
-  [DllImport("user32.dll")] static extern bool SetCursorPos(int X, int Y);
-  [DllImport("user32.dll")] static extern void mouse_event(uint dwFlags, uint dx, uint dy, int dwData, UIntPtr dwExtraInfo);
   [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
-  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT Point);
   [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr hwndParent, POINT pt, uint uFlags);
   [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
@@ -85,6 +83,8 @@ class CuaBridge {
     public IntPtr Hwnd;
     public int Pid;
     public RECT WindowRect;
+    public int CapturedAt = Environment.TickCount;
+    public bool Complete = true;
     public int ImageWidth;
     public int ImageHeight;
     public Dictionary<string, AutomationElement> ByRef = new Dictionary<string, AutomationElement>(StringComparer.OrdinalIgnoreCase);
@@ -180,11 +180,10 @@ class CuaBridge {
     if (h == IntPtr.Zero || !IsWindow(h)) return false;
     uint actualPid = 0;
     GetWindowThreadProcessId(h, out actualPid);
-    if (expectedPid > 0 && (int)actualPid != expectedPid) return false;
+    if (expectedPid <= 0 || (int)actualPid != expectedPid) return false;
     title = GetTitle(h);
     procName = GetProcessName(actualPid);
-    GetWindowRect(h, out rect);
-    return true;
+    return GetWindowRect(h, out rect) && rect.Right > rect.Left && rect.Bottom > rect.Top;
   }
 
   static IntPtr ResolveDeepChildAtScreenPoint(IntPtr rootHwnd, int screenX, int screenY) {
@@ -199,13 +198,15 @@ class CuaBridge {
     return cur;
   }
 
-  static bool IsScreenPointObscuredByForeignProcess(int screenX, int screenY, int expectedPid) {
-    if (expectedPid <= 0) return false;
-    IntPtr hit = WindowFromPoint(new POINT { X = screenX, Y = screenY });
-    if (hit == IntPtr.Zero) return false;
-    uint hitPid = 0;
-    GetWindowThreadProcessId(hit, out hitPid);
-    return (int)hitPid != expectedPid;
+  static bool SameRect(RECT a, RECT b) {
+    return a.Left == b.Left && a.Top == b.Top && a.Right == b.Right && a.Bottom == b.Bottom;
+  }
+
+  static Dictionary<string, object> Block(string code, string reason) {
+    return new Dictionary<string,object> {
+      { "ok", false }, { "code", code }, { "error", reason }, { "changed", false }, { "verified", false },
+      { "windowIdentityValid", code != "WINDOW_CHANGED" && code != "FOCUS_LOST" }
+    };
   }
 
   static Dictionary<string, object> ListWindows() {
@@ -342,7 +343,7 @@ class CuaBridge {
             redactedPasswords++;
             if (!double.IsInfinity(b.X) && !double.IsNaN(b.X) && b.Width > 1 && b.Height > 1) {
               cache.PasswordScreenRects.Add(new Rectangle((int)b.X, (int)b.Y, (int)Math.Ceiling(b.Width), (int)Math.Ceiling(b.Height)));
-            }
+            } else if (!cur.IsOffscreen) cache.Complete = false;
           }
 
           var patterns = new List<string>();
@@ -416,9 +417,11 @@ class CuaBridge {
               child = walker.GetNextSibling(child);
               childCount++;
             }
-          }
-        } catch {}
+            if (child != null) cache.Complete = false;
+          } else if (walker.GetFirstChild(el) != null) cache.Complete = false;
+        } catch { cache.Complete = false; }
       }
+      if (queue.Count != 0) cache.Complete = false;
     } catch (Exception ex) {
       return new Dictionary<string, object> {
         { "ok", false },
@@ -460,6 +463,7 @@ class CuaBridge {
     var treeRes = InspectTreeInternal(h, pid, maxNodes, maxDepth, out snap);
     if (!(bool)treeRes["ok"] || snap == null) return treeRes;
 
+    if (!snap.Complete) return Block("SCREENSHOT_FAILED","控件扫描不完整，无法确认遮挡范围，未导出画面");
     RECT wr = snap.WindowRect;
     int w = Math.Max(1, wr.Right - wr.Left);
     int hh = Math.Max(1, wr.Bottom - wr.Top);
@@ -475,9 +479,11 @@ class CuaBridge {
           } finally {
             g.ReleaseHdc(hdc);
           }
-          if (!captured && !IsScreenPointObscuredByForeignProcess(wr.Left + w / 2, wr.Top + hh / 2, pid)) {
-            g.CopyFromScreen(wr.Left, wr.Top, 0, 0, new Size(w, hh), CopyPixelOperation.SourceCopy);
-            captured = true;
+          string checkedTitle, checkedProc;
+          RECT checkedRect;
+          if (!captured || IsDesktopLocked() || !VerifyWindow(h,pid,out checkedTitle,out checkedProc,out checkedRect)
+              || !SameRect(wr,checkedRect) || checkedTitle != Convert.ToString(treeRes["title"])) {
+            return Block("SCREENSHOT_FAILED", "无法可靠获取单窗口画面，已停止");
           }
 
           g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -580,65 +586,44 @@ class CuaBridge {
   }
 
   static AutomationElement FindControl(AutomationElement root, string refId, string runtimeId, string targetAid, string targetName, string targetType) {
-    if (s_lastSnap != null) {
+    if (string.IsNullOrEmpty(refId) && string.IsNullOrEmpty(runtimeId) &&
+        string.IsNullOrEmpty(targetAid) && string.IsNullOrEmpty(targetName) && string.IsNullOrEmpty(targetType)) return null;
+    if (!string.IsNullOrEmpty(refId)) {
       AutomationElement hit;
-      if (!string.IsNullOrEmpty(refId) && s_lastSnap.ByRef.TryGetValue(refId, out hit)) return hit;
-      if (!string.IsNullOrEmpty(runtimeId) && s_lastSnap.ByRuntimeId.TryGetValue(runtimeId, out hit)) return hit;
+      if (s_lastSnap == null || !s_lastSnap.ByRef.TryGetValue(refId, out hit)) return null;
+      string id = FormatRuntimeId(hit);
+      if (string.IsNullOrEmpty(id) || (runtimeId != "" && id != runtimeId)) return null;
+      runtimeId = id;
     }
-
+    // Resolve against the live scoped tree. Never use a cached element detached from this root.
     var walker = TreeWalker.ControlViewWalker;
-    var queue = new Queue<Tuple<AutomationElement, int>>();
-    queue.Enqueue(Tuple.Create(root, 0));
-    AutomationElement partialMatch = null;
-    int visited = 0;
-
-    while (queue.Count > 0 && visited < 2500) {
-      var pair = queue.Dequeue();
-      var el = pair.Item1;
-      int depth = pair.Item2;
-      visited++;
-      try {
-        if (!string.IsNullOrEmpty(runtimeId) && FormatRuntimeId(el) == runtimeId) return el;
+    var queue = new Queue<AutomationElement>();
+    queue.Enqueue(root);
+    AutomationElement found = null;
+    int count = 0;
+    while (queue.Count > 0) {
+      var current = queue.Dequeue();
+      for (var el = walker.GetFirstChild(current); el != null; el = walker.GetNextSibling(el)) {
+        if (++count > 2500) throw new InvalidOperationException("CONTROL_AMBIGUOUS");
+        queue.Enqueue(el);
         string ct = ShortControlType(el.Current.ControlType);
-        string name = (el.Current.Name ?? "").Trim();
-        string aid = (el.Current.AutomationId ?? "").Trim();
-
-        bool typeOk = string.IsNullOrEmpty(targetType) || ct.Equals(targetType, StringComparison.OrdinalIgnoreCase)
-          || (targetType.Equals("Edit", StringComparison.OrdinalIgnoreCase) && (ct == "Edit" || ct == "Document"));
-
-        if (!string.IsNullOrEmpty(targetAid) && aid.Equals(targetAid, StringComparison.OrdinalIgnoreCase) && typeOk) {
-          return el;
-        }
-        if (!string.IsNullOrEmpty(targetName) && name.Equals(targetName, StringComparison.OrdinalIgnoreCase) && typeOk) {
-          return el;
-        }
-        if (partialMatch == null) {
-          if (!string.IsNullOrEmpty(targetName) && name.IndexOf(targetName, StringComparison.OrdinalIgnoreCase) >= 0 && typeOk) {
-            partialMatch = el;
-          } else if (string.IsNullOrEmpty(targetAid) && string.IsNullOrEmpty(targetName) && !string.IsNullOrEmpty(targetType) && typeOk && depth > 0) {
-            partialMatch = el;
-          }
-        }
-
-        if (depth < 20) {
-          var child = walker.GetFirstChild(el);
-          int cc = 0;
-          while (child != null && cc < 100) {
-            queue.Enqueue(Tuple.Create(child, depth + 1));
-            child = walker.GetNextSibling(child);
-            cc++;
-          }
-        }
-      } catch {}
+        if (targetType != "" && !ct.Equals(targetType, StringComparison.OrdinalIgnoreCase) &&
+            !(targetType=="Edit" && ct=="Document")) continue;
+        if (runtimeId != "" && FormatRuntimeId(el) != runtimeId) continue;
+        if (targetAid != "" && (el.Current.AutomationId ?? "").Trim() != targetAid) continue;
+        if (targetName != "" && (el.Current.Name ?? "").Trim() != targetName) continue;
+        if (found != null) throw new InvalidOperationException("CONTROL_AMBIGUOUS");
+        found = el;
+      }
     }
-    return partialMatch;
+    return found != null && found.Current.IsEnabled ? found : null;
   }
 
   static bool FocusWindow(IntPtr h) {
     if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
     SetForegroundWindow(h);
     Thread.Sleep(60);
-    return GetForegroundWindow() == h || IsWindowVisible(h);
+    return GetForegroundWindow() == h && !IsDesktopLocked();
   }
 
   static string MapKeyChord(string chord) {
@@ -674,21 +659,21 @@ class CuaBridge {
     POINT clientPt = new POINT { X = screenX, Y = screenY };
     if (!ScreenToClient(targetHwnd, ref clientPt)) return false;
     IntPtr lParam = MakeLParam(clientPt.X, clientPt.Y);
-    PostMessage(targetHwnd, WM_MOUSEMOVE, IntPtr.Zero, lParam);
+      if (!PostMessage(targetHwnd, WM_MOUSEMOVE, IntPtr.Zero, lParam)) return false;
     if (rightButton) {
-      PostMessage(targetHwnd, WM_RBUTTONDOWN, new IntPtr(MK_RBUTTON), lParam);
+      if (!PostMessage(targetHwnd, WM_RBUTTONDOWN, new IntPtr(MK_RBUTTON), lParam)) return false;
       Thread.Sleep(15);
-      PostMessage(targetHwnd, WM_RBUTTONUP, IntPtr.Zero, lParam);
+      if (!PostMessage(targetHwnd, WM_RBUTTONUP, IntPtr.Zero, lParam)) return false;
     } else if (doubleClick) {
-      PostMessage(targetHwnd, WM_LBUTTONDOWN, new IntPtr(MK_LBUTTON), lParam);
-      PostMessage(targetHwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+      if (!PostMessage(targetHwnd, WM_LBUTTONDOWN, new IntPtr(MK_LBUTTON), lParam)) return false;
+      if (!PostMessage(targetHwnd, WM_LBUTTONUP, IntPtr.Zero, lParam)) return false;
       Thread.Sleep(20);
-      PostMessage(targetHwnd, WM_LBUTTONDBLCLK, new IntPtr(MK_LBUTTON), lParam);
-      PostMessage(targetHwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+      if (!PostMessage(targetHwnd, WM_LBUTTONDBLCLK, new IntPtr(MK_LBUTTON), lParam)) return false;
+      if (!PostMessage(targetHwnd, WM_LBUTTONUP, IntPtr.Zero, lParam)) return false;
     } else {
-      PostMessage(targetHwnd, WM_LBUTTONDOWN, new IntPtr(MK_LBUTTON), lParam);
+      if (!PostMessage(targetHwnd, WM_LBUTTONDOWN, new IntPtr(MK_LBUTTON), lParam)) return false;
       Thread.Sleep(15);
-      PostMessage(targetHwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+      if (!PostMessage(targetHwnd, WM_LBUTTONUP, IntPtr.Zero, lParam)) return false;
     }
     return true;
   }
@@ -699,13 +684,27 @@ class CuaBridge {
         if (r.Contains(screenX, screenY)) return true;
       }
     }
-    try {
-      var hit = AutomationElement.FromPoint(new System.Windows.Point(screenX, screenY));
-      if (hit != null && LooksLikePasswordControl(hit.Current.IsPassword, ShortControlType(hit.Current.ControlType), hit.Current.Name, hit.Current.AutomationId)) {
-        return true;
-      }
-    } catch {}
-    return false;
+    return s_lastSnap == null || !s_lastSnap.Complete;
+  }
+
+  // Win32 UIA providers may move foreground focus on SetValue or Invoke.
+  // Only address a verified same-process child, never an application-defined message on the root.
+  static IntPtr NativeChild(IntPtr root, int pid, AutomationElement el, string name) {
+    IntPtr child = new IntPtr(el.Current.NativeWindowHandle);
+    uint actual;
+    if (child == IntPtr.Zero || !IsChild(root,child) ||
+        GetWindowThreadProcessId(child,out actual)==0 || actual != (uint)pid) return IntPtr.Zero;
+    var cls = new StringBuilder(256);
+    GetClassName(child,cls,cls.Capacity);
+    string n = cls.ToString().ToUpperInvariant();
+    return n == name || n.StartsWith("WINDOWSFORMS10."+name+".") ? child : IntPtr.Zero;
+  }
+
+  static bool ReadMatches(AutomationElement el, string expected) {
+    if (el == null || LooksLikePasswordControl(el.Current.IsPassword,ShortControlType(el.Current.ControlType),el.Current.Name,el.Current.AutomationId)) return false;
+    object pattern;
+    return el.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) &&
+      String.Equals(((ValuePattern)pattern).Current.Value, expected, StringComparison.Ordinal);
   }
 
   static Dictionary<string, object> PerformAction(Dictionary<string, object> req) {
@@ -741,18 +740,16 @@ class CuaBridge {
       };
     }
 
-    // Stale snapshot protection when coordinate click binds to a snapshotId
-    if (!string.IsNullOrEmpty(snapshotId) && s_lastSnap != null && s_lastSnap.SnapshotId == snapshotId) {
-      int dw = Math.Abs((wRect.Right - wRect.Left) - (s_lastSnap.WindowRect.Right - s_lastSnap.WindowRect.Left));
-      int dh = Math.Abs((wRect.Bottom - wRect.Top) - (s_lastSnap.WindowRect.Bottom - s_lastSnap.WindowRect.Top));
-      if (dw > 24 || dh > 24) {
-        return new Dictionary<string, object> {
-          { "ok", false },
-          { "code", "STALE_SNAPSHOT" },
-          { "windowIdentityValid", true },
-          { "error", "目标窗口尺寸已发生显著变化，请重新采集快照后再定位坐标" }
-        };
+    if (req.ContainsKey("expectedTitle") && preTitle.Substring(0,Math.Min(140,preTitle.Length)) != Convert.ToString(req["expectedTitle"]))
+      return Block("WINDOW_CHANGED", "授权窗口标题已变更");
+    if (useSystemInput) return Block("USER_INPUT_DISABLED","不使用物理鼠标或系统剪贴板，请改用窗口控件");
+    if (snapshotId != "" || refId != "" || kind.EndsWith("_point")) {
+      if (snapshotId == "" || s_lastSnap == null || s_lastSnap.Hwnd != h || s_lastSnap.Pid != expectedPid ||
+          s_lastSnap.SnapshotId != snapshotId || !SameRect(s_lastSnap.WindowRect,wRect) ||
+          unchecked((uint)(Environment.TickCount - s_lastSnap.CapturedAt)) > 60000 || IsIconic(h)) {
+        return Block("STALE_SNAPSHOT", "窗口快照已过期、移动或不匹配，请重新核对");
       }
+      s_lastSnap.SnapshotId = ""; // authorizes only one action
     }
 
     string summary = "";
@@ -762,12 +759,22 @@ class CuaBridge {
 
     try {
       var root = AutomationElement.FromHandle(h);
+      if (req.ContainsKey("preconditions")) {
+        foreach (object row in (System.Collections.IEnumerable)req["preconditions"]) {
+          var check = (Dictionary<string, object>)row;
+          var field = FindControl(root, "", Convert.ToString(check["runtimeId"]), Convert.ToString(check["aid"]),
+            Convert.ToString(check["name"]), "Edit");
+          if (!ReadMatches(field, Convert.ToString(check["value"])))
+            return Block("COMMIT_CHANGED", "提交前无法核实草稿或接收方，已停止");
+        }
+      }
 
       if (kind == "focus") {
         if (!WaitQuietInput(400, 1500)) {
           return new Dictionary<string, object> { { "ok", false }, { "code", "USER_ACTIVE" }, { "windowIdentityValid", true }, { "error", "检测到用户正在移动鼠标或敲击键盘，已礼让暂停" } };
         }
         changed = FocusWindow(h);
+        if (!changed) return Block("FOCUS_LOST","未能确认窗口焦点，已停止");
         routeUsed = "foreground-focus";
         summary = "已聚焦窗口：" + preTitle;
       } else if (kind == "show_background") {
@@ -777,7 +784,14 @@ class CuaBridge {
         summary = "已在后台恢复窗口（未抢占当前焦点）：" + preTitle;
       } else if (kind == "read_text") {
         var el = FindControl(root, refId, runtimeId, targetAid, targetName, targetType);
-        if (el == null) {
+        if (req.ContainsKey("expectedValue")) {
+          if (!ReadMatches(el, Convert.ToString(req["expectedValue"])))
+            return Block("READBACK_MISMATCH","草稿回读不一致，已停止");
+          changed = true;
+          summary = "草稿全文回读一致";
+        } else if (el == null) {
+          if (refId != "" || runtimeId != "" || targetName != "" || targetAid != "" || targetType != "")
+            return Block("CONTROL_NOT_FOUND","目标控件未找到");
           summary = "窗口标题：" + preTitle;
           changed = true;
         } else if (LooksLikePasswordControl(el.Current.IsPassword, ShortControlType(el.Current.ControlType), el.Current.Name, el.Current.AutomationId)) {
@@ -799,11 +813,10 @@ class CuaBridge {
         int winH = Math.Max(1, wRect.Bottom - wRect.Top);
         int rx = req.ContainsKey("rx") ? Convert.ToInt32(req["rx"]) : 500;
         int ry = req.ContainsKey("ry") ? Convert.ToInt32(req["ry"]) : 500;
-        int sx = wRect.Left + (int)Math.Round((Math.Max(0, Math.Min(999, rx)) / 999.0) * winW);
-        int sy = wRect.Top + (int)Math.Round((Math.Max(0, Math.Min(999, ry)) / 999.0) * winH);
+        int sx = wRect.Left + (int)Math.Round((Math.Max(0, Math.Min(999, rx)) / 999.0) * (winW - 1));
+        int sy = wRect.Top + (int)Math.Round((Math.Max(0, Math.Min(999, ry)) / 999.0) * (winH - 1));
         IntPtr child = ResolveDeepChildAtScreenPoint(h, sx, sy);
-        PostMessage(child, WM_MOUSEWHEEL, MakeLParam(0, delta), MakeLParam(sx, sy));
-        changed = true;
+        changed = PostMessage(child, WM_MOUSEWHEEL, MakeLParam(0, delta), MakeLParam(sx, sy));
         routeUsed = "window-message";
         summary = "已在授权窗口内后台滚动";
       } else if (kind == "click_point" || kind == "double_click_point" || kind == "right_click_point") {
@@ -842,43 +855,9 @@ class CuaBridge {
 
         bool rightBtn = kind == "right_click_point";
         bool dbl = kind == "double_click_point";
-        if (!useSystemInput) {
-          changed = DispatchBackgroundClick(h, sx, sy, rightBtn, dbl);
-          routeUsed = "window-message";
-          summary = "已通过后台窗口消息点击视觉坐标（未移动物理鼠标）";
-        } else {
-          if (!WaitQuietInput(500, 1200)) {
-            return new Dictionary<string, object> { { "ok", false }, { "code", "USER_ACTIVE" }, { "windowIdentityValid", true }, { "error", "用户正在操作鼠标键盘，已礼让取消前台点击" } };
-          }
-          FocusWindow(h);
-          if (IsScreenPointObscuredByForeignProcess(sx, sy, expectedPid)) {
-            return new Dictionary<string, object> { { "ok", false }, { "code", "WINDOW_OBSCURED" }, { "windowIdentityValid", true }, { "error", "目标坐标被其他进程窗口遮挡，已拦截点击" } };
-          }
-          POINT savedPt;
-          bool hadPt = GetCursorPos(out savedPt);
-          SetCursorPos(sx, sy);
-          systemPointerMoved = true;
-          Thread.Sleep(25);
-          if (rightBtn) {
-            mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, UIntPtr.Zero);
-            Thread.Sleep(20);
-            mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, UIntPtr.Zero);
-          } else {
-            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-            Thread.Sleep(20);
-            mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
-            if (dbl) {
-              Thread.Sleep(35);
-              mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-              Thread.Sleep(20);
-              mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
-            }
-          }
-          if (hadPt) SetCursorPos(savedPt.X, savedPt.Y);
-          changed = true;
-          routeUsed = "system-pointer-restored";
-          summary = "已完成窗口坐标点击并恢复鼠标原位";
-        }
+        changed = DispatchBackgroundClick(h, sx, sy, rightBtn, dbl);
+        routeUsed = "window-message";
+        summary = "已投递窗口点击消息，目标状态需再次核实";
       } else if (kind == "invoke" || kind == "click_control") {
         var el = FindControl(root, refId, runtimeId, targetAid, targetName, targetType);
         if (el == null) {
@@ -888,7 +867,13 @@ class CuaBridge {
           return new Dictionary<string, object> { { "ok", false }, { "code", "PASSWORD_FIELD_BLOCKED" }, { "windowIdentityValid", true }, { "error", "禁止对密码输入框执行自动化操作" } };
         }
         object pat;
-        if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) {
+        IntPtr button = NativeChild(h,expectedPid,el,"BUTTON");
+        if (button != IntPtr.Zero && el.Current.ControlType == ControlType.Button) {
+          SendMessage(button, 0x00F5, IntPtr.Zero, null);
+          changed = true;
+          routeUsed = "win32-button";
+          summary = "已向指定按钮投递点击，请核实应用结果";
+        } else if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) {
           ((InvokePattern)pat).Invoke();
           changed = true;
           routeUsed = "uia-invoke";
@@ -925,7 +910,7 @@ class CuaBridge {
           routeUsed = "window-message";
           summary = "已通过后台消息点击控件：" + (el.Current.Name ?? targetName ?? refId);
         }
-      } else if (kind == "set_value") {
+      } else if (kind == "set_value" || kind == "type_text") {
         var el = FindControl(root, refId, runtimeId, targetAid, targetName, string.IsNullOrEmpty(targetType) ? "Edit" : targetType);
         if (el == null) {
           return new Dictionary<string, object> { { "ok", false }, { "code", "CONTROL_NOT_FOUND" }, { "windowIdentityValid", true }, { "error", "未在授权窗口内找到可编辑控件：" + (refId ?? targetName ?? targetAid ?? "Edit") } };
@@ -934,66 +919,17 @@ class CuaBridge {
           return new Dictionary<string, object> { { "ok", false }, { "code", "PASSWORD_FIELD_BLOCKED" }, { "windowIdentityValid", true }, { "error", "安全策略禁止向密码框填入文本" } };
         }
         object pat;
-        string textVal = value ?? "";
-        if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pat) && !((ValuePattern)pat).Current.IsReadOnly) {
-          ((ValuePattern)pat).SetValue(textVal);
-          changed = true;
-          routeUsed = "uia-value";
-          summary = "已通过 UIA ValuePattern 后台填入草稿（长度 " + textVal.Length + "，未抢焦点）";
-        } else if (el.Current.NativeWindowHandle != 0 && !useSystemInput) {
-          IntPtr editHwnd = new IntPtr(el.Current.NativeWindowHandle);
-          SendMessage(editHwnd, WM_SETTEXT, IntPtr.Zero, textVal);
-          changed = true;
-          routeUsed = "wm-settext";
-          summary = "已通过后台 WM_SETTEXT 填入草稿（长度 " + textVal.Length + "，未抢焦点）";
-        } else {
-          // Level 2 foreground paste with quiet-input check & clipboard backup/restore!
-          if (!WaitQuietInput(500, 1200)) {
-            return new Dictionary<string, object> { { "ok", false }, { "code", "USER_ACTIVE" }, { "windowIdentityValid", true }, { "error", "用户正在敲击键盘或移动鼠标，已暂停粘贴以防冲突" } };
-          }
-          string savedClipText = null;
-          bool hadClipText = false;
-          try {
-            if (Clipboard.ContainsText(TextDataFormat.UnicodeText)) {
-              savedClipText = Clipboard.GetText(TextDataFormat.UnicodeText);
-              hadClipText = true;
-            }
-          } catch {}
-          try {
-            FocusWindow(h);
-            try { el.SetFocus(); } catch {}
-            Thread.Sleep(50);
-            Clipboard.SetText(textVal, TextDataFormat.UnicodeText);
-            SendKeys.SendWait("^v");
-            Thread.Sleep(60);
-            changed = true;
-            routeUsed = "foreground-paste-restored";
-            summary = "已粘贴草稿到目标编辑区并恢复原剪贴板（长度 " + textVal.Length + "）";
-          } finally {
-            try {
-              if (hadClipText && savedClipText != null) Clipboard.SetText(savedClipText, TextDataFormat.UnicodeText);
-            } catch {}
-          }
-        }
-      } else if (kind == "type_text") {
-        // Background UTF-16 WM_CHAR typing to focused or deep child HWND without stealing global mouse!
-        IntPtr targetHwnd = h;
-        var el = (!string.IsNullOrEmpty(refId) || !string.IsNullOrEmpty(targetName) || !string.IsNullOrEmpty(targetAid))
-          ? FindControl(root, refId, runtimeId, targetAid, targetName, "Edit")
-          : null;
-        if (el != null) {
-          if (LooksLikePasswordControl(el.Current.IsPassword, ShortControlType(el.Current.ControlType), el.Current.Name, el.Current.AutomationId)) {
-            return new Dictionary<string, object> { { "ok", false }, { "code", "PASSWORD_FIELD_BLOCKED" }, { "windowIdentityValid", true }, { "error", "安全策略禁止向密码框键入文本" } };
-          }
-          if (el.Current.NativeWindowHandle != 0) targetHwnd = new IntPtr(el.Current.NativeWindowHandle);
-        }
-        string textVal = value ?? "";
-        foreach (char ch in textVal) {
-          PostMessage(targetHwnd, WM_CHAR, new IntPtr((int)ch), IntPtr.Zero);
-        }
+        if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out pat) || ((ValuePattern)pat).Current.IsReadOnly)
+          return Block("NOT_VERIFIED","该控件不支持安全写入及回读，请手动填写");
+        var field = (ValuePattern)pat;
+        string textVal = (kind == "type_text" ? field.Current.Value : "") + (value ?? "");
+        IntPtr edit = NativeChild(h,expectedPid,el,"EDIT");
+        if (edit != IntPtr.Zero) SendMessage(edit, WM_SETTEXT, IntPtr.Zero, textVal);
+        else field.SetValue(textVal);
+        if (!ReadMatches(el, textVal)) return Block("READBACK_MISMATCH","写入后回读不一致，已停止");
         changed = true;
-        routeUsed = "wm-char";
-        summary = "已通过后台 WM_CHAR 键入文本（长度 " + textVal.Length + "）";
+        routeUsed = edit != IntPtr.Zero ? "win32-readback" : "uia-value";
+        summary = "已回读核对 " + textVal.Length + " 个字符";
       } else if (kind == "send_keys") {
         string mapped = MapKeyChord(value);
         if (string.IsNullOrEmpty(mapped)) {
@@ -1002,47 +938,21 @@ class CuaBridge {
         if (!WaitQuietInput(500, 1200)) {
           return new Dictionary<string, object> { { "ok", false }, { "code", "USER_ACTIVE" }, { "windowIdentityValid", true }, { "error", "检测到用户正在输入，已礼让取消按键" } };
         }
-        if (!FocusWindow(h)) {
-          return new Dictionary<string, object> { { "ok", false }, { "code", "FOCUS_LOST" }, { "windowIdentityValid", false }, { "error", "未能将授权窗口置于前台，取消按键" } };
-        }
+        var focused = AutomationElement.FocusedElement;
+        if (GetForegroundWindow()!=h || IsDesktopLocked() || focused==null ||
+            focused.Current.ProcessId!=expectedPid || !focused.Current.HasKeyboardFocus ||
+            LooksLikePasswordControl(focused.Current.IsPassword,ShortControlType(focused.Current.ControlType),focused.Current.Name,focused.Current.AutomationId))
+          return Block("FOCUS_LOST", "焦点发生变化或不可安全操作，取消按键");
+        var matching = FindControl(root, refId, runtimeId, targetAid, targetName, targetType);
+        if (matching == null || !Automation.Compare(focused, matching) || GetForegroundWindow()!=h || !matching.Current.HasKeyboardFocus)
+          return Block("FOCUS_LOST","未核实快捷键接收控件");
         SendKeys.SendWait(mapped);
         changed = true;
         routeUsed = "foreground-keys";
         summary = "已向授权窗口发送快捷键：" + value;
       } else if (kind == "attach_file") {
-        if (string.IsNullOrWhiteSpace(value) || !File.Exists(value)) {
-          return new Dictionary<string, object> { { "ok", false }, { "code", "FILE_NOT_FOUND" }, { "windowIdentityValid", true }, { "error", "附件文件不存在" } };
-        }
-        if (!WaitQuietInput(500, 1200)) {
-          return new Dictionary<string, object> { { "ok", false }, { "code", "USER_ACTIVE" }, { "windowIdentityValid", true }, { "error", "检测到用户正在操作，已暂停附加文件" } };
-        }
-        string full = Path.GetFullPath(value);
-        string savedClipText = null;
-        bool hadClipText = false;
-        try {
-          if (Clipboard.ContainsText(TextDataFormat.UnicodeText)) {
-            savedClipText = Clipboard.GetText(TextDataFormat.UnicodeText);
-            hadClipText = true;
-          }
-        } catch {}
-        try {
-          FocusWindow(h);
-          var el = FindControl(root, refId, runtimeId, targetAid, targetName, "Edit");
-          if (el != null) { try { el.SetFocus(); } catch {} }
-          Thread.Sleep(60);
-          var list = new StringCollection();
-          list.Add(full);
-          Clipboard.SetFileDropList(list);
-          SendKeys.SendWait("^v");
-          Thread.Sleep(100);
-          changed = true;
-          routeUsed = "foreground-file-paste";
-          summary = "已附加文件到目标窗口草稿：" + Path.GetFileName(full);
-        } finally {
-          try {
-            if (hadClipText && savedClipText != null) Clipboard.SetText(savedClipText, TextDataFormat.UnicodeText);
-          } catch {}
-        }
+        // No generic UIA contract proves that a pasted file was attached to the right recipient.
+        return Block("ATTACHMENT_UNVERIFIED","此应用没有可核验的附件回执，请手动核对文件与收件人，未自动提交");
       } else {
         return new Dictionary<string, object> { { "ok", false }, { "code", "UNKNOWN_ACTION" }, { "windowIdentityValid", true }, { "error", "未知动作类型：" + kind } };
       }
@@ -1051,7 +961,8 @@ class CuaBridge {
       RECT postRect;
       bool validAfter = !IsDesktopLocked() && VerifyWindow(h, expectedPid, out postTitle, out postProc, out postRect);
       return new Dictionary<string, object> {
-        { "ok", true },
+        { "ok", validAfter && changed },
+        { "verified", validAfter && changed },
         { "changed", changed },
         { "routeUsed", routeUsed },
         { "systemPointerMoved", systemPointerMoved },
@@ -1059,6 +970,7 @@ class CuaBridge {
         { "summary", summary }
       };
     } catch (Exception ex) {
+      if (ex.Message == "CONTROL_AMBIGUOUS") return Block("CONTROL_AMBIGUOUS","目标控件不唯一或无法完整遍历，操作已停止");
       return new Dictionary<string, object> {
         { "ok", false },
         { "code", "ACTION_ERROR" },

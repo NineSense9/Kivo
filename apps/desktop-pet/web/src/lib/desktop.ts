@@ -24,6 +24,11 @@ export interface KivoDesktopBridge {
   petDrag(dx: number, dy: number): void;
   petMenu(): void;
   setClickThrough(through: boolean): void;
+  onCuaHotkey?(cb:(id:string)=>void):()=>void;
+  localStopReceipt?(id:string):Promise<{stopped?:number} | null>;
+  reportCuaStop?(message:string):void;
+  cuaShortcut?():Promise<boolean>;
+  confirmCuaPaint?(id: string): Promise<boolean>;
   setCuaOverlayVisible?(visible: boolean): void;
   openConsole(route?: string): void;
   openCall(): void;

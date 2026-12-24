@@ -330,3 +330,46 @@ test("CascadeVoiceSession suppresses <kivo_action> tags while streaming and spea
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("cascade interruption after tool execution starts does not speak or persist the late result", async (t) => {
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    requests.push(String(init.body));
+    const content = requests.length === 1 ? "<kivo_action>{}</kivo_action>" : "valid";
+    const payload = JSON.stringify({ choices: [{ delta: { content } }] });
+    return new Response("data: " + payload + "\n\n");
+  });
+  const session = new CascadeVoiceSession(createDefaultVoiceConfig({
+    llm: { protocol: "openai-chat", apiKey: "offline", model: "test", baseUrl: "http://127.0.0.1:1" },
+  }));
+  const results: string[] = [];
+  for await (const event of session.streamTurn("old", undefined, {
+    actionHandler: async () => {
+      session.interrupt();
+      return { cleanReply: "late-result", actions: [{ type: "query", ok: true, status: "ok", summary: "late-result" }] };
+    },
+  })) results.push(event.type);
+  const next = [];
+  for await (const event of session.streamTurn("next")) next.push(event);
+  assert.deepEqual(results, ["barge_in"]);
+  assert.doesNotMatch(requests[1], /late-result/);
+  assert.equal(next.at(-1)?.fullText, "valid");
+});
+
+test("cascade interruption during the final sentence blocks subsequent tool invocation", async (t) => {
+  const payload = JSON.stringify({ choices: [{ delta: { content: "ok<kivo_action>{}</kivo_action>" } }] });
+  t.mock.method(globalThis, "fetch", async () => new Response("data: " + payload + "\n\n"));
+  const session = new CascadeVoiceSession(createDefaultVoiceConfig({
+    llm: { protocol: "openai-chat", apiKey: "offline", model: "test", baseUrl: "http://127.0.0.1:1" },
+  }));
+  let calls = 0;
+  const results = [];
+  for await (const event of session.streamTurn("old", undefined, {
+    actionHandler: async () => { calls++; return { cleanReply: "late", actions: [] }; },
+  })) {
+    results.push(event.type);
+    if (event.type === "sentence") session.interrupt();
+  }
+  assert.equal(calls, 0);
+  assert.equal(results.at(-1), "barge_in");
+});

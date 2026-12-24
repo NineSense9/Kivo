@@ -81,6 +81,7 @@ interface SyncChange {
 interface SyncPlan {
   id: string;
   createdAt: string;
+  expiresAt: string;
   changes: SyncChange[];
   summary?: { add: number; update: number; remove: number };
 }
@@ -221,7 +222,6 @@ export function Extensions({ groups }: StudioProps) {
 
   const [rows, setRows] = useState<SkillRow[]>(() => (demoView ? DEMO_DISCOVERED : []));
   const [catalog, setCatalog] = useState<SkillRow[]>(() => (demoView ? DEMO_MANAGED : []));
-  const [installed, setInstalled] = useState<InstalledSkill[]>([]);
   const [drives, setDrives] = useState<string[]>(() => (demoView ? ["C:\\", "D:\\", "E:\\"] : []));
   const [matrix, setMatrix] = useState<Record<string, boolean>>(() => (demoView ? DEMO_MATRIX : {}));
   const [selected, setSelected] = useState<Record<string, boolean>>({});
@@ -249,22 +249,21 @@ export function Extensions({ groups }: StudioProps) {
         desktop!.skills!("catalog"),
         desktop!.skills!("targets"),
         desktop!.skills!("drives").catch(() => []),
-        desktop!.skills!("last-receipt").catch(() => null),
+        desktop!.skills!("last-receipt"),
       ]);
       const catList = Array.isArray(cat) ? (cat as SkillRow[]) : [];
       const instList = Array.isArray(targetRows) ? (targetRows as InstalledSkill[]) : [];
       setCatalog(catList);
-      setInstalled(instList);
       setDrives(Array.isArray(driveList) ? driveList : []);
       setHasReceipt(Boolean(receipt?.operations?.length));
       const nextMatrix: Record<string, boolean> = {};
       for (const item of instList) {
-        const matched = catList.find((c) => c.name === item.skill || c.name === item.dirName);
+        const matched = catList.find((c) => c.name === (item.dirName ?? item.skill));
         if (matched) nextMatrix[cellKey(matched.name, item.agent)] = true;
       }
       setMatrix(nextMatrix);
-    } catch {
-      setCatalog([]);
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : "读取 Skill 状态失败，请重新打开本页");
     }
   }
 
@@ -272,6 +271,15 @@ export function Extensions({ groups }: StudioProps) {
     void refreshHub();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [demoView]);
+
+  useEffect(() => {
+    if (!plan?.changes.length) return;
+    const timer = window.setTimeout(() => {
+      setPlan(null);
+      setMessage("预览已过期，重新生成后可继续同步");
+    }, Math.max(0, Date.parse(plan.expiresAt) - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [plan]);
 
   const conflictGroups = useMemo(() => {
     const byName = new Map<string, SkillRow[]>();
@@ -344,6 +352,7 @@ export function Extensions({ groups }: StudioProps) {
   }
 
   async function adoptItems(items: Array<SkillRow & { aliasName?: string }>) {
+    setPlan(null);
     if (!items.length) {
       setMessage("请先勾选要纳管到 Kivo 托管仓的 Skill");
       return;
@@ -385,17 +394,26 @@ export function Extensions({ groups }: StudioProps) {
   }
 
   async function removeFromCatalog(name: string) {
+    setPlan(null);
     if (demoView) {
       setCatalog((list) => list.filter((x) => x.name !== name));
       setMessage(`已从 Kivo 托管仓移除 ${name}（原 Agent 目录未改动）`);
       return;
     }
-    const next = await desktop!.skills!("remove-managed", { name });
-    setCatalog(Array.isArray(next) ? next : catalog.filter((x) => x.name !== name));
-    setMessage(`已从 Kivo 托管仓移除 ${name}，已分发到各 Agent 的文件保持原状`);
+    setBusy(true);
+    try {
+      const next = await desktop!.skills!("remove-managed", { name });
+      setCatalog(next);
+      setMessage(`已从 Kivo 托管仓移除 ${name}，已分发到各 Agent 的文件保持原状`);
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : "移除托管失败");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function generatePreview() {
+    setPlan(null);
     if (!catalog.length) {
       setMessage("托管仓暂无 Skill，请先扫描并纳管至少一项");
       return;
@@ -443,6 +461,7 @@ export function Extensions({ groups }: StudioProps) {
       setPlan({
         id: "demo-plan",
         createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 180_000).toISOString(),
         changes: demoChanges,
         summary: {
           add: demoChanges.filter((c) => c.action === "add").length,
@@ -455,7 +474,8 @@ export function Extensions({ groups }: StudioProps) {
     }
     setBusy(true);
     try {
-      const out = (await desktop!.skills!("plan", { skills: catalog, bindings, current: installed })) as SyncPlan;
+      const skills = catalog.map(({ name, sha256 }) => ({ name, sha256 }));
+      const out = (await desktop!.skills!("plan", { skills, bindings })) as SyncPlan;
       setPlan(out);
       setMessage(
         out?.changes?.length
@@ -479,11 +499,11 @@ export function Extensions({ groups }: StudioProps) {
     }
     setBusy(true);
     try {
-      const res = await desktop!.skills!("sync", { confirmed: true, changes: plan.changes });
       setPlan(null);
+      const res = await desktop!.skills!("sync", { ...plan, confirmed: true });
       setHasReceipt(Boolean(res?.receipt?.operations?.length));
+      setMessage(`已同步 ${res?.operations?.length ?? 0} 项变更。撤销时如发现后续改动，将保留当前文件并提示冲突。`);
       await refreshHub();
-      setMessage(`已安全同步 ${res?.operations?.length ?? 0} 项变更；覆盖前快照已独立归档，可随时一键撤销`);
     } catch (e) {
       setMessage(e instanceof Error ? e.message : "同步失败");
     } finally {
@@ -492,6 +512,7 @@ export function Extensions({ groups }: StudioProps) {
   }
 
   async function handleRollback() {
+    setPlan(null);
     if (demoView) {
       setMatrix(DEMO_MATRIX);
       setHasReceipt(false);
@@ -501,8 +522,13 @@ export function Extensions({ groups }: StudioProps) {
     setBusy(true);
     try {
       const res = await desktop!.skills!("rollback", {});
+      if (!res?.ok) {
+        setMessage(res?.message || "撤销失败，请检查目标目录和备份");
+        return;
+      }
+      const saved = res.retained?.length ? `。撤销前的文件已另存至 ${res.retained.join("、")}` : "";
+      setMessage(res.restored ? `已回滚最近一次同步，共恢复 ${res.restored} 项目标目录${saved}` : "没有可撤销的同步");
       await refreshHub();
-      setMessage(`已回滚最近一次同步，共恢复 ${res?.restored ?? 0} 项目标目录`);
     } catch (e) {
       setMessage(e instanceof Error ? e.message : "撤销失败");
     } finally {
@@ -676,12 +702,14 @@ export function Extensions({ groups }: StudioProps) {
                               className={`matrix-toggle${checked ? " on" : ""}`}
                               aria-label={`为 ${agentMeta(a).name} ${checked ? "关闭" : "启用"} ${s.name}`}
                               aria-pressed={checked}
-                              onClick={() =>
+                              disabled={busy}
+                              onClick={() => {
+                                setPlan(null);
                                 setMatrix((prev) => ({
                                   ...prev,
                                   [cellKey(s.name, a)]: !prev[cellKey(s.name, a)],
-                                }))
-                              }
+                                }));
+                              }}
                             >
                               {checked && <Check size={14} />}
                             </button>
@@ -694,6 +722,7 @@ export function Extensions({ groups }: StudioProps) {
                           className="btn icon sm ghost"
                           title="从 Kivo 托管仓移除（不删原 Agent 目录）"
                           aria-label={`移除托管 ${s.name}`}
+                          disabled={busy}
                           onClick={() => void removeFromCatalog(s.name)}
                         >
                           <Trash2 size={14} />
@@ -713,7 +742,7 @@ export function Extensions({ groups }: StudioProps) {
                 <div>
                   <strong>同步变更预览</strong>
                   <small className="dim" style={{ marginLeft: 10 }}>
-                    新增 {plan.summary?.add ?? 0} · 更新 {plan.summary?.update ?? 0} · 移除 {plan.summary?.remove ?? 0}（覆盖前自动备份到独立快照仓）
+                    新增 {plan.summary?.add ?? 0} · 更新 {plan.summary?.update ?? 0} · 移除 {plan.summary?.remove ?? 0} · 覆盖前自动备份 · 有效至 {new Date(plan.expiresAt).toLocaleTimeString()}
                   </small>
                 </div>
                 <div className="hstack" style={{ gap: 8 }}>

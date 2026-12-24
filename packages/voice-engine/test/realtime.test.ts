@@ -19,7 +19,8 @@ test("buildRealtimeConnectionSpec formats Qwen-Omni, OpenAI Realtime, and Gemini
   });
   assert.equal(qwen.flavor, "openai");
   assert.ok(qwen.url.includes("dashscope.aliyuncs.com/api-ws/v1/realtime"));
-  assert.ok(qwen.url.includes("model=qwen-omni-turbo-realtime"));
+  assert.ok(qwen.url.includes("model=qwen3.8-omni-flash-realtime"));
+  assert.equal(qwen.voice, "Tina");
   assert.equal(qwen.headers.Authorization, "Bearer sk-qwen-test");
   assert.equal(qwen.inputSampleRate, 16000);
 
@@ -144,6 +145,54 @@ test("RealtimeVoiceBridge handles OpenAI/Qwen-Omni wire audio, tool round-trip, 
     assert.ok(typeof probe.handshakeMs === "number");
   } finally {
     bridge.close("test_done");
+    await stopWss(wss);
+  }
+});
+
+test("RealtimeVoiceBridge handles Bailian session.created -> session.update -> session.updated and minimal fallback", async () => {
+  const { wss, port } = await startWss();
+  const seenUpdates: Array<Record<string, unknown>> = [];
+
+  wss.on("connection", (ws) => {
+    ws.send(JSON.stringify({ type: "session.created", session: { id: "s-bailian" } }));
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+      if (msg.type === "session.update") {
+        seenUpdates.push(msg);
+        if (seenUpdates.length === 1) {
+          // Simulate a strict endpoint rejecting extended fields once -> bridge should retry minimal setup
+          ws.send(JSON.stringify({ type: "error", error: { message: "unsupported field tools" } }));
+        } else {
+          ws.send(JSON.stringify({ type: "session.updated" }));
+        }
+      }
+    });
+  });
+
+  const spec = buildRealtimeConnectionSpec({
+    provider: "qwen-omni-realtime",
+    endpoint: `ws://127.0.0.1:${port}/api-ws/v1/realtime`,
+    model: "qwen3.8-omni-flash-realtime",
+    voice: "Tina",
+  });
+
+  const events: RealtimeBridgeEvent[] = [];
+  const bridge = new RealtimeVoiceBridge({
+    spec,
+    instructions: "你是 Kivo。",
+    onEvent: (ev) => events.push(ev),
+  });
+
+  try {
+    await bridge.connect(4000);
+    assert.equal(seenUpdates.length, 2);
+    const firstSession = seenUpdates[0].session as Record<string, unknown>;
+    assert.equal(firstSession.input_audio_format, "pcm");
+    assert.equal(firstSession.output_audio_format, "pcm");
+    assert.ok(firstSession.audio);
+    assert.ok(events.some((e) => e.type === "ready" && e.model === "qwen3.8-omni-flash-realtime"));
+  } finally {
+    bridge.close("bailian_test_done");
     await stopWss(wss);
   }
 });

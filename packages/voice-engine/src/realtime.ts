@@ -76,8 +76,8 @@ export const KIVO_REALTIME_TOOLS: RealtimeToolDeclaration[] = [
 const DEFAULT_ENDPOINTS: Record<RealtimeVoiceProvider, { url: string; model: string; voice: string; flavor: RealtimeWireFlavor }> = {
   "qwen-omni-realtime": {
     url: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
-    model: "qwen-omni-turbo-realtime",
-    voice: "Chelsie",
+    model: "qwen3.8-omni-flash-realtime",
+    voice: "Tina",
     flavor: "openai",
   },
   "openai-realtime": {
@@ -191,6 +191,8 @@ export interface RealtimeBridgeOptions {
 export class RealtimeVoiceBridge {
   private ws: SocketLike | null = null;
   private closed = false;
+  private sessionSetupSent = false;
+  private sessionFallbackTried = false;
   private assistantTextBuf = "";
   private readonly spec: RealtimeConnectionSpec;
   private readonly instructions: string;
@@ -246,8 +248,28 @@ export class RealtimeVoiceBridge {
 
       ws.on("open", () => {
         try {
-          this.sendSessionSetup();
-          if (this.spec.flavor === "openai") {
+          if (this.spec.flavor === "gemini") {
+            this.sendSessionSetup();
+            return;
+          }
+          // Alibaba Bailian Qwen-Omni expects session.update right after session.created.
+          // Send immediately for standard OpenAI/custom relays, or wait briefly for session.created on Qwen-Omni.
+          if (this.spec.provider === "qwen-omni-realtime") {
+            const fallbackTimer = setTimeout(() => {
+              if (!this.closed && !this.sessionSetupSent) {
+                this.sendSessionSetup();
+                this.onEvent({
+                  type: "ready",
+                  provider: this.spec.provider,
+                  model: this.spec.model,
+                  outputSampleRate: this.spec.outputSampleRate,
+                });
+                done();
+              }
+            }, 350);
+            fallbackTimer.unref?.();
+          } else {
+            this.sendSessionSetup();
             this.onEvent({
               type: "ready",
               provider: this.spec.provider,
@@ -256,7 +278,6 @@ export class RealtimeVoiceBridge {
             });
             done();
           }
-          // For Gemini Live, wait for setupComplete (or fallback resolve after 250ms if mock/open)
         } catch (err) {
           done(new RealtimeUnavailableError(err instanceof Error ? err.message : "初始化会话失败", "HANDSHAKE_FAILED"));
         }
@@ -282,6 +303,29 @@ export class RealtimeVoiceBridge {
           }
           this.handleGeminiMessage(msg);
         } else {
+          const msgType = String(msg.type ?? "");
+          if (msgType === "session.created" && !this.sessionSetupSent) {
+            this.sendSessionSetup();
+          } else if (msgType === "session.updated" && !settled) {
+            this.onEvent({
+              type: "ready",
+              provider: this.spec.provider,
+              model: this.spec.model,
+              outputSampleRate: this.spec.outputSampleRate,
+            });
+            done();
+          } else if (msgType === "error" && !settled) {
+            const errObj = msg.error as Record<string, unknown> | undefined;
+            const errMsg = String(errObj?.message ?? msg.message ?? "Realtime session rejected");
+            if (this.spec.provider === "qwen-omni-realtime" && !this.sessionFallbackTried) {
+              // Retry once with minimal Bailian session.update (in case a specific model/region rejects tools or audio fields)
+              this.sessionFallbackTried = true;
+              this.sendMinimalBailianSetup();
+              return;
+            }
+            done(new RealtimeUnavailableError(errMsg, "HANDSHAKE_FAILED"));
+            return;
+          }
           this.handleOpenAiMessage(msg);
         }
       });
@@ -312,6 +356,7 @@ export class RealtimeVoiceBridge {
   }
 
   private sendSessionSetup(): void {
+    this.sessionSetupSent = true;
     const silenceMs = EOT_SILENCE_MS[this.eotProfile]?.baseMs ?? 1000;
     if (this.spec.flavor === "gemini") {
       const modelName = this.spec.model.startsWith("models/") ? this.spec.model : `models/${this.spec.model}`;
@@ -349,6 +394,44 @@ export class RealtimeVoiceBridge {
       return;
     }
 
+    if (this.spec.provider === "qwen-omni-realtime") {
+      const isQwen35Or38 = /qwen3\.[58]/i.test(this.spec.model);
+      this.sendJson({
+        type: "session.update",
+        session: {
+          modalities: ["text", "audio"],
+          instructions: this.instructions,
+          voice: this.spec.voice,
+          input_audio_format: isQwen35Or38 ? "pcm" : "pcm16",
+          output_audio_format: isQwen35Or38 ? "pcm" : "pcm24",
+          ...(isQwen35Or38
+            ? {
+                audio: {
+                  input: { format: { type: "pcm", sample_rate: 16000 } },
+                  output: { format: { type: "pcm", sample_rate: 24000 } },
+                },
+              }
+            : {}),
+          turn_detection: {
+            type: "server_vad",
+            threshold: 0.5,
+            silence_duration_ms: silenceMs,
+          },
+          ...(this.tools.length
+            ? {
+                tools: this.tools.map((t) => ({
+                  type: "function",
+                  name: t.name,
+                  description: t.description,
+                  parameters: t.parameters,
+                })),
+              }
+            : {}),
+        },
+      });
+      return;
+    }
+
     this.sendJson({
       type: "session.update",
       session: {
@@ -370,6 +453,23 @@ export class RealtimeVoiceBridge {
           parameters: t.parameters,
         })),
         tool_choice: "auto",
+      },
+    });
+  }
+
+  private sendMinimalBailianSetup(): void {
+    const silenceMs = EOT_SILENCE_MS[this.eotProfile]?.baseMs ?? 1000;
+    this.sendJson({
+      type: "session.update",
+      session: {
+        modalities: ["text", "audio"],
+        instructions: this.instructions,
+        voice: this.spec.voice,
+        turn_detection: {
+          type: "server_vad",
+          threshold: 0.5,
+          silence_duration_ms: silenceMs,
+        },
       },
     });
   }

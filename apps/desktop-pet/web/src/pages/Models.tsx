@@ -34,12 +34,12 @@ const REALTIME_PRESETS: Array<{
 }> = [
   {
     id: "qwen-omni-realtime",
-    label: "阿里云百炼 Qwen-Omni",
+    label: "阿里云百炼 Qwen3.8-Omni",
     badge: "国内直连",
     endpoint: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
-    model: "qwen-omni-turbo-realtime",
-    voice: "Chelsie",
-    hint: "阿里云百炼原生端到端实时语音，国内直连低延迟",
+    model: "qwen3.8-omni-flash-realtime",
+    voice: "Tina",
+    hint: "阿里云百炼新一代全双工实时语音（若控制台分配了专属业务空间域名，替换上方 wss 地址即可）",
   },
   {
     id: "openai-realtime",
@@ -591,17 +591,22 @@ export function Models() {
             <div className="grid g-2" style={{ gap: 8 }}>
               <input
                 className="input mono"
-                placeholder="模型名（如 qwen-omni-turbo-realtime）"
+                placeholder="模型名（如 qwen3.8-omni-flash-realtime）"
                 value={rt.model}
                 onChange={(e) => setRt((x) => ({ ...x, model: e.target.value }))}
               />
               <input
                 className="input mono"
-                placeholder="音色（如 Chelsie / alloy / Aoede）"
+                placeholder="音色（如 Tina / Cherry / Chelsie / alloy）"
                 value={rt.voice}
                 onChange={(e) => setRt((x) => ({ ...x, voice: e.target.value }))}
               />
             </div>
+            {rt.provider === "qwen-omni-realtime" && (
+              <div className="muted" style={{ fontSize: 12, lineHeight: 1.5 }}>
+                百炼提示：新版 <code>qwen3.8-omni-flash-realtime</code> 若控制台提供了业务空间域名（<code>wss://&lt;WorkspaceId&gt;.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime</code>），直接贴入上方地址栏即可；默认音色 <code>Tina</code>（旧版 <code>qwen-omni-turbo-realtime</code> 用 <code>Chelsie</code>）。
+              </div>
+            )}
 
             {rtTestMsg && (
               <div style={{ fontSize: 12.5, color: rtTestMsg.ok ? "var(--ok)" : "var(--err)", fontWeight: 600 }}>

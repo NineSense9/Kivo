@@ -633,6 +633,14 @@ export class RealtimeVoiceBridge {
       return;
     }
     if (type === "response.done") {
+      const respObj = msg.response as { output?: Array<{ type?: string }> } | undefined;
+      const outputs = Array.isArray(respObj?.output) ? respObj!.output : [];
+      const isToolOnlyTurn =
+        outputs.length > 0 && outputs.every((item) => item?.type === "function_call");
+      if (isToolOnlyTurn && !this.assistantTextBuf.trim()) {
+        // Tool-call emission finished; spoken response will arrive after sendToolResult().
+        return;
+      }
       const fullText = this.assistantTextBuf.trim();
       this.assistantTextBuf = "";
       this.onEvent({ type: "response_done", fullText });

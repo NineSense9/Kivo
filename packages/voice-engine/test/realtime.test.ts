@@ -76,13 +76,19 @@ test("RealtimeVoiceBridge handles OpenAI/Qwen-Omni wire audio, tool round-trip, 
       if (msg.type === "conversation.item.create") {
         const item = msg.item as Record<string, unknown>;
         if (item.type === "message") {
-          // Trigger a tool call first
+          // Trigger a tool call + Bailian/OpenAI intermediate function_call-only response.done
           ws.send(
             JSON.stringify({
               type: "response.function_call_arguments.done",
               call_id: "call_1",
               name: "get_cluster_status",
               arguments: "{}",
+            }),
+          );
+          ws.send(
+            JSON.stringify({
+              type: "response.done",
+              response: { status: "completed", output: [{ type: "function_call" }] },
             }),
           );
         } else if (item.type === "function_call_output") {

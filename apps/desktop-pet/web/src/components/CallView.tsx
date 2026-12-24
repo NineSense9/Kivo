@@ -698,6 +698,7 @@ export function CallView({
           wsReadyRef.current = false;
           if (wsRef.current === ws) wsRef.current = null;
         };
+        return;
       } catch {
         wsReadyRef.current = false;
       }

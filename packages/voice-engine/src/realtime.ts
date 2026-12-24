@@ -71,6 +71,47 @@ export const KIVO_REALTIME_TOOLS: RealtimeToolDeclaration[] = [
       required: ["adapterType", "prompt"],
     },
   },
+  {
+    name: "list_desktop_windows",
+    description: "查看指定电脑上当前打开的可见桌面软件窗口（如微信、浏览器、记事本、创作发布工具等）。",
+    parameters: {
+      type: "object",
+      properties: {
+        nodeId: { type: "string", description: "目标电脑名称或 nodeId（留空则选当前唯一在线电脑）" },
+      },
+    },
+  },
+  {
+    name: "start_cua_workflow",
+    description:
+      "在指定电脑的已打开窗口中启动受控桌面操控工作流（如微信文件传输助手预填草稿、作品发布草稿预填、GUI报错定位）。任何发送/发布/删除等不可逆步骤都会自动停在确认闸口等待人工批准。",
+    parameters: {
+      type: "object",
+      properties: {
+        nodeId: { type: "string", description: "目标电脑名称或 nodeId" },
+        templateId: {
+          type: "string",
+          enum: ["wechat-file-transfer", "creator-publish-gate", "desktop-draft-fill", "gui-error-locator"],
+          description: "受控工作流模板",
+        },
+        windowTitleHint: { type: "string", description: "目标窗口标题或进程关键字（如 微信、记事本、创作中心）" },
+        draftText: { type: "string", description: "需要预填的文字草稿" },
+        draftTitle: { type: "string", description: "可选的作品标题" },
+        attachmentPath: { type: "string", description: "可选的本地附件绝对路径" },
+      },
+      required: ["templateId", "windowTitleHint"],
+    },
+  },
+  {
+    name: "emergency_stop_cua",
+    description: "当用户口头要求停止、别动、急停或撤权桌面操控时立即调用，立刻冻结全部设备的桌面自动化并撤销窗口授权。",
+    parameters: {
+      type: "object",
+      properties: {
+        reason: { type: "string", description: "停止原因" },
+      },
+    },
+  },
 ];
 
 const DEFAULT_ENDPOINTS: Record<RealtimeVoiceProvider, { url: string; model: string; voice: string; flavor: RealtimeWireFlavor }> = {

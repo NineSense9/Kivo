@@ -1,0 +1,242 @@
+/* ============ Kivo v0.8.0 Controlled Windows CUA Studio ============ */
+
+.cua-grid {
+  display: grid;
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.btn.cua-stop-btn,
+.app[data-surface="light"] .btn.cua-stop-btn {
+  background: #dc2626 !important;
+  color: #ffffff !important;
+  border-color: #b91c1c !important;
+  font-weight: 700;
+}
+
+.btn.cua-stop-btn:hover,
+.app[data-surface="light"] .btn.cua-stop-btn:hover {
+  background: #b91c1c !important;
+  color: #ffffff !important;
+}
+
+.cua-win-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.cua-win-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-1);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.cua-win-item:hover {
+  border-color: var(--line-2);
+}
+
+.cua-win-item.on {
+  border-color: var(--run);
+  box-shadow: inset 0 0 0 1px var(--run);
+  background: color-mix(in srgb, var(--run) 7%, var(--bg-2));
+}
+
+.cua-win-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-0);
+}
+
+.cua-win-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+}
+
+.cua-tree-box {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-1);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cua-controls-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 156px;
+  overflow-y: auto;
+}
+
+.cua-ctrl-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-1);
+  color: var(--text-1);
+  max-width: 100%;
+}
+
+.cua-ctrl-tag em {
+  font-style: normal;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.cua-ctrl-tag.is-pwd {
+  border-color: color-mix(in srgb, var(--warn) 38%, transparent);
+  color: var(--warn);
+}
+
+.cua-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cua-step-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-1);
+  font-size: 12.5px;
+}
+
+.cua-step-row.is-commit {
+  border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+  background: color-mix(in srgb, var(--warn) 8%, var(--bg-1));
+}
+
+.cua-step-num {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  background: var(--bg-3);
+  color: var(--text-1);
+  flex-shrink: 0;
+}
+
+.cua-gate-card {
+  padding: 16px;
+  border-radius: 14px;
+  border: 1.5px solid color-mix(in srgb, var(--warn) 55%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-2));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cua-gate-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 800;
+  font-size: 14px;
+  color: var(--warn);
+}
+
+.cua-receipt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cua-receipt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-1);
+  font-size: 12px;
+}
+
+.cua-step-row > .pill,
+.cua-receipt-row > .pill {
+  flex-shrink: 0;
+}
+
+[data-surface="light"] .cua-win-item,
+[data-surface="light"] .cua-ctrl-tag,
+[data-surface="light"] .cua-step-row,
+[data-surface="light"] .cua-receipt-row {
+  background: #f8fafc;
+  border-color: #e2e8f0;
+}
+
+[data-surface="light"] .cua-win-item.on {
+  background: #eff6ff;
+  border-color: #3b82f6;
+}
+
+[data-surface="light"] .cua-step-row.is-commit,
+[data-surface="light"] .cua-gate-card {
+  background: #fffbeb;
+  border-color: #f59e0b;
+}
+
+[data-surface="light"] .cua-gate-head {
+  color: #b45309;
+}
+
+[data-surface="light"] .cua-step-num {
+  background: #e2e8f0;
+  color: #1e293b;
+}
+
+[data-surface="light"] .cua-grid .pill.warn {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b55;
+}
+
+[data-surface="light"] .cua-grid .pill.ok {
+  background: #dcfce7;
+  color: #166534;
+  border: 1px solid #22c55e44;
+}
+
+[data-surface="light"] .cua-ctrl-tag.is-pwd {
+  background: #fffbeb;
+  border-color: #d97706;
+  color: #92400e;
+}
+
+@media (max-width: 960px) {
+  .cua-grid {
+    grid-template-columns: 1fr;
+  }
+}

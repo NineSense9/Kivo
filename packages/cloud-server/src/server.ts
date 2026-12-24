@@ -1049,7 +1049,151 @@ export class KivoCloudServer {
       };
     }
 
+    if (name === "emergency_stop_cua") {
+      const stopped = await this.emergencyStopAllCua(String(args.reason ?? "用户语音口头急停"));
+      const summary =
+        stopped.totalStopped > 0
+          ? `已立即急停 ${stopped.totalStopped} 个桌面操控任务并撤销窗口授权`
+          : "已向全部在线电脑广播桌面操控急停与撤权";
+      return {
+        result: { ok: true, ...stopped, summary },
+        notice: { type: "cua_stop", ok: true, status: "stopped", summary },
+      };
+    }
+
+    if (name === "list_desktop_windows") {
+      const rawNode = typeof args.nodeId === "string" ? args.nodeId.trim() : "";
+      const onlineNodes = [...this.nodes.values()].filter(
+        (n) =>
+          n.online &&
+          (!rawNode ||
+            n.nodeId.toLowerCase() === rawNode.toLowerCase() ||
+            n.displayName.toLowerCase() === rawNode.toLowerCase()),
+      );
+      if (onlineNodes.length !== 1) {
+        return {
+          result: {
+            ok: false,
+            error:
+              onlineNodes.length === 0
+                ? "未找到匹配的在线电脑"
+                : `有多台在线电脑（${onlineNodes.map((n) => n.displayName).join("、")}），请说明要查看哪台`,
+          },
+        };
+      }
+      const target = onlineNodes[0];
+      const rpc = await this.requestNodeRpc(target.nodeId, "cua_windows", {});
+      if (rpc.error) return { result: { ok: false, error: rpc.error } };
+      const data = rpc.result as { desktopLocked?: boolean; windows?: Array<{ hwnd: string; pid: number; processName: string; title: string }> };
+      return {
+        result: {
+          ok: true,
+          nodeId: target.nodeId,
+          displayName: target.displayName,
+          desktopLocked: Boolean(data?.desktopLocked),
+          windows: (data?.windows ?? []).slice(0, 12).map((w) => ({
+            hwnd: w.hwnd,
+            pid: w.pid,
+            processName: w.processName,
+            title: w.title,
+          })),
+        },
+      };
+    }
+
+    if (name === "start_cua_workflow") {
+      const rawNode = typeof args.nodeId === "string" ? args.nodeId.trim() : "";
+      const templateId = String(args.templateId ?? "desktop-draft-fill").trim();
+      const hint = String(args.windowTitleHint ?? "").trim().toLowerCase();
+      const onlineNodes = [...this.nodes.values()].filter(
+        (n) =>
+          n.online &&
+          (!rawNode ||
+            n.nodeId.toLowerCase() === rawNode.toLowerCase() ||
+            n.displayName.toLowerCase() === rawNode.toLowerCase()),
+      );
+      if (onlineNodes.length !== 1) {
+        const msg =
+          onlineNodes.length === 0
+            ? "未找到匹配的在线电脑"
+            : `找到多台在线电脑（${onlineNodes.map((n) => n.displayName).join("、")}），请明确要操控哪台`;
+        return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "denied", summary: msg } };
+      }
+      const target = onlineNodes[0];
+      const evalRes = evaluatePolicy(this.policy, {
+        nodeId: target.nodeId,
+        adapterType: "cua",
+        actionClass: "desktop_cua",
+        command: `${templateId} ${String(args.draftText ?? "")}`,
+      });
+      if (evalRes.decision === "deny") {
+        const msg = `桌面操控被权限策略拦截：${evalRes.reason}`;
+        return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "denied", summary: msg } };
+      }
+
+      const winRpc = await this.requestNodeRpc(target.nodeId, "cua_windows", {});
+      if (winRpc.error) {
+        return { result: { ok: false, error: winRpc.error } };
+      }
+      const winData = winRpc.result as { desktopLocked?: boolean; windows?: Array<{ hwnd: string; pid: number; processName: string; title: string }> };
+      if (winData?.desktopLocked) {
+        const msg = `${target.displayName} 当前处于锁屏状态，无法执行桌面操控`;
+        return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "denied", summary: msg } };
+      }
+      const matched = (winData?.windows ?? []).find(
+        (w) => w.title.toLowerCase().includes(hint) || w.processName.toLowerCase().includes(hint),
+      );
+      if (!matched) {
+        const msg = `在 ${target.displayName} 上未找到包含「${args.windowTitleHint}」的已打开窗口`;
+        return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "denied", summary: msg } };
+      }
+      const startRpc = await this.requestNodeRpc(target.nodeId, "cua_start", {
+        cua: {
+          hwnd: matched.hwnd,
+          pid: matched.pid,
+          templateId,
+          draftText: typeof args.draftText === "string" ? args.draftText : undefined,
+          draftTitle: typeof args.draftTitle === "string" ? args.draftTitle : undefined,
+          attachmentPath: typeof args.attachmentPath === "string" ? args.attachmentPath : undefined,
+          includeCommitStep: true,
+        },
+      });
+      if (startRpc.error || !startRpc.result) {
+        const msg = startRpc.error || "桌面操控启动失败";
+        return { result: { ok: false, error: msg }, notice: { type: "cua", ok: false, status: "error", summary: msg } };
+      }
+      const run = startRpc.result as { runId: string; state: string; pendingCommitStep?: { label: string } };
+      const waiting = run.state === "waiting_commit_approval";
+      const summary = waiting
+        ? `已在 ${target.displayName}「${matched.title}」完成草稿预填，正停在「${run.pendingCommitStep?.label ?? "最终提交"}」等待你在桌面操控台确认`
+        : `已在 ${target.displayName}「${matched.title}」完成受控桌面操作（状态：${run.state}）`;
+      return {
+        result: { ok: true, runId: run.runId, state: run.state, nodeId: target.nodeId, windowTitle: matched.title, summary },
+        notice: {
+          type: "cua",
+          ok: true,
+          status: waiting ? "requires_approval" : "dispatched",
+          summary,
+        },
+      };
+    }
+
     return { result: { ok: false, error: `Unknown voice tool: ${name}` } };
+  }
+
+  async emergencyStopAllCua(reason = "全局一键急停"): Promise<{ totalStopped: number; perNode: Record<string, number> }> {
+    const perNode: Record<string, number> = {};
+    let totalStopped = 0;
+    const onlineIds = [...this.nodeSockets.keys()];
+    await Promise.all(
+      onlineIds.map(async (nodeId) => {
+        const out = await this.requestNodeRpc(nodeId, "cua_revoke", { cua: { reason } });
+        const count = Number((out.result as { stopped?: number } | undefined)?.stopped ?? 0);
+        perNode[nodeId] = count;
+        totalStopped += count;
+      }),
+    );
+    return { totalStopped, perNode };
   }
 
   private buildChatSystemPrompt(): string {
@@ -1685,7 +1829,7 @@ export class KivoCloudServer {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(requestId);
         resolve({ error: "Timed out waiting for node response" });
-      }, method==="existing_files"?60000:method==="collect_file"?20000:8000);
+      }, method==="existing_files"?60000:method==="collect_file"||method==="cua_start"||method==="cua_approve"||method==="cua_inspect"?25000:8000);
       this.pendingRpc.set(requestId, { socket: sock, resolve: (msg) => {
         clearTimeout(timer);
         resolve(msg);
@@ -2312,6 +2456,72 @@ export class KivoCloudServer {
           if (out.error) sendJson(res, 502, { error: out.error });
           else if (!out.result) sendJson(res, 404, { error: "Quota not supported" });
           else sendJson(res, 200, out.result);
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/cua/emergency-stop") {
+          const body = (await readJsonBody(req)) as { reason?: string };
+          const result = await this.emergencyStopAllCua(body?.reason || "控制台全局一键急停");
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+
+        const cuaWinMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/cua\/windows$/);
+        if (req.method === "GET" && cuaWinMatch) {
+          const out = await this.requestNodeRpc(decodeURIComponent(cuaWinMatch[1]), "cua_windows", {});
+          if (out.error) sendJson(res, 502, { error: out.error });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const cuaInspectMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/cua\/inspect$/);
+        if (req.method === "POST" && cuaInspectMatch) {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const out = await this.requestNodeRpc(decodeURIComponent(cuaInspectMatch[1]), "cua_inspect", { cua: body });
+          if (out.error) sendJson(res, 502, { error: out.error });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const cuaRunsMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/cua\/runs$/);
+        if (req.method === "GET" && cuaRunsMatch) {
+          const out = await this.requestNodeRpc(decodeURIComponent(cuaRunsMatch[1]), "cua_runs", {});
+          if (out.error) sendJson(res, 502, { error: out.error });
+          else sendJson(res, 200, { runs: out.result ?? [] });
+          return;
+        }
+
+        const cuaRunStartMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/cua\/run$/);
+        if (req.method === "POST" && cuaRunStartMatch) {
+          const nodeId = decodeURIComponent(cuaRunStartMatch[1]);
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const evalRes = evaluatePolicy(this.policy, {
+            nodeId,
+            adapterType: "cua",
+            actionClass: "desktop_cua",
+            command: String(body.draftText ?? body.workflowTitle ?? body.templateId ?? ""),
+          });
+          if (evalRes.decision === "deny") {
+            sendJson(res, 403, { error: `桌面操控被权限策略拒绝：${evalRes.reason}` });
+            return;
+          }
+          const out = await this.requestNodeRpc(nodeId, "cua_start", { cua: body });
+          if (out.error) sendJson(res, 409, { error: out.error });
+          else sendJson(res, 200, { ok: true, run: out.result });
+          return;
+        }
+
+        const cuaRunActionMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/cua\/runs\/([^/]+)\/(approve|stop)$/);
+        if (req.method === "POST" && cuaRunActionMatch) {
+          const nodeId = decodeURIComponent(cuaRunActionMatch[1]);
+          const runId = decodeURIComponent(cuaRunActionMatch[2]);
+          const act = cuaRunActionMatch[3];
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const out = await this.requestNodeRpc(nodeId, act === "approve" ? "cua_approve" : "cua_stop", {
+            cua: { ...body, runId },
+          });
+          if (out.error) sendJson(res, 409, { error: out.error });
+          else sendJson(res, 200, { ok: true, run: out.result });
           return;
         }
 

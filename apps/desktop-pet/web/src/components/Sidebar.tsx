@@ -20,6 +20,7 @@ import {
   LayoutDashboard,
   MessageSquareText,
   MonitorSmartphone,
+  MousePointerClick,
   Send,
   Settings2,
   ShieldCheck,
@@ -234,6 +235,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
             approvals > 0 ? <span className="nav-badge">{approvals}</span> : undefined,
           )}
           {item("chat", "对话与呼叫", <MessageSquareText />)}
+          {item("cua", "桌面操控", <MousePointerClick />)}
 
           <div className="sb-section">
             <span>资源</span>

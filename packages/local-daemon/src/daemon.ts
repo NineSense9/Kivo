@@ -35,6 +35,7 @@ import {
 } from "@kivo/protocol";
 import { DispatchJournal, fingerprint, unknownDispatch } from "./receipts.js";
 import { extractAgentIcons, ICON_DIR } from "./icons.js";
+import { LocalCuaController, type CuaBridgeExecutor, type StartCuaRunInput } from "./cua.js";
 
 export interface KivoDaemonOptions {
   port?: number;
@@ -49,6 +50,7 @@ export interface KivoDaemonOptions {
   adapters?: AgentAdapter[];
   cloudUrl?: string;
   cloudToken?: string;
+  cuaExecutor?: CuaBridgeExecutor;
 }
 
 interface PersistedNodeConfig {
@@ -191,6 +193,7 @@ export class KivoLocalDaemon {
   private cloudUrl?: string;
   private cloudToken?: string;
   private stopped = false;
+  readonly cua: LocalCuaController;
 
   constructor(options: KivoDaemonOptions = {}) {
     this.host = options.host ?? "127.0.0.1";
@@ -229,6 +232,13 @@ export class KivoLocalDaemon {
     for (const adapter of options.adapters ?? []) {
       this.adapters.set(adapter.type, adapter);
     }
+    this.cua = new LocalCuaController({
+      nodeId: this.nodeId,
+      executor: options.cuaExecutor,
+      onChange: () => {
+        this.broadcastSnapshot();
+      },
+    });
   }
 
   registerAdapter(adapter: AgentAdapter): void {
@@ -1248,7 +1258,34 @@ export class KivoLocalDaemon {
                 ? { attemptId:msg.params.attemptId, receipt:this.lookupDispatch(msg.params.attemptId,msg.params.adapterType) }
               : msg.method === "stop_worker"
                 ? await this.stopWorker(msg.params)
-                : msg.method === "list_dirs"
+                : msg.method === "cua_windows"
+                ? await this.cua.listWindows()
+              : msg.method === "cua_inspect"
+                ? await this.cua.inspectWindow(
+                    String(msg.params.cua?.hwnd ?? ""),
+                    Number(msg.params.cua?.pid ?? 0),
+                    Number(msg.params.cua?.maxNodes ?? 100),
+                  )
+              : msg.method === "cua_runs"
+                ? this.cua.listRuns()
+              : msg.method === "cua_start"
+                ? await (async () => {
+                    const evalRes = evaluatePolicy(this.policy, {
+                      nodeId: this.nodeId,
+                      adapterType: "cua",
+                      actionClass: "desktop_cua",
+                      command: String(msg.params.cua?.draftText ?? msg.params.cua?.workflowTitle ?? ""),
+                    });
+                    if (evalRes.decision === "deny") throw Error(`CUA denied by local policy: ${evalRes.reason}`);
+                    return this.cua.startRun((msg.params.cua ?? {}) as unknown as StartCuaRunInput);
+                  })()
+              : msg.method === "cua_approve"
+                ? await this.cua.approveCommit(String(msg.params.cua?.runId ?? ""), Boolean(msg.params.cua?.allow))
+              : msg.method === "cua_stop"
+                ? this.cua.stopRun(String(msg.params.cua?.runId ?? ""), String(msg.params.cua?.reason ?? "云端急停"))
+              : msg.method === "cua_revoke"
+                ? { stopped: this.cua.emergencyStopAll(String(msg.params.cua?.reason ?? "全局一键急停")) }
+              : msg.method === "list_dirs"
                 ? await this.listDirectories(msg.params.dirPath)
                 : msg.method === "quota"
                   ? await this.getQuota(msg.params.adapterType ?? "")
@@ -1272,6 +1309,8 @@ export class KivoLocalDaemon {
       clearInterval(meter);
       if (this.cloudWs !== ws) return;
       this.cloudConnected = false;
+      // R30/v0.8.0 safety invariant: disconnect stops active CUA immediately; reconnect never auto-resumes!
+      this.cua.emergencyStopAll("与主控连接断开，已自动停止桌面操控");
       if (this.cloudHeartbeatTimer) clearInterval(this.cloudHeartbeatTimer);
       this.broadcastSnapshot();
       if (!this.stopped && code !== 4002) {
@@ -1293,6 +1332,7 @@ export class KivoLocalDaemon {
     if (this.cloudUrl && (!this.cloudConnected || this.cloudWs?.readyState !== WebSocket.OPEN))
       return "主控连接中断，等待恢复";
     if (this.collecting || this.fileSource?.busy) return "等待文件取回结束";
+    if (this.cua.hasActiveRun()) return "等待桌面受控操控结束";
     if (this.launching || [...this.dispatchReceipts.values()].some(r => !r.settled)) return "正在启动任务";
     if (this.heldTasks.size) return "等待本机审批";
     for (const adapter of this.adapters.values()) if (adapter.hasActiveWork?.()) return "本机 Agent 正在执行任务";
@@ -1448,6 +1488,63 @@ export class KivoLocalDaemon {
           return;
         }
 
+        if (req.method === "GET" && url.pathname === "/api/cua/windows") {
+          const result = await this.cua.listWindows();
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/cua/inspect") {
+          const body = (await readJsonBody(req)) as { hwnd?: string; pid?: number; maxNodes?: number };
+          const result = await this.cua.inspectWindow(String(body.hwnd ?? ""), Number(body.pid ?? 0), Number(body.maxNodes ?? 100));
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/cua/runs") {
+          sendJson(res, 200, { runs: this.cua.listRuns() });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/cua/run") {
+          const body = (await readJsonBody(req)) as StartCuaRunInput;
+          const evalRes = evaluatePolicy(this.policy, {
+            nodeId: this.nodeId,
+            adapterType: "cua",
+            actionClass: "desktop_cua",
+            command: String(body.draftText ?? body.workflowTitle ?? ""),
+          });
+          if (evalRes.decision === "deny") {
+            sendJson(res, 403, { error: `桌面操控被策略拒绝：${evalRes.reason}` });
+            return;
+          }
+          const run = await this.cua.startRun(body);
+          sendJson(res, 200, { ok: true, run });
+          return;
+        }
+
+        const cuaApproveMatch = url.pathname.match(/^\/api\/cua\/runs\/([^/]+)\/approve$/);
+        if (req.method === "POST" && cuaApproveMatch) {
+          const body = (await readJsonBody(req)) as { allow?: boolean };
+          const run = await this.cua.approveCommit(decodeURIComponent(cuaApproveMatch[1]), Boolean(body.allow));
+          sendJson(res, 200, { ok: true, run });
+          return;
+        }
+
+        const cuaStopMatch = url.pathname.match(/^\/api\/cua\/runs\/([^/]+)\/stop$/);
+        if (req.method === "POST" && cuaStopMatch) {
+          const body = (await readJsonBody(req)) as { reason?: string };
+          const run = this.cua.stopRun(decodeURIComponent(cuaStopMatch[1]), body.reason || "本机一键急停");
+          sendJson(res, 200, { ok: true, run });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/cua/revoke") {
+          const stopped = this.cua.emergencyStopAll("本机全局撤权与急停");
+          sendJson(res, 200, { ok: true, stopped });
+          return;
+        }
+
         if (req.method === "GET" && url.pathname === "/api/fs/dirs") {
           const result = await this.listDirectories(url.searchParams.get("path") ?? undefined);
           sendJson(res, 200, result);
@@ -1548,6 +1645,7 @@ export class KivoLocalDaemon {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.cua.emergencyStopAll("本机节点停止");
     this.generation++;
     this.collectionEpoch=crypto.randomUUID();
     this.grants.clear();

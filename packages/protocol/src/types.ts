@@ -677,9 +677,32 @@ export type WireMessage =
   | {
       type: "rpc_request";
       requestId: string;
-      method: "session_detail" | "quota" | "list_dirs" | "stop_worker" | "dispatch_receipt" | "collect_file" | "renew_file" | "existing_files";
-      params: { packet?:string; adapterType?: AgentAdapterType; sessionId?: string; dirPath?: string; approvalId?: string; attemptId?: string;
-        renewal?: {receiver:string;workspacePath:string;rule:ArtifactRule} };
+      method:
+        | "session_detail"
+        | "quota"
+        | "list_dirs"
+        | "stop_worker"
+        | "dispatch_receipt"
+        | "collect_file"
+        | "renew_file"
+        | "existing_files"
+        | "cua_windows"
+        | "cua_inspect"
+        | "cua_start"
+        | "cua_approve"
+        | "cua_stop"
+        | "cua_runs"
+        | "cua_revoke";
+      params: {
+        packet?: string;
+        adapterType?: AgentAdapterType;
+        sessionId?: string;
+        dirPath?: string;
+        approvalId?: string;
+        attemptId?: string;
+        renewal?: { receiver: string; workspacePath: string; rule: ArtifactRule };
+        cua?: Record<string, unknown>;
+      };
     }
   | {
       type: "rpc_response";

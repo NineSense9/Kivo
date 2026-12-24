@@ -21,6 +21,7 @@ import { Dispatch } from "../pages/Dispatch";
 import { Approvals } from "../pages/Approvals";
 import { Chat } from "../pages/Chat";
 import { Devices } from "../pages/Devices";
+import { CuaStudio } from "../pages/CuaStudio";
 import { Models } from "../pages/Models";
 import { Policy } from "../pages/Policy";
 import { Alerts } from "../pages/Alerts";
@@ -50,6 +51,7 @@ const TITLES: Record<string, string> = {
   dispatch: "派发任务",
   approvals: "审批中心",
   chat: "对话与呼叫",
+  cua: "桌面操控",
   devices: "设备中心",
   models: "模型与语音接入",
   policy: "权限策略",
@@ -170,6 +172,9 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
     case "chat":
       content = <Chat onCall={() => setCalling(true)} navigate={navigate} />;
       break;
+    case "cua":
+      content = <CuaStudio />;
+      break;
     case "devices":
       content = <Devices navigate={navigate} manage={() => setManagingAgents(true)} />;
       break;
@@ -239,6 +244,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
               "pilot",
               "tasks",
               "deliveries",
+              "cua",
             ].includes(page) && (
               <div className="page-inner" style={{ animation: "none" }}>
                 <div className="banner info">

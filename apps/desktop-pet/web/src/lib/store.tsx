@@ -201,6 +201,13 @@ export interface KivoContextValue {
   reviewHive: (hiveId: string) => Promise<boolean>;
   addHiveBlackboard: (hiveId: string, content: string, author?: string) => Promise<boolean>;
   hiveWorkerAction: (hiveId: string, workerId: string, action: "launch" | "abort") => Promise<boolean>;
+  cuaWindows: (nodeId: string) => Promise<import("../../../../../packages/protocol/src/cua").CuaWindowListResult>;
+  cuaInspect: (nodeId: string, hwnd: string, pid: number) => Promise<import("../../../../../packages/protocol/src/cua").CuaTreeSnapshot>;
+  cuaRuns: (nodeId: string) => Promise<import("../../../../../packages/protocol/src/cua").CuaRunSnapshot[]>;
+  cuaStartRun: (nodeId: string, payload: Record<string, unknown>) => Promise<{ ok: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>;
+  cuaApproveCommit: (nodeId: string, runId: string, allow: boolean) => Promise<{ ok: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>;
+  cuaStopRun: (nodeId: string, runId: string, reason?: string) => Promise<{ ok: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>;
+  cuaEmergencyStop: (reason?: string) => Promise<{ ok: boolean; totalStopped: number }>;
 }
 
 const Ctx = createContext<KivoContextValue | null>(null);
@@ -1231,6 +1238,198 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     [cloudLink, settings.cloudUrl, cloudHeaders]
   );
 
+  const cuaWindows = useCallback(
+    async (nodeId: string) => {
+      if (isDemo) {
+        return {
+          nodeId,
+          desktopLocked: false,
+          capturedAt: new Date().toISOString(),
+          windows: [
+            { hwnd: "0x1a02f4", pid: 4820, processName: "WeChat.exe", title: "微信", bounds: { x: 180, y: 120, width: 980, height: 680 }, isForeground: true, isMinimized: false },
+            { hwnd: "0x2b04c8", pid: 9120, processName: "msedge.exe", title: "创作者中心 - 发布作品", bounds: { x: 120, y: 80, width: 1280, height: 820 }, isForeground: false, isMinimized: false },
+            { hwnd: "0x3c08a0", pid: 6304, processName: "notepad.exe", title: "实验周报草稿.md - 记事本", bounds: { x: 260, y: 160, width: 840, height: 560 }, isForeground: false, isMinimized: false },
+          ],
+        };
+      }
+      const enc = encodeURIComponent;
+      try {
+        if (isLocalNode(nodeId)) {
+          return await jsonFetch<import("../../../../../packages/protocol/src/cua").CuaWindowListResult>(`${settings.localUrl}/api/cua/windows`, undefined, 12000);
+        }
+        if (cloudLink === "online") {
+          return await jsonFetch<import("../../../../../packages/protocol/src/cua").CuaWindowListResult>(`${settings.cloudUrl}/api/nodes/${enc(nodeId)}/cua/windows`, { headers: cloudHeaders }, 15000);
+        }
+        return { nodeId, desktopLocked: false, capturedAt: new Date().toISOString(), windows: [], error: "目标设备未在线" };
+      } catch (e) {
+        return { nodeId, desktopLocked: false, capturedAt: new Date().toISOString(), windows: [], error: e instanceof Error ? e.message : "读取窗口失败" };
+      }
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
+  );
+
+  const cuaInspect = useCallback(
+    async (nodeId: string, hwnd: string, pid: number) => {
+      if (isDemo) {
+        return {
+          hwnd,
+          pid,
+          processName: hwnd === "0x1a02f4" ? "WeChat.exe" : "msedge.exe",
+          title: hwnd === "0x1a02f4" ? "微信" : "创作者中心 - 发布作品",
+          desktopLocked: false,
+          capturedAt: new Date().toISOString(),
+          totalNodes: 28,
+          redactedPasswords: 1,
+          controls: [
+            { refId: "c-1", controlType: "Edit", name: "搜索", automationId: "search_box", bounds: { x: 210, y: 150, width: 200, height: 28 }, enabled: true, focused: false, patterns: ["value"], depth: 2 },
+            { refId: "c-2", controlType: "ListItem", name: "文件传输助手", automationId: "session_filehelper", bounds: { x: 210, y: 200, width: 220, height: 56 }, enabled: true, focused: false, patterns: ["invoke", "selection"], depth: 3 },
+            { refId: "c-3", controlType: "Edit", name: "文件传输助手", automationId: "chat_input", bounds: { x: 460, y: 610, width: 640, height: 110 }, enabled: true, focused: true, patterns: ["value"], depth: 3 },
+            { refId: "c-4", controlType: "Button", name: "发送(S)", automationId: "send_btn", bounds: { x: 1020, y: 740, width: 82, height: 32 }, enabled: true, focused: false, patterns: ["invoke"], depth: 3 },
+          ],
+        };
+      }
+      const enc = encodeURIComponent;
+      const body = JSON.stringify({ hwnd, pid, maxNodes: 100 });
+      try {
+        if (isLocalNode(nodeId)) {
+          return await jsonFetch<import("../../../../../packages/protocol/src/cua").CuaTreeSnapshot>(`${settings.localUrl}/api/cua/inspect`, { method: "POST", body }, 20000);
+        }
+        if (cloudLink === "online") {
+          return await jsonFetch<import("../../../../../packages/protocol/src/cua").CuaTreeSnapshot>(`${settings.cloudUrl}/api/nodes/${enc(nodeId)}/cua/inspect`, { method: "POST", headers: cloudHeaders, body }, 25000);
+        }
+        return { hwnd, pid, processName: "", title: "", desktopLocked: false, capturedAt: new Date().toISOString(), totalNodes: 0, redactedPasswords: 0, controls: [], error: "设备未在线" };
+      } catch (e) {
+        return { hwnd, pid, processName: "", title: "", desktopLocked: false, capturedAt: new Date().toISOString(), totalNodes: 0, redactedPasswords: 0, controls: [], error: e instanceof Error ? e.message : "控件树读取失败" };
+      }
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
+  );
+
+  const cuaRuns = useCallback(
+    async (nodeId: string) => {
+      if (isDemo) return [];
+      const enc = encodeURIComponent;
+      try {
+        if (isLocalNode(nodeId)) {
+          const r = await jsonFetch<{ runs?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot[] }>(`${settings.localUrl}/api/cua/runs`, undefined, 10000);
+          return r.runs ?? [];
+        }
+        if (cloudLink === "online") {
+          const r = await jsonFetch<{ runs?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot[] }>(`${settings.cloudUrl}/api/nodes/${enc(nodeId)}/cua/runs`, { headers: cloudHeaders }, 12000);
+          return r.runs ?? [];
+        }
+      } catch {
+        /* ignore */
+      }
+      return [];
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
+  );
+
+  const cuaStartRun = useCallback(
+    async (nodeId: string, payload: Record<string, unknown>) => {
+      if (isDemo) return { ok: false, error: "演示模式不执行真实桌面点击" };
+      const enc = encodeURIComponent;
+      try {
+        if (isLocalNode(nodeId)) {
+          const r = await jsonFetch<{ ok?: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>(
+            `${settings.localUrl}/api/cua/run`,
+            { method: "POST", body: JSON.stringify(payload) },
+            25000
+          );
+          return { ok: Boolean(r.ok && r.run), run: r.run, error: r.error };
+        }
+        if (cloudLink === "online") {
+          const r = await jsonFetch<{ ok?: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>(
+            `${settings.cloudUrl}/api/nodes/${enc(nodeId)}/cua/run`,
+            { method: "POST", headers: cloudHeaders, body: JSON.stringify(payload) },
+            28000
+          );
+          return { ok: Boolean(r.ok && r.run), run: r.run, error: r.error };
+        }
+        return { ok: false, error: "目标设备未在线" };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "启动桌面操控失败" };
+      }
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
+  );
+
+  const cuaApproveCommit = useCallback(
+    async (nodeId: string, runId: string, allow: boolean) => {
+      if (isDemo) return { ok: false, error: "演示模式不支持提交" };
+      const enc = encodeURIComponent;
+      try {
+        if (isLocalNode(nodeId)) {
+          const r = await jsonFetch<{ ok?: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>(
+            `${settings.localUrl}/api/cua/runs/${enc(runId)}/approve`,
+            { method: "POST", body: JSON.stringify({ allow }) },
+            25000
+          );
+          return { ok: Boolean(r.ok && r.run), run: r.run, error: r.error };
+        }
+        if (cloudLink === "online") {
+          const r = await jsonFetch<{ ok?: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>(
+            `${settings.cloudUrl}/api/nodes/${enc(nodeId)}/cua/runs/${enc(runId)}/approve`,
+            { method: "POST", headers: cloudHeaders, body: JSON.stringify({ allow }) },
+            28000
+          );
+          return { ok: Boolean(r.ok && r.run), run: r.run, error: r.error };
+        }
+        return { ok: false, error: "设备未在线" };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "确认提交失败" };
+      }
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
+  );
+
+  const cuaStopRun = useCallback(
+    async (nodeId: string, runId: string, reason = "用户急停") => {
+      if (isDemo) return { ok: true };
+      const enc = encodeURIComponent;
+      try {
+        if (isLocalNode(nodeId)) {
+          const r = await jsonFetch<{ ok?: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>(
+            `${settings.localUrl}/api/cua/runs/${enc(runId)}/stop`,
+            { method: "POST", body: JSON.stringify({ reason }) },
+            10000
+          );
+          return { ok: Boolean(r.ok), run: r.run, error: r.error };
+        }
+        if (cloudLink === "online") {
+          const r = await jsonFetch<{ ok?: boolean; run?: import("../../../../../packages/protocol/src/cua").CuaRunSnapshot; error?: string }>(
+            `${settings.cloudUrl}/api/nodes/${enc(nodeId)}/cua/runs/${enc(runId)}/stop`,
+            { method: "POST", headers: cloudHeaders, body: JSON.stringify({ reason }) },
+            10000
+          );
+          return { ok: Boolean(r.ok), run: r.run, error: r.error };
+        }
+        return { ok: false, error: "设备未在线" };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "停止失败" };
+      }
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
+  );
+
+  const cuaEmergencyStop = useCallback(
+    async (reason = "全局一键急停") => {
+      if (isDemo) return { ok: true, totalStopped: 0 };
+      let totalStopped = 0;
+      if (localLink === "online") {
+        const r = await jsonFetch<{ stopped?: number }>(`${settings.localUrl}/api/cua/revoke`, { method: "POST", body: JSON.stringify({ reason }) }, 8000).catch(() => ({ stopped: 0 }));
+        totalStopped += r.stopped ?? 0;
+      }
+      if (cloudLink === "online") {
+        const r = await jsonFetch<{ totalStopped?: number }>(`${settings.cloudUrl}/api/cua/emergency-stop`, { method: "POST", headers: cloudHeaders, body: JSON.stringify({ reason }) }, 10000).catch(() => ({ totalStopped: 0 }));
+        totalStopped = Math.max(totalStopped, r.totalStopped ?? 0);
+      }
+      return { ok: true, totalStopped };
+    },
+    [isDemo, localLink, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders]
+  );
+
   const value: KivoContextValue = {
     settings,
     updateSettings,
@@ -1311,6 +1510,13 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     reviewHive,
     addHiveBlackboard,
     hiveWorkerAction,
+    cuaWindows,
+    cuaInspect,
+    cuaRuns,
+    cuaStartRun,
+    cuaApproveCommit,
+    cuaStopRun,
+    cuaEmergencyStop,
   };
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

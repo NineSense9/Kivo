@@ -29,6 +29,16 @@ import { savePolicyTargets, type PolicySaveResult } from "./policySave";
 type LinkState = "connecting" | "online" | "offline";
 
 export interface VoiceEngineProfile {
+  mode?: "auto" | "cascade" | "realtime";
+  autoFallback?: boolean;
+  eotProfile?: "fast" | "balanced" | "patient";
+  bargeInEnabled?: boolean;
+  realtimeProvider?: "qwen-omni-realtime" | "openai-realtime" | "gemini-live" | "custom-realtime";
+  realtimeEndpoint?: string;
+  realtimeModel?: string;
+  realtimeVoice?: string;
+  hasRealtimeKey?: boolean;
+  realtimeKeyHint?: string;
   asrProvider: string;
   asrEndpoint: string;
   asrModel: string;
@@ -140,10 +150,27 @@ export interface KivoContextValue {
   resetChat: () => Promise<void>;
   voiceTurn: (text: string, onEvent: (ev: VoiceStreamEvent) => void, signal?: AbortSignal) => Promise<void>;
   voiceInterrupt: () => Promise<void>;
+  voiceWsUrl: string;
   transcribeWav: (wav: Blob) => Promise<{ ok: boolean; text?: string; provider?: string; ms?: number; error?: string }>;
   fetchTtsAudio: (text: string, signal?: AbortSignal) => Promise<Blob | null>;
   applyModel: (p: LlmProfileInput) => Promise<boolean>;
-  saveVoiceEngines: (patch: { asr?: Record<string, unknown>; tts?: Record<string, unknown> }) => Promise<boolean>;
+  saveVoiceEngines: (patch: {
+    mode?: "auto" | "cascade" | "realtime";
+    autoFallback?: boolean;
+    eotProfile?: "fast" | "balanced" | "patient";
+    bargeInEnabled?: boolean;
+    realtime?: Record<string, unknown>;
+    asr?: Record<string, unknown>;
+    tts?: Record<string, unknown>;
+    clearRealtimeKey?: boolean;
+  }) => Promise<boolean>;
+  testRealtimeVoice: (realtime: Record<string, unknown>) => Promise<{
+    ok: boolean;
+    provider?: string;
+    model?: string;
+    handshakeMs?: number;
+    error?: string;
+  }>;
   testModel: (p: LlmProfileInput) => Promise<{ ok: boolean; firstTokenMs?: number; sample?: string; error?: string }>;
   getAlerts: () => Promise<Record<string, unknown> | null>;
   saveAlerts: (cfg: Record<string, string>) => Promise<boolean>;
@@ -846,7 +873,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       const r = await jsonFetch<{ ok?: boolean }>(`${settings.cloudUrl}/api/voice/config`, {
         method: "POST",
         headers: cloudHeaders,
-        body: JSON.stringify({ mode: "cascade", llm: { protocol: p.protocol, baseUrl: p.baseUrl, model: p.model, apiKey: p.apiKey } }),
+        body: JSON.stringify({ llm: { protocol: p.protocol, baseUrl: p.baseUrl, model: p.model, apiKey: p.apiKey } }),
       }).catch(() => ({ ok: false }));
       return Boolean(r.ok);
     },
@@ -854,7 +881,16 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   );
 
   const saveVoiceEngines = useCallback(
-    async (patch: { asr?: Record<string, unknown>; tts?: Record<string, unknown> }) => {
+    async (patch: {
+      mode?: "auto" | "cascade" | "realtime";
+      autoFallback?: boolean;
+      eotProfile?: "fast" | "balanced" | "patient";
+      bargeInEnabled?: boolean;
+      realtime?: Record<string, unknown>;
+      asr?: Record<string, unknown>;
+      tts?: Record<string, unknown>;
+      clearRealtimeKey?: boolean;
+    }) => {
       if (cloudLink !== "online") return false;
       const r = await jsonFetch<{ ok?: boolean }>(`${settings.cloudUrl}/api/voice/config`, {
         method: "POST",
@@ -864,6 +900,23 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       return Boolean(r.ok);
     },
     [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const testRealtimeVoice = useCallback(
+    async (realtime: Record<string, unknown>) => {
+      if (cloudLink !== "online") return { ok: false, error: "云端服务未连接" };
+      return jsonFetch<{ ok: boolean; provider?: string; model?: string; handshakeMs?: number; error?: string }>(
+        `${settings.cloudUrl}/api/voice/test-realtime`,
+        { method: "POST", headers: cloudHeaders, body: JSON.stringify({ realtime }) },
+        15000
+      ).catch((e: Error) => ({ ok: false, error: e.message }));
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders]
+  );
+
+  const voiceWsUrl = useMemo(
+    () => wsUrl(settings.cloudUrl, "/ws/voice", settings.cloudToken),
+    [settings.cloudUrl, settings.cloudToken]
   );
 
   const testModel = useCallback(
@@ -1230,10 +1283,12 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     resetChat,
     voiceTurn,
     voiceInterrupt,
+    voiceWsUrl,
     transcribeWav,
     fetchTtsAudio,
     applyModel,
     saveVoiceEngines,
+    testRealtimeVoice,
     testModel,
     getAlerts,
     saveAlerts,

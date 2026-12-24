@@ -51,7 +51,7 @@ const TITLES: Record<string, string> = {
   approvals: "审批中心",
   chat: "对话与呼叫",
   devices: "设备中心",
-  models: "模型接入",
+  models: "模型与语音接入",
   policy: "权限策略",
   alerts: "告警通道",
   settings: "偏好设置",

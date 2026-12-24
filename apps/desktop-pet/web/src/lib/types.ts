@@ -330,10 +330,11 @@ export interface DispatchTaskResult {
 }
 
 export interface VoiceStreamEvent {
-  type: "token" | "sentence" | "barge_in" | "done" | "error";
+  type: "token" | "sentence" | "action" | "barge_in" | "done" | "error";
   text?: string;
   fullText?: string;
   ttftMs?: number;
+  action?: ChatActionOutcome;
   error?: string;
 }
 

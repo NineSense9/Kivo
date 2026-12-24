@@ -33,17 +33,22 @@ import {
   type MachineNode,
   type PolicyConfig,
   type SessionDetail,
+  type VoiceActionNotice,
   type VoiceConfig,
   type WireMessage,
 } from "@kivo/protocol";
 import {
   CascadeVoiceSession,
   createDefaultVoiceConfig,
+  DEFAULT_VOICE_SYSTEM_PROMPT,
   streamLlmTokens,
   synthesizeSpeech,
+  testRealtimeHandshake,
   transcribeAudio,
+  type RealtimeSocketFactory,
 } from "@kivo/voice";
 import { HiveManager, HivePlanError, type CreateHiveInput } from "./hive.js";
+import { VoiceCallBridge, type BackgroundVoiceNotice } from "./voice-bridge.js";
 
 // A reconnecting Windows node can register before its asynchronous Store probe settles.
 function detectingCodex(node: MachineNode) {
@@ -143,6 +148,7 @@ export interface KivoCloudOptions {
   initialPolicy?: PolicyConfig;
   voiceConfig?: Partial<VoiceConfig>;
   alerts?: AlertChannelConfig;
+  realtimeSocketFactory?: RealtimeSocketFactory;
 }
 
 function sha256Hex(input: string): string {
@@ -271,7 +277,7 @@ export class KivoCloudServer {
   private readonly silent = new WeakSet<WebSocket>();
 
   private probeConnections() {
-    for (const server of [this.nodeWss, this.consoleWss]) {
+    for (const server of [this.nodeWss, this.consoleWss, this.voiceWss]) {
       for (const peer of server?.clients ?? []) {
         if (peer.readyState !== WebSocket.OPEN) continue;
         if (this.silent.has(peer)) {
@@ -335,10 +341,16 @@ export class KivoCloudServer {
   private server?: http.Server;
   private nodeWss?: WebSocketServer;
   private consoleWss?: WebSocketServer;
+  private voiceWss?: WebSocketServer;
+  private readonly realtimeSocketFactory?: RealtimeSocketFactory;
+  private readonly activeVoiceBridges = new Set<VoiceCallBridge>();
+  private readonly voiceNoticeListeners = new Set<(notice: BackgroundVoiceNotice) => void>();
+  private readonly announcedVoiceEvents = new Set<string>();
 
   constructor(options: KivoCloudOptions = {}) {
     this.downloadDir=options.downloadDir ?? path.join(os.homedir(),"Downloads","Kivo");
     this.managed = !!options.managed;
+    this.realtimeSocketFactory = options.realtimeSocketFactory;
     this.port = options.port ?? Number(process.env.KIVO_CLOUD_PORT ?? 4730);
     this.authToken = options.authToken ?? process.env.KIVO_CLOUD_TOKEN ?? "";
     this.consoleToken = options.consoleToken ?? process.env.KIVO_CONSOLE_TOKEN ?? "";
@@ -571,6 +583,16 @@ export class KivoCloudServer {
         keyHint: maskApiKey(this.voiceConfig.llm.apiKey),
       },
       voiceProfile: {
+        mode: this.voiceConfig.mode,
+        autoFallback: this.voiceConfig.autoFallback !== false,
+        eotProfile: this.voiceConfig.eotProfile ?? "balanced",
+        bargeInEnabled: this.voiceConfig.bargeInEnabled !== false,
+        realtimeProvider: this.voiceConfig.realtime?.provider ?? "qwen-omni-realtime",
+        realtimeEndpoint: this.voiceConfig.realtime?.endpoint ?? "",
+        realtimeModel: this.voiceConfig.realtime?.model ?? "",
+        realtimeVoice: this.voiceConfig.realtime?.voice ?? "",
+        hasRealtimeKey: Boolean(this.voiceConfig.realtime?.apiKey),
+        realtimeKeyHint: maskApiKey(this.voiceConfig.realtime?.apiKey),
         asrProvider: this.voiceConfig.asr?.provider ?? (process.platform === "win32" ? "windows-sapi" : "browser-webspeech"),
         asrEndpoint: this.voiceConfig.asr?.endpoint ?? "",
         asrModel: this.voiceConfig.asr?.model ?? "",
@@ -847,6 +869,187 @@ export class KivoCloudServer {
 
     this.broadcastCluster();
     return sent;
+  }
+
+  private buildVoiceSystemPrompt(): string {
+    const context = this.buildDetailedClusterContext();
+    const memoBlock = formatMemoryForPrompt(this.memory);
+    return [
+      this.voiceConfig.llm.systemPrompt || DEFAULT_VOICE_SYSTEM_PROMPT,
+      "仅当用户本轮口头明确指定了派发目标设备、Agent 类型和具体任务内容时，才可调用工具或在句末追加 <kivo_action> 标签；普通查询状态或闲聊绝不派发任务。",
+      "若在级联模式派发任务，请在句末使用：<kivo_action>{\"type\":\"dispatch\",\"adapterType\":\"目标Agent类型\",\"prompt\":\"具体任务\",\"nodeId\":\"目标设备ID\"}</kivo_action>。",
+      "你是调度总管，不直接编辑文件；所有敏感授权必须由用户通过审批中心确认。",
+      memoBlock,
+      "[当前实时集群状态]",
+      context,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
+
+  private getActiveBackgroundTaskIds(): string[] {
+    const ids = new Set<string>();
+    for (const d of this.deliveries.list()) {
+      if (d.status === "sending" || d.status === "approval" || (d.status === "accepted" && !d.execution)) {
+        ids.add(d.taskId);
+      }
+    }
+    for (const node of this.nodes.values()) {
+      for (const s of node.sessions) {
+        if (s.state === "running" || s.state === "thinking" || s.state === "waiting_approval") {
+          ids.add(`${node.nodeId}:${s.adapterType}:${s.sessionId}`);
+        }
+      }
+    }
+    return [...ids];
+  }
+
+  private emitVoiceBackgroundNotice(key: string, notice: BackgroundVoiceNotice): void {
+    if (!this.voiceNoticeListeners.size) return;
+    if (this.announcedVoiceEvents.has(key)) return;
+    if (this.announcedVoiceEvents.size > 256) {
+      const first = this.announcedVoiceEvents.values().next().value;
+      if (first) this.announcedVoiceEvents.delete(first);
+    }
+    this.announcedVoiceEvents.add(key);
+    for (const listener of this.voiceNoticeListeners) {
+      try {
+        listener(notice);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private async appendVoiceCompanionTurn(userText: string, assistantText: string): Promise<void> {
+    const u = userText.trim();
+    const a = assistantText.trim();
+    if (!u || !a) return;
+    const prev = sanitizeCompanionContext(this.companion);
+    const next = sanitizeCompanionContext({
+      version: prev.version + 1,
+      updatedAt: Date.now(),
+      anchor: prev.anchor,
+      recent: [
+        ...prev.recent,
+        { role: "user" as const, content: u },
+        { role: "assistant" as const, content: a },
+      ].slice(-16),
+    });
+    this.companion = next;
+    await this.persistConfig();
+    this.broadcastCluster();
+  }
+
+  private async executeVoiceTool(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{ result: Record<string, unknown>; notice?: VoiceActionNotice }> {
+    if (name === "get_cluster_status") {
+      return {
+        result: {
+          ok: true,
+          summary: this.buildSpokenClusterSummary(),
+          detail: this.buildDetailedClusterContext(),
+        },
+      };
+    }
+
+    if (name === "dispatch_agent_task") {
+      const adapterType = String(args.adapterType ?? "").trim() as AgentAdapterType;
+      const prompt = String(args.prompt ?? "").trim();
+      const rawNode = typeof args.nodeId === "string" ? args.nodeId.trim() : "";
+      const workspacePath =
+        typeof args.workspacePath === "string" && args.workspacePath.trim()
+          ? args.workspacePath.trim()
+          : undefined;
+
+      if (!adapterType || !prompt) {
+        const notice: VoiceActionNotice = {
+          type: "dispatch",
+          ok: false,
+          status: "denied",
+          summary: "未派发：缺少目标 Agent 类型或任务内容",
+        };
+        return { result: { ok: false, error: notice.summary }, notice };
+      }
+
+      const candidates = [...this.nodes.values()].filter((n) => {
+        if (!n.online) return false;
+        const nodeMatches =
+          !rawNode ||
+          n.nodeId.toLowerCase() === rawNode.toLowerCase() ||
+          n.displayName.toLowerCase() === rawNode.toLowerCase();
+        if (!nodeMatches) return false;
+        return n.adapters.some(
+          (a) =>
+            a.type === adapterType &&
+            a.installed &&
+            a.capabilities.l2Dispatch &&
+            (!workspacePath || a.capabilities.workspaceDispatch !== false),
+        );
+      });
+
+      if (candidates.length !== 1) {
+        const msg =
+          candidates.length === 0
+            ? `未找到在线且支持 ${adapterType} 派活的设备${rawNode ? `（${rawNode}）` : ""}`
+            : `找到 ${candidates.length} 台设备支持 ${adapterType}，请口头明确要派给哪台电脑（${candidates.map((c) => c.displayName).join("、")}）`;
+        const notice: VoiceActionNotice = {
+          type: "dispatch",
+          ok: false,
+          status: "denied",
+          summary: msg,
+        };
+        return { result: { ok: false, error: msg }, notice };
+      }
+
+      const target = candidates[0];
+      const dispatched = await this.dispatchTask({
+        adapterType,
+        prompt,
+        nodeId: target.nodeId,
+        workspacePath,
+        source: "voice",
+      });
+
+      const status = dispatched.dispatched
+        ? "dispatched"
+        : dispatched.requiresApproval
+          ? "requires_approval"
+          : dispatched.queued
+            ? "queued"
+            : "denied";
+      const summary = dispatched.dispatched
+        ? `已派发给 ${adapterType} @ ${target.displayName}`
+        : dispatched.requiresApproval
+          ? `任务已提交审批（${target.displayName}），请到审批中心确认`
+          : dispatched.queued
+            ? `目标设备离线，已加入排队（${target.displayName}）`
+            : `派发未通过：${dispatched.message ?? "策略拦截"}`;
+
+      const notice: VoiceActionNotice = {
+        type: "dispatch",
+        ok: Boolean(dispatched.dispatched || dispatched.requiresApproval || dispatched.queued),
+        status,
+        summary,
+        detail: dispatched.message,
+        approvalId: dispatched.approvalId,
+      };
+      return {
+        result: {
+          ok: notice.ok,
+          status,
+          summary,
+          nodeId: target.nodeId,
+          displayName: target.displayName,
+          approvalId: dispatched.approvalId,
+        },
+        notice,
+      };
+    }
+
+    return { result: { ok: false, error: `Unknown voice tool: ${name}` } };
   }
 
   private buildChatSystemPrompt(): string {
@@ -1304,6 +1507,17 @@ export class KivoCloudServer {
       }catch{return}
     }
     try{this.deliveries.observe(n,device)}catch{ /* Storage fault blocks dispatch/update. */ }
+    for (const t of this.deliveries.forNode(nodeId)) {
+      if (t.execution?.state === "done" || t.execution?.state === "error") {
+        const key = `delivery:${t.taskId}:${t.execution.state}`;
+        const label = t.execution.state === "done" ? "已完成" : "执行失败";
+        this.emitVoiceBackgroundNotice(key, {
+          taskId: t.taskId,
+          state: t.execution.state,
+          summary: `后台任务${label}：${t.adapterType} @ ${n.displayName}。`,
+        });
+      }
+    }
   }
 
   private async reconcile(item:Delivery): Promise<"recorded"|"offline"|"unavailable"|"busy"|"acknowledged"|"checked"> {
@@ -2271,7 +2485,10 @@ export class KivoCloudServer {
         }
 
         if (req.method === "POST" && url.pathname === "/api/voice/config") {
-          const body = (await readJsonBody(req)) as Partial<VoiceConfig> & { clearApiKey?: boolean };
+          const body = (await readJsonBody(req)) as Partial<VoiceConfig> & {
+            clearApiKey?: boolean;
+            clearRealtimeKey?: boolean;
+          };
           const incomingLlm: Partial<VoiceConfig["llm"]> = body.llm ?? {};
           const nextBaseUrl = incomingLlm.baseUrl ?? this.voiceConfig.llm.baseUrl;
           const nextProtocol = incomingLlm.protocol ?? this.voiceConfig.llm.protocol;
@@ -2313,12 +2530,29 @@ export class KivoCloudServer {
               }
             : this.voiceConfig.tts;
 
+          const incomingRt = body.realtime;
+          const nextRealtime = incomingRt
+            ? {
+                ...(this.voiceConfig.realtime ?? { provider: "qwen-omni-realtime" as const }),
+                ...incomingRt,
+                apiKey: body.clearRealtimeKey
+                  ? undefined
+                  : incomingRt.apiKey && incomingRt.apiKey.trim()
+                    ? incomingRt.apiKey.trim()
+                    : (incomingRt.provider ?? this.voiceConfig.realtime?.provider) === this.voiceConfig.realtime?.provider &&
+                        (incomingRt.endpoint ?? "") === (this.voiceConfig.realtime?.endpoint ?? "")
+                      ? this.voiceConfig.realtime?.apiKey
+                      : incomingRt.apiKey,
+              }
+            : this.voiceConfig.realtime;
+
           this.voiceConfig = createDefaultVoiceConfig({
             ...this.voiceConfig,
             ...body,
             llm: { ...this.voiceConfig.llm, ...incomingLlm, apiKey: resolvedKey },
             asr: nextAsr,
             tts: nextTts,
+            realtime: nextRealtime,
           });
           this.voiceSession = new CascadeVoiceSession(this.voiceConfig);
           await this.persistConfig();
@@ -2332,6 +2566,34 @@ export class KivoCloudServer {
             keyHint: maskApiKey(this.voiceConfig.llm.apiKey),
             voiceProfile: this.getClusterSnapshot().voiceProfile,
           });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/voice/test-realtime") {
+          const body = (await readJsonBody(req)) as { realtime?: Partial<NonNullable<VoiceConfig["realtime"]>> };
+          const incoming = body.realtime ?? {};
+          const provider = incoming.provider ?? this.voiceConfig.realtime?.provider ?? "qwen-omni-realtime";
+          const endpoint = incoming.endpoint !== undefined ? incoming.endpoint : this.voiceConfig.realtime?.endpoint;
+          const sameRt =
+            provider === this.voiceConfig.realtime?.provider &&
+            (endpoint ?? "") === (this.voiceConfig.realtime?.endpoint ?? "");
+          const apiKey =
+            incoming.apiKey && incoming.apiKey.trim()
+              ? incoming.apiKey.trim()
+              : sameRt
+                ? this.voiceConfig.realtime?.apiKey
+                : undefined;
+          const result = await testRealtimeHandshake(
+            {
+              ...(this.voiceConfig.realtime ?? { provider }),
+              ...incoming,
+              provider,
+              endpoint,
+              apiKey,
+            },
+            this.realtimeSocketFactory,
+          );
+          sendJson(res, 200, result);
           return;
         }
 
@@ -2412,7 +2674,10 @@ export class KivoCloudServer {
             "Access-Control-Allow-Origin": "*",
           });
           const summary = [this.buildDetailedClusterContext(), formatMemoryForPrompt(this.memory)].filter(Boolean).join("\n\n");
-          for await (const ev of this.voiceSession.streamTurn(utterance, summary)) {
+          for await (const ev of this.voiceSession.streamTurn(utterance, summary, {
+            systemPromptOverride: this.buildVoiceSystemPrompt(),
+            actionHandler: (rawReply, u) => this.executeChatActions(this.authorizedReply(rawReply, u)),
+          })) {
             res.write(`data: ${JSON.stringify(ev)}\n\n`);
           }
           res.end();
@@ -2427,6 +2692,7 @@ export class KivoCloudServer {
 
     this.nodeWss = new WebSocketServer({ noServer: true });
     this.consoleWss = new WebSocketServer({ noServer: true });
+    this.voiceWss = new WebSocketServer({ noServer: true });
 
     this.server.on("upgrade", (req, socket, head) => {
       if (this.managed && !this.lanProtected() && !isLoopbackAddress(req.socket.remoteAddress ?? "")) {
@@ -2447,6 +2713,15 @@ export class KivoCloudServer {
         this.consoleWss!.handleUpgrade(req, socket, head, (ws) => {
           this.consoleWss!.emit("connection", ws, req);
         });
+      } else if (url.pathname === "/ws/voice") {
+        if (!this.isConsoleAuthorized(req, url)) {
+          socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        this.voiceWss!.handleUpgrade(req, socket, head, (ws) => {
+          this.voiceWss!.emit("connection", ws, req);
+        });
       } else {
         socket.destroy();
       }
@@ -2455,6 +2730,27 @@ export class KivoCloudServer {
     this.consoleWss.on("connection", (ws) => {
       ws.on("error", () => ws.terminate());
       ws.send(JSON.stringify({ type: "cluster_snapshot", ...this.getClusterSnapshot() }));
+    });
+
+    this.voiceWss.on("connection", (ws) => {
+      const bridge = new VoiceCallBridge(ws, {
+        getVoiceConfig: () => this.voiceConfig,
+        getVoiceSystemPrompt: () => this.buildVoiceSystemPrompt(),
+        getClusterContext: () =>
+          [this.buildDetailedClusterContext(), formatMemoryForPrompt(this.memory)].filter(Boolean).join("\n\n"),
+        executeVoiceTool: (name, args) => this.executeVoiceTool(name, args),
+        executeCascadeActions: (rawReply, utterance) =>
+          this.executeChatActions(this.authorizedReply(rawReply, utterance)),
+        getActiveBackgroundTaskIds: () => this.getActiveBackgroundTaskIds(),
+        appendCompanionTurn: (userText, assistantText) => this.appendVoiceCompanionTurn(userText, assistantText),
+        subscribeBackgroundNotice: (cb) => {
+          this.voiceNoticeListeners.add(cb);
+          return () => this.voiceNoticeListeners.delete(cb);
+        },
+        socketFactory: this.realtimeSocketFactory,
+      });
+      this.activeVoiceBridges.add(bridge);
+      ws.on("close", () => this.activeVoiceBridges.delete(bridge));
     });
 
     this.nodeWss.on("connection", (ws, req) => {
@@ -2558,6 +2854,13 @@ export class KivoCloudServer {
             ) {
               this.majorEvents.push(msg.event);
               if (this.majorEvents.length > 100) this.majorEvents.shift();
+              this.emitVoiceBackgroundNotice(`event:${msg.event.eventId}`, {
+                state: msg.event.kind,
+                summary:
+                  msg.event.kind === "approval_requested"
+                    ? `收到新的待审批请求：${msg.event.title ?? "需要你确认"}。`
+                    : `${msg.event.title ?? "后台重要动态"}：${(msg.event.summary ?? "").slice(0, 60)}`,
+              });
               void this.notifyMajorEvent(
                 msg.event.title ?? msg.event.kind,
                 msg.event.summary ?? JSON.stringify(msg.event.payload ?? {})
@@ -2616,8 +2919,12 @@ export class KivoCloudServer {
     await this.pulls.stop();
     clearInterval(this.monitor);
     await this.hiveManager.stop();
+    for (const bridge of [...this.activeVoiceBridges]) bridge.close("server_stop");
+    this.activeVoiceBridges.clear();
+    for(const ws of this.voiceWss?.clients??[])ws.terminate();
     for(const ws of this.consoleWss?.clients??[])ws.terminate();
     for(const ws of this.nodeWss?.clients??[])ws.terminate();
+    this.voiceWss?.close();
     this.nodeWss?.close();
     this.consoleWss?.close();
     if (this.server) {

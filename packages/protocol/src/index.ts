@@ -13,3 +13,4 @@ export * from "./pull-channel.js";
 export * from "./compact.js";
 export * from "./skills.js";
 export * from "./memory.js";
+export * from "./voice.js";

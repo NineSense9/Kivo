@@ -455,12 +455,22 @@ export interface LlmProviderProfile {
   extraHeaders?: Record<string, string>;
 }
 
-export type VoiceMode = "cascade" | "realtime";
+export type VoiceMode = "auto" | "cascade" | "realtime";
+
+export type VoiceEotProfile = "fast" | "balanced" | "patient";
+
+export type RealtimeVoiceProvider =
+  | "qwen-omni-realtime"
+  | "openai-realtime"
+  | "gemini-live"
+  | "custom-realtime";
 
 export interface VoiceConfig {
   mode: VoiceMode;
   idleHangupSec: number;
   bargeInEnabled: boolean;
+  autoFallback?: boolean;
+  eotProfile?: VoiceEotProfile;
   llm: {
     protocol: LlmApiProtocol;
     baseUrl: string;
@@ -472,14 +482,27 @@ export interface VoiceConfig {
   providers?: LlmProviderProfile[];
   activeProviderId?: string;
   asr?: {
-    provider: "browser-webspeech" | "windows-sapi" | "funasr-local" | "openai-whisper" | "volcengine" | "deepgram";
+    provider:
+      | "browser-webspeech"
+      | "windows-sapi"
+      | "funasr-local"
+      | "openai-whisper"
+      | "dashscope-asr"
+      | "volcengine"
+      | "deepgram";
     endpoint?: string;
     apiKey?: string;
     model?: string;
     language?: string;
   };
   tts?: {
-    provider: "browser-speech" | "edge-tts" | "kokoro-local" | "cosyvoice" | "openai-tts";
+    provider:
+      | "browser-speech"
+      | "edge-tts"
+      | "kokoro-local"
+      | "cosyvoice"
+      | "dashscope-tts"
+      | "openai-tts";
     endpoint?: string;
     apiKey?: string;
     model?: string;
@@ -487,10 +510,12 @@ export interface VoiceConfig {
     speed?: number;
   };
   realtime?: {
-    provider: "gemini-live" | "openai-realtime" | "volcengine-realtime";
+    provider: RealtimeVoiceProvider;
+    endpoint?: string;
     apiKey?: string;
     model?: string;
     voice?: string;
+    inputSampleRate?: number;
   };
 }
 

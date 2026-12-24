@@ -41,16 +41,20 @@ export function buildTtsHttpRequest(
   const defaultModel =
     tts.provider === "cosyvoice"
       ? "FunAudioLLM/CosyVoice2-0.5B"
-      : tts.provider === "kokoro-local"
-        ? "kokoro"
-        : "tts-1";
+      : tts.provider === "dashscope-tts"
+        ? "cosyvoice-v2"
+        : tts.provider === "kokoro-local"
+          ? "kokoro"
+          : "tts-1";
 
   const defaultVoice =
     tts.provider === "cosyvoice"
       ? "FunAudioLLM/CosyVoice2-0.5B:alex"
-      : tts.provider === "kokoro-local"
-        ? "zf_xiaoxiao"
-        : "alloy";
+      : tts.provider === "dashscope-tts"
+        ? "longxiaochun"
+        : tts.provider === "kokoro-local"
+          ? "zf_xiaoxiao"
+          : "alloy";
 
   return {
     url,
@@ -77,11 +81,13 @@ export async function synthesizeSpeech(
   if (!built) return null;
 
   const started = Date.now();
+  const timeoutSig = AbortSignal.timeout(20_000);
+  const combinedSig = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
   const res = await fetch(built.url, {
     method: "POST",
     headers: built.headers,
     body: JSON.stringify(built.body),
-    signal,
+    signal: combinedSig,
   });
 
   if (!res.ok) {
@@ -158,7 +164,10 @@ export async function transcribeAudio(
     language: "zh-CN",
   };
 
-  if ((cfg.provider === "openai-whisper" || cfg.provider === "funasr-local") && cfg.endpoint?.trim()) {
+  if (
+    (cfg.provider === "openai-whisper" || cfg.provider === "funasr-local" || cfg.provider === "dashscope-asr") &&
+    cfg.endpoint?.trim()
+  ) {
     const started = Date.now();
     const url = resolveAsrEndpoint(cfg.endpoint);
     const form = new FormData();
@@ -178,6 +187,7 @@ export async function transcribeAudio(
       method: "POST",
       headers,
       body: form,
+      signal: AbortSignal.timeout(20_000),
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => `HTTP ${res.status}`);

@@ -34,7 +34,8 @@ export interface VoiceBridgeHost {
   executeVoiceTool: (
     name: string,
     args: Record<string, unknown>,
-  ) => Promise<{ result: Record<string, unknown>; notice?: VoiceActionNotice }>;
+  ) => Promise<{ result: Record<string, unknown>; notice?: VoiceActionNotice; speculativeSavedMs?: number }>;
+  onVoicePartialTranscript?: (text: string, final: boolean) => void;
   executeCascadeActions: (
     rawReply: string,
     utterance: string,
@@ -77,6 +78,8 @@ export class VoiceCallBridge {
   private lastUserTranscript = "";
   private pendingAsrMs?: number;
   private turnActionsCount = 0;
+  private turnSpeculativeSavedMs = 0;
+  private lastPartialPrefetchAt = 0;
   private queuedNotices: BackgroundVoiceNotice[] = [];
 
   constructor(ws: WebSocket, host: VoiceBridgeHost) {
@@ -129,6 +132,7 @@ export class VoiceCallBridge {
     this.firstTokenAt = null;
     this.firstAudioAt = null;
     this.turnActionsCount = 0;
+    this.turnSpeculativeSavedMs = 0;
     this.pendingAsrMs = asrMs;
     this.lastUserTranscript = userText ?? "";
     this.controlState = reduceVoiceControl(this.controlState, { type: "TURN_START", turnId });
@@ -161,7 +165,14 @@ export class VoiceCallBridge {
         }
         this.realtimeBridge.commitAudio();
       }
+    } else if (msg.type === "partial_transcript") {
+      const now = Date.now();
+      if (now - this.lastPartialPrefetchAt >= 180) {
+        this.lastPartialPrefetchAt = now;
+        this.host.onVoicePartialTranscript?.(msg.text, false);
+      }
     } else if (msg.type === "text_turn") {
+      this.host.onVoicePartialTranscript?.(msg.text, true);
       await this.handleTextTurn(msg.text, msg.asrMs);
     } else if (msg.type === "barge_in") {
       this.handleBargeIn();
@@ -297,6 +308,11 @@ export class VoiceCallBridge {
     if (ev.type === "user_transcript") {
       const turnId = this.activeTurnId ?? this.beginTurn(ev.text);
       this.lastUserTranscript = ev.text;
+      const now = Date.now();
+      if (ev.final || now - this.lastPartialPrefetchAt >= 180) {
+        this.lastPartialPrefetchAt = now;
+        this.host.onVoicePartialTranscript?.(ev.text, ev.final);
+      }
       this.send({ type: "user_transcript", text: ev.text, final: ev.final, turnId });
       return;
     }
@@ -347,6 +363,7 @@ export class VoiceCallBridge {
         ...(this.timingOrigin ? { timingOrigin: this.timingOrigin, totalMs } : {}),
         interrupted: false,
         actionsCount: this.turnActionsCount,
+        ...(this.turnSpeculativeSavedMs > 0 ? { speculativeHit: true, speculativeSavedMs: this.turnSpeculativeSavedMs } : {}),
       };
       const userSnap = this.lastUserTranscript;
       this.activeTurnId = null;
@@ -384,8 +401,11 @@ export class VoiceCallBridge {
     args: Record<string, unknown>,
   ): Promise<void> {
     try {
-      const { result, notice } = await this.host.executeVoiceTool(name, args);
+      const { result, notice, speculativeSavedMs } = await this.host.executeVoiceTool(name, args);
       if (this.closed || this.activeTurnId !== turnId) return;
+      if (speculativeSavedMs && speculativeSavedMs > 0) {
+        this.turnSpeculativeSavedMs += speculativeSavedMs;
+      }
       if (notice) {
         this.turnActionsCount++;
         this.send({ type: "action", action: notice, turnId });

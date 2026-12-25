@@ -10,6 +10,7 @@ import {
   createCuaWindowGrant,
   sanitizeCuaWindowText,
   validateCuaGrant,
+  verifyAndNarrowCuaGrant,
   type CuaActionStep,
   type CuaHudSnapshot,
   type CuaRunSnapshot,
@@ -17,6 +18,7 @@ import {
   type CuaTreeSnapshot,
   type CuaWindowInfo,
   type CuaWindowListResult,
+  type MonotonicGrantPatch,
 } from "@kivo/protocol";
 
 export interface CuaActionExecResult {
@@ -40,6 +42,7 @@ export interface CuaCaptureOptions {
   maxWidth?: number;
   annotateSom?: boolean;
   format?: "png" | "jpeg";
+  includeDirtyRoi?: boolean;
 }
 
 type ActionCheck = { expectedTitle:string; preconditions?:{name:string;runtimeId:string;aid:string;value:string}[] };
@@ -59,6 +62,8 @@ export interface CuaBridgeExecutor {
   captureWindow?(hwnd: string, pid: number, opts?: CuaCaptureOptions): Promise<CuaTreeSnapshot>;
   performAction(hwnd: string, pid: number, step: CuaActionStep, check?:ActionCheck): Promise<CuaActionExecResult>;
   performBatch?(hwnd: string, pid: number, steps: CuaActionStep[], check?: ActionCheck & { allowForegroundInput?: boolean }): Promise<CuaBatchExecResult>;
+  computePatchHash?(hwnd: string, rx: number, ry: number): Promise<{ ok: boolean; patchHash64?: string; rx?: number; ry?: number }>;
+  relocateVisualAnchor?(hwnd: string, rx: number, ry: number, patchHash64: string, maxHamming?: number): Promise<{ ok: boolean; found: boolean; rx: number; ry: number; hamming: number }>;
   abortActive?(): void;
   dispose?(): void;
 }
@@ -246,6 +251,11 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
       ...(raw.imageWidth ? { imageWidth: raw.imageWidth } : {}),
       ...(raw.imageHeight ? { imageHeight: raw.imageHeight } : {}),
       ...(raw.capturedViaPrintWindow !== undefined ? { capturedViaPrintWindow: raw.capturedViaPrintWindow } : {}),
+      ...(typeof raw.frameChangedRatio === "number" ? { frameChangedRatio: raw.frameChangedRatio } : {}),
+      ...(typeof raw.frameStatic === "boolean" ? { frameStatic: raw.frameStatic } : {}),
+      ...(raw.dirtyRegion ? { dirtyRegion: raw.dirtyRegion } : {}),
+      ...(raw.roiImageBase64 ? { roiImageBase64: raw.roiImageBase64 } : {}),
+      ...(raw.roiImageMime ? { roiImageMime: raw.roiImageMime } : {}),
       ...(typeof raw.elapsedMs === "number" ? { elapsedMs: raw.elapsedMs } : {}),
       ...(raw.error ? { error: raw.error } : {}),
     };
@@ -274,6 +284,7 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
         maxWidth: opts?.maxWidth ?? 1280,
         annotateSom: opts?.annotateSom !== false,
         format: opts?.format ?? "png",
+        ...(opts?.includeDirtyRoi ? { includeDirtyRoi: true } : {}),
       },
       20_000,
     );
@@ -355,6 +366,32 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
       error: raw.error,
       elapsedMs: raw.elapsedMs,
     };
+  }
+
+  async computePatchHash(hwnd: string, rx: number, ry: number): Promise<{ ok: boolean; patchHash64?: string; rx?: number; ry?: number }> {
+    return this.runBridge<{ ok: boolean; patchHash64?: string; rx?: number; ry?: number }>({
+      command: "compute_patch_hash",
+      hwnd,
+      rx,
+      ry,
+    });
+  }
+
+  async relocateVisualAnchor(
+    hwnd: string,
+    rx: number,
+    ry: number,
+    patchHash64: string,
+    maxHamming = 12,
+  ): Promise<{ ok: boolean; found: boolean; rx: number; ry: number; hamming: number }> {
+    return this.runBridge<{ ok: boolean; found: boolean; rx: number; ry: number; hamming: number }>({
+      command: "relocate_visual_anchor",
+      hwnd,
+      rx,
+      ry,
+      patchHash64,
+      maxHamming,
+    });
   }
 
   abortActive(): void {
@@ -540,6 +577,23 @@ export class LocalCuaController {
 
   getRun(runId: string): CuaRunSnapshot | undefined {
     return this.runs.get(runId);
+  }
+
+  /** Pillar 4 (Progent): Monotonic Grant Confinement — only allows strictly narrowing active grant scope. */
+  narrowGrant(
+    runId: string,
+    patch: MonotonicGrantPatch,
+  ): { ok: true; grant: CuaRunSnapshot["grant"] } | { ok: false; code: string; reason: string } {
+    const run = this.runs.get(runId);
+    if (!run || run.endedAt || run.grant.revoked) {
+      return { ok: false, code: "RUN_NOT_ACTIVE", reason: "目标会话未在运行或已撤权" };
+    }
+    const res = verifyAndNarrowCuaGrant(run.grant, patch);
+    if (!res.ok) return res;
+    run.grant = res.grant;
+    run.updatedAt = new Date().toISOString();
+    this.onChange?.();
+    return { ok: true, grant: run.grant };
   }
 
   async listWindows(): Promise<CuaWindowListResult> {

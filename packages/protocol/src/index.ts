@@ -14,4 +14,7 @@ export * from "./compact.js";
 export * from "./skills.js";
 export * from "./memory.js";
 export * from "./voice.js";
+export * from "./voice-speculative.js";
 export * from "./cua.js";
+export * from "./cua-skill-graph.js";
+export * from "./taint.js";

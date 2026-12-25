@@ -22,6 +22,9 @@ export interface VoiceTurnMetrics {
   totalMs?: number;
   interrupted: boolean;
   actionsCount: number;
+  /** Pillar 2: Read-only voice speculative prefetch telemetry */
+  speculativeHit?: boolean;
+  speculativeSavedMs?: number;
 }
 
 export interface VoiceActionNotice {
@@ -46,6 +49,10 @@ export type VoiceClientMessage =
     }
   | {
       type: "audio_commit";
+    }
+  | {
+      type: "partial_transcript";
+      text: string;
     }
   | {
       type: "text_turn";

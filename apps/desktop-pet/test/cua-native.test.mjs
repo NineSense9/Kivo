@@ -171,6 +171,21 @@ $form.Add_Shown({
   assert.equal(pwdClickBlocked.ok, false);
   assert.equal(pwdClickBlocked.code, "PASSWORD_FIELD_BLOCKED");
   assert.equal(pwdClickBlocked.systemPointerMoved, false);
+
+  // 6. Pillar 1 native visual delta ROI diff + 64-bit dHash patch extraction & relocation
+  const cap1 = await native.captureWindow(ready.hwnd, ready.pid, { format: "jpeg", maxWidth: 800, includeDirtyRoi: true });
+  assert.equal(cap1.capturedViaPrintWindow, true);
+  assert.equal(cap1.frameStatic, false); // First frame has no previous frame
+  const cap2 = await native.captureWindow(ready.hwnd, ready.pid, { format: "jpeg", maxWidth: 800, includeDirtyRoi: true });
+  assert.equal(cap2.frameStatic, true, `Expected static second frame, changedRatio=${cap2.frameChangedRatio}`);
+  const hashRes = await native.computePatchHash(ready.hwnd, 300, 120);
+  assert.equal(hashRes.ok, true);
+  assert.match(hashRes.patchHash64 ?? "", /^[0-9a-f]{16}$/);
+  // Simulate 16-unit coordinate drift and confirm pyramid relocator finds exact visual anchor!
+  const relocRes = await native.relocateVisualAnchor(ready.hwnd, 316, 132, hashRes.patchHash64, 12);
+  assert.equal(relocRes.ok, true);
+  assert.equal(relocRes.found, true, JSON.stringify(relocRes));
+  assert.ok(relocRes.hamming <= 6, `Expected low hamming after relocation, got ${relocRes.hamming}`);
  } finally {
   native.dispose();
   try { child.kill(); } catch {}

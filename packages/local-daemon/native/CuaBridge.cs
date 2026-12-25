@@ -189,6 +189,161 @@ class CuaBridge {
   static CachedSnapshot s_lastSnap = null;
   static int s_snapCounter = 0;
 
+  // Retained 16x16 luminance grid & redacted pre-SoM BGRA frame for < 5ms visual delta ROI & dHash anchor relocation
+  static IntPtr s_lastGridHwnd = IntPtr.Zero;
+  static int s_lastGridW = 0;
+  static int s_lastGridH = 0;
+  static byte[] s_lastGrid16 = null;
+  static byte[] s_lastRedactedBgra = null;
+  static int s_lastRedactedStride = 0;
+
+  static byte[] ExtractBgraPixels(Bitmap bmp, out int stride) {
+    var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+    var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+    try {
+      stride = Math.Abs(data.Stride);
+      byte[] buf = new byte[stride * bmp.Height];
+      Marshal.Copy(data.Scan0, buf, 0, buf.Length);
+      return buf;
+    } finally {
+      bmp.UnlockBits(data);
+    }
+  }
+
+  static byte[] ComputeGrid16x16(byte[] bgra, int stride, int w, int h) {
+    byte[] grid = new byte[256];
+    for (int gy = 0; gy < 16; gy++) {
+      int y0 = (gy * h) / 16;
+      int y1 = Math.Max(y0 + 1, ((gy + 1) * h) / 16);
+      int yStep = Math.Max(1, (y1 - y0) / 4);
+      for (int gx = 0; gx < 16; gx++) {
+        int x0 = (gx * w) / 16;
+        int x1 = Math.Max(x0 + 1, ((gx + 1) * w) / 16);
+        int xStep = Math.Max(1, (x1 - x0) / 4);
+        long sum = 0;
+        int cnt = 0;
+        for (int y = y0; y < y1; y += yStep) {
+          int row = y * stride;
+          for (int x = x0; x < x1; x += xStep) {
+            int off = row + (x << 2);
+            sum += (bgra[off] * 29 + bgra[off + 1] * 150 + bgra[off + 2] * 77) >> 8;
+            cnt++;
+          }
+        }
+        grid[gy * 16 + gx] = (byte)(cnt > 0 ? (sum / cnt) : 0);
+      }
+    }
+    return grid;
+  }
+
+  static ulong ComputePatchDHash64(byte[] bgra, int stride, int w, int h, int cx, int cy, int halfSize) {
+    int x0 = Math.Max(0, Math.Min(w - 1, cx - halfSize));
+    int y0 = Math.Max(0, Math.Min(h - 1, cy - halfSize));
+    int pw = Math.Max(9, Math.Min(w - x0, halfSize * 2));
+    int ph = Math.Max(8, Math.Min(h - y0, halfSize * 2));
+    int[] lum = new int[9 * 8];
+    for (int gy = 0; gy < 8; gy++) {
+      int py = Math.Min(h - 1, y0 + (gy * ph) / 8 + ph / 16);
+      int row = py * stride;
+      for (int gx = 0; gx < 9; gx++) {
+        int px = Math.Min(w - 1, x0 + (gx * pw) / 9 + pw / 18);
+        int off = row + (px << 2);
+        lum[gy * 9 + gx] = (bgra[off] * 29 + bgra[off + 1] * 150 + bgra[off + 2] * 77) >> 8;
+      }
+    }
+    ulong hash = 0;
+    int bit = 0;
+    for (int gy = 0; gy < 8; gy++) {
+      for (int gx = 0; gx < 8; gx++) {
+        if (lum[gy * 9 + gx] < lum[gy * 9 + gx + 1]) hash |= (1UL << bit);
+        bit++;
+      }
+    }
+    return hash;
+  }
+
+  static int PopCount64(ulong x) {
+    int c = 0;
+    while (x != 0) { x &= (x - 1); c++; }
+    return c;
+  }
+
+  static Dictionary<string, object> ComputePatchHashCommand(Dictionary<string, object> req) {
+    IntPtr h = ParseHwnd(req.ContainsKey("hwnd") ? Convert.ToString(req["hwnd"]) : "");
+    int rx = req.ContainsKey("rx") ? Convert.ToInt32(req["rx"]) : 500;
+    int ry = req.ContainsKey("ry") ? Convert.ToInt32(req["ry"]) : 500;
+    if (s_lastRedactedBgra == null || s_lastGridHwnd != h || s_lastGridW <= 0 || s_lastGridH <= 0) {
+      return Block("STALE_SNAPSHOT", "请先采集一次目标窗口画面再提取视觉锚点");
+    }
+    int cx = (int)Math.Round((Math.Max(0, Math.Min(999, rx)) / 999.0) * (s_lastGridW - 1));
+    int cy = (int)Math.Round((Math.Max(0, Math.Min(999, ry)) / 999.0) * (s_lastGridH - 1));
+    ulong hash = ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, cx, cy, 32);
+    return new Dictionary<string, object> {
+      { "ok", true },
+      { "patchHash64", hash.ToString("x16") },
+      { "rx", rx },
+      { "ry", ry }
+    };
+  }
+
+  static Dictionary<string, object> RelocateVisualAnchorCommand(Dictionary<string, object> req) {
+    IntPtr h = ParseHwnd(req.ContainsKey("hwnd") ? Convert.ToString(req["hwnd"]) : "");
+    int rx = req.ContainsKey("rx") ? Convert.ToInt32(req["rx"]) : 500;
+    int ry = req.ContainsKey("ry") ? Convert.ToInt32(req["ry"]) : 500;
+    int maxHamming = req.ContainsKey("maxHamming") ? Convert.ToInt32(req["maxHamming"]) : 12;
+    int radiusPx = req.ContainsKey("radiusPx") ? Math.Min(240, Math.Max(16, Convert.ToInt32(req["radiusPx"]))) : 120;
+    string hex = req.ContainsKey("patchHash64") ? Convert.ToString(req["patchHash64"]) : "";
+    ulong targetHash;
+    if (string.IsNullOrEmpty(hex) || !ulong.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out targetHash)) {
+      return Block("INVALID_HASH", "视觉锚点指纹格式无效");
+    }
+    if (s_lastRedactedBgra == null || s_lastGridHwnd != h || s_lastGridW <= 0 || s_lastGridH <= 0) {
+      return Block("STALE_SNAPSHOT", "请先采集一次目标窗口画面再重定位视觉锚点");
+    }
+    int baseX = (int)Math.Round((Math.Max(0, Math.Min(999, rx)) / 999.0) * (s_lastGridW - 1));
+    int baseY = (int)Math.Round((Math.Max(0, Math.Min(999, ry)) / 999.0) * (s_lastGridH - 1));
+
+    // Fast exact-position check first (0 ms)
+    int bestDist = PopCount64(ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, baseX, baseY, 32) ^ targetHash);
+    int bestX = baseX;
+    int bestY = baseY;
+
+    if (bestDist > Math.Min(6, maxHamming)) {
+      // Coarse search stride 8
+      int minX = Math.Max(32, baseX - radiusPx);
+      int maxX = Math.Min(s_lastGridW - 33, baseX + radiusPx);
+      int minY = Math.Max(32, baseY - radiusPx);
+      int maxY = Math.Min(s_lastGridH - 33, baseY + radiusPx);
+      for (int y = minY; y <= maxY; y += 8) {
+        for (int x = minX; x <= maxX; x += 8) {
+          int d = PopCount64(ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, x, y, 32) ^ targetHash);
+          if (d < bestDist) { bestDist = d; bestX = x; bestY = y; }
+        }
+      }
+      // Fine refine stride 2 around coarse winner
+      int rMinX = Math.Max(32, bestX - 8);
+      int rMaxX = Math.Min(s_lastGridW - 33, bestX + 8);
+      int rMinY = Math.Max(32, bestY - 8);
+      int rMaxY = Math.Min(s_lastGridH - 33, bestY + 8);
+      for (int y = rMinY; y <= rMaxY; y += 2) {
+        for (int x = rMinX; x <= rMaxX; x += 2) {
+          int d = PopCount64(ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, x, y, 32) ^ targetHash);
+          if (d < bestDist) { bestDist = d; bestX = x; bestY = y; }
+        }
+      }
+    }
+
+    int outRx = Math.Max(0, Math.Min(999, (int)Math.Round((bestX * 999.0) / Math.Max(1, s_lastGridW - 1))));
+    int outRy = Math.Max(0, Math.Min(999, (int)Math.Round((bestY * 999.0) / Math.Max(1, s_lastGridH - 1))));
+    return new Dictionary<string, object> {
+      { "ok", true },
+      { "found", bestDist <= maxHamming },
+      { "rx", outRx },
+      { "ry", outRy },
+      { "hamming", bestDist }
+    };
+  }
+
   static IntPtr MakeLParam(int lo, int hi) {
     return new IntPtr(((hi & 0xFFFF) << 16) | (lo & 0xFFFF));
   }
@@ -771,41 +926,101 @@ class CuaBridge {
               }
             }
           }
+        }
 
-          // 2. Optional Set-of-Mark (SoM) numbered tags on interactive non-password controls
-          if (annotateSom && treeRes.ContainsKey("controls")) {
-            var list = treeRes["controls"] as List<Dictionary<string, object>>;
-            if (list != null) {
-              using (var tagBrush = new SolidBrush(Color.FromArgb(228, 37, 99, 235)))
-              using (var borderPen = new Pen(Color.FromArgb(170, 59, 130, 246), 1.5f))
-              using (var tagFont = new Font("Consolas", 8.5f, FontStyle.Bold))
-              using (var whiteBrush = new SolidBrush(Color.White)) {
-                int drawn = 0;
-                foreach (var item in list) {
-                  if (drawn >= 48) break;
-                  if ((bool)item["isPassword"]) continue;
-                  var pats = item["patterns"] as List<string>;
-                  string ct = (string)item["controlType"];
-                  if ((pats == null || pats.Count == 0) && ct != "Button" && ct != "Edit" && ct != "ListItem" && ct != "TabItem" && ct != "Hyperlink") continue;
-                  var b = item["bounds"] as Dictionary<string, object>;
-                  int bx = (int)b["x"] - wr.Left;
-                  int by = (int)b["y"] - wr.Top;
-                  int bw = (int)b["width"];
-                  int bh = (int)b["height"];
-                  if (bw < 8 || bh < 8 || bx < 0 || by < 0 || bx >= w || by >= hh) continue;
-                  int cw = Math.Min(bw, w - bx - 1);
-                  int ch = Math.Min(bh, hh - by - 1);
-                  g.DrawRectangle(borderPen, bx, by, cw, ch);
-                  string label = ((string)item["refId"]).Replace("c-", "#");
-                  SizeF sz = g.MeasureString(label, tagFont);
-                  int tw = (int)Math.Ceiling(sz.Width) + 4;
-                  int th = (int)Math.Ceiling(sz.Height) + 2;
-                  int tx = Math.Max(0, Math.Min(w - tw, bx));
-                  int ty = Math.Max(0, by >= th ? by - th : by);
-                  g.FillRectangle(tagBrush, tx, ty, tw, th);
-                  g.DrawString(label, tagFont, whiteBrush, tx + 2, ty + 1);
-                  drawn++;
-                }
+        // 1.5. Visual Delta ROI Diff (strictly AFTER closing Graphics & password blackout, BEFORE SoM badges!)
+        int bgraStride;
+        byte[] redactedBgra = ExtractBgraPixels(rawBmp, out bgraStride);
+        byte[] curGrid = ComputeGrid16x16(redactedBgra, bgraStride, w, hh);
+        double changedRatio = 1.0;
+        bool frameStatic = false;
+        Rectangle dirtyPxRect = Rectangle.Empty;
+        if (s_lastGrid16 != null && s_lastGridHwnd == h && s_lastGridW == w && s_lastGridH == hh) {
+          int changedCells = 0;
+          int minGx = 16, minGy = 16, maxGx = -1, maxGy = -1;
+          for (int gy = 0; gy < 16; gy++) {
+            for (int gx = 0; gx < 16; gx++) {
+              int idx = gy * 16 + gx;
+              if (Math.Abs((int)curGrid[idx] - (int)s_lastGrid16[idx]) > 8) {
+                changedCells++;
+                if (gx < minGx) minGx = gx;
+                if (gy < minGy) minGy = gy;
+                if (gx > maxGx) maxGx = gx;
+                if (gy > maxGy) maxGy = gy;
+              }
+            }
+          }
+          changedRatio = changedCells / 256.0;
+          frameStatic = changedRatio < 0.008;
+          if (changedCells > 0 && maxGx >= minGx && maxGy >= minGy) {
+            int pad = 24;
+            int dx0 = Math.Max(0, (minGx * w) / 16 - pad);
+            int dy0 = Math.Max(0, (minGy * hh) / 16 - pad);
+            int dx1 = Math.Min(w, ((maxGx + 1) * w) / 16 + pad);
+            int dy1 = Math.Min(hh, ((maxGy + 1) * hh) / 16 + pad);
+            dirtyPxRect = new Rectangle(dx0, dy0, Math.Max(1, dx1 - dx0), Math.Max(1, dy1 - dy0));
+            treeRes["dirtyRegion"] = new Dictionary<string, object> {
+              { "rx", (int)Math.Round((dx0 * 999.0) / Math.Max(1, w)) },
+              { "ry", (int)Math.Round((dy0 * 999.0) / Math.Max(1, hh)) },
+              { "rw", (int)Math.Round((dirtyPxRect.Width * 999.0) / Math.Max(1, w)) },
+              { "rh", (int)Math.Round((dirtyPxRect.Height * 999.0) / Math.Max(1, hh)) }
+            };
+          }
+        }
+        treeRes["frameChangedRatio"] = Math.Round(changedRatio, 4);
+        treeRes["frameStatic"] = frameStatic;
+        s_lastGridHwnd = h;
+        s_lastGridW = w;
+        s_lastGridH = hh;
+        s_lastGrid16 = curGrid;
+        s_lastRedactedBgra = redactedBgra;
+        s_lastRedactedStride = bgraStride;
+
+        bool wantDirtyRoi = req.ContainsKey("includeDirtyRoi") && Convert.ToBoolean(req["includeDirtyRoi"]);
+        if (wantDirtyRoi && !frameStatic && !dirtyPxRect.IsEmpty && changedRatio <= 0.45 && dirtyPxRect.Width >= 24 && dirtyPxRect.Height >= 24) {
+          using (var roiBmp = rawBmp.Clone(dirtyPxRect, PixelFormat.Format24bppRgb))
+          using (var roiMs = new MemoryStream()) {
+            SaveImageEncoded(roiBmp, roiMs, true);
+            treeRes["roiImageBase64"] = Convert.ToBase64String(roiMs.ToArray());
+            treeRes["roiImageMime"] = "image/jpeg";
+          }
+        }
+
+        // 2. Optional Set-of-Mark (SoM) numbered tags on interactive non-password controls
+        if (annotateSom && treeRes.ContainsKey("controls")) {
+          var list = treeRes["controls"] as List<Dictionary<string, object>>;
+          if (list != null) {
+            using (var g2 = Graphics.FromImage(rawBmp))
+            using (var tagBrush = new SolidBrush(Color.FromArgb(228, 37, 99, 235)))
+            using (var borderPen = new Pen(Color.FromArgb(170, 59, 130, 246), 1.5f))
+            using (var tagFont = new Font("Consolas", 8.5f, FontStyle.Bold))
+            using (var whiteBrush = new SolidBrush(Color.White)) {
+              g2.SmoothingMode = SmoothingMode.AntiAlias;
+              int drawn = 0;
+              foreach (var item in list) {
+                if (drawn >= 48) break;
+                if ((bool)item["isPassword"]) continue;
+                var pats = item["patterns"] as List<string>;
+                string ct = (string)item["controlType"];
+                if ((pats == null || pats.Count == 0) && ct != "Button" && ct != "Edit" && ct != "ListItem" && ct != "TabItem" && ct != "Hyperlink") continue;
+                var b = item["bounds"] as Dictionary<string, object>;
+                int bx = (int)b["x"] - wr.Left;
+                int by = (int)b["y"] - wr.Top;
+                int bw = (int)b["width"];
+                int bh = (int)b["height"];
+                if (bw < 8 || bh < 8 || bx < 0 || by < 0 || bx >= w || by >= hh) continue;
+                int cw = Math.Min(bw, w - bx - 1);
+                int ch = Math.Min(bh, hh - by - 1);
+                g2.DrawRectangle(borderPen, bx, by, cw, ch);
+                string label = ((string)item["refId"]).Replace("c-", "#");
+                SizeF sz = g2.MeasureString(label, tagFont);
+                int tw = (int)Math.Ceiling(sz.Width) + 4;
+                int th = (int)Math.Ceiling(sz.Height) + 2;
+                int tx = Math.Max(0, Math.Min(w - tw, bx));
+                int ty = Math.Max(0, by >= th ? by - th : by);
+                g2.FillRectangle(tagBrush, tx, ty, tw, th);
+                g2.DrawString(label, tagFont, whiteBrush, tx + 2, ty + 1);
+                drawn++;
               }
             }
           }
@@ -1876,8 +2091,17 @@ class CuaBridge {
     if (cmd == "perform_batch") {
       return PerformBatch(req);
     }
+    if (cmd == "compute_patch_hash") {
+      return ComputePatchHashCommand(req);
+    }
+    if (cmd == "relocate_visual_anchor") {
+      return RelocateVisualAnchorCommand(req);
+    }
     if (cmd == "reset_cache") {
       s_lastSnap = null;
+      s_lastGrid16 = null;
+      s_lastRedactedBgra = null;
+      s_lastGridHwnd = IntPtr.Zero;
       return new Dictionary<string, object> { { "ok", true } };
     }
     return new Dictionary<string, object> { { "ok", false }, { "error", "Unknown command: " + cmd } };

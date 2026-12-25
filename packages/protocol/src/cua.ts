@@ -66,6 +66,12 @@ export interface CuaTreeSnapshot {
   imageWidth?: number;
   imageHeight?: number;
   capturedViaPrintWindow?: boolean;
+  /** Visual delta telemetry against previous frame of the same window (16x16 grid diff) */
+  frameChangedRatio?: number;
+  frameStatic?: boolean;
+  dirtyRegion?: { rx: number; ry: number; rw: number; rh: number };
+  roiImageBase64?: string;
+  roiImageMime?: string;
   elapsedMs?: number;
   error?: string;
 }

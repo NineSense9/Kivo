@@ -4,14 +4,20 @@ import { runAutonomousCuaLoop, type CuaPlannerDecideFn } from "./cua-planner.js"
 import {cleanExecution,validateSandbox, artifactKey, collectionLimit, collectionWindow, FileReceiver} from "@kivo/protocol";
 import {
   compactContext,
+  compactContextPrefixPreserving,
+  detectVoiceSelfCorrection,
   formatMemoryForPrompt,
   mergeCompanionContext,
   mergeMemoryDocument,
+  predictSpeculativePrefetches,
   sanitizeCompanionContext,
   sanitizeDocument,
+  SpeculativePrefetchCache,
   type CompanionContext,
+  type CompiledCuaSkill,
   type Dialogue,
   type MemoryDocument,
+  type PrefixCompactionState,
   sessionBlocker,
 } from "@kivo/protocol";
 import {UsageLedger} from "./usage.js";
@@ -1087,10 +1093,12 @@ export class KivoCloudServer {
         };
       }
       const target = onlineNodes[0];
-      const rpc = await this.requestNodeRpc(target.nodeId, "cua_windows", {});
+      const specHit = await this.voiceSpeculativeCache?.consume<{ error?: string; result?: unknown }>(target.nodeId, "cua_windows");
+      const rpc = specHit?.hit ? specHit.value : await this.requestNodeRpc(target.nodeId, "cua_windows", {});
       if (rpc.error) return { result: { ok: false, error: rpc.error } };
       const data = rpc.result as { desktopLocked?: boolean; windows?: Array<{ hwnd: string; pid: number; processName: string; title: string }> };
       return {
+        ...(specHit?.hit ? { speculativeSavedMs: specHit.savedMs } : {}),
         result: {
           ok: true,
           nodeId: target.nodeId,
@@ -1137,7 +1145,8 @@ export class KivoCloudServer {
       }
 
       const epoch = this.cuaEpoch;
-      const winRpc = await this.requestNodeRpc(target.nodeId, "cua_windows", {});
+      const specWin = await this.voiceSpeculativeCache?.consume<{ error?: string; result?: unknown }>(target.nodeId, "cua_windows");
+      const winRpc = specWin?.hit ? specWin.value : await this.requestNodeRpc(target.nodeId, "cua_windows", {});
       if (epoch !== this.cuaEpoch) return {result:{ok:false,error:"CUA_STOPPED"},notice:{type:"cua",ok:false,status:"stopped",summary:"已取消窗口选择"}};
       if (winRpc.error) {
         return { result: { ok: false, error: winRpc.error }, notice:{type:"cua",ok:false,status:"error",summary:"无法获取目标窗口，请检查设备连接"} };
@@ -1190,6 +1199,7 @@ export class KivoCloudServer {
               ? `已在 ${target.displayName}「${matched.title}」完成自由多步操作：${run.activeStepLabel ?? "已完成"}`
               : `桌面操作中止：${run.stopReason ?? run.state}`;
           return {
+            ...(specWin?.hit ? { speculativeSavedMs: specWin.savedMs } : {}),
             result: { ok: okRun, runId: run.runId, approvalId, state: run.state, nodeId: target.nodeId, windowTitle: matched.title, summary },
             notice: {
               type: "cua",
@@ -1233,6 +1243,7 @@ export class KivoCloudServer {
         : ok ? "已完成窗口操作 · "+matched.title+"。外部结果请以目标应用为准。"
         : (run.state === "stopped" ? "操作已停止" : "操作未完成") + " · " + (run.stopReason || run.state);
       return {
+        ...(specWin?.hit ? { speculativeSavedMs: specWin.savedMs } : {}),
         result: { ok, runId:run.runId, approvalId, state:run.state, nodeId:target.nodeId, windowTitle:matched.title, summary },
         notice: { type:"cua", ok, status: waiting ? "requires_approval" : ok ? "dispatched" : run.state === "stopped" ? "stopped":"error", summary, approvalId },
       };
@@ -1243,6 +1254,39 @@ export class KivoCloudServer {
 
   // Keep a continuation only for an approval we actually issued, never after reconnect.
   private readonly cuaContinuations = new Map<string, {nodeId:string; resume:()=>void; timer:NodeJS.Timeout}>();
+  /** Pillar 1: In-memory compiled dual-anchor CUA skill graph cache */
+  readonly compiledCuaSkills: CompiledCuaSkill[] = [];
+  /** Pillar 2: Read-only voice speculative prefetch cache */
+  readonly voiceSpeculativeCache = new SpeculativePrefetchCache(4500);
+  private lastVoicePartialText = "";
+  /** Pillar 3: Prefix-preserving compaction epoch state */
+  private companionCompactionState?: PrefixCompactionState;
+
+  handleVoicePartialTranscript(text: string, final: boolean): void {
+    const knownNodes = [...this.nodes.values()].map((n) => ({
+      nodeId: n.nodeId,
+      displayName: n.displayName,
+      online: n.online,
+    }));
+    if (this.lastVoicePartialText) {
+      const repair = detectVoiceSelfCorrection(this.lastVoicePartialText, text, knownNodes);
+      if (repair.corrected) {
+        for (const nodeId of repair.invalidatedNodeIds) {
+          this.voiceSpeculativeCache.invalidateNode(nodeId, true);
+        }
+      }
+    }
+    this.lastVoicePartialText = final ? "" : text;
+    if (final) return;
+    const intents = predictSpeculativePrefetches(text, knownNodes);
+    for (const intent of intents) {
+      if (intent.kind === "cua_windows") {
+        this.voiceSpeculativeCache.speculate(intent.nodeId, "cua_windows", () =>
+          this.requestNodeRpc(intent.nodeId, "cua_windows", {}),
+        );
+      }
+    }
+  }
 
   private dropContinuations(nodeId?:string) {
     for (const [id, item] of this.cuaContinuations) {
@@ -1285,6 +1329,19 @@ export class KivoCloudServer {
         autoCommit,
         llm: this.voiceConfig.llm,
         decideFn: this.cuaPlannerDecide,
+        skillLibrary: this.compiledCuaSkills,
+        onSkillCompiled: (skill) => {
+          if (!this.compiledCuaSkills) return;
+          const idx = this.compiledCuaSkills.findIndex((s) => s.skillId === skill.skillId);
+          if (idx >= 0) this.compiledCuaSkills[idx] = skill;
+          else this.compiledCuaSkills.push(skill);
+          if (this.compiledCuaSkills.length > 64) this.compiledCuaSkills.shift();
+        },
+        onSkillHealed: (skill) => {
+          if (!this.compiledCuaSkills) return;
+          const idx = this.compiledCuaSkills.findIndex((s) => s.skillId === skill.skillId);
+          if (idx >= 0) this.compiledCuaSkills[idx] = skill;
+        },
         beginRun: async (p) => {
           if (approved) return approved;
           const out = await this.requestNodeRpc(nodeId, "cua_begin_auto", { cua: p });
@@ -1292,7 +1349,7 @@ export class KivoCloudServer {
           return out.result as import("@kivo/protocol").CuaRunSnapshot;
         },
         capture: async (p) => {
-          const out = await this.requestNodeRpc(nodeId, "cua_capture", { cua: { ...p, annotateSom: true, format: "jpeg", maxWidth: 1024 } });
+          const out = await this.requestNodeRpc(nodeId, "cua_capture", { cua: { ...p, annotateSom: true, format: "jpeg", maxWidth: 1024, includeDirtyRoi: true } });
           if (out.error || !out.result) throw new Error(out.error || "cua_capture failed");
           return out.result as import("@kivo/protocol").CuaTreeSnapshot;
         },
@@ -1552,14 +1609,32 @@ export class KivoCloudServer {
 
   resetChatHistory(): void {
     this.chatHistory.length = 0;
+    this.companionCompactionState = undefined;
     this.voiceSession = new CascadeVoiceSession(this.voiceConfig);
   }
 
   async *streamStandaloneChat(message: string, supplied?:Dialogue[], suppliedMemory?: MemoryDocument): AsyncGenerator<ChatStreamEvent, void, void> {
     const context = this.buildSpokenClusterSummary();
     const history=supplied??this.chatHistory;
-    const memory=compactContext(history);
-    history.splice(0,history.length,...memory.items);
+    let promptHistory: Dialogue[];
+    if (supplied) {
+      const compacted = compactContext(history);
+      history.splice(0, history.length, ...compacted.items);
+      promptHistory = history;
+    } else {
+      const res = compactContextPrefixPreserving(history, this.companionCompactionState);
+      this.companionCompactionState = res.state;
+      promptHistory = res.items;
+      // Keep append-only backing array bounded without disturbing active frozenCutoff
+      if (this.chatHistory.length > 360 && this.companionCompactionState.frozenCutoff > 120) {
+        const drop = this.companionCompactionState.frozenCutoff - 20;
+        this.chatHistory.splice(0, drop);
+        this.companionCompactionState = {
+          ...this.companionCompactionState,
+          frozenCutoff: this.companionCompactionState.frozenCutoff - drop,
+        };
+      }
+    }
     const effectiveMemory = mergeMemoryDocument(this.memory, suppliedMemory);
     const memoBlock = formatMemoryForPrompt(effectiveMemory);
     const needsKey = this.voiceConfig.llm.protocol !== "ollama-native";
@@ -1580,7 +1655,7 @@ export class KivoCloudServer {
 
     const messages = [
       { role: "system" as const, content: systemContent },
-      ...history,
+      ...promptHistory,
       { role: "user" as const, content: message },
     ];
 
@@ -3215,6 +3290,7 @@ export class KivoCloudServer {
         getClusterContext: () =>
           [this.buildDetailedClusterContext(), formatMemoryForPrompt(this.memory)].filter(Boolean).join("\n\n"),
         executeVoiceTool: (name, args) => this.executeVoiceTool(name, args),
+        onVoicePartialTranscript: (text, final) => this.handleVoicePartialTranscript(text, final),
         executeCascadeActions: (rawReply, utterance) =>
           this.executeChatActions(this.authorizedReply(rawReply, utterance)),
         getActiveBackgroundTaskIds: () => this.getActiveBackgroundTaskIds(),

@@ -1,9 +1,16 @@
 import {
+  auditPlannerStepProvenance,
   classifyCuaActionRisk,
+  compileTrajectoryToSkill,
+  healCompiledSkillNode,
+  matchCompiledSkill,
+  resolveSkillBatchSteps,
+  type CompiledCuaSkill,
   type CuaActionKind,
   type CuaActionStep,
   type CuaRunSnapshot,
   type CuaTreeSnapshot,
+  type VisualAnchorRelocator,
   type VoiceConfig,
 } from "@kivo/protocol";
 
@@ -147,6 +154,12 @@ export async function callLlmForCuaStep(
 
   const hasImage = Boolean(includeVision && ctx.observation.imageBase64);
   const mime = ctx.observation.imageMime || "image/png";
+  const hasDirtyRoi = Boolean(includeVision && ctx.observation.roiImageBase64 && ctx.observation.dirtyRegion);
+  const roiMime = ctx.observation.roiImageMime || "image/jpeg";
+  const roiCaption = ctx.observation.dirtyRegion
+    ? `\n[局部变化区域 ROI 放大图] 相对窗口千分比范围 rx=${ctx.observation.dirtyRegion.rx}, ry=${ctx.observation.dirtyRegion.ry}, rw=${ctx.observation.dirtyRegion.rw}, rh=${ctx.observation.dirtyRegion.rh}（可结合全景图更精确点选小按钮）`
+    : "";
+  const fullUserText = hasDirtyRoi ? userText + roiCaption : userText;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 22_000);
@@ -177,9 +190,12 @@ export async function callLlmForCuaStep(
                     type: "image",
                     source: { type: "base64", media_type: mime, data: ctx.observation.imageBase64 },
                   },
-                  { type: "text", text: userText },
+                  ...(hasDirtyRoi
+                    ? [{ type: "image", source: { type: "base64", media_type: roiMime, data: ctx.observation.roiImageBase64 } }]
+                    : []),
+                  { type: "text", text: fullUserText },
                 ]
-              : userText,
+              : fullUserText,
           },
         ],
       };
@@ -195,9 +211,12 @@ export async function callLlmForCuaStep(
             parts: hasImage
               ? [
                   { inlineData: { mimeType: mime, data: ctx.observation.imageBase64 } },
-                  { text: userText },
+                  ...(hasDirtyRoi
+                    ? [{ inlineData: { mimeType: roiMime, data: ctx.observation.roiImageBase64 } }]
+                    : []),
+                  { text: fullUserText },
                 ]
-              : [{ text: userText }],
+              : [{ text: fullUserText }],
           },
         ],
       };
@@ -215,9 +234,12 @@ export async function callLlmForCuaStep(
             content: hasImage
               ? [
                   { type: "image_url", image_url: { url: `data:${mime};base64,${ctx.observation.imageBase64}` } },
-                  { type: "text", text: userText },
+                  ...(hasDirtyRoi
+                    ? [{ type: "image_url", image_url: { url: `data:${roiMime};base64,${ctx.observation.roiImageBase64}` } }]
+                    : []),
+                  { type: "text", text: fullUserText },
                 ]
-              : userText,
+              : fullUserText,
           },
         ],
       };
@@ -272,6 +294,12 @@ export async function runAutonomousCuaLoop(opts: {
   autoCommit?: boolean;
   llm: VoiceConfig["llm"];
   decideFn?: CuaPlannerDecideFn;
+  /** Pillar 1: Optional compiled dual-anchor skill library for 0-VLM System-1 speculative replay */
+  skillLibrary?: CompiledCuaSkill[];
+  skillParams?: Record<string, string>;
+  relocator?: VisualAnchorRelocator;
+  onSkillCompiled?: (skill: CompiledCuaSkill) => void;
+  onSkillHealed?: (skill: CompiledCuaSkill) => void;
   beginRun: (payload: { hwnd: string; pid: number; goal: string; maxSteps: number }) => Promise<CuaRunSnapshot>;
   isStopped?: () => boolean;
   capture: (payload: { hwnd: string; pid: number; runId:string }) => Promise<CuaTreeSnapshot>;
@@ -294,6 +322,12 @@ export async function runAutonomousCuaLoop(opts: {
   if (run.state !== "running") return run;
   try {
     let stepCursor = run.steps.length;
+    const executedStepsForCompile: CuaActionStep[] = [];
+    const observationsForCompile: CuaTreeSnapshot[] = [];
+    let activeSkillMatch: { skill: CompiledCuaSkill; boundParams: Record<string, string>; nextNodeIdx: number } | null = null;
+    let pendingHealNodeIdx: number | null = null;
+    let skillReplayAttempted = false;
+
     for (let round = 0; round < maxSteps && stepCursor < maxSteps; round++) {
       if (opts.isStopped?.()) return fail("操作已取消");
       const obs = await opts.capture({ hwnd:opts.hwnd, pid:opts.pid, runId:run.runId });
@@ -302,12 +336,82 @@ export async function runAutonomousCuaLoop(opts: {
           obs.pid !== opts.pid || (obs.imageBase64 && obs.capturedViaPrintWindow !== true)) {
         return fail("无法确认截图范围或窗口身份，已停止");
       }
+
+      // Pillar 1: System-1 Fast Path — match & speculatively replay compiled dual-anchor skill with 0 VLM calls!
+      if (!skillReplayAttempted && stepCursor === 0 && opts.skillLibrary && opts.skillLibrary.length > 0) {
+        skillReplayAttempted = true;
+        const matched = matchCompiledSkill(opts.skillLibrary, {
+          processName: obs.processName,
+          windowTitle: obs.title,
+          goal: opts.goal,
+          params: opts.skillParams,
+        });
+        if (matched) {
+          activeSkillMatch = { skill: matched.skill, boundParams: matched.boundParams, nextNodeIdx: 0 };
+        }
+      }
+
+      if (activeSkillMatch && pendingHealNodeIdx === null) {
+        const res = await resolveSkillBatchSteps(
+          activeSkillMatch.skill,
+          obs,
+          activeSkillMatch.boundParams,
+          { startIndex: activeSkillMatch.nextNodeIdx, maxBatchSize: Math.min(4, maxSteps - stepCursor), relocator: opts.relocator },
+        );
+        if (res.ok && res.steps.length > 0) {
+          const prevReceipts = run.receipts.length;
+          const tReplay = Date.now();
+          if (res.steps.length > 1 && opts.execBatch) {
+            run = await opts.execBatch({ runId: run.runId, steps: res.steps, autoCommit: opts.autoCommit });
+          } else {
+            for (const step of res.steps) {
+              run = await opts.execStep({ runId: run.runId, step, autoCommit: opts.autoCommit });
+              if (run.state !== "running") return run;
+            }
+          }
+          if (run.state !== "running") return run;
+          activeSkillMatch.skill.stats.hits += 1;
+          activeSkillMatch.skill.stats.savedVlmCalls += res.steps.length;
+          activeSkillMatch.skill.stats.totalReplayMs += Math.max(0, Date.now() - tReplay);
+          activeSkillMatch.nextNodeIdx += res.steps.length;
+          for (const r of run.receipts.slice(prevReceipts)) {
+            history.push(`[技能编译快路径] ${r.label} · ${r.summary || "已完成"}`);
+          }
+          stepCursor = run.steps.length;
+          // If the entire reversible compiled skill finished with no commit barrier, complete with 0 VLM calls!
+          if (!res.stoppedAtCommitBarrier && activeSkillMatch.nextNodeIdx >= activeSkillMatch.skill.nodes.length) {
+            return opts.finishRun({ runId: run.runId, summary: `技能编译快路径已完成（0 次 VLM 规划，${res.steps.length} 步核验通过）` });
+          }
+          continue;
+        } else if (res.ok && res.stoppedAtCommitBarrier && res.commitBarrierNode) {
+          // Stopped cleanly right before irreversible CommitBarrier: fall through to VLM/standalone commit gate on fresh frame
+          activeSkillMatch = null;
+        } else if (!res.ok && res.failedNodeIndex !== undefined) {
+          // System-2 Self-Healing Fallback at exact failed node
+          pendingHealNodeIdx = res.failedNodeIndex;
+          history.push(`[技能锚点自愈] ${res.failReason || "需要重新定位控件"}`);
+        } else {
+          activeSkillMatch = null;
+        }
+      }
+
       const decision = await decide({goal:opts.goal, stepIndex:stepCursor, observation:obs, history});
       if (opts.isStopped?.() || run.state !== "running") return fail("操作已取消");
       const rawList = Array.isArray(decision.steps) && decision.steps.length > 0
         ? decision.steps
         : decision.step ? [decision.step] : [];
       if (decision.done === true && rawList.length === 0 && !decision.cannotCompleteReason) {
+        if (opts.onSkillCompiled && executedStepsForCompile.length > 0) {
+          const compiled = compileTrajectoryToSkill({
+            processName: obs.processName,
+            windowTitle: obs.title,
+            goal: opts.goal,
+            steps: executedStepsForCompile,
+            observations: observationsForCompile,
+            params: opts.skillParams,
+          });
+          opts.onSkillCompiled(compiled);
+        }
         return opts.finishRun({runId:run.runId,summary:"模型判断已完成 · "+String(decision.summary || "请核对窗口结果").slice(0,240)});
       }
       if (decision.cannotCompleteReason || rawList.length === 0 || rawList.length > 4 ||
@@ -335,7 +439,7 @@ export async function runAutonomousCuaLoop(opts: {
           return fail("缺少输入内容");
         }
         if (raw.kind === "attach_file") return fail("文件仅允许由用户明确选择后附加");
-        validated.push({
+        const stepObj: CuaActionStep = {
           stepId: "auto-" + (stepCursor + validated.length + 1),
           kind: raw.kind,
           label: raw.label.slice(0, 80),
@@ -350,7 +454,13 @@ export async function runAutonomousCuaLoop(opts: {
           ...(raw.inputTier ? { inputTier: raw.inputTier } : {}),
           ...(point ? { rx: raw.rx, ry: raw.ry, relative: true } : {}),
           irreversible: Boolean(raw.irreversible),
-        });
+        };
+        // Pillar 4 (CaMeL/multi-CaMeL): deterministic screen indirect prompt-injection provenance check!
+        const taintAudit = auditPlannerStepProvenance(opts.goal, obs, stepObj);
+        if (!taintAudit.allowed) {
+          return fail(taintAudit.reason);
+        }
+        validated.push(stepObj);
       }
 
       // Safety invariant: irreversible commits must run alone on a fresh post-edit snapshot.
@@ -369,6 +479,18 @@ export async function runAutonomousCuaLoop(opts: {
         }
       }
       if (run.state !== "running") return run;
+      for (const s of toRun) {
+        executedStepsForCompile.push(s);
+        observationsForCompile.push(obs);
+      }
+      // If we just healed a broken skill node via VLM, update the compiled skill online!
+      if (activeSkillMatch && pendingHealNodeIdx !== null && toRun.length > 0) {
+        const healed = healCompiledSkillNode(activeSkillMatch.skill, pendingHealNodeIdx, toRun[0], obs);
+        activeSkillMatch.skill = healed;
+        activeSkillMatch.nextNodeIdx = pendingHealNodeIdx + 1;
+        pendingHealNodeIdx = null;
+        opts.onSkillHealed?.(healed);
+      }
       for (const r of run.receipts.slice(prevReceipts)) {
         history.push(r.label + " · " + (r.summary || "待核实"));
       }

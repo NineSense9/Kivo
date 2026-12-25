@@ -1292,13 +1292,18 @@ export class KivoCloudServer {
           return out.result as import("@kivo/protocol").CuaRunSnapshot;
         },
         capture: async (p) => {
-          const out = await this.requestNodeRpc(nodeId, "cua_capture", { cua: { ...p, annotateSom: true } });
+          const out = await this.requestNodeRpc(nodeId, "cua_capture", { cua: { ...p, annotateSom: true, format: "jpeg", maxWidth: 1024 } });
           if (out.error || !out.result) throw new Error(out.error || "cua_capture failed");
           return out.result as import("@kivo/protocol").CuaTreeSnapshot;
         },
         execStep: async (p) => {
           const out = await this.requestNodeRpc(nodeId, "cua_step", { cua: { ...p, autoCommit:canCommit() } });
           if (out.error || !out.result) throw new Error(out.error || "cua_step failed");
+          return out.result as import("@kivo/protocol").CuaRunSnapshot;
+        },
+        execBatch: async (p) => {
+          const out = await this.requestNodeRpc(nodeId, "cua_batch", { cua: { ...p, autoCommit:canCommit() } });
+          if (out.error || !out.result) throw new Error(out.error || "cua_batch failed");
           return out.result as import("@kivo/protocol").CuaRunSnapshot;
         },
         finishRun: async (p) => {
@@ -2041,7 +2046,7 @@ export class KivoCloudServer {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(requestId);
         resolve({ error: "Timed out waiting for node response" });
-      }, method==="existing_files"?60000:method==="collect_file"||method==="cua_start"||method==="cua_approve"||method==="cua_inspect"||method==="cua_capture"||method==="cua_step"||method==="cua_begin_auto"?25000:8000);
+      }, method==="existing_files"?60000:method==="collect_file"||method==="cua_start"||method==="cua_approve"||method==="cua_inspect"||method==="cua_capture"||method==="cua_step"||method==="cua_batch"||method==="cua_begin_auto"?25000:8000);
       this.pendingRpc.set(requestId, { socket: sock, resolve: (msg) => {
         clearTimeout(timer);
         resolve(msg);

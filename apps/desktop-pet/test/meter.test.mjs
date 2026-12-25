@@ -84,3 +84,26 @@ test("Gemini Lite and DeepSeek presets match their input, cache and output colum
  assert.deepEqual(officialReferencePriceInfo("deepseek-flash")?.rates,[0.3,0.006,1.2]);
  assert.match(officialReferencePriceInfo("deepseek-flash")?.note??"",/峰时/);
 });
+
+
+test("Antigravity Gemini 4 and Codex 6.1 presets match real local model ids and bulk fill preserves overrides",async()=>{
+ const {officialReferencePriceInfo,fillOfficialReferencePrices,priceKey}=await import("../web/src/lib/meter.ts");
+ assert.deepEqual(officialReferencePriceInfo("gemini-4-neon-xhigh")?.rates,[2,0.2,12]);
+ assert.deepEqual(officialReferencePriceInfo("gemini-4-carbon-high")?.rates,[3,0.3,15]);
+ assert.deepEqual(officialReferencePriceInfo("gemini-4-hydrogen-tiered-high")?.rates,[0.5,0.05,3]);
+ assert.deepEqual(officialReferencePriceInfo("gpt-6.1-sol")?.rates,[1.5,0.075,7.5]);
+ const existingKey=priceKey({agent:"antigravity",model:"gemini-4-neon-xhigh"});
+ const res=fillOfficialReferencePrices([
+   {agent:"antigravity",model:"gemini-4-neon-xhigh"},
+   {agent:"antigravity",model:"gemini-4-carbon-high"},
+   {agent:"codex",model:"gpt-6.3-astra"},
+   {agent:"antigravity",model:"unknown-model"},
+   {agent:"antigravity",model:"未上报"},
+ ],{[existingKey]:[9,1,99]},false);
+ assert.equal(res.added,2);
+ assert.equal(res.skippedExisting,1);
+ assert.deepEqual(res.unmatched,["unknown-model"]);
+ assert.deepEqual(res.next[existingKey],[9,1,99]);
+ assert.deepEqual(res.next[priceKey({agent:"antigravity",model:"gemini-4-carbon-high"})],[3,0.3,15]);
+ assert.deepEqual(res.next[priceKey({agent:"codex",model:"gpt-6.3-astra"})],[8,0.4,40]);
+});

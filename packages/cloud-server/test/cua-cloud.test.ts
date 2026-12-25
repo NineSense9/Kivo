@@ -441,3 +441,105 @@ test("R115 autonomous approvals resume only after the approved action is acknowl
     assert.equal(daemon.cua.hasActiveRun(),false);
   } finally {await daemon.stop();await cloud.stop()}
 });
+
+test("v0.8.0 autonomous planner batches consecutive reversible actions into 1 capture + 1 cua_batch and isolates trailing commit", async () => {
+  const base = createCloudMockExecutor();
+  let captures = 0;
+  let batchRpcCount = 0;
+  const exec: CuaBridgeExecutor & { executed: CuaActionStep[] } = {
+    ...base,
+    async captureWindow(hwnd, pid) {
+      captures++;
+      return {
+        ...(await base.inspectTree(hwnd, pid)),
+        snapshotId: `snap-b-${captures}`,
+        imageBase64: "AA==",
+        imageMime: "image/jpeg",
+        capturedViaPrintWindow: true,
+      };
+    },
+    async performBatch(_hwnd, _pid, steps) {
+      batchRpcCount++;
+      base.executed.push(...steps);
+      return {
+        ok: true,
+        completedCount: steps.length,
+        results: steps.map((s) => ({
+          ok: true,
+          changed: true,
+          verified: true,
+          windowIdentityValid: true,
+          summary: `batch-ok:${s.label}`,
+        })),
+      };
+    },
+  };
+
+  let decideCalls = 0;
+  const cloud = new KivoCloudServer({
+    port: 0,
+    authToken: "batch-node",
+    consoleToken: "batch-console",
+    initialPolicy: createDefaultPolicyConfig("copilot"),
+    cuaPlannerDecide: async () => {
+      decideCalls++;
+      if (decideCalls === 1) {
+        // Planner proposes 2 reversible edits + 1 trailing irreversible commit on the first frame.
+        // Loop must execute the 2 reversible edits in ONE cua_batch, then re-observe before gating commit!
+        return {
+          thought: "先填两步可逆操作再发送",
+          steps: [
+            { kind: "invoke", label: "选择文件传输助手", targetRefId: "c-1" },
+            { kind: "set_value", label: "预填消息草稿", targetRefId: "c-2", value: "批处理低延迟实测" },
+            { kind: "invoke", label: "点击发送", targetRefId: "c-3", irreversible: true },
+          ],
+        };
+      }
+      if (decideCalls === 2) {
+        // Fresh post-edit frame: now emit the standalone commit step
+        return {
+          thought: "草稿已核验，准备发送",
+          steps: [{ kind: "invoke", label: "点击发送", targetRefId: "c-3", irreversible: true }],
+        };
+      }
+      return { done: true, summary: "已通过批处理与人工闸口完成" };
+    },
+  });
+  const addr = await cloud.start();
+  const daemon = new KivoLocalDaemon({
+    port: 0,
+    pollIntervalMs: 0,
+    nodeId: "win-batch-node",
+    displayName: "BatchPC",
+    initialPolicy: createDefaultPolicyConfig("copilot"),
+    cloudUrl: `ws://${addr.host}:${addr.port}/ws/node`,
+    cloudToken: "batch-node",
+    cuaExecutor: exec,
+  });
+  await daemon.start();
+  try {
+    await waitFor(() => cloud.getClusterSnapshot().nodes.some((n) => n.online));
+    const r = await cloud.runAutonomousNodeCua("win-batch-node", "0x1a02f4", 8120, "批处理发送草稿", 6, true);
+    assert.equal(r.pendingCommitStep?.phase, "start");
+
+    // 1. Approve start -> round 1 runs 2 reversible steps in 1 cua_batch, round 2 pauses at 发送(S) commit gate!
+    const startApr = daemon.getNodeSnapshot().pendingApprovals.find((a) => a.status === "pending")!;
+    await daemon.resolveApproval(startApr.approvalId, true);
+
+    await waitFor(() => daemon.cua.getRun(r.runId)?.state === "waiting_commit_approval");
+    assert.equal(batchRpcCount, 1);
+    assert.equal(captures, 2); // 1 for the 2-step batch + 1 fresh post-edit verification frame before commit!
+    assert.equal(exec.executed.length, 2);
+    assert.equal(exec.executed.some((s) => s.targetName === "发送(S)"), false);
+
+    // 2. Approve commit -> executes 发送(S) once, takes final confirmation frame, and completes
+    const commitApr = daemon.getNodeSnapshot().pendingApprovals.find((a) => a.status === "pending")!;
+    await daemon.resolveApproval(commitApr.approvalId, true);
+    await waitFor(() => daemon.cua.getRun(r.runId)?.state === "completed");
+    assert.equal(exec.executed.length, 3);
+    assert.equal(exec.executed[2].targetName, "发送(S)");
+  } finally {
+    await daemon.stop();
+    await cloud.stop();
+  }
+});

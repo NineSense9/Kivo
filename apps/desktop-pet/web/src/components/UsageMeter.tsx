@@ -2,7 +2,7 @@ import {useState,useEffect,useMemo} from "react";
 import {Pause,Play,ArrowDownToLine, ArrowDownUp, ChevronRight} from "lucide-react";
 import {agentMeta} from "../lib/agents";
 import {useKivo} from "../lib/store";
-import {byUsageTime,mergeUsage,reconcileUsage,usageCsv,readingKey,type Reading,type Turn,aggregateUsage, bucketUsage, priceKey, officialReferencePriceInfo, type Prices, type Sample} from "../lib/meter";
+import {byUsageTime,mergeUsage,reconcileUsage,usageCsv,readingKey,type Reading,type Turn,aggregateUsage, bucketUsage, priceKey, officialReferencePriceInfo, fillOfficialReferencePrices, type Prices, type Sample} from "../lib/meter";
 import type {AgentSessionSnapshot} from "../lib/types";
 import type {AgentGroup} from "../lib/aggregate";
 import {fmtNum, fmtTps} from "../lib/format";
@@ -87,6 +87,24 @@ function Pricing({events,prices,save}:{events:Entry[];prices:Prices;save:(p:Pric
         });
         notify(`已填入官方参考值。${referenceInfo.note} 请核对后保存。`);
       }}>填入主流模型官方参考单价</button>
+      <button type="button" className="btn sm" onClick={()=>{
+        const res=fillOfficialReferencePrices(events,prices,false);
+        if(!res.added){
+          notify(res.skippedExisting
+            ? `已匹配的 ${res.skippedExisting} 个模型均已有单价（保留现有配置）${res.unmatched.length?`，另有 ${res.unmatched.length} 个无参考价`:""}。`
+            : "当前列表没有可匹配的参考价模型，请手动填写。");
+          return;
+        }
+        try {
+          localStorage.setItem(storeKey,JSON.stringify(res.next));
+          save(res.next);
+          const extra=[
+            res.skippedExisting?`保留已有 ${res.skippedExisting} 个`:"",
+            res.unmatched.length?`无参考价 ${res.unmatched.length} 个`:"",
+          ].filter(Boolean).join("，");
+          notify(`已批量填入 ${res.added} 个模型参考价（仅作估算，不代表实际账单）${extra?`；${extra}`:""}。`);
+        } catch {notify("保存失败，请检查本机存储空间");}
+      }}>批量填入全部已匹配模型</button>
       <button className="btn primary sm">保存单价</button>
       <button type="button" className="btn sm" disabled={!prices[key]} onClick={()=>{const p={...prices};delete p[key];update(p);}}>清除</button>
       <small role="status">{message}</small>

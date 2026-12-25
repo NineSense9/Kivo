@@ -58,6 +58,8 @@ export interface CuaTreeSnapshot {
   totalNodes: number;
   redactedPasswords: number;
   sampleTruncated?: boolean;
+  writableControls?: number;
+  recommendedTier?: "l1_background" | "l2_foreground";
   controls: CuaControlNode[];
   imageBase64?: string;
   imageMime?: string;
@@ -79,10 +81,13 @@ export type CuaActionKind =
   | "click_point"
   | "double_click_point"
   | "right_click_point"
+  | "click_and_type"
   | "set_value"
   | "type_text"
   | "send_keys"
   | "attach_file";
+
+export type CuaInputTier = "auto" | "l1_background" | "l2_foreground";
 
 export interface CuaActionStep {
   stepId: string;
@@ -103,7 +108,12 @@ export interface CuaActionStep {
   x?: number;
   y?: number;
   relative?: boolean;
-  /** Keep false by default so actions run via UIA / PostMessage without stealing physical mouse */
+  /** Execution channel: L1 background UIA/Win32 (default) vs L2 explicitly-authorized foreground SendInput */
+  inputTier?: CuaInputTier;
+  allowForegroundInput?: boolean;
+  /** When using click_and_type, select-all & clear the focused field before typing */
+  clearFirst?: boolean;
+  /** Keep false by default; legacy field rejected by CuaBridge in favor of explicit allowForegroundInput */
   useSystemInput?: boolean;
   /** For controlled native readback. Never returned in the receipt. */
   expectedValue?: string;
@@ -261,6 +271,19 @@ const CLI_API_INTENT_RE =
   /(?:跑测试|运行测试|编译|打包|git\s|构建|拉取文件|取回文件|查代码|改代码|重构|npm\s|pytest|cargo\s)/i;
 const BROWSER_PROCESS_RE = /^(?:chrome|msedge|firefox|brave|arc|opera|browser)(?:\.exe)?$/i;
 const CANVAS_GAME_PROCESS_RE = /^(?:unity|unreal|photoshop|blender|figma|gameviewer)(?:\.exe)?$/i;
+const SELF_DRAWN_L2_PROCESS_RE = /^(?:weixin|wechat|qq|telegram|dingtalk|feishu|lark|discord|unity|unreal|photoshop|blender|figma|gameviewer)(?:\.exe)?$/i;
+
+export function shouldUseForegroundL2(
+  targetWindow?: Pick<CuaWindowInfo, "processName" | "title">,
+  writableControls?: number,
+  controlCount?: number,
+): boolean {
+  const proc = targetWindow?.processName ?? "";
+  if (SELF_DRAWN_L2_PROCESS_RE.test(proc)) return true;
+  if (typeof writableControls === "number" && writableControls === 0) return true;
+  if (typeof controlCount === "number" && controlCount <= 3) return true;
+  return false;
+}
 
 export interface CuaRouteRecommendation {
   tier: CuaRouteTier;

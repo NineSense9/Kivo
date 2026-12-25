@@ -1434,6 +1434,17 @@ export class KivoLocalDaemon {
                       }).decision === "allow",
                     },
                   )
+              : msg.method === "cua_batch"
+                ? await this.cua.executeAutonomousBatch(
+                    String(msg.params.cua?.runId ?? ""),
+                    (Array.isArray(msg.params.cua?.steps) ? msg.params.cua?.steps : []) as unknown as import("@kivo/protocol").CuaActionStep[],
+                    {
+                      requireSnapshot: true,
+                      autoCommit: msg.params.cua?.autoCommit === true && this.isTurboPolicy() && evaluatePolicy(this.policy, {
+                        nodeId:this.nodeId, adapterType:"cua", actionClass:"desktop_cua", command:"桌面操作",
+                      }).decision === "allow",
+                    },
+                  )
               : msg.method === "cua_finish_auto"
                 ? this.cua.completeAutonomousRun(
                     String(msg.params.cua?.runId ?? ""),

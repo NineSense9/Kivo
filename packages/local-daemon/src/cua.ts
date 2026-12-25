@@ -44,11 +44,21 @@ export interface CuaCaptureOptions {
 
 type ActionCheck = { expectedTitle:string; preconditions?:{name:string;runtimeId:string;aid:string;value:string}[] };
 
+export interface CuaBatchExecResult {
+  ok: boolean;
+  completedCount: number;
+  results: CuaActionExecResult[];
+  code?: string;
+  error?: string;
+  elapsedMs?: number;
+}
+
 export interface CuaBridgeExecutor {
   listWindows(): Promise<CuaWindowListResult>;
   inspectTree(hwnd: string, pid: number, maxNodes?: number): Promise<CuaTreeSnapshot>;
   captureWindow?(hwnd: string, pid: number, opts?: CuaCaptureOptions): Promise<CuaTreeSnapshot>;
   performAction(hwnd: string, pid: number, step: CuaActionStep, check?:ActionCheck): Promise<CuaActionExecResult>;
+  performBatch?(hwnd: string, pid: number, steps: CuaActionStep[], check?: ActionCheck & { allowForegroundInput?: boolean }): Promise<CuaBatchExecResult>;
   abortActive?(): void;
   dispose?(): void;
 }
@@ -228,6 +238,8 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
       totalNodes: raw.totalNodes ?? controls.length,
       redactedPasswords: raw.redactedPasswords ?? 0,
       sampleTruncated: raw.sampleTruncated === true,
+      ...(typeof raw.writableControls === "number" ? { writableControls: raw.writableControls } : {}),
+      ...(raw.recommendedTier ? { recommendedTier: raw.recommendedTier } : {}),
       controls,
       ...(raw.imageBase64 ? { imageBase64: raw.imageBase64 } : {}),
       ...(raw.imageMime ? { imageMime: raw.imageMime } : {}),
@@ -268,12 +280,8 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
     return this.normalizeTreeSnapshot(hwnd, pid, raw);
   }
 
-  async performAction(hwnd: string, pid: number, step: CuaActionStep, check?:ActionCheck): Promise<CuaActionExecResult> {
-    const raw = await this.runBridge<CuaActionExecResult>({
-      command: "perform_action",
-      ...check,
-      hwnd,
-      pid,
+  private serializeStepPayload(step: CuaActionStep): Record<string, unknown> {
+    return {
       kind: step.kind,
       targetRefId: step.targetRefId || "",
       targetRuntimeId: step.targetRuntimeId || "",
@@ -286,10 +294,17 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
       ...(typeof step.x === "number" ? { x: step.x } : {}),
       ...(typeof step.y === "number" ? { y: step.y } : {}),
       ...(typeof step.relative === "boolean" ? { relative: step.relative } : {}),
+      ...(step.inputTier ? { inputTier: step.inputTier } : {}),
+      ...(typeof step.allowForegroundInput === "boolean" ? { allowForegroundInput: step.allowForegroundInput } : {}),
+      ...(typeof step.clearFirst === "boolean" ? { clearFirst: step.clearFirst } : {}),
       ...(typeof step.useSystemInput === "boolean" ? { useSystemInput: step.useSystemInput } : {}),
+      ...(typeof step.settleMs === "number" ? { settleMs: step.settleMs } : {}),
       expectedValue: step.expectedValue,
       value: step.value || "",
-    });
+    };
+  }
+
+  private normalizeActionResult(raw: CuaActionExecResult): CuaActionExecResult {
     return {
       ok: Boolean(raw.ok),
       code: raw.code,
@@ -301,6 +316,44 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
       elapsedMs: raw.elapsedMs,
       summary: raw.summary ? sanitizeCuaWindowText(raw.summary, 280) : undefined,
       error: raw.error,
+    };
+  }
+
+  async performAction(hwnd: string, pid: number, step: CuaActionStep, check?:ActionCheck): Promise<CuaActionExecResult> {
+    const raw = await this.runBridge<CuaActionExecResult>({
+      command: "perform_action",
+      ...check,
+      hwnd,
+      pid,
+      ...this.serializeStepPayload(step),
+    });
+    return this.normalizeActionResult(raw);
+  }
+
+  async performBatch(
+    hwnd: string,
+    pid: number,
+    steps: CuaActionStep[],
+    check?: ActionCheck & { allowForegroundInput?: boolean },
+  ): Promise<CuaBatchExecResult> {
+    const raw = await this.runBridge<CuaBatchExecResult>(
+      {
+        command: "perform_batch",
+        ...check,
+        hwnd,
+        pid,
+        snapshotId: steps[0]?.snapshotId || "",
+        steps: steps.map((s) => this.serializeStepPayload(s)),
+      },
+      22_000,
+    );
+    return {
+      ok: Boolean(raw.ok),
+      completedCount: Number(raw.completedCount ?? 0),
+      results: Array.isArray(raw.results) ? raw.results.map((r) => this.normalizeActionResult(r)) : [],
+      code: raw.code,
+      error: raw.error,
+      elapsedMs: raw.elapsedMs,
     };
   }
 
@@ -361,6 +414,7 @@ export interface StartCuaRunInput {
   attachmentPath?: string;
   includeCommitStep?: boolean;
   autoCommit?: boolean;
+  allowForegroundInput?: boolean;
   steps?: CuaActionStep[];
   requireStartApproval?: boolean;
   ttlSec?: number;
@@ -371,6 +425,7 @@ export interface BeginAutonomousCuaInput {
   hwnd: string;
   pid: number;
   goal: string;
+  allowForegroundInput?: boolean;
   requireStartApproval?: boolean;
   ttlSec?: number;
   maxSteps?: number;
@@ -388,6 +443,8 @@ export class LocalCuaController {
   private readonly deadlines = new Map<string, NodeJS.Timeout>();
   private readonly targets = new WeakMap<CuaRunSnapshot,CuaWindowInfo>();
   private readonly edited = new WeakSet<CuaRunSnapshot>();
+  private readonly foregroundAllowed = new WeakSet<CuaRunSnapshot>();
+  private readonly attachedFile = new WeakSet<CuaRunSnapshot>();
   private readonly observations = new Map<string, string>();
   private readonly abortedRuns = new Set<string>();
 
@@ -639,6 +696,198 @@ export class LocalCuaController {
       updatedAt: nowIso,
     };
     this.register(run, epoch, targetWin, input.requireStartApproval);
+    if (input.allowForegroundInput !== false) this.foregroundAllowed.add(run);
+    return run;
+  }
+
+  async executeAutonomousBatch(
+    runId: string,
+    stepsInput: CuaActionStep[],
+    opts?: { autoCommit?: boolean; requireSnapshot?: boolean },
+  ): Promise<CuaRunSnapshot> {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error("RUN_NOT_FOUND");
+    if (!run.autonomous) throw Error("RUN_NOT_AUTONOMOUS");
+    if (run.state !== "running" || run.grant.revoked) return run;
+    if (!Array.isArray(stepsInput) || stepsInput.length === 0 || stepsInput.length > 4) {
+      return this.stopRun(runId, "批处理步数无效（仅允许 1–4 步）");
+    }
+    const snapId = stepsInput[0]?.snapshotId;
+    if (opts?.requireSnapshot && (!snapId || this.observations.get(runId) !== snapId)) {
+      return this.stopRun(runId, "窗口快照已失效，请重新核对");
+    }
+    this.observations.delete(runId);
+
+    const allowFg = this.foregroundAllowed.has(run);
+    const prepared: Array<{ step: CuaActionStep; risk: CuaStepReceipt["risk"]; reason: string }> = [];
+    for (let i = 0; i < stepsInput.length; i++) {
+      const s: CuaActionStep = {
+        ...stepsInput[i],
+        stepId: stepsInput[i].stepId || `auto-${run.steps.length + i + 1}`,
+        snapshotId: snapId || stepsInput[i].snapshotId,
+        allowForegroundInput: stepsInput[i].allowForegroundInput ?? allowFg,
+      };
+      const { risk, reason } = classifyCuaActionRisk(s);
+      if (risk === "irreversible_commit" && stepsInput.length > 1) {
+        return this.stopRun(runId, "不可逆外部提交步骤必须在独立快照下单独确认，禁止混入多步批处理");
+      }
+      prepared.push({ step: s, risk, reason });
+    }
+
+    if (prepared.length === 1) {
+      const only = prepared[0];
+      const effectiveAutoCommit = Boolean(opts?.autoCommit) && !this.attachedFile.has(run) && only.step.kind !== "attach_file";
+      run.steps.push(only.step);
+      run.currentStepIndex = run.steps.length - 1;
+      run.activeStepLabel = only.step.label;
+      this.onChange?.();
+      const grantCheck = validateCuaGrant(run.grant, {
+        hwnd: run.grant.hwnd,
+        pid: run.grant.pid,
+        processName: run.grant.processName,
+        stepRisk: only.risk,
+      });
+      if (!grantCheck.ok) {
+        this.markFailed(run, only.step, only.risk, grantCheck.code, grantCheck.reason);
+        return run;
+      }
+      if (only.risk === "irreversible_commit" && !effectiveAutoCommit) {
+        const nowIso = new Date().toISOString();
+        run.state = "waiting_commit_approval";
+        this.nextApproval(run);
+        run.pendingCommitStep = {
+          stepId: only.step.stepId,
+          label: only.step.label,
+          targetName: only.step.targetName,
+          kind: only.step.kind,
+          reason: only.reason,
+        };
+        run.receipts.push({
+          stepId: only.step.stepId,
+          kind: only.step.kind,
+          label: only.step.label,
+          risk: only.risk,
+          status: "waiting_commit_approval",
+          startedAt: nowIso,
+          summary: only.reason,
+        });
+        run.updatedAt = nowIso;
+        this.onChange?.();
+        return run;
+      }
+      await this.performSingleVerifiedStep(run, only.step, only.risk, false);
+      return run;
+    }
+
+    const reversiblePart = prepared;
+    if (reversiblePart.length > 0) {
+      if (!this.executor.performBatch) {
+        for (const item of reversiblePart) {
+          run.steps.push(item.step);
+          run.currentStepIndex = run.steps.length - 1;
+          run.activeStepLabel = item.step.label;
+          this.onChange?.();
+          const grantCheck = validateCuaGrant(run.grant, {
+            hwnd: run.grant.hwnd,
+            pid: run.grant.pid,
+            processName: run.grant.processName,
+            stepRisk: item.risk,
+          });
+          if (!grantCheck.ok) {
+            this.markFailed(run, item.step, item.risk, grantCheck.code, grantCheck.reason);
+            return run;
+          }
+          const ok = await this.performSingleVerifiedStep(run, item.step, item.risk, false);
+          if (!ok || run.state !== "running") return run;
+        }
+      } else {
+        // Execute 2-4 consecutive reversible actions in a single CuaBridge IPC roundtrip!
+        for (let idx = 0; idx < reversiblePart.length; idx++) {
+          const item = reversiblePart[idx];
+          const grantCheck = validateCuaGrant(
+            { ...run.grant, stepsUsed: run.grant.stepsUsed + idx },
+            {
+              hwnd: run.grant.hwnd,
+              pid: run.grant.pid,
+              processName: run.grant.processName,
+              stepRisk: item.risk,
+            },
+          );
+          if (!grantCheck.ok) {
+            run.steps.push(item.step);
+            this.markFailed(run, item.step, item.risk, grantCheck.code, grantCheck.reason);
+            return run;
+          }
+        }
+        for (const item of reversiblePart) run.steps.push(item.step);
+        run.currentStepIndex = run.steps.length - 1;
+        run.activeStepLabel = reversiblePart.map((p) => p.step.label).join(" → ").slice(0, 80);
+        this.onChange?.();
+
+        const live = await this.executor.listWindows();
+        if (run.grant.revoked || run.endedAt) return run;
+        const win = live.windows.find((w) => w.hwnd.toLowerCase() === run.grant.hwnd.toLowerCase() && w.pid === run.grant.pid);
+        if (live.desktopLocked || !win || !this.acceptsTitle(run, win.title, false)) {
+          this.markFailed(run, reversiblePart[0].step, reversiblePart[0].risk, live.desktopLocked ? "DESKTOP_LOCKED" : "WINDOW_CHANGED", "窗口身份、标题或授权已变更，已停止");
+          return run;
+        }
+        this.targets.get(run)!.bounds = win.bounds;
+        if (this.hudTimeoutMs !== undefined && !(await this.waitForPaint(run))) return run;
+        if (run.grant.revoked || run.endedAt) return run;
+
+        const startedAt = new Date().toISOString();
+        let batchRes: CuaBatchExecResult;
+        try {
+          batchRes = await this.executor.performBatch(
+            run.grant.hwnd,
+            run.grant.pid,
+            reversiblePart.map((p) => p.step),
+            { expectedTitle: win.title, allowForegroundInput: allowFg },
+          );
+        } catch (err) {
+          if (this.abortedRuns.has(run.runId) || run.grant.revoked) {
+            this.markStopped(run, run.stopReason || "批处理执行中被急停中断");
+            return run;
+          }
+          this.markFailed(run, reversiblePart[0].step, reversiblePart[0].risk, "EXEC_ERROR", err instanceof Error ? err.message : "批处理执行异常", startedAt);
+          return run;
+        }
+
+        const endedAt = new Date().toISOString();
+        for (let i = 0; i < batchRes.results.length && i < reversiblePart.length; i++) {
+          const item = reversiblePart[i];
+          const r = batchRes.results[i];
+          run.grant.stepsUsed += 1;
+          if (!r.ok || r.windowIdentityValid !== true || (item.risk !== "observe" && r.changed !== true)) {
+            this.markFailed(run, item.step, item.risk, r.code || "ACTION_FAILED", r.error || "批处理步骤未生效", startedAt);
+            return run;
+          }
+          if (r.verified === true && (item.step.kind === "set_value" || item.step.kind === "type_text" || item.step.kind === "click_and_type")) {
+            this.edited.add(run);
+          }
+          if (item.step.kind === "attach_file") this.attachedFile.add(run);
+          run.receipts.push({
+            stepId: item.step.stepId,
+            kind: item.step.kind,
+            label: item.step.label,
+            risk: item.risk,
+            status: "done",
+            startedAt,
+            endedAt,
+            changed: r.changed !== false,
+            windowIdentityValid: true,
+            summary: r.summary || `已完成：${item.step.label}`,
+          });
+        }
+        if (!batchRes.ok) {
+          const failIdx = Math.min(batchRes.results.length, reversiblePart.length - 1);
+          this.markFailed(run, reversiblePart[failIdx].step, reversiblePart[failIdx].risk, batchRes.code || "ACTION_FAILED", batchRes.error || "批处理中断", startedAt);
+          return run;
+        }
+        run.updatedAt = endedAt;
+        this.onChange?.();
+      }
+    }
     return run;
   }
 
@@ -658,6 +907,7 @@ export class LocalCuaController {
     const step: CuaActionStep = {
       ...stepInput,
       stepId: stepInput.stepId || `auto-${run.steps.length + 1}`,
+      allowForegroundInput: stepInput.allowForegroundInput ?? this.foregroundAllowed.has(run),
     };
     run.steps.push(step);
     run.currentStepIndex = run.steps.length - 1;
@@ -676,7 +926,8 @@ export class LocalCuaController {
       return run;
     }
 
-    if (risk === "irreversible_commit" && !opts?.autoCommit) {
+    const effectiveAutoCommit = Boolean(opts?.autoCommit) && !this.attachedFile.has(run);
+    if (risk === "irreversible_commit" && !effectiveAutoCommit) {
       const nowIso = new Date().toISOString();
       run.state = "waiting_commit_approval";
       this.nextApproval(run);
@@ -722,9 +973,27 @@ export class LocalCuaController {
     return run;
   }
 
+  private isVerifiedRegularAttachment(filePath: string): boolean {
+    const clean = filePath.trim();
+    if (!clean || !path.isAbsolute(clean)) return false;
+    try {
+      const st = fs.lstatSync(clean);
+      return st.isFile() && !st.isSymbolicLink() && st.size <= 2 * 1024 * 1024 * 1024;
+    } catch {
+      return false;
+    }
+  }
+
   async startRun(input: StartCuaRunInput): Promise<CuaRunSnapshot> {
-    if (input.attachmentPath || input.steps?.some(s=>s.kind==="attach_file"))
-      throw Error("附件状态无法核实，请手动核对文件及收件人");
+    const attachValues = [
+      ...(input.attachmentPath ? [input.attachmentPath] : []),
+      ...(input.steps ?? []).filter((s) => s.kind === "attach_file").map((s) => s.value || ""),
+    ];
+    if (attachValues.length > 0) {
+      if (!input.allowForegroundInput || !attachValues.every((p) => this.isVerifiedRegularAttachment(p))) {
+        throw Error("附件状态无法核实，请开启 L2 前台受控通道并选择本机存在的普通文件");
+      }
+    }
     const plan =
       Array.isArray(input.steps) && input.steps.length > 0
         ? { title: input.workflowTitle?.trim() || "受控窗口操作", steps: input.steps.slice(0, 20) }
@@ -766,8 +1035,10 @@ export class LocalCuaController {
     };
 
     this.register(run, epoch, targetWin, input.requireStartApproval);
+    if (input.allowForegroundInput === true) this.foregroundAllowed.add(run);
+    const allowAutoCommit = Boolean(input.autoCommit) && attachValues.length === 0;
 
-    if (run.state === "running") await this.advanceRun(run, false, Boolean(input.autoCommit));
+    if (run.state === "running") await this.advanceRun(run, false, allowAutoCommit);
     return run;
   }
 
@@ -878,7 +1149,11 @@ export class LocalCuaController {
       const preconditions = writes.filter((s,i) => !writes.slice(i+1).some(t =>
         t.targetName===s.targetName && t.targetRuntimeId===s.targetRuntimeId && t.targetAutomationId===s.targetAutomationId))
         .map(s => ({name:s.targetName || "",runtimeId:s.targetRuntimeId || "",aid:s.targetAutomationId || "",value:s.value || ""}));
-      res = await this.executor.performAction(run.grant.hwnd, run.grant.pid, step, {
+      const effectiveStep: CuaActionStep =
+        step.allowForegroundInput === undefined && this.foregroundAllowed.has(run)
+          ? { ...step, allowForegroundInput: true }
+          : step;
+      res = await this.executor.performAction(run.grant.hwnd, run.grant.pid, effectiveStep, {
         expectedTitle:win.title, ...(risk==="irreversible_commit" ? {preconditions} : {}),
       });
     } catch (err) {
@@ -910,7 +1185,8 @@ export class LocalCuaController {
       return false;
     }
 
-    if(res.verified===true&&(step.kind==="set_value"||step.kind==="type_text"))this.edited.add(run);
+    if(res.verified===true&&(step.kind==="set_value"||step.kind==="type_text"||step.kind==="click_and_type"))this.edited.add(run);
+    if(step.kind==="attach_file")this.attachedFile.add(run);
     const receipt: CuaStepReceipt = {
       stepId: step.stepId,
       kind: step.kind,

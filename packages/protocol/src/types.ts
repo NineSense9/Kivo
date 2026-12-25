@@ -695,6 +695,7 @@ export type WireMessage =
         | "cua_start"
         | "cua_begin_auto"
         | "cua_step"
+        | "cua_batch"
         | "cua_finish_auto"
         | "cua_approve"
         | "cua_stop"

@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   createDefaultPolicyConfig,
   type CuaActionStep,
@@ -376,5 +379,138 @@ test("v0.8.0 Safety failure injections: lock screen, window drift, password bloc
     assert.equal(deniedRes.status, 403);
   } finally {
     await daemon.stop();
+  }
+});
+
+test("v0.8.0 executeAutonomousBatch runs 3 reversible steps in one IPC, enforces step budget, and rejects mixed commits", async () => {
+  let batchCalls = 0;
+  let singleCalls = 0;
+  const baseExec = createMockExecutor();
+  const batchExec: CuaBridgeExecutor = {
+    ...baseExec,
+    async captureWindow(hwnd, pid) {
+      return { ...(await baseExec.inspectTree(hwnd, pid)), snapshotId: "snap-batch-1", imageBase64: "AA==", capturedViaPrintWindow: true };
+    },
+    async performAction(hwnd, pid, step) {
+      singleCalls++;
+      return baseExec.performAction(hwnd, pid, step);
+    },
+    async performBatch(_hwnd, _pid, steps) {
+      batchCalls++;
+      return {
+        ok: true,
+        completedCount: steps.length,
+        results: steps.map((s) => ({
+          ok: true,
+          changed: true,
+          verified: true,
+          windowIdentityValid: true,
+          summary: `batched:${s.label}`,
+        })),
+      };
+    },
+  };
+
+  const ctrl = new LocalCuaController({ nodeId: "win-batch", executor: batchExec });
+  const run = await ctrl.beginAutonomousRun({ hwnd: "0x1a02f4", pid: 8120, goal: "批量填写表单", maxSteps: 4 });
+  const obs = await ctrl.captureWindow("0x1a02f4", 8120, { runId: run.runId });
+  assert.equal(obs.snapshotId, "snap-batch-1");
+
+  const afterBatch = await ctrl.executeAutonomousBatch(
+    run.runId,
+    [
+      { stepId: "b1", kind: "set_value", label: "填标题", targetRefId: "c-2", snapshotId: "snap-batch-1", value: "标题" },
+      { stepId: "b2", kind: "set_value", label: "填正文", targetRefId: "c-2", snapshotId: "snap-batch-1", value: "正文" },
+      { stepId: "b3", kind: "read_text", label: "回读核验", targetRefId: "c-2", snapshotId: "snap-batch-1" },
+    ],
+    { requireSnapshot: true },
+  );
+  assert.equal(afterBatch.state, "running");
+  assert.equal(batchCalls, 1);
+  assert.equal(singleCalls, 0);
+  assert.equal(afterBatch.grant.stepsUsed, 3);
+  assert.equal(afterBatch.receipts.length, 3);
+
+  // Next batch of 2 steps exceeds maxSteps=4 (3+2=5 > 4) and must fail BEFORE invoking performBatch!
+  await ctrl.captureWindow("0x1a02f4", 8120, { runId: run.runId });
+  const overflow = await ctrl.executeAutonomousBatch(
+    run.runId,
+    [
+      { stepId: "b4", kind: "read_text", label: "步4", targetRefId: "c-2", snapshotId: "snap-batch-1" },
+      { stepId: "b5", kind: "read_text", label: "步5", targetRefId: "c-2", snapshotId: "snap-batch-1" },
+    ],
+    { requireSnapshot: true },
+  );
+  assert.equal(overflow.state, "failed");
+  assert.equal(overflow.receipts.at(-1)?.errorCode, "STEP_LIMIT_EXCEEDED");
+  assert.equal(batchCalls, 1);
+
+  // Mixing an irreversible_commit inside a multi-step batch must be rejected immediately
+  const run2 = await ctrl.beginAutonomousRun({ hwnd: "0x1a02f4", pid: 8120, goal: "混合提交拦截", maxSteps: 6 });
+  await ctrl.captureWindow("0x1a02f4", 8120, { runId: run2.runId });
+  const rejected = await ctrl.executeAutonomousBatch(
+    run2.runId,
+    [
+      { stepId: "m1", kind: "set_value", label: "填草稿", targetRefId: "c-2", snapshotId: "snap-batch-1", value: "hi" },
+      { stepId: "m2", kind: "invoke", label: "发送消息", targetRefId: "c-3", targetName: "发送(S)", snapshotId: "snap-batch-1", irreversible: true },
+    ],
+    { requireSnapshot: true },
+  );
+  assert.equal(rejected.state, "stopped");
+  assert.equal(batchCalls, 1);
+});
+
+test("v0.8.0 L2 attach_file requires allowForegroundInput + real regular file and ALWAYS forces human commit approval", async () => {
+  const exec = createMockExecutor();
+  const ctrl = new LocalCuaController({ nodeId: "win-attach", executor: exec });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kivo-cua-attach-"));
+  const realFile = path.join(tmpDir, "demo.txt");
+  fs.writeFileSync(realFile, "hello attachment", "utf8");
+
+  try {
+    // 1. Denied when allowForegroundInput is omitted/false
+    await assert.rejects(
+      () =>
+        ctrl.startRun({
+          hwnd: "0x1a02f4",
+          pid: 8120,
+          attachmentPath: realFile,
+          templateId: "wechat-file-transfer",
+          draftText: "带附件",
+        }),
+      /L2 前台受控通道/,
+    );
+
+    // 2. Denied when target is a directory or non-existent file even with allowForegroundInput=true
+    await assert.rejects(
+      () =>
+        ctrl.startRun({
+          hwnd: "0x1a02f4",
+          pid: 8120,
+          allowForegroundInput: true,
+          attachmentPath: tmpDir,
+          templateId: "wechat-file-transfer",
+          draftText: "目录非法",
+        }),
+      /普通文件/,
+    );
+
+    // 3. Allowed with allowForegroundInput=true + regular file, AND autoCommit=true is STILL overridden before 发送(S)!
+    const run = await ctrl.startRun({
+      hwnd: "0x1a02f4",
+      pid: 8120,
+      allowForegroundInput: true,
+      autoCommit: true,
+      attachmentPath: realFile,
+      templateId: "wechat-file-transfer",
+      draftText: "请查收附件",
+      includeCommitStep: true,
+    });
+    assert.equal(run.state, "waiting_commit_approval");
+    assert.equal(run.pendingCommitStep?.targetName, "发送(S)");
+    assert.equal(exec.executed.some((s) => s.kind === "attach_file" && s.value === realFile && s.allowForegroundInput === true), true);
+    assert.equal(exec.executed.some((s) => s.targetName === "发送(S)"), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

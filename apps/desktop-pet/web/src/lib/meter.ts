@@ -21,6 +21,9 @@ const ref = (rates:PriceRate, sourceUrl:string, note:string):OfficialReferencePr
 const officialReferencePrices: OfficialReferencePriceRow[] = [
   // These entries are intentionally conservative estimates. The UI exposes the
   // source and caveat so a user can replace or clear them before saving.
+  {model:/^gemini-4-neon(?:-(?:xlow|low|medium|high|xhigh))?$/i,info:ref([2,0.2,12],SOURCES.google,"参考上下文档位（按 Gemini Pro 档位估算）；该预览/内部型号的实际价格以服务端账单为准。")},
+  {model:/^gemini-4-carbon(?:-(?:xlow|low|medium|high|xhigh))?$/i,info:ref([3,0.3,15],SOURCES.google,"参考上下文档位；该预览/内部型号的实际价格以服务端账单为准。")},
+  {model:/^gemini-4-(?:hydrogen|helium)(?:-tiered)?(?:-(?:xlow|low|medium|high|xhigh))?$/i,info:ref([0.5,0.05,3],SOURCES.google,"参考上下文档位；该预览/内部型号的实际价格以服务端账单为准。")},
   {model:/^gemini-2\.5-flash-lite(?:-preview)?$/i,info:ref([0.1,0.01,0.4],SOURCES.google,"参考价为美元/百万 tokens；按文本/图像/视频标准档位，不含音频、批处理、缓存存储及 grounding 费用。")},
   {model:/^gemini-3\.1-pro-preview(?:-customtools)?$/i,info:ref([2,0.2,12],SOURCES.google,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
   {model:/^gemini-3\.1-flash-lite(?:-preview)?$/i,info:ref([0.25,0.025,1.5],SOURCES.google,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
@@ -28,6 +31,7 @@ const officialReferencePrices: OfficialReferencePriceRow[] = [
   {model:/^gpt-4\.1-mini$/i,info:ref([0.4,0.1,1.6],SOURCES.openai,"标准输入/缓存读取/输出参考价；长上下文及批处理价格可能不同。")},
   {model:/^gpt-6\.3-astra(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([8,0.4,40],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
   {model:/^gpt-6\.2-sol(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([2,0.1,10],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
+  {model:/^gpt-6\.1-sol(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([1.5,0.075,7.5],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
   {model:/^gpt-6\.1-terra(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([1,0.05,5],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
   {model:/^gpt-6-luna(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([0.1,0.01,0.5],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
   {model:/^gpt-5$/i,info:ref([1.25,0.125,10],SOURCES.openai,"标准输入/缓存读取/输出参考价；长上下文及批处理价格可能不同。")},
@@ -53,6 +57,28 @@ export function officialReferencePriceInfo(model:string):OfficialReferencePriceI
 }
 export function officialReferencePrice(model:string):PriceRate|undefined {
   return officialReferencePriceInfo(model)?.rates;
+}
+export function fillOfficialReferencePrices(
+  models:Array<Pick<Sample,"agent"|"model">>,
+  current:Prices,
+  overwriteExisting=false,
+):{next:Prices; added:number; skippedExisting:number; unmatched:string[]} {
+  const next:Prices={...current};
+  const seen=new Set<string>();
+  const unmatched:string[]=[];
+  let added=0, skippedExisting=0;
+  for(const item of models){
+    if(!item.model||item.model==="未上报")continue;
+    const key=priceKey(item);
+    if(seen.has(key))continue;
+    seen.add(key);
+    const info=officialReferencePriceInfo(item.model);
+    if(!info){unmatched.push(item.model);continue;}
+    if(!overwriteExisting&&Array.isArray(next[key])&&next[key].length===3){skippedExisting++;continue;}
+    next[key]=[...info.rates] as PriceRate;
+    added++;
+  }
+  return {next,added,skippedExisting,unmatched};
 }
 const count=(n?:number):n is number=>Number.isSafeInteger(n) && n!>=0;
 export function aggregateUsage(rows:Sample[],prices:Prices) {

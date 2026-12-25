@@ -1,5 +1,5 @@
 const { createHash, randomUUID } = require("node:crypto");
-const { createWriteStream } = require("node:fs");
+const { createReadStream, createWriteStream } = require("node:fs");
 const fs = require("node:fs/promises");
 const { pipeline } = require("node:stream/promises");
 const { Transform } = require("node:stream");
@@ -260,16 +260,56 @@ function canInstall(update, packaged, platform, arch) {
     update.signed
   );
 }
+async function verifyCachedAsset(file, asset, signal) {
+  try {
+    const stat = await fs.lstat(file);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size !== asset.size) return false;
+    const hash = createHash("sha256");
+    let total = 0;
+    const stream = createReadStream(file);
+    for await (const chunk of stream) {
+      signal?.throwIfAborted();
+      total += chunk.length;
+      if (total > asset.size) return false;
+      hash.update(chunk);
+    }
+    return total === asset.size && "sha256:" + hash.digest("hex") === asset.digest;
+  } catch {
+    return false;
+  }
+}
+async function persistVerifiedCache(cacheDir, file, asset) {
+  if (!cacheDir) return;
+  try {
+    await fs.mkdir(cacheDir, { recursive: true });
+    const cached = path.join(cacheDir, asset.name);
+    const tmp = path.join(cacheDir, asset.name + "." + randomUUID() + ".tmp");
+    await fs.copyFile(file, tmp, fs.constants.COPYFILE_EXCL);
+    await fs.rename(tmp, cached);
+    // Keep only the latest verified installer in cache to bound disk usage.
+    for (const item of await fs.readdir(cacheDir, { withFileTypes: true })) {
+      if (item.name === asset.name) continue;
+      if (/^Kivo-(Setup|Portable)-.+\.exe(?:\..+\.tmp)?$/.test(item.name)) {
+        await fs.rm(path.join(cacheDir, item.name), { force: true }).catch(() => {});
+      }
+    }
+  } catch {
+    /* cache persistence is best-effort and never blocks installation */
+  }
+}
 async function upgrade(
   update,
   {
     dir,
+    cacheDir,
     key,
     signal,
     probe,
     install,
     publish,
     request = fetch,
+    shouldAllowOfflineCloud = () => false,
+    onWaitAbort,
     pause = (ms) =>
       require("node:timers/promises").setTimeout(ms, null, { signal }),
   },
@@ -308,40 +348,79 @@ async function upgrade(
   const target = path.join(stage, a.name);
   let handedOff = false;
   try {
-    const start = Date.now();
-    let last = 0;
-    const progress = (bytes) => {
-      const now = Date.now();
-      if (bytes && bytes !== a.size && now - last < 300) return;
-      last = now;
-      send("downloading", "正在下载更新", {
-        bytes,
+    const cachedFile = cacheDir ? path.join(cacheDir, a.name) : null;
+    const hit = cachedFile ? await verifyCachedAsset(cachedFile, a, signal) : false;
+    if (hit && cachedFile) {
+      await fs.copyFile(cachedFile, target, fs.constants.COPYFILE_EXCL);
+      send("downloading", "已复用本地已校验更新包，跳过重复下载", {
+        bytes: a.size,
         total: a.size,
-        speed: Math.round((bytes * 1000) / Math.max(now - start, 1)),
+        speed: 0,
+        cached: true,
       });
-    };
-    progress(0);
-    await download(update, target, request, signal, progress);
+    } else {
+      if (cachedFile) await fs.rm(cachedFile, { force: true }).catch(() => {});
+      const start = Date.now();
+      let last = 0;
+      const progress = (bytes) => {
+        const now = Date.now();
+        if (bytes && bytes !== a.size && now - last < 300) return;
+        last = now;
+        send("downloading", "正在下载更新", {
+          bytes,
+          total: a.size,
+          speed: Math.round((bytes * 1000) / Math.max(now - start, 1)),
+        });
+      };
+      progress(0);
+      await download(update, target, request, signal, progress);
+      await persistVerifiedCache(cacheDir, target, a);
+    }
     signal.throwIfAborted();
     let seconds = 10;
     for (;;) {
-      const reason = await probe();
+      const allowOfflineCloud = Boolean(shouldAllowOfflineCloud());
+      const probeOpts = allowOfflineCloud ? { allowOfflineCloud: true } : undefined;
+      const reason = probeOpts ? await probe(probeOpts) : await probe();
       signal.throwIfAborted();
       if (reason) {
-        send("waiting", reason);
+        const canBypassOffline = typeof reason === "string" && reason.includes("主控连接中断");
+        send("waiting", reason, { canBypassOffline });
         seconds = 10;
-        await pause(3000);
+        if (onWaitAbort) {
+          await new Promise((resolve, reject) => {
+            const onAbort = () => {
+              onWaitAbort(null);
+              reject(signal.reason || Object.assign(Error("Aborted"), { name: "AbortError" }));
+            };
+            const timer = setTimeout(() => {
+              signal.removeEventListener("abort", onAbort);
+              onWaitAbort(null);
+              resolve();
+            }, 3000);
+            signal.addEventListener("abort", onAbort, { once: true });
+            onWaitAbort(() => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", onAbort);
+              onWaitAbort(null);
+              resolve();
+            });
+          });
+        } else {
+          await pause(3000);
+        }
       } else if (seconds > 0) {
         send("countdown", "更新已就绪", { seconds: seconds-- });
         await pause(1000);
       } else {
         send("installing", "正在安全退出并安装更新");
-        const busy = await install(target, update);
+        const busy = probeOpts ? await install(target, update, probeOpts) : await install(target, update);
         if (!busy) {
           handedOff = true;
           return;
         }
-        send("waiting", busy);
+        const canBypassOffline = typeof busy === "string" && busy.includes("主控连接中断");
+        send("waiting", busy, { canBypassOffline });
         seconds = 10;
         await pause(3000);
       }
@@ -369,6 +448,8 @@ function register({
   const save = (patch) => writeState({ updates: { ...prefs(), ...patch } });
   let busy = false,
     controller,
+    allowOfflineCloud = false,
+    wakeWaiting = null,
     state = { phase: "idle", message: "" },
     offerWaiters = new Map();
   const publish = (next) => {
@@ -402,6 +483,15 @@ function register({
             phase: "failed",
             message: "上次更新未完成，请检查安装权限后重试",
           });
+        else if (failed === null && expected === require("../package.json").version) {
+          // Upgrade succeeded: reclaim cached installer space automatically.
+          await fs
+            .rm(path.join(app.getPath("userData"), "updates-cache"), {
+              recursive: true,
+              force: true,
+            })
+            .catch(() => {});
+        }
         await fs
           .rm(stage, {
             recursive: true,
@@ -415,6 +505,8 @@ function register({
   }
   async function run(update) {
     controller = new AbortController();
+    allowOfflineCloud = false;
+    wakeWaiting = null;
     try {
       const key = await fs.readFile(path.join(__dirname, "release-public.pem"));
       await upgrade(update, {
@@ -423,7 +515,12 @@ function register({
         publish,
         probe,
         install,
+        shouldAllowOfflineCloud: () => allowOfflineCloud,
+        onWaitAbort: (fn) => {
+          wakeWaiting = fn;
+        },
         dir: path.join(app.getPath("userData"), "updates"),
+        cacheDir: path.join(app.getPath("userData"), "updates-cache"),
       });
     } catch (e) {
       if (controller.signal.aborted)
@@ -439,6 +536,8 @@ function register({
         });
     } finally {
       controller = null;
+      allowOfflineCloud = false;
+      wakeWaiting = null;
     }
   }
   const check = async (manual) => {
@@ -514,6 +613,10 @@ function register({
       return { enabled: prefs().enabled !== false, last: prefs().last, message: "", state };
     }
     if (typeof action === "boolean") save({ enabled: action });
+    if (action === "install-offline" && state.phase === "waiting" && controller) {
+      allowOfflineCloud = true;
+      wakeWaiting?.();
+    }
     if (
       action === "cancel" &&
       ["checking", "downloading", "waiting", "countdown"].includes(state.phase)

@@ -47,9 +47,17 @@ function previewStateFromHash(isDemo: boolean): UpdateState | undefined {
   if (mode === "waiting") {
     return {
       phase: "countdown",
-      version: "0.6.3",
+      version: "0.8.1",
       message: "已完成 SHA-256 与数字签名校验，正在等待活跃任务结束",
       seconds: 7,
+    };
+  }
+  if (mode === "offline-wait") {
+    return {
+      phase: "waiting",
+      version: "0.8.1",
+      message: "主控连接中断，等待恢复",
+      canBypassOffline: true,
     };
   }
   return undefined;
@@ -112,11 +120,12 @@ export function UpdateStrip() {
   const downloading = phase === "downloading";
   const countdown = phase === "countdown";
   const waiting = phase === "waiting";
+  const offlineWait = waiting && (Boolean(current.canBypassOffline) || message.includes("主控连接中断"));
   const installing = phase === "installing";
   const failed = phase === "failed";
 
   async function action(
-    value: "check" | "cancel" | "dismiss" | "release" | { offerId: string; decision: "update" | "later" | "skip" },
+    value: "check" | "cancel" | "dismiss" | "release" | "install-offline" | { offerId: string; decision: "update" | "later" | "skip" },
   ) {
     if (isDemo) {
       if (value === "cancel" || value === "dismiss" || (typeof value === "object" && value.decision !== "update")) {
@@ -246,7 +255,7 @@ export function UpdateStrip() {
                 <div className="update-progress-foot">
                   <span>
                     <ShieldCheck size={13} />
-                    待下载完成后执行 SHA-256 与签名校验
+                    {current.cached ? "已命中本机已校验安装包缓存，无需重新下载" : "待下载完成后执行 SHA-256 与签名校验"}
                   </span>
                 </div>
               </div>
@@ -269,14 +278,18 @@ export function UpdateStrip() {
                   ? "正在交接安装并重启 Kivo…"
                   : countdown
                     ? `${seconds} 秒后自动安装并重启`
-                    : "更新已就绪 · 等待活跃任务完成"}
+                    : offlineWait
+                      ? "更新已就绪 · 主控未连接"
+                      : "更新已就绪 · 等待活跃任务完成"}
               </h2>
               <p className="update-modal-sub">
                 {installing
                   ? "后台服务已安全收尾，新版本马上启动。"
                   : countdown
                     ? "更新包已通过 SHA-256 与签名校验；若有新任务进入审批或运行，倒计时会自动暂停。"
-                    : message || "检测到当前仍有运行中的任务或待审批项，将在任务安全结束后自动开始安装。"}
+                    : offlineWait
+                      ? "更新包已通过校验并缓存在本机，当前仅因未连接到远程主控而暂停。若确认本机空闲且无需等待主控重连，可直接立即安装。"
+                      : message || "检测到当前仍有运行中的任务或待审批项，将在任务安全结束后自动开始安装。"}
               </p>
               <div className="update-progress-box">
                 <div className="update-progress-meta">
@@ -289,7 +302,13 @@ export function UpdateStrip() {
                       <Clock3 size={14} style={{ color: "var(--warn)" }} />
                     )}
                     <span style={{ marginLeft: 6 }}>
-                      {installing ? "正在启动更新器" : countdown ? "校验通过 · 准备重启" : "任务守护中 · 不中断执行"}
+                      {installing
+                        ? "正在启动更新器"
+                        : countdown
+                          ? "校验通过 · 准备重启"
+                          : offlineWait
+                            ? "本机空闲 · 仅等待主控重连"
+                            : "任务守护中 · 不中断执行"}
                     </span>
                   </strong>
                   {countdown && <span className="num">{seconds}s</span>}
@@ -301,7 +320,7 @@ export function UpdateStrip() {
                 )}
               </div>
               <div className="update-actions">
-                {waiting && (
+                {waiting && !offlineWait && (
                   <a className="btn ghost" href="#/tasks" onClick={() => setMinimized(true)}>
                     查看在途任务
                   </a>
@@ -311,10 +330,21 @@ export function UpdateStrip() {
                     取消更新
                   </button>
                 )}
-                {!installing && (
-                  <button type="button" className="btn primary" onClick={() => setMinimized(true)}>
-                    任务完成后再装（后台等待）
-                  </button>
+                {offlineWait ? (
+                  <>
+                    <button type="button" className="btn" onClick={() => setMinimized(true)}>
+                      后台等待
+                    </button>
+                    <button type="button" className="btn primary" disabled={pending} onClick={() => void action("install-offline")}>
+                      跳过主控检查，立即安装
+                    </button>
+                  </>
+                ) : (
+                  !installing && (
+                    <button type="button" className="btn primary" onClick={() => setMinimized(true)}>
+                      任务完成后再装（后台等待）
+                    </button>
+                  )
                 )}
               </div>
             </>
@@ -348,11 +378,13 @@ export function UpdateStrip() {
   const Icon = failed ? CircleAlert : waiting ? Clock3 : countdown || installing ? RotateCw : Download;
   const title = downloading
     ? `${message || "正在下载"} · ${pct}%`
-    : waiting
-      ? "更新已就绪 · 等待任务完成"
-      : countdown
-        ? `${seconds} 秒后安装并重启 Kivo`
-        : message;
+    : offlineWait
+      ? "更新已就绪 · 等待主控恢复"
+      : waiting
+        ? "更新已就绪 · 等待任务完成"
+        : countdown
+          ? `${seconds} 秒后安装并重启 Kivo`
+          : message;
 
   return (
     <section className={`update-strip ${phase}`} aria-label="Kivo 软件更新">

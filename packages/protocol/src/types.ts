@@ -702,7 +702,8 @@ export type WireMessage =
         | "cua_approve"
         | "cua_stop"
         | "cua_runs"
-        | "cua_revoke";
+        | "cua_revoke"
+        | "sync_policy_mode";
       params: {
         packet?: string;
         adapterType?: AgentAdapterType;
@@ -712,6 +713,8 @@ export type WireMessage =
         attemptId?: string;
         renewal?: { receiver: string; workspacePath: string; rule: ArtifactRule };
         cua?: Record<string, unknown>;
+        policyMode?: PolicyConfig["mode"];
+        confirmTurbo?: boolean;
       };
     }
   | {

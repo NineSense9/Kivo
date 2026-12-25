@@ -1324,6 +1324,24 @@ export class KivoCloudServer {
     }
   }
 
+  private async syncPolicyModeToNodes(
+    mode: NonNullable<PolicyConfig["mode"]>,
+    confirmTurbo: boolean,
+    targetNodeIds?: string[],
+  ): Promise<void> {
+    const targets = targetNodeIds ?? [...this.nodeSockets.keys()];
+    await Promise.allSettled(
+      targets.map(async (nodeId) => {
+        const ws = this.nodeSockets.get(nodeId);
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        await this.requestNodeRpc(nodeId, "sync_policy_mode", {
+          policyMode: mode,
+          confirmTurbo: mode === "turbo" && confirmTurbo,
+        }).catch(() => undefined);
+      }),
+    );
+  }
+
   private dropContinuations(nodeId?:string) {
     for (const [id, item] of this.cuaContinuations) {
       if (nodeId && item.nodeId !== nodeId) continue;
@@ -2425,21 +2443,44 @@ export class KivoCloudServer {
           return;
         }
 
-        const localOperator=()=>{
-          const origin=req.headers.origin;
-          const token=req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+        const localOperator = () => {
+          const origin = req.headers.origin;
+          const token = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
           return isLoopbackAddress(req.socket.remoteAddress) && !!token &&
-            (token===this.consoleToken || this.verifySessionToken(token)) &&
-            (!origin || origin==="null" || origin==="http://"+req.headers.host);
+            (token === this.consoleToken || this.verifySessionToken(token)) &&
+            (!origin || origin === "null" || origin === "http://" + req.headers.host);
+        };
+        const authorizedOperator = () => {
+          const origin = req.headers.origin;
+          const bearer = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+          const cookieToken = parseCookies(req.headers.cookie).kivo_session;
+          const token = bearer || cookieToken;
+          const hasAuthWall = Boolean(this.consoleToken || this.adminPasswordHash);
+          const validAuth = hasAuthWall
+            ? Boolean(token && ((this.consoleToken && token === this.consoleToken) || this.verifySessionToken(token)))
+            : isLoopbackAddress(req.socket.remoteAddress) || !this.managed;
+          const validOrigin =
+            !origin ||
+            origin === "null" ||
+            origin === "http://" + req.headers.host ||
+            origin === "https://" + req.headers.host ||
+            /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin) ||
+            origin.startsWith("file://");
+          return validAuth && validOrigin;
         };
         if (req.method === "PUT" && url.pathname === "/api/policy") {
           const body = (await readJsonBody(req)) as Partial<PolicyConfig>;
-          if(!body || !validModeChange(this.policy,body,localOperator()&&req.headers["x-kivo-risk"]==="confirm-turbo-v1")){
-            sendJson(res,403,{error:"完全访问需要在主控本机解锁并确认风险"});return;
+          const turboConfirmed = authorizedOperator() && req.headers["x-kivo-risk"] === "confirm-turbo-v1";
+          if (!body || !validModeChange(this.policy, body, turboConfirmed)) {
+            sendJson(res, 403, { error: "开启完全访问需要先确认风险提示" });
+            return;
           }
           this.policy = { ...this.policy, ...body };
           await this.persistConfig();
           this.broadcastCluster();
+          if (body.mode === "strict" || body.mode === "smart" || body.mode === "turbo") {
+            await this.syncPolicyModeToNodes(body.mode, body.mode === "turbo" && turboConfirmed);
+          }
           sendJson(res, 200, this.policy);
           return;
         }
@@ -3422,6 +3463,12 @@ export class KivoCloudServer {
             usageEnabled=!!(this.configFilePath&&msg.usageProtocol===1&&(isLoopbackAddress(remoteAddr)||tokenMatchesDevice||tokenMatchesShared));
             if(usageEnabled)ws.send(JSON.stringify({type:"usage_ready",antigravity:true} satisfies WireMessage));
             this.observeApprovals(boundNodeId);
+            if (
+              this.policy.mode &&
+              (isLoopbackAddress(remoteAddr) || tokenMatchesDevice || tokenMatchesShared)
+            ) {
+              void this.syncPolicyModeToNodes(this.policy.mode, this.policy.mode === "turbo", [boundNodeId]);
+            }
             this.broadcastCluster();
             const recover=this.deliveries.forNode(boundNodeId).filter(t=>["approval","unknown"].includes(t.status));
             await this.flushOfflineQueueForNode(boundNodeId);

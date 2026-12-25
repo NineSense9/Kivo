@@ -6,6 +6,8 @@ export interface UpdateState {
   bytes?:number;
   speed?:number;
   seconds?:number;
+  cached?:boolean;
+  canBypassOffline?:boolean;
   offerId?:string;
   notes?:string;
   canDownload?:boolean;
@@ -17,7 +19,7 @@ export interface KivoDesktopBridge {
     action: "info" | "scan" | "status" | "cancel" | "search" | "pin" | "read" | "clear",
     args?: Record<string, unknown>,
   ): Promise<T>;
-  updates?(action?: boolean | "check"|"release"|"cancel"|"dismiss" | {offerId:string;decision:"update"|"later"|"skip"}): Promise<{ enabled: boolean; last?: number; message: string; state?:UpdateState }>;
+  updates?(action?: boolean | "check"|"release"|"cancel"|"dismiss"|"install-offline" | {offerId:string;decision:"update"|"later"|"skip"}): Promise<{ enabled: boolean; last?: number; message: string; state?:UpdateState }>;
   onUpdate?(cb:(state:UpdateState)=>void):()=>void;
   platform: string;
   petClick(): void;

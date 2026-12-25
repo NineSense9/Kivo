@@ -53,8 +53,12 @@ export function PermissionMode({ compact = false }: { compact?: boolean }) {
         isDemo
           ? "演示模式未更改真实权限"
           : ok
-            ? "权限模式已同步"
-            : `本机 ${stateLabel[res.local]} · 主控 ${stateLabel[res.cloud]}，请核对两端策略`,
+            ? "权限模式已同步到所有关联设备"
+            : res.local === "saved" && res.cloud === "offline"
+              ? "本机权限已切换，其他设备重连后将自动同步"
+              : res.cloud === "saved" && res.local === "offline"
+                ? "权限模式已同步到在线关联设备"
+                : `本机 ${stateLabel[res.local]} · 联机 ${stateLabel[res.cloud]}，请核对策略`,
       );
       dialog.current?.close();
     } finally {
@@ -161,12 +165,7 @@ export function PermissionMode({ compact = false }: { compact?: boolean }) {
                     busy ||
                     !policy ||
                     policy.tier === "observer" ||
-                    (!isDemo &&
-                      m === "turbo" &&
-                      (link.local !== "online" ||
-                        link.cloud !== "online" ||
-                        !settings.cloudToken ||
-                        !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/?$/i.test(settings.cloudUrl)))
+                    (!isDemo && m === "turbo" && link.local !== "online" && link.cloud !== "online")
                   }
                   onClick={() => void choose(m)}
                 >
@@ -180,8 +179,8 @@ export function PermissionMode({ compact = false }: { compact?: boolean }) {
               <p className="guard-mode-note">
                 {policy?.tier === "observer"
                   ? "只读观察已锁定，请先核对策略。"
-                  : "完全访问需在主控本机解锁。快捷切换仅同步权限档位，两端保留各自白名单与规则。远端节点可独立要求审批，蜂巢和文件授权仍须确认。"}
-                {controllerPolicy && controllerPolicy.mode !== mode ? " 两端模式不同。" : ""}
+                  : "任意关联设备切换权限后都会自动同步到所有在线设备（保留各设备自定义白名单与硬性禁令）。"}
+                {controllerPolicy && controllerPolicy.mode && controllerPolicy.mode !== mode ? " 正在同步两端模式。" : ""}
               </p>
               <div className="guard-risk-actions">
                 <button type="button" className="guard-pill-cancel" onClick={() => dialog.current?.close()}>

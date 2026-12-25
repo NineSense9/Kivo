@@ -27,19 +27,19 @@ let isQuitting = false;
 let services, forceStop = false, pendingQuit = false, commandPending = false;
 const skillJobs = new Map();
 const keeping = () => !!services && readState().keepServices === true;
-async function probeUpdate() {
+async function probeUpdate(opts) {
   if (!services || pendingQuit || isQuitting || commandPending) return "等待后台服务就绪";
-  try { return await services.updateGuard(); }
+  try { return await services.updateGuard(false, opts); }
   catch { return "暂时无法确认后台任务状态，等待重连"; }
 }
-async function installUpdate(file,update) {
+async function installUpdate(file,update,opts) {
   if (!services || pendingQuit || isQuitting || commandPending) return "等待后台服务就绪";
   commandPending=true;
   let helper,stopping=false;
   try {
     helper=await require("./update-runner.cjs").prepare(file,update);
     stopping=true;
-    const reason=await services.updateGuard(true);
+    const reason=await services.updateGuard(true, opts);
     if(reason) {
       stopping=false;
       await helper.cancel();

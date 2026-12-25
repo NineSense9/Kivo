@@ -1500,6 +1500,17 @@ export class KivoLocalDaemon {
                 ? this.cua.stopRun(String(msg.params.cua?.runId ?? ""), String(msg.params.cua?.reason ?? "云端急停"))
               : msg.method === "cua_revoke"
                 ? { stopped: this.cua.emergencyStopAll(String(msg.params.cua?.reason ?? "全局一键急停")) }
+              : msg.method === "sync_policy_mode"
+                ? await (async () => {
+                    if (ws !== this.cloudWs) throw Error("POLICY_SYNC_DENIED");
+                    const nextMode = msg.params.policyMode;
+                    if (nextMode !== "strict" && nextMode !== "smart" && nextMode !== "turbo") {
+                      throw Error("INVALID_POLICY_MODE");
+                    }
+                    const confirmed = nextMode === "turbo" && msg.params.confirmTurbo === true;
+                    const updated = await this.updatePolicy({ mode: nextMode }, confirmed);
+                    return { ok: true, mode: updated.mode };
+                  })()
               : msg.method === "list_dirs"
                 ? await this.listDirectories(msg.params.dirPath)
                 : msg.method === "quota"
@@ -1542,10 +1553,8 @@ export class KivoLocalDaemon {
   private updateHeld = false;
   private mutations = 0;
   releaseUpdate() { this.updateHeld = false; }
-  updateBlocker(hold = false): string | null {
+  updateBlocker(hold = false, allowOfflineCloud = false): string | null {
     if (this.mutations) return "等待正在处理的请求结束";
-    if (this.cloudUrl && (!this.cloudConnected || this.cloudWs?.readyState !== WebSocket.OPEN))
-      return "主控连接中断，等待恢复";
     if (this.collecting || this.fileSource?.busy) return "等待文件取回结束";
     if (this.cua.hasActiveRun()) return "等待桌面受控操控结束";
     if (this.launching || [...this.dispatchReceipts.values()].some(r => !r.settled)) return "正在启动任务";
@@ -1553,6 +1562,8 @@ export class KivoLocalDaemon {
     for (const adapter of this.adapters.values()) if (adapter.hasActiveWork?.()) return "本机 Agent 正在执行任务";
     const reason = sessionBlocker(this.getNodeSnapshot());
     if (reason) return reason;
+    if (!allowOfflineCloud && this.cloudUrl && (!this.cloudConnected || this.cloudWs?.readyState !== WebSocket.OPEN))
+      return "主控连接中断，等待恢复";
     if (hold) this.updateHeld = true;
     return null;
   }
@@ -1633,8 +1644,17 @@ export class KivoLocalDaemon {
 
         if (req.method === "PUT" && url.pathname === "/api/policy") {
           const body = (await readJsonBody(req)) as Partial<PolicyConfig>;
-          const confirmed=["127.0.0.1","::1","::ffff:127.0.0.1"].includes(req.socket.remoteAddress||"") &&
-            req.headers["x-kivo-risk"]==="confirm-turbo-v1" && (!req.headers.origin||req.headers.origin==="null"||req.headers.origin==="http://"+req.headers.host);
+          const origin = req.headers.origin;
+          const validOrigin =
+            !origin ||
+            origin === "null" ||
+            origin === "http://" + req.headers.host ||
+            /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin) ||
+            origin.startsWith("file://");
+          const confirmed =
+            ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "") &&
+            req.headers["x-kivo-risk"] === "confirm-turbo-v1" &&
+            validOrigin;
           if(!body||!validModeChange(this.policy,body,confirmed)){sendJson(res,403,{error:"请在本机确认风险"});return}
           const updated = await this.updatePolicy(body,confirmed);
           sendJson(res, 200, updated);

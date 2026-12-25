@@ -122,12 +122,13 @@ function createServices(options) {
       const response = await send(channel(profile), "hud:" + id);
       return response?.queued === true;
     },
-    async updateGuard(commit = false) {
+    async updateGuard(commit = false, opts = {}) {
       if (launch) return "后台正在启动";
       const state = await status();
       if (!state.active) return null;
       if (state.version !== version) throw Error("后台版本不同，请先重启后台");
-      const reply = await send(channel(profile), commit ? "update-stop" : "update-probe");
+      const suffix = opts?.allowOfflineCloud ? "-offline" : "";
+      const reply = await send(channel(profile), (commit ? "update-stop" : "update-probe") + suffix);
       if (reply?.reason) return reply.reason;
       if (reply?.clear !== true) throw Error("未确认后台状态");
       if (commit) {
@@ -308,14 +309,15 @@ async function supervise({ profile, root, version, execPath, cloud, node }) {
     });
   }
   let inspecting = false;
-  async function inspect(commit, socket) {
+  async function inspect(commit, allowOfflineCloud, socket) {
     if(inspecting || stopping) return {reason:"后台正在切换状态"};
     inspecting=true;
     const children = workers.map(w=>w.child);
     const stable = () => workers.every((w,i)=>w.state==="running" && w.child===children[i] && w.child?.connected);
+    const mode = (commit ? "hold" : "probe") + (allowOfflineCloud ? "-offline" : "");
     try {
       if(!stable()) return {reason:"本机服务未就绪或由外部管理"};
-      const reasons=await Promise.all(children.map(c=>ask(c,commit?"hold":"probe")));
+      const reasons=await Promise.all(children.map(c=>ask(c,mode)));
       if(reasons.some(Boolean))return {reason:reasons.find(Boolean)};
       if(!stable() || stopping || socket.destroyed) return {reason:"后台连接发生变化"};
       if(commit) await shutdown();
@@ -353,14 +355,16 @@ async function supervise({ profile, root, version, execPath, cloud, node }) {
         child.send(action, error => sock.end(JSON.stringify({ queued: !error }) + "\n"));
         return;
       }
-      if (!["status", "stop","update-probe","update-stop"].includes(action)) return sock.destroy();
+      if (!["status", "stop", "update-probe", "update-stop", "update-probe-offline", "update-stop-offline"].includes(action)) return sock.destroy();
       if (action === "status") return sock.end(JSON.stringify(snapshot()) + "\n");
       if (stopping) return sock.destroy();
       sock.setTimeout(0);
       if(action.startsWith("update-")){
-        inspect(action==="update-stop",sock).then(result=>{
+        const commit = action.startsWith("update-stop");
+        const allowOfflineCloud = action.endsWith("-offline");
+        inspect(commit, allowOfflineCloud, sock).then(result=>{
           sock.end(JSON.stringify(result)+"\n");
-          if(result.clear && action==="update-stop"){
+          if(result.clear && commit){
             server.close(()=>process.exit(0));
             setTimeout(()=>process.exit(0),1500).unref();
           }

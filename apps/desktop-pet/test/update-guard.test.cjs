@@ -59,7 +59,17 @@ test("agent processes, approval and in-flight sends block local update, idle obs
   assert.ok(d.updateBlocker());
   d.polledSessions = [];
   d.cloudUrl = "ws://127.0.0.1:1";
-  assert.ok(d.updateBlocker());
+  assert.equal(d.updateBlocker(), "主控连接中断，等待恢复");
+  // Explicit user offline bypass clears ONLY the disconnected cloud check when local is completely idle
+  assert.equal(d.updateBlocker(false, true), null);
+  // Real local active work MUST still block even when allowOfflineCloud=true!
+  d.adapters.set("test", { hasActiveWork: () => true });
+  assert.equal(d.updateBlocker(false, true), "本机 Agent 正在执行任务");
+  assert.equal(d.updateBlocker(false, false), "本机 Agent 正在执行任务");
+  d.adapters.clear();
+  d.pendingApprovals.set("a", { status: "pending" });
+  assert.equal(d.updateBlocker(false, true), "等待任务审批");
+  d.pendingApprovals.clear();
 });
 test("cloud guard protects non-terminal deliveries, active hive and offline running session", async () => {
   const c = await cloud();

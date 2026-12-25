@@ -159,3 +159,78 @@ test("old tag, missing signature, unsupported platform and unpackaged exe cannot
     false,
   );
 });
+
+test("verified installer cache avoids re-downloading after cancel/restart and rejects tampered cache", async (t) => {
+  const cacheDir = fs.mkdtempSync(join(os.tmpdir(), "kivo-cache-"));
+  t.after(() => fs.rmSync(cacheDir, { force: true, recursive: true }));
+
+  let pkgDownloads = 0;
+  let sigDownloads = 0;
+  const reqCounting = async (url) => {
+    if (url.endsWith(".sig")) {
+      sigDownloads++;
+      return new Response(sig);
+    }
+    pkgDownloads++;
+    return new Response(data);
+  };
+
+  // Run 1: downloads & caches verified installer, then user cancels while waiting on disconnected cloud
+  const c1 = new AbortController();
+  const h1 = harness(t, {
+    cacheDir,
+    signal: c1.signal,
+    request: reqCounting,
+    probe: async () => {
+      c1.abort();
+      return "主控连接中断，等待恢复";
+    },
+  });
+  await assert.rejects(async () => await h1.run(), { name: "AbortError" });
+  assert.equal(pkgDownloads, 1);
+  assert.equal(sigDownloads, 1);
+  assert.deepEqual(fs.readdirSync(h1.dir), []);
+  assert.ok(fs.existsSync(join(cacheDir, asset.name)), "Verified installer must remain in cacheDir after cancel");
+
+  // Run 2: restart & click update -> MUST verify .sig + cache SHA-256 and skip downloading the package!
+  const h2 = harness(t, {
+    cacheDir,
+    request: reqCounting,
+  });
+  await h2.run();
+  assert.equal(pkgDownloads, 1, "Must NOT re-download verified cached installer");
+  assert.equal(sigDownloads, 2, "Must still re-verify Ed25519 signature");
+  assert.ok(h2.events.some((e) => e.phase === "downloading" && e.cached === true));
+  assert.equal(h2.calls.length, 1);
+
+  // Run 3: if cached file is corrupted on disk, MUST detect mismatch and re-download cleanly!
+  fs.writeFileSync(join(cacheDir, asset.name), Buffer.alloc(data.length, 0x42));
+  const h3 = harness(t, {
+    cacheDir,
+    request: reqCounting,
+  });
+  await h3.run();
+  assert.equal(pkgDownloads, 2, "Corrupted cached file must trigger fresh download");
+  assert.equal(h3.calls.length, 1);
+});
+
+test("disconnected cloud wait exposes canBypassOffline and forwards allowOfflineCloud on user override", async (t) => {
+  let allowOffline = false;
+  const installOptsSeen = [];
+  const h = harness(t, {
+    shouldAllowOfflineCloud: () => allowOffline,
+    probe: async (opts) => {
+      if (opts?.allowOfflineCloud) return null;
+      allowOffline = true;
+      return "主控连接中断，等待恢复";
+    },
+    install: async (file, _u, opts) => {
+      installOptsSeen.push(opts);
+      assert.deepEqual(fs.readFileSync(file), data);
+      return null;
+    },
+  });
+  await h.run();
+  assert.ok(h.events.some((e) => e.phase === "waiting" && e.canBypassOffline === true));
+  assert.deepEqual(installOptsSeen, [{ allowOfflineCloud: true }]);
+});

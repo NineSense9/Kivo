@@ -511,3 +511,125 @@ test("R120 E2E: compiled CUA skills persist sanitized to cua-skills.json across 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("v0.8.1 E2E: cross-device permission mode auto-syncs across all paired nodes while preserving local allowlists and security guards", async () => {
+  const cloud = new KivoCloudServer({
+    port: 0,
+    consoleToken: "pol-console-token",
+    authToken: "pol-node-token",
+    initialPolicy: { ...createDefaultPolicyConfig("copilot"), mode: "smart" },
+  });
+  const addr = await cloud.start();
+  const baseUrl = `http://${addr.host}:${addr.port}`;
+
+  const daemonA = new KivoLocalDaemon({
+    port: 0,
+    pollIntervalMs: 0,
+    nodeId: "win-node-a",
+    displayName: "PC-A",
+    initialPolicy: { ...createDefaultPolicyConfig("copilot"), mode: "smart", workspaceWhitelist: ["C:\\ProjA"], commandBlacklist: ["rm -rf"] },
+    cloudUrl: `ws://${addr.host}:${addr.port}/ws/node`,
+    cloudToken: "pol-node-token",
+  });
+  const daemonB = new KivoLocalDaemon({
+    port: 0,
+    pollIntervalMs: 0,
+    nodeId: "win-node-b",
+    displayName: "PC-B",
+    initialPolicy: { ...createDefaultPolicyConfig("copilot"), mode: "smart", workspaceWhitelist: ["D:\\ProjB"], commandBlacklist: ["shutdown"] },
+    cloudUrl: `ws://${addr.host}:${addr.port}/ws/node`,
+    cloudToken: "pol-node-token",
+  });
+  let daemonC: KivoLocalDaemon | undefined;
+  await daemonA.start();
+  await daemonB.start();
+
+  try {
+    await waitFor(() => {
+      const nodes = cloud.getClusterSnapshot().nodes;
+      return nodes.some((n) => n.nodeId === "win-node-a" && n.online) && nodes.some((n) => n.nodeId === "win-node-b" && n.online);
+    });
+
+    // 1. Missing X-Kivo-Risk header must be rejected (403)
+    const noRisk = await fetch(`${baseUrl}/api/policy`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer pol-console-token",
+        Origin: "file://",
+      },
+      body: JSON.stringify({ mode: "turbo" }),
+    });
+    assert.equal(noRisk.status, 403);
+    assert.equal(daemonA.getPolicy().mode, "smart");
+    assert.equal(daemonB.getPolicy().mode, "smart");
+
+    // 2. Untrusted cross-site Origin must be rejected (403) even with X-Kivo-Risk
+    const evilOrigin = await fetch(`${baseUrl}/api/policy`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer pol-console-token",
+        "X-Kivo-Risk": "confirm-turbo-v1",
+        Origin: "https://evil.example",
+      },
+      body: JSON.stringify({ mode: "turbo" }),
+    });
+    assert.equal(evilOrigin.status, 403);
+    assert.equal(daemonA.getPolicy().mode, "smart");
+
+    // 3. Authenticated paired client (file:// Electron origin) switches to turbo -> BOTH nodes sync automatically while keeping their own whitelists/blacklists!
+    const toTurbo = await fetch(`${baseUrl}/api/policy`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer pol-console-token",
+        "X-Kivo-Risk": "confirm-turbo-v1",
+        Origin: "file://",
+      },
+      body: JSON.stringify({ mode: "turbo" }),
+    });
+    assert.equal(toTurbo.status, 200);
+    assert.equal((await toTurbo.json() as { mode: string }).mode, "turbo");
+    assert.equal(daemonA.getPolicy().mode, "turbo");
+    assert.equal(daemonB.getPolicy().mode, "turbo");
+    assert.deepEqual(daemonA.getPolicy().workspaceWhitelist, ["C:\\ProjA"]);
+    assert.deepEqual(daemonB.getPolicy().workspaceWhitelist, ["D:\\ProjB"]);
+    assert.deepEqual(daemonA.getPolicy().commandBlacklist, ["rm -rf"]);
+    assert.deepEqual(daemonB.getPolicy().commandBlacklist, ["shutdown"]);
+
+    // 4. Late-connecting 3rd paired device automatically catches up to current cluster mode on node_register
+    daemonC = new KivoLocalDaemon({
+      port: 0,
+      pollIntervalMs: 0,
+      nodeId: "win-node-c",
+      displayName: "PC-C",
+      initialPolicy: { ...createDefaultPolicyConfig("copilot"), mode: "strict", workspaceWhitelist: ["E:\\ProjC"] },
+      cloudUrl: `ws://${addr.host}:${addr.port}/ws/node`,
+      cloudToken: "pol-node-token",
+    });
+    await daemonC.start();
+    await waitFor(() => daemonC!.getPolicy().mode === "turbo");
+    assert.deepEqual(daemonC.getPolicy().workspaceWhitelist, ["E:\\ProjC"]);
+
+    // 5. Switching back to strict syncs all 3 devices immediately
+    const toStrict = await fetch(`${baseUrl}/api/policy`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer pol-console-token",
+        Origin: "http://127.0.0.1:4730",
+      },
+      body: JSON.stringify({ mode: "strict" }),
+    });
+    assert.equal(toStrict.status, 200);
+    assert.equal(daemonA.getPolicy().mode, "strict");
+    assert.equal(daemonB.getPolicy().mode, "strict");
+    assert.equal(daemonC.getPolicy().mode, "strict");
+  } finally {
+    await daemonC?.stop();
+    await daemonB.stop();
+    await daemonA.stop();
+    await cloud.stop();
+  }
+});

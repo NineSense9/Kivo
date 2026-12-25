@@ -22,7 +22,7 @@ export function sessionBlocker(node: MachineNode): string | null {
 
 // IPC from the resident owner only. No network endpoint can enter maintenance mode.
 export function bindUpdateGuard(service: {
-  updateBlocker(hold: boolean): string | null;
+  updateBlocker(hold: boolean, allowOfflineCloud?: boolean): string | null;
   releaseUpdate(): void;
 }) {
   let timer: NodeJS.Timeout | undefined;
@@ -42,11 +42,19 @@ export function bindUpdateGuard(service: {
       service.releaseUpdate();
       return;
     }
-    if (m.mode !== "probe" && m.mode !== "hold") return;
+    if (
+      m.mode !== "probe" &&
+      m.mode !== "hold" &&
+      m.mode !== "probe-offline" &&
+      m.mode !== "hold-offline"
+    )
+      return;
+    const hold = m.mode === "hold" || m.mode === "hold-offline";
+    const allowOfflineCloud = m.mode === "probe-offline" || m.mode === "hold-offline";
     let reason: string | null;
     try {
-      reason = service.updateBlocker(m.mode === "hold");
-      if (!reason && m.mode === "hold") {
+      reason = service.updateBlocker(hold, allowOfflineCloud);
+      if (!reason && hold) {
         clearTimeout(timer);
         timer = setTimeout(() => service.releaseUpdate(), 15000);
         timer.unref();

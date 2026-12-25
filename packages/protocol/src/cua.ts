@@ -72,6 +72,7 @@ export interface CuaTreeSnapshot {
   dirtyRegion?: { rx: number; ry: number; rw: number; rh: number };
   roiImageBase64?: string;
   roiImageMime?: string;
+  gridOverlayDrawn?: boolean;
   elapsedMs?: number;
   error?: string;
 }

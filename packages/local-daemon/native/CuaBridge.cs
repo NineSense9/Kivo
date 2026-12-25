@@ -1559,8 +1559,10 @@ class CuaBridge {
           int zrh = Math.Max(20, Math.Min(999 - zry, zr.ContainsKey("rh") ? Convert.ToInt32(zr["rh"]) : 300));
           int zx0 = (int)Math.Round((zrx / 999.0) * (w - 1));
           int zy0 = (int)Math.Round((zry / 999.0) * (hh - 1));
-          int zpw = Math.Max(24, Math.Min(w - zx0, (int)Math.Round((zrw / 999.0) * w)));
-          int zph = Math.Max(24, Math.Min(hh - zy0, (int)Math.Round((zrh / 999.0) * hh)));
+          zx0 = Math.Max(0, Math.Min(Math.Max(0, w - 24), zx0));
+          zy0 = Math.Max(0, Math.Min(Math.Max(0, hh - 24), zy0));
+          int zpw = Math.Max(1, Math.Min(w - zx0, Math.Max(24, (int)Math.Round((zrw / 999.0) * w))));
+          int zph = Math.Max(1, Math.Min(hh - zy0, Math.Max(24, (int)Math.Round((zrh / 999.0) * hh))));
           using (var zCrop = rawBmp.Clone(new Rectangle(zx0, zy0, zpw, zph), PixelFormat.Format24bppRgb))
           using (var zMs = new MemoryStream()) {
             SaveImageEncoded(zCrop, zMs, true);

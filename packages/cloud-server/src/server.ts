@@ -970,7 +970,7 @@ export class KivoCloudServer {
   private async executeVoiceTool(
     name: string,
     args: Record<string, unknown>,
-  ): Promise<{ result: Record<string, unknown>; notice?: VoiceActionNotice }> {
+  ): Promise<{ result: Record<string, unknown>; notice?: VoiceActionNotice; speculativeSavedMs?: number }> {
     if (name === "get_cluster_status") {
       return {
         result: {

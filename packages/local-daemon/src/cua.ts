@@ -302,6 +302,7 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
       ...(raw.dirtyRegion ? { dirtyRegion: raw.dirtyRegion } : {}),
       ...(raw.roiImageBase64 ? { roiImageBase64: raw.roiImageBase64 } : {}),
       ...(raw.roiImageMime ? { roiImageMime: raw.roiImageMime } : {}),
+      ...(typeof raw.gridOverlayDrawn === "boolean" ? { gridOverlayDrawn: raw.gridOverlayDrawn } : {}),
       ...(typeof raw.elapsedMs === "number" ? { elapsedMs: raw.elapsedMs } : {}),
       ...(raw.error ? { error: raw.error } : {}),
     };
@@ -670,7 +671,14 @@ export class LocalCuaController {
 
   async computeVisualAnchor(runId: string, hwnd: string, rx: number, ry: number, halfSize = 32): Promise<CuaPatchHashResult> {
     const run = this.runs.get(runId);
-    if (!run || !run.autonomous || run.state !== "running" || run.grant.revoked || run.grant.hwnd.toLowerCase() !== hwnd.toLowerCase()) {
+    if (
+      !run ||
+      !run.autonomous ||
+      run.state !== "running" ||
+      run.grant.revoked ||
+      run.grant.hwnd.toLowerCase() !== hwnd.toLowerCase() ||
+      Date.parse(run.grant.expiresAt) <= Date.now()
+    ) {
       return { ok: false, error: "CUA_NOT_AUTHORIZED" };
     }
     if (!this.executor.computePatchHash) return { ok: false, error: "UNSUPPORTED" };
@@ -693,7 +701,14 @@ export class LocalCuaController {
     },
   ): Promise<CuaVisualRelocateResult> {
     const run = this.runs.get(runId);
-    if (!run || !run.autonomous || run.state !== "running" || run.grant.revoked || run.grant.hwnd.toLowerCase() !== hwnd.toLowerCase()) {
+    if (
+      !run ||
+      !run.autonomous ||
+      run.state !== "running" ||
+      run.grant.revoked ||
+      run.grant.hwnd.toLowerCase() !== hwnd.toLowerCase() ||
+      Date.parse(run.grant.expiresAt) <= Date.now()
+    ) {
       return { ok: false, found: false, rx, ry, hamming: 64, error: "CUA_NOT_AUTHORIZED" };
     }
     if (!this.executor.relocateVisualAnchor) return { ok: false, found: false, rx, ry, hamming: 64, error: "UNSUPPORTED" };

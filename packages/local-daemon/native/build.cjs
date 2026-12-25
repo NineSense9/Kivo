@@ -39,6 +39,7 @@ function buildNativeArtifacts() {
     ],
     { windowsHide: true, stdio: "inherit" },
   );
+  syncBridgeArtifact(path.join(nativeDist, "ReadGuard.exe"), path.resolve(__dirname, "../dist/ReadGuard.exe"));
   syncBridgeArtifact(path.join(nativeDist, "CuaBridge.exe"), path.resolve(__dirname, "../dist/CuaBridge.exe"));
 }
 

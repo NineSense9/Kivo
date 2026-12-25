@@ -1370,7 +1370,7 @@ export class KivoLocalDaemon {
           try {
             if (msg.method.startsWith("cua_") && !["cua_stop","cua_revoke","cua_runs"].includes(msg.method)) {
               if (this.updateHeld || this.stopped) throw Error("正在更新或停止，暂不可执行桌面操作");
-              if (msg.method==="cua_capture" && !msg.params.cua?.runId) throw Error("CUA_NOT_AUTHORIZED");
+              if ((msg.method==="cua_capture" || msg.method==="cua_patch_hash" || msg.method==="cua_relocate") && !msg.params.cua?.runId) throw Error("CUA_NOT_AUTHORIZED");
             }
             const result =
               msg.method === "existing_files" ? await (async()=>{
@@ -1401,6 +1401,11 @@ export class KivoLocalDaemon {
                       maxWidth: Number(msg.params.cua?.maxWidth ?? 1280),
                       annotateSom: msg.params.cua?.annotateSom !== false,
                       format: msg.params.cua?.format === "jpeg" ? "jpeg" : "png",
+                      ...(msg.params.cua?.includeDirtyRoi === true ? { includeDirtyRoi: true } : {}),
+                      ...(typeof msg.params.cua?.drawGrid === "boolean" ? { drawGrid: msg.params.cua.drawGrid } : {}),
+                      ...(msg.params.cua?.zoomRect && typeof msg.params.cua.zoomRect === "object"
+                        ? { zoomRect: msg.params.cua.zoomRect as { rx: number; ry: number; rw: number; rh: number } }
+                        : {}),
                     },
                   )
               : msg.method === "cua_runs"

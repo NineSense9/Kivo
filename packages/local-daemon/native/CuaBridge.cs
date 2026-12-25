@@ -770,6 +770,10 @@ class CuaBridge {
     string runtimeId = req.ContainsKey("targetRuntimeId") ? Convert.ToString(req["targetRuntimeId"]) : "";
     string targetAid = req.ContainsKey("targetAutomationId") ? Convert.ToString(req["targetAutomationId"]) : "";
     string targetName = req.ContainsKey("targetName") ? Convert.ToString(req["targetName"]) : "";
+    // Password names are intentionally redacted in snapshots. Do not compare the
+    // redaction marker with the live UIA name, otherwise a safe password action
+    // is misclassified as CONTROL_NOT_FOUND instead of PASSWORD_FIELD_BLOCKED.
+    if (targetName == "[PASSWORD_REDACTED]") targetName = "";
     string targetType = req.ContainsKey("targetControlType") ? Convert.ToString(req["targetControlType"]) : "";
     string value = req.ContainsKey("value") ? Convert.ToString(req["value"]) : "";
     string snapshotId = req.ContainsKey("snapshotId") ? Convert.ToString(req["snapshotId"]) : "";

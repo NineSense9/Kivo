@@ -16,3 +16,8 @@ test("R115 exact control and bound snapshot",()=>{
 test("R115 content readback and commit preconditions",()=>{
  for(const symbol of ["expectedValue","READBACK_MISMATCH","COMMIT_CHANGED","ATTACHMENT_UNVERIFIED","verified"]) assert.ok(source.includes(symbol),symbol);
 });
+test("redacted password names still reach the password safety gate",()=>{
+ assert.ok(source.includes('targetName == "[PASSWORD_REDACTED]"'));
+ assert.ok(source.includes('targetName = ""'));
+ assert.ok(source.includes('"PASSWORD_FIELD_BLOCKED"'));
+});

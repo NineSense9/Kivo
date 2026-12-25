@@ -62,6 +62,13 @@ test("reference price presets expose source and caveats for each provider",async
  assert.equal(officialReferencePriceInfo("custom-local-model"),undefined);
 });
 
+test("reference price presets keep GPT-4.1 and Claude Opus model generations distinct",async()=>{
+ const {officialReferencePriceInfo}=await import("../web/src/lib/meter.ts");
+ assert.deepEqual(officialReferencePriceInfo("gpt-4.1")?.rates,[2,0.5,8]);
+ assert.deepEqual(officialReferencePriceInfo("claude-opus-5.5")?.rates,[4,0.2,20]);
+ assert.deepEqual(officialReferencePriceInfo("claude-opus-5")?.rates,[5,0.5,25]);
+});
+
 test("reference price presets never present cache-read as ordinary input",async()=>{
  const {officialReferencePriceInfo}=await import("../web/src/lib/meter.ts");
  const qwen=officialReferencePriceInfo("qwen-plus");

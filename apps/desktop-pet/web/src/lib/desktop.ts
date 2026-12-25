@@ -29,7 +29,7 @@ export interface KivoDesktopBridge {
   reportCuaStop?(message:string):void;
   cuaShortcut?():Promise<boolean>;
   confirmCuaPaint?(id: string): Promise<boolean>;
-  setCuaOverlayVisible?(visible: boolean): void;
+  setCuaOverlayVisible?(visible:boolean,target?:{x:number;y:number;width:number;height:number}): Promise<boolean>;
   openConsole(route?: string): void;
   openCall(): void;
   hidePopover(): void;

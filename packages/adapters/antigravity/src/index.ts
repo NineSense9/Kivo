@@ -1,3 +1,4 @@
+import {antigravityUsageReader} from "./history.js";
 import { cliCommand, dispatchCwd, prepareArtifact, type ArtifactProof } from "@kivo/protocol";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
@@ -215,6 +216,8 @@ export class AntigravityAdapter implements AgentAdapter {
     }
     return candidates.find((p): p is string => typeof p === "string" && p.length > 0 && fs.existsSync(p));
   }
+
+  openUsageReader(){return antigravityUsageReader(this.appDataDir);}
 
   private transcriptPath(sessionId: string): string {
     return path.join(
@@ -628,6 +631,7 @@ export class AntigravityAdapter implements AgentAdapter {
     this.cliSessions.set(activeKey, session);
 
     const stepIndexMap = new Map<number, number>();
+    let usageStart=Date.parse(nowIso);
     let turnPrevOut = session.outputTokens;
     let turnPrevIn = session.inputTokens;
     let turnPrevCache = session.cacheReadTokens;
@@ -771,8 +775,10 @@ export class AntigravityAdapter implements AgentAdapter {
             session.inputTokens = turnPrevIn + (r.usage.input_tokens ?? 0);
             session.cacheReadTokens = turnPrevCache + (r.usage.cache_read_tokens ?? 0);
             if (Number.isSafeInteger(r.usage.output_tokens)) {
-              session.usage = [...(session.usage ?? []),{at:Date.now(),model:session.model,
+              const at=Date.now();
+              session.usage = [...(session.usage ?? []),{at,turnStart:usageStart,model:session.model,
                 input:r.usage.input_tokens,cache:r.usage.cache_read_tokens,output:outTok}].slice(-64);
+              usageStart=at+1;
             }
             turnPrevOut = session.outputTokens;
             turnPrevIn = session.inputTokens;

@@ -2,7 +2,7 @@ import {useState,useEffect,useMemo} from "react";
 import {Pause,Play,ArrowDownToLine, ArrowDownUp, ChevronRight} from "lucide-react";
 import {agentMeta} from "../lib/agents";
 import {useKivo} from "../lib/store";
-import {byUsageTime,mergeUsage,reconcileUsage,usageCsv,readingKey,type Reading,type Turn,aggregateUsage, bucketUsage, priceKey, type Prices, type Sample} from "../lib/meter";
+import {byUsageTime,mergeUsage,reconcileUsage,usageCsv,readingKey,type Reading,type Turn,aggregateUsage, bucketUsage, priceKey, officialReferencePriceInfo, type Prices, type Sample} from "../lib/meter";
 import type {AgentSessionSnapshot} from "../lib/types";
 import type {AgentGroup} from "../lib/aggregate";
 import {fmtNum, fmtTps} from "../lib/format";
@@ -16,28 +16,30 @@ type History={from?:number;rows:Reading[];turns:Turn[];truncated:boolean;mode:st
 const fallback:History={rows:[],turns:[],truncated:false,mode:"snapshot"};
 function useHistory(scope:string,days:number,refresh:string,frozen:boolean){
   const {source,settings,authLocked}=useKivo();
-  const {cloudUrl,cloudToken}=settings;
+  const {cloudUrl,cloudToken,localUrl}=settings;
   const [data,set]=useState<{scope:string;history:History}>();
   useEffect(()=>{
-    if(source!=="cloud"||authLocked||frozen)return;
+    if((source!=="cloud"&&source!=="local")||authLocked||frozen)return;
+    const base=source==="local"?localUrl:cloudUrl;
+    let firstPass=0;
     let active=true,timer:number,request:AbortController;
     async function load(){
       request=new AbortController();
       const timeout=window.setTimeout(()=>request.abort(),8000);
       const start=new Date();start.setHours(0,0,0,0);start.setDate(start.getDate()+1-days);
       try {
-        const res=await fetch(cloudUrl.replace(/\/+$/,"")+"/api/usage?since="+start.getTime(),{
-          headers:cloudToken.trim()?{Authorization:"Bearer "+cloudToken.trim()}:{},
+        const res=await fetch(base.replace(/\/+$/,"")+"/api/usage?since="+start.getTime(),{
+          headers:source==="cloud"&&cloudToken.trim()?{Authorization:"Bearer "+cloudToken.trim()}:{},
           signal:request.signal,cache:"no-store",redirect:"error"});
         if(!res.ok)throw Error();
         const body=await res.json();
         if(active)set({scope,history:body?.mode==="sqlite"&&Array.isArray(body.rows)&&Array.isArray(body.turns)?{...body,from:start.getTime()}:fallback});
       }catch{if(active)set({scope,history:fallback});}
-      finally{window.clearTimeout(timeout);if(active)timer=window.setTimeout(load,15000);}
+      finally{window.clearTimeout(timeout);if(active)timer=window.setTimeout(load,firstPass++<3?2500:15000);}
     }
     void load();
     return ()=>{active=false;request?.abort();window.clearTimeout(timer);};
-  },[scope,source,authLocked,cloudUrl,cloudToken,days,refresh,frozen]);
+  },[scope,source,authLocked,cloudUrl,cloudToken,localUrl,days,refresh,frozen]);
   return data?.scope===scope?data.history:fallback;
 }
 const storeKey="kivo.meter.prices.v1";
@@ -55,12 +57,14 @@ const dimensions=["用量日志","Agent","模型","设备"] as const;
 const metricNames=["估算费用","用量记录","Tokens","缓存命中率"];
 type Stats=ReturnType<typeof aggregateUsage>;
 const metric=(s:Stats,index:number)=>[s.cost,s.count,s.tokens,s.cacheRate][index];
-const renderValue=(n:number|undefined,i:number)=>i===0?dollars(n):i===3?percent(n):fmtNum(n);
+const renderValue=(n:number|undefined,i:number)=>i===0?dollars(n):i===3?percent(n):i===1&&n!==undefined?n.toLocaleString("en-US"):i===2&&n!==undefined&&n>=1e6?(n/1e6).toFixed(2)+"M":fmtNum(n);
 
 function Pricing({events,prices,save}:{events:Entry[];prices:Prices;save:(p:Prices)=>void}) {
   const options=new Map(events.filter(e=>e.model!=="未上报").map(e=>[priceKey(e),agentMeta(e.agent).name+" · "+e.model]));
   const [selected,select]=useState(""),[message,notify]=useState("");
   const key=options.has(selected)?selected:[...options.keys()][0];
+  const model=key?JSON.parse(key)[1] as string:"";
+  const referenceInfo=model?officialReferencePriceInfo(model):undefined;
   function update(p:Prices) {
     try {localStorage.setItem(storeKey,JSON.stringify(p));save(p);notify("已保存到本机");}
     catch {notify("保存失败，请检查本机存储空间");}
@@ -72,13 +76,29 @@ function Pricing({events,prices,save}:{events:Entry[];prices:Prices;save:(p:Pric
     update({...prices,[key]:[Number(form.get("0")),Number(form.get("1")),Number(form.get("2"))]});
   }}>
     <div className="desk-tools"><Filter value={key} set={v=>{select(v);notify("");}} options={[...options]} all="选择模型" label="设置单价的模型"/>
-      <small>美元 / 百万 tokens · 只计算已配置模型的完整记录，不代表账单。</small></div>
+      <small>美元 / 百万 tokens · 仅作参考估算，不代表实际账单。</small></div>
     <div>{["新增输入","缓存读取","输出"].map((s,i)=><label key={s}>{s}
       <input aria-label={s+"单价"} className="input" type="number" min="0" max="1000000" step="any" name={String(i)} required placeholder="未配置" defaultValue={prices[key]?.[i]}/></label>)}
+      <button type="button" className="btn sm" onClick={e=>{
+        if(!referenceInfo){notify("当前模型没有匹配的官方参考价，请手动填写。");return;}
+        referenceInfo.rates.forEach((rate,index)=>{
+          const field=e.currentTarget.form?.querySelector<HTMLInputElement>(`input[name="${index}"]`);
+          if(field)field.value=String(rate);
+        });
+        notify(`已填入官方参考值。${referenceInfo.note} 请核对后保存。`);
+      }}>填入主流模型官方参考单价</button>
       <button className="btn primary sm">保存单价</button>
       <button type="button" className="btn sm" disabled={!prices[key]} onClick={()=>{const p={...prices};delete p[key];update(p);}}>清除</button>
       <small role="status">{message}</small>
+      {referenceInfo&&<small className="meter-reference-note">{referenceInfo.note} 价目核验日期 {referenceInfo.checkedOn}。<a href={referenceInfo.sourceUrl} target="_blank" rel="noreferrer">查看官方价目</a></small>}
     </div>
+    <small className="meter-foot">参考价来自官方公开 API 价目。各地区、上下文长度、模型模式和缓存计费规则可能不同，估算不等于账单。来源：
+      <a href="https://ai.google.dev/gemini-api/docs/pricing" target="_blank" rel="noreferrer">Gemini</a> ·
+      <a href="https://developers.openai.com/api/docs/pricing" target="_blank" rel="noreferrer">OpenAI</a> ·
+      <a href="https://api-docs.deepseek.com/quick_start/pricing" target="_blank" rel="noreferrer">DeepSeek</a> ·
+      <a href="https://www.anthropic.com/pricing" target="_blank" rel="noreferrer">Anthropic</a> ·
+      <a href="https://www.alibabacloud.com/help/en/model-studio/model-pricing" target="_blank" rel="noreferrer">Qwen</a>
+    </small>
   </form>;
 }
 
@@ -174,7 +194,7 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
     </div>}
     <section className="desk-pane meter-chart">
       <div className="meter-source" data-frozen={!!frozen}>
-        <span>{frozen?"已固定 "+clock(now):"实时"} · {history.mode==="sqlite"?"主控历史 + 会话":"仅会话快照"}</span>
+        <span>{frozen?"已固定 "+clock(now):"实时"} · {history.mode==="sqlite"?(source==="local"?"本机历史 + 会话":"主控历史 + 会话"):"仅会话快照"}</span>
         <span>{covered} 台设备有记录</span>
         {coverage&&<span title="当前筛选内最早与最新记录，期间可能有缺口">记录时段 {coverage}</span>}
         {missing>0&&<button className="meter-missing" aria-pressed={chosen==="未上报"}
@@ -224,6 +244,6 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
         </table></div>}
       {count>limit && <button className="btn sm" onClick={()=>more(limit+60)}>显示更多</button>}
     </section>
-    <small className="meter-foot">主控保留近 30 天收到的用量。Codex 分批补录近期未压缩日志。离线、压缩或未上报的记录可能缺失。固定快照后可按当前筛选导出。汇总只计输入、缓存和输出齐全的记录，速度按相邻日志时间估算。费用按本机单价估算，未接入账单或首字延迟。</small>
+    <small className="meter-foot">本机与主控各保留近 30 天用量。Codex 和 Antigravity 分批补录本地日志。离线、压缩或未上报的记录可能缺失。固定快照后可按当前筛选导出。汇总只计输入、缓存和输出齐全的记录，速度按相邻日志时间估算。费用按本机单价估算，未接入账单或首字延迟。</small>
   </div>;
 }

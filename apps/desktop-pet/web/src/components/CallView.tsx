@@ -24,7 +24,7 @@ import {
 import { fmtClock } from "../lib/format";
 import { useKivo } from "../lib/store";
 import {
-  evaluateSemanticEot,
+  evaluateSemanticEot, realtimeModelName,
   type VoiceActionNotice,
   type VoiceClientMessage,
   type VoiceEngineKind,
@@ -124,7 +124,7 @@ export function CallView({
   );
   const [activeModel, setActiveModel] = useState<string>(
     voiceProfile?.mode === "realtime"
-      ? voiceProfile.realtimeModel || "qwen-omni-turbo-realtime"
+      ? realtimeModelName(voiceProfile.realtimeProvider,voiceProfile.realtimeModel)
       : llmProfile?.model || "",
   );
   const [failoverNote, setFailoverNote] = useState<string | null>(null);

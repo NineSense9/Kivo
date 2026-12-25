@@ -14,9 +14,11 @@ export function CuaOverlayView() {
 
   const localNode = nodes.find((n) => n.nodeId === localNodeId) ?? nodes[0];
   const cuaFlag = Boolean(localNode?.cuaActive);
-  const prevVisibleRef = useRef<boolean | null>(null);
+  const requestId = useRef(0);
+  const [hotkey,setHotkey]=useState(false);
 
   useEffect(() => {
+    void desktop?.cuaShortcut?.().then(setHotkey).catch(()=>setHotkey(false));
     document.body.classList.add("is-transparent");
     desktop?.setClickThrough(true);
     return () => {
@@ -61,50 +63,84 @@ export function CuaOverlayView() {
       return;
     }
 
+    const request=++requestId.current;
     const base = settings.localUrl.replace(/\/+$/, "");
     try {
       const res = await fetch(`${base}/api/cua/hud`, { signal: AbortSignal.timeout(2500) });
+      if(request!==requestId.current)return;
       if (!res.ok) {
         setHud((prev) => (prev.active ? { active: false, nodeId: "" } : prev));
         return;
       }
       const next = (await res.json()) as CuaHudSnapshot;
-      setHud(next);
+      if(request===requestId.current)setHud(next);
     } catch {
+      if(request!==requestId.current)return;
       setHud((prev) => (prev.active ? { active: false, nodeId: "" } : prev));
     }
   }, [previewState, settings.localUrl]);
 
   useEffect(() => {
-    void fetchHud();
-    const intervalMs = cuaFlag || hud.active ? 350 : 1500;
-    const iv = setInterval(() => void fetchHud(), intervalMs);
-    return () => clearInterval(iv);
+    let off=false, timer=0;
+    const poll=async()=>{
+      await fetchHud();
+      if(!off)timer=window.setTimeout(poll,cuaFlag||hud.active?300:1000);
+    };
+    void poll();
+    return ()=>{off=true;requestId.current++;window.clearTimeout(timer);};
   }, [fetchHud, cuaFlag, hud.active]);
 
-  useEffect(() => {
-    const shouldShow = Boolean(hud.active);
-    if (prevVisibleRef.current !== shouldShow) {
-      prevVisibleRef.current = shouldShow;
-      if (!shouldShow) desktop?.setClickThrough(true);
-      desktop?.setCuaOverlayVisible?.(shouldShow);
+  const {x,y,width,height}=hud.windowBounds??{};
+  useEffect(()=>{
+    if(previewState||!desktop?.setCuaOverlayVisible)return;
+    const id=hud.paintId;
+    if(!hud.active){
+      desktop.setClickThrough(true);
+      void desktop.setCuaOverlayVisible(false).catch(()=>false);
+      return;
     }
-  }, [hud.active]);
-
-  // Only acknowledge a live, rendered overlay. The main process checks the actual window.
-  useEffect(() => {
-    const id = hud.paintId;
-    if (previewState || !id || !hud.active || !desktop?.confirmCuaPaint) return;
-    let frame = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(() => {
-        const box = document.querySelector(".cua-floating-hud")?.getBoundingClientRect();
-        if (document.visibilityState === "visible" && box && box.width && box.height &&
-            box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth)
-          void desktop?.confirmCuaPaint?.(id).catch(() => false);
-      });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [hud.paintId, hud.active, previewState]);
+    const bounds=x!==undefined&&y!==undefined&&width!==undefined&&height!==undefined?
+      {x,y,width,height}:undefined;
+    let stopped=false, received=false, busy=false, timer=0, frame=0;
+    const end=performance.now()+4100;
+    const schedule=()=>{
+      busy=false;
+      if(!stopped&&!received&&performance.now()<end){
+        window.clearTimeout(timer);
+        timer=window.setTimeout(attempt,100);
+      }
+    };
+    const attempt=async()=>{
+      if(stopped||received||busy||performance.now()>=end)return;
+      busy=true;
+      try{
+        const shown=await desktop?.setCuaOverlayVisible?.(true,bounds);
+        if(stopped)return;
+        if(!shown||document.visibilityState!=="visible"){schedule();return;}
+        if(!id||!desktop?.confirmCuaPaint){received=true;return;}
+        frame=requestAnimationFrame(()=>{
+          if(stopped)return;
+          frame=requestAnimationFrame(async()=>{
+            if(stopped||performance.now()>=end)return;
+            const box=document.querySelector(".cua-floating-hud")?.getBoundingClientRect();
+            if(document.visibilityState==="visible"&&box&&box.width&&box.height&&
+                box.top>=0&&box.bottom<=innerHeight&&box.left>=0&&box.right<=innerWidth){
+              try{received=await desktop?.confirmCuaPaint?.(id)===true;}catch{/* retry only this receipt */}
+            }
+            schedule();
+          });
+        });
+      }catch{schedule();}
+    };
+    document.addEventListener("visibilitychange",attempt);
+    void attempt();
+    return ()=>{
+      stopped=true;
+      document.removeEventListener("visibilitychange",attempt);
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  },[hud.active,hud.paintId,previewState,x,y,width,height]);
 
   const handleStop = async () => {
     setBusy(true);
@@ -215,8 +251,7 @@ export function CuaOverlayView() {
               title="立即停止桌面操作并撤销窗口授权"
             >
               <OctagonX style={{ width: 13, height: 13 }} />
-              停止
-
+              停止 {(hotkey||previewState)&&<kbd>Ctrl+Alt+S</kbd>}
             </button>
           )}
         </div>

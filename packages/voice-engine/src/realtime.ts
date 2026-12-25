@@ -1,3 +1,4 @@
+import {realtimeModelName} from "@kivo/protocol";
 import type { RealtimeVoiceProvider, VoiceConfig, VoiceEotProfile } from "@kivo/protocol";
 import { EOT_SILENCE_MS, Pcm16Resampler, validVoiceRate } from "@kivo/protocol";
 import WebSocket from "ws";
@@ -116,28 +117,24 @@ export const KIVO_REALTIME_TOOLS: RealtimeToolDeclaration[] = [
   },
 ];
 
-const DEFAULT_ENDPOINTS: Record<RealtimeVoiceProvider, { url: string; model: string; voice: string; flavor: RealtimeWireFlavor }> = {
+const DEFAULT_ENDPOINTS: Record<RealtimeVoiceProvider, { url: string; voice: string; flavor: RealtimeWireFlavor }> = {
   "qwen-omni-realtime": {
     url: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
-    model: "qwen3.8-omni-flash-realtime",
     voice: "Tina",
     flavor: "openai",
   },
   "openai-realtime": {
     url: "wss://api.openai.com/v1/realtime",
-    model: "gpt-4o-realtime-preview",
     voice: "alloy",
     flavor: "openai",
   },
   "gemini-live": {
     url: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
-    model: "gemini-2.5-flash-native-audio-preview-09-2025",
     voice: "Aoede",
     flavor: "gemini",
   },
   "custom-realtime": {
     url: "",
-    model: "gpt-4o-realtime-preview",
     voice: "alloy",
     flavor: "openai",
   },
@@ -164,7 +161,7 @@ export function buildRealtimeConnectionSpec(config: VoiceConfig["realtime"] | un
     throw new RealtimeUnavailableError(`未填写 ${provider} 的 API Key`, "NO_KEY");
   }
 
-  const model = config.model?.trim() || preset.model;
+  const model = realtimeModelName(provider,config.model);
   const voice = config.voice?.trim() || preset.voice;
   const flavor: RealtimeWireFlavor = preset.flavor;
   const headers: Record<string, string> = {};

@@ -22,7 +22,7 @@ contextBridge.exposeInMainWorld("kivoDesktop", {
   reportCuaStop: message=>ipcRenderer.send("kivo:cua-stop-feedback",message),
   cuaShortcut: ()=>ipcRenderer.invoke("kivo:cua-shortcut"),
   confirmCuaPaint: id => ipcRenderer.invoke("kivo:cua-paint", id),
-  setCuaOverlayVisible: (visible) => ipcRenderer.send("kivo:cua-overlay-visible", Boolean(visible)),
+  setCuaOverlayVisible: (visible, target) => ipcRenderer.invoke("kivo:cua-overlay-visible", Boolean(visible), target),
   openConsole: (route) => ipcRenderer.send("kivo:open-console", route || "/"),
   openCall: () => ipcRenderer.send("kivo:open-call"),
   hidePopover: () => ipcRenderer.send("kivo:hide-popover"),

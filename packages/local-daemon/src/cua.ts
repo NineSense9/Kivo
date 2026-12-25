@@ -33,6 +33,7 @@ export interface CuaActionExecResult {
 }
 
 export interface CuaCaptureOptions {
+  expectedTitle?: string;
   runId?: string;
   maxNodes?: number;
   maxDepth?: number;
@@ -226,6 +227,7 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
       capturedAt: raw.capturedAt || new Date().toISOString(),
       totalNodes: raw.totalNodes ?? controls.length,
       redactedPasswords: raw.redactedPasswords ?? 0,
+      sampleTruncated: raw.sampleTruncated === true,
       controls,
       ...(raw.imageBase64 ? { imageBase64: raw.imageBase64 } : {}),
       ...(raw.imageMime ? { imageMime: raw.imageMime } : {}),
@@ -252,6 +254,7 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
     const raw = await this.runBridge<CuaTreeSnapshot & { ok?: boolean }>(
       {
         command: "capture_window",
+        expectedTitle: opts?.expectedTitle,
         hwnd,
         pid,
         maxNodes: opts?.maxNodes ?? 160,
@@ -383,6 +386,8 @@ export class LocalCuaController {
   private paint?: { runId: string; id: string; finish: (ok: boolean) => void };
   private starting = 0;
   private readonly deadlines = new Map<string, NodeJS.Timeout>();
+  private readonly targets = new WeakMap<CuaRunSnapshot,CuaWindowInfo>();
+  private readonly edited = new WeakSet<CuaRunSnapshot>();
   private readonly observations = new Map<string, string>();
   private readonly abortedRuns = new Set<string>();
 
@@ -427,6 +432,7 @@ export class LocalCuaController {
       };
       const timer = setTimeout(() => finish(false), this.hudTimeoutMs);
       this.paint = { runId: run.runId, id, finish };
+      this.onChange?.();
     });
     if (run.state !== "running" || run.grant.revoked) return false;
     if (!shown) this.stopRun(run.runId, "未确认悬浮提示已显示，已停止。请打开执行端 Kivo 后重试");
@@ -444,6 +450,7 @@ export class LocalCuaController {
           runId: run.runId,
           state: run.state,
           windowTitle: run.grant.title,
+          windowBounds: this.targets.get(run)?.bounds,
           processName: run.grant.processName,
           goalOrTitle: run.goal || run.title,
           stepLabel:
@@ -487,6 +494,15 @@ export class LocalCuaController {
     return this.executor.inspectTree(hwnd, pid, maxNodes);
   }
 
+  private acceptsTitle(run:CuaRunSnapshot,title:string,commit=false){
+    const target=this.targets.get(run);
+    if(!target)return false;
+    if(title===target.title)return true;
+    // Only an acknowledged edit to an allowlisted document window can add a dirty marker.
+    return !commit && this.edited.has(run) && /^(?:notepad|code|wps|winword)\.exe$/i.test(target.processName)
+      && !!target.title && /^[*●]/.test(title) && title.replace(/^[*●]\s*/,"")===target.title;
+  }
+
   async captureWindow(hwnd: string, pid: number, opts?: CuaCaptureOptions): Promise<CuaTreeSnapshot> {
     const id = opts?.runId;
     const check = () => {
@@ -498,14 +514,24 @@ export class LocalCuaController {
       return r;
     };
     const current = check();
+    let expectedTitle:string|undefined;
+    if(this.executor instanceof NativeWindowsCuaExecutor){
+      const live=await this.executor.listWindows();
+      check();
+      const win=live.windows.find(w=>w.hwnd.toLowerCase()===hwnd.toLowerCase()&&w.pid===pid);
+      if(live.desktopLocked||!win||win.processName.toLowerCase()!==current.grant.processName.toLowerCase()||
+          !this.acceptsTitle(current,win.title))throw Error("WINDOW_CHANGED");
+      this.targets.get(current)!.bounds=win.bounds;
+      expectedTitle=win.title;
+    }
     if (this.hudTimeoutMs !== undefined && !await this.waitForPaint(current)) throw Error("HUD_UNAVAILABLE");
     check();
-    const obs = await (this.executor.captureWindow?.(hwnd, pid, opts) ??
+    const obs = await (this.executor.captureWindow?.(hwnd, pid, {...opts,expectedTitle}) ??
       this.executor.inspectTree(hwnd, pid, opts?.maxNodes ?? 160));
     const run = check();
     if (run) {
       if (obs.error || obs.desktopLocked || obs.hwnd.toLowerCase() !== hwnd.toLowerCase() ||
-          obs.pid !== pid || obs.title.slice(0,140) !== run.grant.title ||
+          obs.pid !== pid || (expectedTitle!==undefined ? obs.title!==sanitizeCuaWindowText(expectedTitle,160) : !this.acceptsTitle(run,obs.title)) ||
           obs.processName.toLowerCase() !== run.grant.processName.toLowerCase() || !obs.snapshotId ||
           (obs.imageBase64 && !obs.capturedViaPrintWindow)) throw Error("WINDOW_CHANGED");
       this.observations.set(run.runId, obs.snapshotId);
@@ -536,7 +562,7 @@ export class LocalCuaController {
     return { targetWin, grant, epoch };
   }
 
-  private register(run: CuaRunSnapshot, epoch: number, review?: boolean) {
+  private register(run: CuaRunSnapshot, epoch: number, target:CuaWindowInfo, review?: boolean) {
     if (epoch !== this.stopEpoch) throw Error("CUA_STOPPED");
     if (this.hudTimeoutMs !== undefined && this.hasActiveRun()) throw Error("CUA_BUSY");
     if (this.runs.size >= 40) {
@@ -545,6 +571,7 @@ export class LocalCuaController {
       this.runs.delete(old.runId);
       this.abortedRuns.delete(old.runId);
     }
+    this.targets.set(run,{...target});
     this.runs.set(run.runId, run);
     const timer = setTimeout(() => this.expire(run.runId), Math.max(0, Date.parse(run.grant.expiresAt) - Date.now()));
     timer.unref();
@@ -600,7 +627,7 @@ export class LocalCuaController {
       nodeId: this.nodeId,
       autonomous: true,
       goal: sanitizeCuaWindowText(input.goal, 240),
-      title: `桌面操作 · ${targetWin.title.slice(0, 28)}`,
+      title: `桌面操作 · ${sanitizeCuaWindowText(targetWin.title,28)}`,
       activeStepLabel: "正在观察窗口控件与画面…",
       route: routeRec.tier,
       state: "running",
@@ -611,7 +638,7 @@ export class LocalCuaController {
       createdAt: nowIso,
       updatedAt: nowIso,
     };
-    this.register(run, epoch, input.requireStartApproval);
+    this.register(run, epoch, targetWin, input.requireStartApproval);
     return run;
   }
 
@@ -738,7 +765,7 @@ export class LocalCuaController {
       updatedAt: nowIso,
     };
 
-    this.register(run, epoch, input.requireStartApproval);
+    this.register(run, epoch, targetWin, input.requireStartApproval);
 
     if (run.state === "running") await this.advanceRun(run, false, Boolean(input.autoCommit));
     return run;
@@ -833,11 +860,12 @@ export class LocalCuaController {
       const live = await this.executor.listWindows();
       if (run.grant.revoked || run.endedAt) return false;
       const win = live.windows.find(w=>w.hwnd.toLowerCase()===run.grant.hwnd.toLowerCase() && w.pid===run.grant.pid);
-      if (live.desktopLocked || !win || win.title.slice(0,140)!==run.grant.title ||
+      if (live.desktopLocked || !win || !this.acceptsTitle(run,win.title,risk==="irreversible_commit") ||
           !validateCuaGrant(run.grant, {...win,stepRisk:risk}).ok) {
         this.markFailed(run,step,risk,live.desktopLocked?"DESKTOP_LOCKED":"WINDOW_CHANGED","窗口身份、标题或授权已变更，已停止");
         return false;
       }
+      this.targets.get(run)!.bounds=win.bounds;
       const previous = run.steps.slice(0, run.currentStepIndex);
       if (risk === "irreversible_commit" && previous.some(s => s.kind === "type_text")) {
         this.markFailed(run, step, risk, "DRAFT_UNVERIFIED", "追加输入后的完整草稿无法复核，请手动确认提交");
@@ -851,7 +879,7 @@ export class LocalCuaController {
         t.targetName===s.targetName && t.targetRuntimeId===s.targetRuntimeId && t.targetAutomationId===s.targetAutomationId))
         .map(s => ({name:s.targetName || "",runtimeId:s.targetRuntimeId || "",aid:s.targetAutomationId || "",value:s.value || ""}));
       res = await this.executor.performAction(run.grant.hwnd, run.grant.pid, step, {
-        expectedTitle:run.grant.title, ...(risk==="irreversible_commit" ? {preconditions} : {}),
+        expectedTitle:win.title, ...(risk==="irreversible_commit" ? {preconditions} : {}),
       });
     } catch (err) {
       if (this.abortedRuns.has(run.runId) || run.grant.revoked) {
@@ -882,6 +910,7 @@ export class LocalCuaController {
       return false;
     }
 
+    if(res.verified===true&&(step.kind==="set_value"||step.kind==="type_text"))this.edited.add(run);
     const receipt: CuaStepReceipt = {
       stepId: step.stepId,
       kind: step.kind,

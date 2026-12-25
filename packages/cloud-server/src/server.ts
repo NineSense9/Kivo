@@ -1,3 +1,4 @@
+import {sanitizeCuaWindowText} from "@kivo/protocol";
 import {Pulls} from "./pulls.js";
 import { runAutonomousCuaLoop, type CuaPlannerDecideFn } from "./cua-planner.js";
 import {cleanExecution,validateSandbox, artifactKey, collectionLimit, collectionWindow, FileReceiver} from "@kivo/protocol";
@@ -1099,7 +1100,7 @@ export class KivoCloudServer {
             hwnd: w.hwnd,
             pid: w.pid,
             processName: w.processName,
-            title: w.title,
+            title: sanitizeCuaWindowText(w.title,160),
           })),
         },
       };
@@ -3278,7 +3279,7 @@ export class KivoCloudServer {
             this.nodes.set(boundNodeId, { ...msg.node, online: true });
             this.usage.capture(boundNodeId,msg.node.sessions);
             usageEnabled=!!(this.configFilePath&&msg.usageProtocol===1&&(isLoopbackAddress(remoteAddr)||tokenMatchesDevice||tokenMatchesShared));
-            if(usageEnabled)ws.send(JSON.stringify({type:"usage_ready"} satisfies WireMessage));
+            if(usageEnabled)ws.send(JSON.stringify({type:"usage_ready",antigravity:true} satisfies WireMessage));
             this.observeApprovals(boundNodeId);
             this.broadcastCluster();
             const recover=this.deliveries.forNode(boundNodeId).filter(t=>["approval","unknown"].includes(t.status));
@@ -3290,7 +3291,7 @@ export class KivoCloudServer {
           } else if (!boundNodeId || this.nodeSockets.get(boundNodeId) !== ws) {
             return; // Discard delayed updates from a replaced connection.
           } else if (msg.type==="usage_history" && usageEnabled && Number.isSafeInteger(msg.seq)){
-            if(this.usage.captureHistory(boundNodeId,msg.rows))
+            if(this.usage.captureHistory(boundNodeId,msg.rows,msg.adapter))
               ws.send(JSON.stringify({type:"usage_ack",seq:msg.seq} satisfies WireMessage));
           } else if (msg.type === "heartbeat" && boundNodeId) {
             const node = this.nodes.get(boundNodeId);

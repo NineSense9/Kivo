@@ -57,6 +57,7 @@ export interface CuaTreeSnapshot {
   capturedAt: string;
   totalNodes: number;
   redactedPasswords: number;
+  sampleTruncated?: boolean;
   controls: CuaControlNode[];
   imageBase64?: string;
   imageMime?: string;
@@ -181,6 +182,7 @@ export interface CuaRunSnapshot {
 
 export interface CuaHudSnapshot {
   paintId?: string;
+  windowBounds?: CuaBounds;
   active: boolean;
   nodeId: string;
   runId?: string;
@@ -365,7 +367,7 @@ export function createCuaWindowGrant(input: {
     hwnd: input.window.hwnd,
     pid: input.window.pid,
     processName: input.window.processName,
-    title: input.window.title.slice(0, 140),
+    title: sanitizeCuaWindowText(input.window.title,140),
     allowedMaxRisk: input.allowedMaxRisk ?? "irreversible_commit",
     maxSteps,
     stepsUsed: 0,

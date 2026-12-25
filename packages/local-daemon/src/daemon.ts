@@ -1,3 +1,4 @@
+import {UsageLedger} from "@kivo/protocol/usage-ledger";
 import {FileSource} from "./source-files.js";
 import {dispatchCwd, ArtifactPreflightError, validateSandbox, fileRecipient, collectionWindow, readDeliveryFile, type ArtifactRule} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
@@ -185,6 +186,8 @@ export class KivoLocalDaemon {
 
   private server?: http.Server;
   private wss?: WebSocketServer;
+  private readonly usage:UsageLedger;
+  private localMeter?:NodeJS.Timeout;
   private pollTimer?: NodeJS.Timeout;
   private cloudWs?: WebSocket;
   private cloudHeartbeatTimer?: NodeJS.Timeout;
@@ -204,6 +207,7 @@ export class KivoLocalDaemon {
     this.pollIntervalMs = options.pollIntervalMs ?? 5000;
     this.policyFilePath = options.policyFilePath;
     this.nodeConfigFilePath = options.nodeConfigFilePath;
+    this.usage=new UsageLedger(this.nodeConfigFilePath);
     if (this.nodeConfigFilePath) {
       this.fileSource=new FileSource(this.nodeConfigFilePath,()=>({cloudUrl:this.cloudUrl,cloudToken:this.cloudToken}));
       this.journal = new DispatchJournal(path.join(path.dirname(this.nodeConfigFilePath), "receipts-v1"),this.nodeId);
@@ -389,6 +393,7 @@ export class KivoLocalDaemon {
     if (beforeUpdate === this.snapshotSerial) {
       this.polledSessions = allSessions;
       this.journal?.observe(allSessions);
+      if(!this.stopped)this.usage.capture(this.nodeId,allSessions);
     }
 
     // Expire overdue pending approvals
@@ -1228,28 +1233,69 @@ export class KivoLocalDaemon {
     return { ok: true, httpBase, ...uplink };
   }
 
+  private openHistory(includeAntigravity:boolean){
+    const supported=includeAntigravity?["codex","antigravity"] as const:["codex"] as const;
+    const readers=supported.flatMap(adapter=>{
+      const read=this.adapters.get(adapter)?.openUsageReader?.();
+      return read?[{adapter,read}]:[];
+    });
+    let next=0;
+    return readers.length?async()=>{
+      for(let i=0;i<readers.length;i++){
+        const {adapter,read}=readers[next];
+        next=(next+1)%readers.length;
+        const rows=await read();
+        if(rows.length)return {adapter,rows};
+      }
+    }:undefined;
+  }
+
+  private startLocalHistory(){
+    if(!this.nodeConfigFilePath)return;
+    const read=this.openHistory(true);
+    if(!read)return;
+    let pending:Awaited<ReturnType<typeof read>>;
+    const tick=async()=>{
+      const timer=this.localMeter;
+      let delay=1000;
+      try{
+        pending??=await read();
+        if(timer!==this.localMeter||this.stopped)return;
+        if(pending){
+          if(this.usage.captureHistory(this.nodeId,pending.rows,pending.adapter)){
+            pending=undefined;delay=100;
+          }else delay=30000;
+        }
+      }catch{/* Never block dispatch on an unavailable log. */}
+      finally{
+        if(!this.stopped&&timer===this.localMeter)this.localMeter=setTimeout(tick,delay);
+      }
+    };
+    this.localMeter=setTimeout(tick,0);
+  }
+
   private connectToCloud(backoffMs = 1500): void {
     if (this.stopped || !this.cloudUrl) return;
     const ws = new WebSocket(this.cloudUrl, { handshakeTimeout: 12000 });
     let awaitingPong = false;
     // History is independent of task polling. Only a negotiated, current connection can receive it.
     const trustedHistory=!!this.cloudToken?.trim()||["localhost","127.0.0.1","[::1]"].includes(new URL(this.cloudUrl).hostname);
-    const codex=trustedHistory?this.adapters.get("codex"):undefined;
-    let readUsage:(()=>Promise<UsageReading[]>)|undefined;
-    let seq=0,busy=false,retryAt=0,unconfirmed:UsageReading[]|undefined;
+    const supportsUsage=trustedHistory&&!!(this.adapters.get("codex")?.openUsageReader||this.adapters.get("antigravity")?.openUsageReader);
+    let readUsage:ReturnType<KivoLocalDaemon["openHistory"]>;
+    let seq=0,busy=false,retryAt=0,unconfirmed:{adapter:"codex"|"antigravity";rows:UsageReading[]}|undefined;
     let meter:ReturnType<typeof setInterval>|undefined;
     const pump=async()=>{
       if(!readUsage||busy||Date.now()<retryAt||ws.bufferedAmount>128*1024||ws!==this.cloudWs||ws.readyState!==WebSocket.OPEN)return;
       busy=true;
       try{
         if(!unconfirmed){
-          const rows=await readUsage();
-          if(!rows.length)return;
-          unconfirmed=rows;seq++;
+          unconfirmed=await readUsage();
+          if(!unconfirmed)return;
+          seq++;
         }
         if(ws!==this.cloudWs||ws.readyState!==WebSocket.OPEN)return;
         retryAt=Date.now()+30000;
-        ws.send(JSON.stringify({type:"usage_history",seq,rows:unconfirmed} satisfies WireMessage));
+        ws.send(JSON.stringify({type:"usage_history",seq,rows:unconfirmed.rows,adapter:unconfirmed.adapter} satisfies WireMessage));
       }catch{/* Telemetry is optional and never affects dispatch. */}
       finally{busy=false;}
     };
@@ -1262,7 +1308,7 @@ export class KivoLocalDaemon {
       const { online: _omit, ...rest } = node;
       const hello: WireMessage = {
         type: "hello",
-        usageProtocol: codex?.openUsageReader ? 1 : undefined,
+        usageProtocol: supportsUsage ? 1 : undefined,
         collectionEpoch:this.collectionEpoch,collectionRenew:true,
         token: this.cloudToken ?? "",
         node: rest,
@@ -1294,12 +1340,16 @@ export class KivoLocalDaemon {
       try {
         const msg = JSON.parse(raw.toString("utf8")) as WireMessage;
         if (this.cloudWs!==ws) return;
-        if(msg.type==="usage_ready"&&!readUsage&&codex?.openUsageReader){
-          readUsage=codex.openUsageReader();
+        if(msg.type==="usage_ready"&&!readUsage&&supportsUsage){
+          readUsage=this.openHistory(msg.antigravity===true);
+          if(!readUsage)return;
           meter=setInterval(()=>void pump(),1000);
           void pump();
         }else if(msg.type==="usage_ack"&&unconfirmed&&msg.seq===seq){
           unconfirmed=undefined;retryAt=0;
+          // Continue the bounded history backfill promptly. The interval remains
+          // as a safety net, while ACK-driven pumping avoids one second per batch.
+          setTimeout(()=>void pump(),100).unref();
         }else if (msg.type === "dispatch_task") {
           let receiver:Receiver|undefined;
           if (msg.request.artifact?.collect && msg.receiver) {
@@ -1504,6 +1554,19 @@ export class KivoLocalDaemon {
             cloudConnected: this.cloudConnected,
             seq: this.seq,
           });
+          return;
+        }
+
+        if(req.method==="GET"&&url.pathname==="/api/usage"){
+          const origin=req.headers.origin;
+          const local=/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+          res.setHeader("Cache-Control","no-store");
+          if(!["127.0.0.1","::1","::ffff:127.0.0.1"].includes(req.socket.remoteAddress||"")||
+             !local.test("http://"+req.headers.host)||(origin&&origin!=="null"&&!local.test(origin))){
+            sendJson(res,403,{error:"仅限本机读取"});return;
+          }
+          const since=Number(url.searchParams.get("since"));
+          sendJson(res,200,this.usage.read(Number.isSafeInteger(since)?since:0));
           return;
         }
 
@@ -1787,6 +1850,7 @@ export class KivoLocalDaemon {
     });
 
     await this.refresh();
+    this.startLocalHistory();
     if (this.pollIntervalMs > 0) {
       this.pollTimer = setInterval(() => {
         void this.refresh();
@@ -1802,6 +1866,9 @@ export class KivoLocalDaemon {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    clearTimeout(this.localMeter);
+    this.localMeter=undefined;
+    this.usage.close();
     this.cua.dispose();
     this.generation++;
     this.collectionEpoch=crypto.randomUUID();

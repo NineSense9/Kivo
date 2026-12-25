@@ -1,3 +1,4 @@
+const {targetDisplay} = require("./cua-overlay.cjs");
 const { pathToFileURL } = require("node:url");
 const fs = require("node:fs");
 const { createServices } = require("./resident.cjs");
@@ -422,21 +423,20 @@ if (!app.requestSingleInstanceLock()) {
           !win.isVisible() || win.isMinimized() || !win.isAlwaysOnTop()) return false;
       return services?.confirmCuaPaint(id).catch(() => false) ?? false;
     });
-    ipcMain.on("kivo:cua-overlay-visible", (_e, visible) => {
-      if (_e.sender !== cuaOverlayWin?.webContents) return;
-      if (!cuaOverlayWin || cuaOverlayWin.isDestroyed()) {
-        if (!visible) return;
-        createCuaOverlay();
-      }
+    ipcMain.handle("kivo:cua-overlay-visible", (event, visible, target) => {
+      const win=cuaOverlayWin;
+      if (!win || win.isDestroyed() || event.sender !== win.webContents) return false;
       if (visible) {
-        const bounds = screen.getPrimaryDisplay().bounds;
-        cuaOverlayWin.setBounds(bounds);
-        cuaOverlayWin.setAlwaysOnTop(true, "screen-saver");
-        if (!cuaOverlayWin.isVisible()) cuaOverlayWin.showInactive();
-      } else if (cuaOverlayWin.isVisible()) {
-        cuaOverlayWin.setIgnoreMouseEvents(true, { forward: true });
-        cuaOverlayWin.hide();
+        const bounds=targetDisplay(screen,target);
+        const current=win.getBounds();
+        if (["x","y","width","height"].some(k=>current[k]!==bounds[k])) win.setBounds(bounds);
+        win.setAlwaysOnTop(true, "screen-saver");
+        if (!win.isVisible()) win.showInactive();
+        return win.isVisible() && !win.isMinimized() && win.isAlwaysOnTop();
       }
+      win.setIgnoreMouseEvents(true, { forward: true });
+      if (win.isVisible()) win.hide();
+      return !win.isVisible();
     });
     ipcMain.on("kivo:pet-drag", (_e, { dx, dy }) => {
       if (!petWin) return;

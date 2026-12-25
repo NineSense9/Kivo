@@ -336,3 +336,11 @@ export function reduceVoiceControl(state: VoiceControlState, event: VoiceControl
       };
   }
 }
+
+/** Shared UI and transport defaults. Keep explicitly configured model identifiers intact. */
+export function realtimeModelName(provider?:string,override?:string){
+  if(override?.trim())return override.trim();
+  if(!provider||provider==="qwen-omni-realtime")return "qwen3.8-omni-flash-realtime";
+  if(provider==="gemini-live")return "gemini-2.5-flash-native-audio-preview-09-2025";
+  return "gpt-4o-realtime-preview";
+}

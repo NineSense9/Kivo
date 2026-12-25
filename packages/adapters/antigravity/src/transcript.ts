@@ -118,13 +118,21 @@ function extractUserText(content: string | undefined): string | undefined {
   return snippet(body, 160);
 }
 
+const count=(n?:number)=>Number.isSafeInteger(n)&&n!>=0&&n!<=1e12?n:undefined;
+export function transcriptUsage(r:TranscriptRecord,speed?:number):UsageEvent|undefined{
+  if(r?.type!=="PLANNER_RESPONSE"||typeof r.created_at!=="string")return;
+  const at=Date.parse(r.created_at),input=count(r.input_tokens),output=count(r.output_tokens);
+  if(!Number.isFinite(at)||(input===undefined&&output===undefined))return;
+  const model=typeof r.model==="string"&&/^[\w][\w ./():+-]{0,95}$/.test(r.model)?r.model:undefined;
+  return {at,input,cache:count(r.cache_read_tokens),output,model,speed};
+}
+
 export function parseAntigravityTranscript(
   text: string,
   opts: { running: boolean; maxSteps?: number }
 ): ParsedTranscript {
   const records: TranscriptRecord[] = [];
   const usage:UsageEvent[]=[];
-  const count=(n?:number)=>Number.isSafeInteger(n) && n!>=0 ? n : undefined;
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue;
     try {
@@ -197,9 +205,8 @@ export function parseAntigravityTranscript(
         }
       }
 
-      if (Number.isFinite(t) && (count(r.input_tokens)!==undefined || count(r.output_tokens)!==undefined))
-        usage.push({at:t,model:typeof r.model==="string"?r.model.slice(0,96):undefined,
-          input:count(r.input_tokens),cache:count(r.cache_read_tokens),output:count(r.output_tokens),speed:rate});
+      const event=transcriptUsage(r,rate);
+      if(event)usage.push(event);
       const calls = r.tool_calls ?? [];
       if (calls.length === 0) {
         steps.push({
@@ -392,6 +399,7 @@ export function parseAntigravityTranscript(
     : (lastMeaningful?.title ?? focus);
 
   return {
+    // This is the compact live snapshot. Ledger backfill reads every complete row separately.
     usage:usage.slice(-64),
     steps: trimmed,
     plan,

@@ -84,7 +84,8 @@ class CuaBridge {
     public int Pid;
     public RECT WindowRect;
     public int CapturedAt = Environment.TickCount;
-    public bool Complete = true;
+    public bool SampleTruncated;
+    public bool MasksValid = true;
     public int ImageWidth;
     public int ImageHeight;
     public Dictionary<string, AutomationElement> ByRef = new Dictionary<string, AutomationElement>(StringComparer.OrdinalIgnoreCase);
@@ -234,7 +235,7 @@ class CuaBridge {
           { "hwnd", FormatHwnd(h) },
           { "pid", (int)pid },
           { "processName", proc },
-          { "title", title.Length > 160 ? title.Substring(0, 160) : title },
+          { "title", title },
           { "bounds", new Dictionary<string, object> { { "x", r.Left }, { "y", r.Top }, { "width", Math.Max(0, w) }, { "height", Math.Max(0, hh) } } },
           { "isForeground", h == fg },
           { "isMinimized", minimized }
@@ -268,6 +269,47 @@ class CuaBridge {
     if (ct != "Edit" && ct != "Document" && ct != "Custom") return false;
     string combined = ((name ?? "") + " " + (aid ?? "")).ToLowerInvariant();
     return combined.Contains("password") || combined.Contains("passwd") || combined.Contains("pwd") || combined.Contains("密码") || combined.Contains("口令");
+  }
+
+  static bool AddMask(CachedSnapshot snap, System.Windows.Rect b, bool offscreen) {
+    if (b.IsEmpty || b.Width <= 0 || b.Height <= 0) return offscreen;
+    if (!(b.Left >= Int32.MinValue && b.Right <= Int32.MaxValue &&
+          b.Top >= Int32.MinValue && b.Bottom <= Int32.MaxValue)) return false;
+    var rect = Rectangle.FromLTRB((int)Math.Floor(b.Left), (int)Math.Floor(b.Top),
+      (int)Math.Ceiling(b.Right), (int)Math.Ceiling(b.Bottom));
+    if (rect.Width <= 0 || rect.Height <= 0) return false;
+    if (!snap.PasswordScreenRects.Contains(rect)) snap.PasswordScreenRects.Add(rect);
+    return true;
+  }
+
+  // Coverage must not inherit the model's depth, sibling or node budget.
+  // Retrieve only identifying properties and bounds, never values.
+  static bool RefreshMasks(CachedSnapshot snap, AutomationElement root) {
+    if (root == null || !snap.MasksValid) return false;
+    try {
+      var filter = new OrCondition(
+        new PropertyCondition(AutomationElement.IsPasswordProperty, true),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom));
+      var props = new CacheRequest();
+      props.TreeScope = TreeScope.Element;
+      props.TreeFilter = Automation.RawViewCondition;
+      props.Add(AutomationElement.IsPasswordProperty);
+      props.Add(AutomationElement.ControlTypeProperty);
+      props.Add(AutomationElement.NameProperty);
+      props.Add(AutomationElement.AutomationIdProperty);
+      props.Add(AutomationElement.IsOffscreenProperty);
+      props.Add(AutomationElement.BoundingRectangleProperty);
+      using (props.Activate()) {
+        foreach (AutomationElement e in root.FindAll(TreeScope.Subtree, filter)) {
+          var c = e.Cached;
+          if (LooksLikePasswordControl(c.IsPassword, ShortControlType(c.ControlType), c.Name, c.AutomationId)
+              && !AddMask(snap, c.BoundingRectangle, c.IsOffscreen)) return false;
+        }
+      }
+      return true;
+    } catch { return false; }
   }
 
   static Dictionary<string, object> InspectTreeInternal(IntPtr h, int expectedPid, int maxNodes, int maxDepth, out CachedSnapshot snapOut) {
@@ -341,9 +383,7 @@ class CuaBridge {
 
           if (isPwd && depth > 0) {
             redactedPasswords++;
-            if (!double.IsInfinity(b.X) && !double.IsNaN(b.X) && b.Width > 1 && b.Height > 1) {
-              cache.PasswordScreenRects.Add(new Rectangle((int)b.X, (int)b.Y, (int)Math.Ceiling(b.Width), (int)Math.Ceiling(b.Height)));
-            } else if (!cur.IsOffscreen) cache.Complete = false;
+            if (!AddMask(cache,b,cur.IsOffscreen)) cache.MasksValid = false;
           }
 
           var patterns = new List<string>();
@@ -409,6 +449,7 @@ class CuaBridge {
             controls.Add(item);
           }
 
+          if (isPwd) continue;
           if (depth < capDepth) {
             var child = walker.GetFirstChild(el);
             int childCount = 0;
@@ -417,11 +458,11 @@ class CuaBridge {
               child = walker.GetNextSibling(child);
               childCount++;
             }
-            if (child != null) cache.Complete = false;
-          } else if (walker.GetFirstChild(el) != null) cache.Complete = false;
-        } catch { cache.Complete = false; }
+            if (child != null) cache.SampleTruncated = true;
+          } else if (walker.GetFirstChild(el) != null) cache.SampleTruncated = true;
+        } catch { cache.SampleTruncated = true; }
       }
-      if (queue.Count != 0) cache.Complete = false;
+      if (queue.Count != 0) cache.SampleTruncated = true;
     } catch (Exception ex) {
       return new Dictionary<string, object> {
         { "ok", false },
@@ -445,6 +486,7 @@ class CuaBridge {
       { "capturedAt", DateTime.UtcNow.ToString("o") },
       { "totalNodes", visited },
       { "redactedPasswords", redactedPasswords },
+      { "sampleTruncated", cache.SampleTruncated },
       { "controls", controls }
     };
   }
@@ -463,12 +505,14 @@ class CuaBridge {
     var treeRes = InspectTreeInternal(h, pid, maxNodes, maxDepth, out snap);
     if (!(bool)treeRes["ok"] || snap == null) return treeRes;
 
-    if (!snap.Complete) return Block("SCREENSHOT_FAILED","控件扫描不完整，无法确认遮挡范围，未导出画面");
+    if (req.ContainsKey("expectedTitle") && Convert.ToString(req["expectedTitle"]) != Convert.ToString(treeRes["title"]))
+      return Block("WINDOW_CHANGED","授权窗口标题已变更");
     RECT wr = snap.WindowRect;
     int w = Math.Max(1, wr.Right - wr.Left);
     int hh = Math.Max(1, wr.Bottom - wr.Top);
 
     try {
+      if (!RefreshMasks(snap, AutomationElement.FromHandle(h))) return Block("SCREENSHOT_FAILED","无法完整核对敏感控件，未导出画面");
       using (var rawBmp = new Bitmap(w, hh, PixelFormat.Format32bppArgb)) {
         bool captured = false;
         using (var g = Graphics.FromImage(rawBmp)) {
@@ -481,13 +525,14 @@ class CuaBridge {
           }
           string checkedTitle, checkedProc;
           RECT checkedRect;
-          if (!captured || IsDesktopLocked() || !VerifyWindow(h,pid,out checkedTitle,out checkedProc,out checkedRect)
+          if (!captured || !RefreshMasks(snap, AutomationElement.FromHandle(h)) || IsDesktopLocked() || !VerifyWindow(h,pid,out checkedTitle,out checkedProc,out checkedRect)
               || !SameRect(wr,checkedRect) || checkedTitle != Convert.ToString(treeRes["title"])) {
             return Block("SCREENSHOT_FAILED", "无法可靠获取单窗口画面，已停止");
           }
 
           g.SmoothingMode = SmoothingMode.AntiAlias;
 
+          treeRes["redactedPasswords"] = snap.PasswordScreenRects.Count;
           // 1. MANDATORY: Paint opaque blackout over every password control BEFORE image leaves CuaBridge!
           using (var redactBrush = new SolidBrush(Color.FromArgb(255, 15, 23, 42)))
           using (var redactPen = new Pen(Color.FromArgb(255, 245, 158, 11), 2f))
@@ -679,12 +724,13 @@ class CuaBridge {
   }
 
   static bool IsPointInsidePasswordField(AutomationElement root, RECT wRect, int screenX, int screenY) {
-    if (s_lastSnap != null && s_lastSnap.PasswordScreenRects.Count > 0) {
+    if (s_lastSnap == null || !RefreshMasks(s_lastSnap, root)) return true;
+    if (s_lastSnap.PasswordScreenRects.Count > 0) {
       foreach (var r in s_lastSnap.PasswordScreenRects) {
         if (r.Contains(screenX, screenY)) return true;
       }
     }
-    return s_lastSnap == null || !s_lastSnap.Complete;
+    return false;
   }
 
   // Win32 UIA providers may move foreground focus on SetValue or Invoke.
@@ -740,7 +786,7 @@ class CuaBridge {
       };
     }
 
-    if (req.ContainsKey("expectedTitle") && preTitle.Substring(0,Math.Min(140,preTitle.Length)) != Convert.ToString(req["expectedTitle"]))
+    if (req.ContainsKey("expectedTitle") && preTitle != Convert.ToString(req["expectedTitle"]))
       return Block("WINDOW_CHANGED", "授权窗口标题已变更");
     if (useSystemInput) return Block("USER_INPUT_DISABLED","不使用物理鼠标或系统剪贴板，请改用窗口控件");
     if (snapshotId != "" || refId != "" || kind.EndsWith("_point")) {
@@ -853,6 +899,10 @@ class CuaBridge {
           return new Dictionary<string, object> { { "ok", false }, { "code", "PASSWORD_FIELD_BLOCKED" }, { "windowIdentityValid", true }, { "error", "安全策略禁止点击密码框区域" } };
         }
 
+        string liveTitle, liveProc;
+        RECT liveRect;
+        if (IsDesktopLocked() || !VerifyWindow(h,expectedPid,out liveTitle,out liveProc,out liveRect) ||
+            !SameRect(wRect,liveRect) || liveTitle != preTitle) return Block("WINDOW_CHANGED","点击前窗口已变更");
         bool rightBtn = kind == "right_click_point";
         bool dbl = kind == "double_click_point";
         changed = DispatchBackgroundClick(h, sx, sy, rightBtn, dbl);

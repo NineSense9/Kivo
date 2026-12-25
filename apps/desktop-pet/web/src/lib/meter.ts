@@ -2,6 +2,57 @@ import type { UsageEvent, Delivery } from "./types";
 export type Sample = UsageEvent & {agent:string; model:string};
 export type Prices = Record<string,[number,number,number]>;
 export const priceKey = (r:Pick<Sample,"agent"|"model">)=>JSON.stringify([r.agent,r.model]);
+export type PriceRate = [number,number,number];
+export type OfficialReferencePriceInfo = {
+  rates: PriceRate;
+  sourceUrl: string;
+  note: string;
+  checkedOn: string;
+};
+type OfficialReferencePriceRow = {model:RegExp; info:OfficialReferencePriceInfo};
+const SOURCES = {
+  google: "https://ai.google.dev/gemini-api/docs/pricing",
+  openai: "https://developers.openai.com/api/docs/pricing",
+  deepseek: "https://api-docs.deepseek.com/quick_start/pricing",
+  anthropic: "https://www.anthropic.com/pricing",
+  qwen: "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
+} as const;
+const ref = (rates:PriceRate, sourceUrl:string, note:string):OfficialReferencePriceInfo => ({rates,sourceUrl,note,checkedOn:"2026-12-25"});
+const officialReferencePrices: OfficialReferencePriceRow[] = [
+  // These entries are intentionally conservative estimates. The UI exposes the
+  // source and caveat so a user can replace or clear them before saving.
+  {model:/^gemini-2\.5-flash-lite(?:-preview)?$/i,info:ref([0.1,0.01,0.4],SOURCES.google,"参考价为美元/百万 tokens；按文本/图像/视频标准档位，不含音频、批处理、缓存存储及 grounding 费用。")},
+  {model:/^gemini-3\.1-pro-preview(?:-customtools)?$/i,info:ref([2,0.2,12],SOURCES.google,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
+  {model:/^gemini-3\.1-flash-lite(?:-preview)?$/i,info:ref([0.25,0.025,1.5],SOURCES.google,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
+  {model:/^gpt-4\.1$/i,info:ref([1.5,0.5,6],SOURCES.openai,"标准输入/缓存读取/输出参考价；长上下文及批处理价格可能不同。")},
+  {model:/^gpt-4\.1-mini$/i,info:ref([0.4,0.1,1.6],SOURCES.openai,"标准输入/缓存读取/输出参考价；长上下文及批处理价格可能不同。")},
+  {model:/^gpt-6\.3-astra(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([8,0.4,40],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
+  {model:/^gpt-6\.2-sol(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([2,0.1,10],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
+  {model:/^gpt-6\.1-terra(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([1,0.05,5],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
+  {model:/^gpt-6-luna(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([0.1,0.01,0.5],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
+  {model:/^gpt-5$/i,info:ref([1.25,0.125,10],SOURCES.openai,"标准输入/缓存读取/输出参考价；长上下文及批处理价格可能不同。")},
+  {model:/^(?:deepseek-flash|deepseek-v4-flash|deepseek-v4\.1-flash|deepseek-v4-flash-vision-exp)$/i,info:ref([0.3,0.006,1.2],SOURCES.deepseek,"参考价为美元/百万 tokens；按峰时价，官方列出的非高峰价为一半，旧版模型名可能已映射到 Flash，地区与上下文规则仍以官方页面为准。")},
+  {model:/^deepseek-v4-pro$/i,info:ref([1.32,0.044,3.96],SOURCES.deepseek,"美元/百万 tokens；按峰时价，官方列出的非高峰价为一半。")},
+  {model:/^claude-sonnet-4-5$/i,info:ref([3,0.3,15],SOURCES.anthropic,"≤100K tokens 参考价；超过上下文阈值、缓存和地区规则可能不同。")},
+  {model:/^claude-sonnet-5(?:\.5|-5)?(?:-(?:low|medium|high))?$/i,info:ref([2,0.1,10],SOURCES.anthropic,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
+  {model:/^claude-opus-5(?:\.5|-5)?(?:-(?:low|medium|high))?$/i,info:ref([4,0.2,20],SOURCES.anthropic,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
+  {model:/^claude-haiku-5\.5(?:-(?:low|medium|high))?$/i,info:ref([0.1,0.01,0.5],SOURCES.anthropic,"≤100K tokens 参考价；超过上下文阈值输入/输出价格会变化。")},
+  {model:/^claude-sonnet-4\.6(?:-(?:low|medium|high))?$/i,info:ref([3,0.3,15],SOURCES.anthropic,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
+  {model:/^qwen-plus(?:-latest|-2025-12-01)?$/i,info:ref([0.4,0,1.2],SOURCES.qwen,"国际区 256K 以内普通模式参考价；缓存未计入此档，thinking 输出为 $4/百万 tokens，256K 以上另有阶梯价。")},
+  {model:/^qwen3\.8-27b$/i,info:ref([0.424,0.085,1.696],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和 thinking 输出规则可能不同。")},
+  {model:/^qwen3\.8-flash$/i,info:ref([0.113,0.113,0.382],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和缓存规则可能不同。")},
+  {model:/^qwen3\.8-omni-flash$/i,info:ref([0.113,0.014,0.382],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和音频计费规则可能不同。")},
+  {model:/^qwen3\.8-max$/i,info:ref([1.65,1.65,4.951],SOURCES.qwen,"中国/北京页面参考价；不是全球统一价，地区、上下文和 thinking 规则可能不同。")},
+  {model:/^qwen-max$/i,info:ref([0.345,0.345,1.377],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和缓存规则可能不同。")},
+];
+export function officialReferencePriceInfo(model:string):OfficialReferencePriceInfo|undefined {
+  const normalized=model.trim();
+  const match=officialReferencePrices.find(row=>row.model.test(normalized));
+  return match ? {rates:[...match.info.rates] as PriceRate,sourceUrl:match.info.sourceUrl,note:match.info.note,checkedOn:match.info.checkedOn} : undefined;
+}
+export function officialReferencePrice(model:string):PriceRate|undefined {
+  return officialReferencePriceInfo(model)?.rates;
+}
 const count=(n?:number):n is number=>Number.isSafeInteger(n) && n!>=0;
 export function aggregateUsage(rows:Sample[],prices:Prices) {
   let complete=0,input=0,cache=0,output=0,cost=0,priced=0,speed=0,measured=0;

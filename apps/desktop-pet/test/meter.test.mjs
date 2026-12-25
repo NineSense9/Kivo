@@ -31,6 +31,15 @@ test("weighted cache hit and user rates use disjoint buckets, not session averag
  assert.equal(aggregateUsage(rows,{}).cost,undefined);
  assert.equal(aggregateUsage([...rows,{...row,output:undefined}],{}).complete,2);
 });
+test("official reference prices match supported model ids without guessing unknown models",async()=>{
+ const {officialReferencePrice}=await import("../web/src/lib/meter.ts");
+ assert.deepEqual(officialReferencePrice("gemini-3.1-pro-preview"),[2,0.2,12]);
+ assert.deepEqual(officialReferencePrice("gpt-6.3-astra"),[8,0.4,40]);
+ assert.deepEqual(officialReferencePrice("deepseek-v4.1-flash"),[0.3,0.006,1.2]);
+ assert.deepEqual(officialReferencePrice("claude-sonnet-5-5-high"),[2,0.1,10]);
+ assert.deepEqual(officialReferencePrice("qwen3.8-27b"),[0.424,0.085,1.696]);
+ assert.equal(officialReferencePrice("custom-local-model"),undefined);
+});
 test("date boundaries use local time and sum buckets once",async()=>{
  const {bucketUsage}=await import("../web/src/lib/meter.ts");
  const now=new Date(2026,11,22,10,15),day=new Date(2026,11,22).valueOf();
@@ -38,4 +47,33 @@ test("date boundaries use local time and sum buckets once",async()=>{
  const today=bucketUsage(data,1,+now),week=bucketUsage(data,7,+now);
  assert.equal(today.length,11);assert.equal(today.flat().length,2);
  assert.equal(today[0].length,1);assert.equal(week.length,7);assert.equal(week.flat().length,3);
+});
+
+test("reference price presets expose source and caveats for each provider",async()=>{
+ const {officialReferencePriceInfo}=await import("../web/src/lib/meter.ts");
+ for (const model of ["gemini-2.5-flash-lite","gpt-4.1","deepseek-flash","claude-sonnet-4-5","qwen-plus"]) {
+   const info=officialReferencePriceInfo(model);
+   assert.ok(info, model+" should have a preset");
+   assert.equal(info.rates.length,3);
+   assert.ok(info.sourceUrl.startsWith("https://"));
+  assert.match(info.checkedOn,/^\d{4}-\d{2}-\d{2}$/);
+   assert.match(info.note,/参考|context|region|上下文|地区/i);
+ }
+ assert.equal(officialReferencePriceInfo("custom-local-model"),undefined);
+});
+
+test("reference price presets never present cache-read as ordinary input",async()=>{
+ const {officialReferencePriceInfo}=await import("../web/src/lib/meter.ts");
+ const qwen=officialReferencePriceInfo("qwen-plus");
+ assert.ok(qwen);
+ assert.deepEqual(qwen.rates,[0.4,0,1.2]);
+ assert.match(qwen.note,/缓存|cache/i);
+ assert.match(qwen.note,/thinking/i);
+});
+
+test("Gemini Lite and DeepSeek presets match their input, cache and output columns",async()=>{
+ const {officialReferencePriceInfo}=await import("../web/src/lib/meter.ts");
+ assert.deepEqual(officialReferencePriceInfo("gemini-2.5-flash-lite")?.rates,[0.1,0.01,0.4]);
+ assert.deepEqual(officialReferencePriceInfo("deepseek-flash")?.rates,[0.3,0.006,1.2]);
+ assert.match(officialReferencePriceInfo("deepseek-flash")?.note??"",/峰时/);
 });

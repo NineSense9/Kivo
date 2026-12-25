@@ -58,6 +58,7 @@ export interface SessionProgress {
 // Narrow telemetry only. No request body, path, response or session identifiers.
 export interface UsageEvent {
   at:number;
+  turnStart?:number;
   model?:string;
   input?:number;
   cache?:number;
@@ -620,8 +621,8 @@ export interface HiveSession {
 // --- Cloud <-> Daemon Wire Protocol ---
 
 export type WireMessage =
-  | { type:"usage_ready" }
-  | { type:"usage_history"; seq:number; rows:UsageReading[] }
+  | { type:"usage_ready"; antigravity?:boolean }
+  | { type:"usage_history"; adapter?:"codex"|"antigravity"; seq:number; rows:UsageReading[] }
   | { type:"usage_ack"; seq:number }
   | {
       type: "hello";

@@ -30,7 +30,11 @@ export interface CuaDualAnchor {
     rx: number;
     ry: number;
     patchHash64?: string;
+    /** 252-byte base64 ZNCC luminance + 6x6 RGB color patch descriptor */
+    patchDescriptor?: string;
     maxHamming?: number;
+    minScore?: number;
+    minMargin?: number;
   };
   tierHint: "l1_background" | "l2_foreground";
 }
@@ -80,13 +84,25 @@ export interface SkillMatchResult {
 
 export interface VisualAnchorRelocator {
   (args: {
+    runId?: string;
     hwnd: string;
     pid: number;
     rx: number;
     ry: number;
-    patchHash64: string;
+    patchHash64?: string;
+    patchDescriptor?: string;
     maxHamming?: number;
-  }): Promise<{ found: boolean; rx: number; ry: number; hamming: number }>;
+    minScore?: number;
+    minMargin?: number;
+  }): Promise<{
+    found: boolean;
+    ambiguous?: boolean;
+    score?: number;
+    margin?: number;
+    rx: number;
+    ry: number;
+    hamming: number;
+  }>;
 }
 
 export interface SkillReplayResolution {
@@ -135,6 +151,8 @@ export function compileTrajectoryToSkill(input: {
   params?: Record<string, string>;
   /** Optional 64-bit visual patch hashes keyed by stepId */
   visualHashes?: Record<string, string>;
+  /** Optional 252-byte base64 ZNCC+RGB visual patch descriptors keyed by stepId */
+  visualDescriptors?: Record<string, string>;
   nowMs?: number;
 }): CompiledCuaSkill {
   const now = input.nowMs ?? Date.now();
@@ -170,6 +188,7 @@ export function compileTrajectoryToSkill(input: {
     const rx = step.rx ?? matchedCtrl?.relativeCenter?.rx;
     const ry = step.ry ?? matchedCtrl?.relativeCenter?.ry;
     const hash64 = input.visualHashes?.[step.stepId];
+    const descB64 = input.visualDescriptors?.[step.stepId];
     const hasStructural = Boolean(
       matchedCtrl && (matchedCtrl.automationId || matchedCtrl.name) && matchedCtrl.controlType,
     );
@@ -206,6 +225,7 @@ export function compileTrajectoryToSkill(input: {
                 rx,
                 ry,
                 ...(hash64 ? { patchHash64: hash64, maxHamming: 12 } : {}),
+                ...(descB64 ? { patchDescriptor: descB64, minScore: 0.84, minMargin: 0.04 } : {}),
               },
             }
           : {}),
@@ -364,18 +384,21 @@ export async function resolveSkillBatchSteps(
       continue;
     }
 
-    // 2. Fallback / L2 visual anchor (with optional 64-bit dHash pyramid relocation!)
+    // 2. Fallback / L2 visual anchor (ZNCC+Color + Lowe margin rejection, or legacy dHash!)
     if (node.anchor.visual) {
       let rx = node.anchor.visual.rx;
       let ry = node.anchor.visual.ry;
-      if (node.anchor.visual.patchHash64 && opts?.relocator) {
+      if ((node.anchor.visual.patchDescriptor || node.anchor.visual.patchHash64) && opts?.relocator) {
         const reloc = await opts.relocator({
           hwnd: obs.hwnd,
           pid: obs.pid,
           rx,
           ry,
           patchHash64: node.anchor.visual.patchHash64,
+          patchDescriptor: node.anchor.visual.patchDescriptor,
           maxHamming: node.anchor.visual.maxHamming ?? 12,
+          minScore: node.anchor.visual.minScore ?? 0.84,
+          minMargin: node.anchor.visual.minMargin ?? 0.04,
         });
         if (!reloc.found) {
           return {
@@ -383,7 +406,9 @@ export async function resolveSkillBatchSteps(
             steps,
             stoppedAtCommitBarrier: false,
             failedNodeIndex: i,
-            failReason: `视觉锚点漂移超限（Hamming=${reloc.hamming}），触发局部 VLM 自愈`,
+            failReason: reloc.ambiguous
+              ? `视觉锚点存在多个高相似候选（margin=${reloc.margin ?? 0}），拒绝盲点并触发 VLM 消歧`
+              : `视觉锚点匹配不足（score=${reloc.score ?? "n/a"}, Hamming=${reloc.hamming}），触发局部 VLM 自愈`,
             usedVisualRelocation,
           };
         }
@@ -438,6 +463,7 @@ export function healCompiledSkillNode(
   obs: CuaTreeSnapshot,
   patchHash64?: string,
   nowMs = Date.now(),
+  patchDescriptor?: string,
 ): CompiledCuaSkill {
   if (nodeIndex < 0 || nodeIndex >= skill.nodes.length) return skill;
   const ctrl = obs.controls.find(
@@ -472,6 +498,7 @@ export function healCompiledSkillNode(
                     rx,
                     ry,
                     ...(patchHash64 ? { patchHash64, maxHamming: 12 } : {}),
+                    ...(patchDescriptor ? { patchDescriptor, minScore: 0.84, minMargin: 0.04 } : {}),
                   },
                 }
               : {}),
@@ -501,4 +528,31 @@ export function hammingDistance64(hexA: string, hexB: string): number {
     x >>= 1n;
   }
   return dist;
+}
+
+/**
+ * Sanitize compiled skill graphs before persisting to local disk:
+ * NEVER persists concrete user-typed text or file paths (`set_value`/`type_text`/`click_and_type`/`attach_file`),
+ * stripping staticValue on content-entry nodes while preserving structural + visual anchors, paramSlot names & stats.
+ */
+export function sanitizeCompiledSkillsForDisk(skills: CompiledCuaSkill[]): CompiledCuaSkill[] {
+  const SECRET_RE = /(?:sk-[a-z0-9_-]{12,}|ghp_[a-z0-9_]{12,}|password\s*[:=]|token\s*[:=])/i;
+  const TEXT_ENTRY_KINDS = new Set<CuaActionKind>(["set_value", "type_text", "click_and_type", "attach_file"]);
+  return skills
+    .filter((s) => s && typeof s.skillId === "string" && typeof s.processName === "string" && Array.isArray(s.nodes) && s.nodes.length > 0)
+    .slice(-64)
+    .map((s) => ({
+      ...s,
+      nodes: s.nodes.slice(0, 12).map((n) => {
+        const keepStatic =
+          Boolean(n.staticValue) &&
+          !TEXT_ENTRY_KINDS.has(n.kind) &&
+          !SECRET_RE.test(n.staticValue!) &&
+          n.staticValue!.length <= 32;
+        return {
+          ...n,
+          ...(keepStatic ? { staticValue: n.staticValue } : { staticValue: undefined }),
+        };
+      }),
+    }));
 }

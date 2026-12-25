@@ -298,6 +298,12 @@ export async function runAutonomousCuaLoop(opts: {
   skillLibrary?: CompiledCuaSkill[];
   skillParams?: Record<string, string>;
   relocator?: VisualAnchorRelocator;
+  extractPatchAnchor?: (args: {
+    runId: string;
+    hwnd: string;
+    rx: number;
+    ry: number;
+  }) => Promise<{ patchHash64?: string; patchDescriptor?: string } | null>;
   onSkillCompiled?: (skill: CompiledCuaSkill) => void;
   onSkillHealed?: (skill: CompiledCuaSkill) => void;
   beginRun: (payload: { hwnd: string; pid: number; goal: string; maxSteps: number }) => Promise<CuaRunSnapshot>;
@@ -324,6 +330,8 @@ export async function runAutonomousCuaLoop(opts: {
     let stepCursor = run.steps.length;
     const executedStepsForCompile: CuaActionStep[] = [];
     const observationsForCompile: CuaTreeSnapshot[] = [];
+    const visualHashesForCompile: Record<string, string> = {};
+    const visualDescsForCompile: Record<string, string> = {};
     let activeSkillMatch: { skill: CompiledCuaSkill; boundParams: Record<string, string>; nextNodeIdx: number } | null = null;
     let pendingHealNodeIdx: number | null = null;
     let skillReplayAttempted = false;
@@ -356,7 +364,13 @@ export async function runAutonomousCuaLoop(opts: {
           activeSkillMatch.skill,
           obs,
           activeSkillMatch.boundParams,
-          { startIndex: activeSkillMatch.nextNodeIdx, maxBatchSize: Math.min(4, maxSteps - stepCursor), relocator: opts.relocator },
+          {
+            startIndex: activeSkillMatch.nextNodeIdx,
+            maxBatchSize: Math.min(4, maxSteps - stepCursor),
+            relocator: opts.relocator
+              ? (args) => opts.relocator!({ ...args, runId: run.runId })
+              : undefined,
+          },
         );
         if (res.ok && res.steps.length > 0) {
           const prevReceipts = run.receipts.length;
@@ -409,6 +423,8 @@ export async function runAutonomousCuaLoop(opts: {
             steps: executedStepsForCompile,
             observations: observationsForCompile,
             params: opts.skillParams,
+            visualHashes: visualHashesForCompile,
+            visualDescriptors: visualDescsForCompile,
           });
           opts.onSkillCompiled(compiled);
         }
@@ -469,6 +485,22 @@ export async function runAutonomousCuaLoop(opts: {
       const firstCommitIdx = validated.findIndex((s) => classifyCuaActionRisk(s).risk === "irreversible_commit");
       const toRun = firstCommitIdx > 0 ? validated.slice(0, firstCommitIdx) : firstCommitIdx === 0 ? [validated[0]] : validated;
 
+      // Extract real ZNCC+Color visual anchors BEFORE mutating the screen when compiling/healing L2 visual steps
+      let healedAnchor: { patchHash64?: string; patchDescriptor?: string } | null = null;
+      if (opts.extractPatchAnchor) {
+        for (const s of toRun) {
+          const matchedCtrl = obs.controls.find((c) => s.targetRefId && c.refId === s.targetRefId);
+          const rx = s.rx ?? matchedCtrl?.relativeCenter?.rx;
+          const ry = s.ry ?? matchedCtrl?.relativeCenter?.ry;
+          if (typeof rx === "number" && typeof ry === "number") {
+            const anchor = await opts.extractPatchAnchor({ runId: run.runId, hwnd: opts.hwnd, rx, ry }).catch(() => null);
+            if (anchor?.patchHash64) visualHashesForCompile[s.stepId] = anchor.patchHash64;
+            if (anchor?.patchDescriptor) visualDescsForCompile[s.stepId] = anchor.patchDescriptor;
+            if (!healedAnchor && anchor) healedAnchor = anchor;
+          }
+        }
+      }
+
       const prevReceipts = run.receipts.length;
       if (toRun.length > 1 && opts.execBatch) {
         run = await opts.execBatch({ runId: run.runId, steps: toRun, autoCommit: opts.autoCommit });
@@ -485,7 +517,15 @@ export async function runAutonomousCuaLoop(opts: {
       }
       // If we just healed a broken skill node via VLM, update the compiled skill online!
       if (activeSkillMatch && pendingHealNodeIdx !== null && toRun.length > 0) {
-        const healed = healCompiledSkillNode(activeSkillMatch.skill, pendingHealNodeIdx, toRun[0], obs);
+        const healed = healCompiledSkillNode(
+          activeSkillMatch.skill,
+          pendingHealNodeIdx,
+          toRun[0],
+          obs,
+          healedAnchor?.patchHash64,
+          Date.now(),
+          healedAnchor?.patchDescriptor,
+        );
         activeSkillMatch.skill = healed;
         activeSkillMatch.nextNodeIdx = pendingHealNodeIdx + 1;
         pendingHealNodeIdx = null;

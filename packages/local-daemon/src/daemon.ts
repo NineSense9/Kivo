@@ -1445,6 +1445,28 @@ export class KivoLocalDaemon {
                       }).decision === "allow",
                     },
                   )
+              : msg.method === "cua_patch_hash"
+                ? await this.cua.computeVisualAnchor(
+                    String(msg.params.cua?.runId ?? ""),
+                    String(msg.params.cua?.hwnd ?? ""),
+                    Number(msg.params.cua?.rx ?? 500),
+                    Number(msg.params.cua?.ry ?? 500),
+                    typeof msg.params.cua?.halfSize === "number" ? msg.params.cua.halfSize : 32,
+                  )
+              : msg.method === "cua_relocate"
+                ? await this.cua.relocateVisualAnchor(
+                    String(msg.params.cua?.runId ?? ""),
+                    String(msg.params.cua?.hwnd ?? ""),
+                    Number(msg.params.cua?.rx ?? 500),
+                    Number(msg.params.cua?.ry ?? 500),
+                    {
+                      patchHash64: typeof msg.params.cua?.patchHash64 === "string" ? msg.params.cua.patchHash64 : undefined,
+                      patchDescriptor: typeof msg.params.cua?.patchDescriptor === "string" ? msg.params.cua.patchDescriptor : undefined,
+                      maxHamming: typeof msg.params.cua?.maxHamming === "number" ? msg.params.cua.maxHamming : undefined,
+                      minScore: typeof msg.params.cua?.minScore === "number" ? msg.params.cua.minScore : undefined,
+                      minMargin: typeof msg.params.cua?.minMargin === "number" ? msg.params.cua.minMargin : undefined,
+                    },
+                  )
               : msg.method === "cua_finish_auto"
                 ? this.cua.completeAutonomousRun(
                     String(msg.params.cua?.runId ?? ""),

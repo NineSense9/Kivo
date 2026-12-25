@@ -274,6 +274,14 @@ export function inferSemanticSlot(text: string): string | undefined {
   if (/(?:回复语言|用中文|用英文|双语|输出语言)/.test(s)) return "pref:reply_language";
   if (/(?:论文格式|引用格式|gb\/t\s*7714|ieee|apa|文档规范)/.test(s)) return "pref:doc_citation_style";
   if (/(?:提交信息|提交到|commit|git\s*分支|main\s*分支|push\s*main|不要\s*push|禁止推送)/.test(s)) return "pref:git_workflow";
+  // Generalized predicate-subject slot extraction for arbitrary custom user preferences
+  const customCn = s.match(/(?:以后|默认|统一|把|将)?([\u4e00-\u9fffa-z0-9_-]{2,10}?)(?:默认|统一)?(?:改用|换成|改为|设为|采用|固定为|保持为)/);
+  if (customCn && customCn[1]) {
+    const subj = customCn[1].replace(/^(?:以后|默认|统一|所有|全部|我的|当前|把|将)+/, "").trim();
+    if (subj.length >= 2 && subj.length <= 10) return `pref:custom:${subj}`;
+  }
+  const customEn = s.match(/(?:always|prefer|default)\s+([a-z0-9_-]{3,16})\s+(?:to|as|for)\b/);
+  if (customEn && customEn[1]) return `pref:custom:${customEn[1]}`;
   return undefined;
 }
 

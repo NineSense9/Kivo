@@ -16,6 +16,7 @@ export interface KnownVoiceNodeRef {
   displayName: string;
   aliases?: string[];
   online?: boolean;
+  isLocal?: boolean;
 }
 
 export interface SpeculativePrefetchIntent {
@@ -42,18 +43,24 @@ export interface SpeculativePrefetchTelemetry {
 }
 
 const DESKTOP_CUA_HINT_RE =
-  /(微信|wechat|weixin|文件传输助手|记事本|notepad|浏览器|edge|chrome|创作者|发布|小红书|视频号|b站|bilibili|公众号|窗口|桌面)/i;
+  /(微信|wechat|weixin|文件传输助手|记事本|notepad|浏览器|edge|chrome|创作者|发布|小红书|视频号|b站|bilibili|公众号|窗口|桌面|\b(?:desktop|window|browser)\b)/i;
 
 const FILE_HINT_RE =
-  /(文件|报告|拉取|取回|下载|pdf|docx|xlsx|csv|实验记录|代码|目录|产物)/i;
+  /(文件|报告|拉取|取回|下载|pdf|docx|xlsx|csv|实验记录|代码|目录|产物|\b(?:files?|reports?|documents?|folders?|artifacts?|logs?)\b)/i;
 
 const STATUS_HINT_RE =
-  /(进度|跑完|完成|状态|卡住|报错|codex|antigravity|claude|dsh|workbuddy|agent|额度)/i;
+  /(进度|跑完|完成|状态|卡住|报错|codex|antigravity|claude|dsh|workbuddy|agent|额度|\b(?:status|progress|quota)\b)/i;
+
+const ACTION_VERB_RE =
+  /(?:帮我|请|看看|看下|看一下|查一下|查下|查看|拉一下|拉取|取回|发给|发送到|填到|填入|打开|切到|切换|检查|找一下|找到|同步|传给|截一下|操控|操作|控制|跑完没|怎么样了|好了吗|还在跑|有没有|list|check|open|send|pull|fetch|show|find)/i;
+
+const QA_EXCLUSION_RE =
+  /(?:什么是|为什么|怎么实现|原理是什么|区别是什么|介绍一下|解释一下|帮我写一篇|写个论文|翻译一下|对比一下|what\s+is|how\s+does|explain\s+why|difference\s+between)/i;
 
 const SELF_CORRECTION_RE =
   /(?:不对|等等|算了|换成|改为|改去|不是这台|别用|换一台|说错了|wait\s+no|actually\s+use|scratch\s+that|instead\s+of)/i;
 
-function matchMentionedNodes(text: string, knownNodes: KnownVoiceNodeRef[]): string[] {
+function matchExplicitNodes(text: string, knownNodes: KnownVoiceNodeRef[]): string[] {
   const lower = text.toLowerCase();
   const matched: string[] = [];
   for (const node of knownNodes) {
@@ -65,9 +72,18 @@ function matchMentionedNodes(text: string, knownNodes: KnownVoiceNodeRef[]): str
       matched.push(node.nodeId);
     }
   }
+  return matched;
+}
+
+function matchMentionedNodes(text: string, knownNodes: KnownVoiceNodeRef[]): string[] {
+  const matched = matchExplicitNodes(text, knownNodes);
   if (matched.length === 0) {
     const online = knownNodes.filter((n) => n.online !== false);
     if (online.length === 1) matched.push(online[0].nodeId);
+    else {
+      const local = online.find((n) => n.isLocal);
+      if (local) matched.push(local.nodeId);
+    }
   }
   return matched;
 }
@@ -75,6 +91,7 @@ function matchMentionedNodes(text: string, knownNodes: KnownVoiceNodeRef[]): str
 /**
  * Predict strictly read-only cross-device prefetches from a partial streaming ASR transcript.
  * NEVER predicts mutating operations (dispatch, send, click, delete, write).
+ * Guards against non-action chitchat and conceptual Q&A to keep spurious RPC rate near 0%.
  */
 export function predictSpeculativePrefetches(
   partialTranscript: string,
@@ -82,6 +99,7 @@ export function predictSpeculativePrefetches(
 ): SpeculativePrefetchIntent[] {
   const text = String(partialTranscript ?? "").trim();
   if (text.length < 4 || knownNodes.length === 0) return [];
+  if (QA_EXCLUSION_RE.test(text) && !matchExplicitNodes(text, knownNodes).length) return [];
 
   // If the trailing clause contains an active self-correction, only parse text AFTER the last repair marker!
   const repairMatches = [...text.matchAll(new RegExp(SELF_CORRECTION_RE.source, "gi"))];
@@ -90,8 +108,14 @@ export function predictSpeculativePrefetches(
       ? text.slice((repairMatches[repairMatches.length - 1].index ?? 0) + repairMatches[repairMatches.length - 1][0].length).trim()
       : text;
   if (activeClause.length < 2) return [];
+  if (QA_EXCLUSION_RE.test(activeClause)) return [];
 
-  const targetNodes = matchMentionedNodes(activeClause, knownNodes);
+  const explicitNodes = matchExplicitNodes(activeClause, knownNodes);
+  const hasActionVerb = ACTION_VERB_RE.test(text);
+  // Require either an actionable verb OR an explicit target device name to prevent chitchat false positives
+  if (!hasActionVerb && explicitNodes.length === 0) return [];
+
+  const targetNodes = explicitNodes.length > 0 ? explicitNodes : matchMentionedNodes(activeClause, knownNodes);
   if (targetNodes.length === 0) return [];
 
   const intents: SpeculativePrefetchIntent[] = [];

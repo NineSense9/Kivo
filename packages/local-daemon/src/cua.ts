@@ -43,6 +43,8 @@ export interface CuaCaptureOptions {
   annotateSom?: boolean;
   format?: "png" | "jpeg";
   includeDirtyRoi?: boolean;
+  drawGrid?: boolean;
+  zoomRect?: { rx: number; ry: number; rw: number; rh: number };
 }
 
 type ActionCheck = { expectedTitle:string; preconditions?:{name:string;runtimeId:string;aid:string;value:string}[] };
@@ -56,14 +58,58 @@ export interface CuaBatchExecResult {
   elapsedMs?: number;
 }
 
+export interface CuaPatchHashResult {
+  ok: boolean;
+  patchHash64?: string;
+  patchDescriptor?: string;
+  patchStdDev?: number;
+  cornerStrength?: number;
+  is2DFeature?: boolean;
+  lowContrast?: boolean;
+  rx?: number;
+  ry?: number;
+  error?: string;
+}
+
+export interface CuaVisualRelocateResult {
+  ok: boolean;
+  mode?: string;
+  found: boolean;
+  ambiguous?: boolean;
+  lowContrast?: boolean;
+  score?: number;
+  secondBestScore?: number;
+  margin?: number;
+  rx: number;
+  ry: number;
+  px?: number;
+  py?: number;
+  hamming: number;
+  error?: string;
+}
+
 export interface CuaBridgeExecutor {
   listWindows(): Promise<CuaWindowListResult>;
   inspectTree(hwnd: string, pid: number, maxNodes?: number): Promise<CuaTreeSnapshot>;
   captureWindow?(hwnd: string, pid: number, opts?: CuaCaptureOptions): Promise<CuaTreeSnapshot>;
   performAction(hwnd: string, pid: number, step: CuaActionStep, check?:ActionCheck): Promise<CuaActionExecResult>;
   performBatch?(hwnd: string, pid: number, steps: CuaActionStep[], check?: ActionCheck & { allowForegroundInput?: boolean }): Promise<CuaBatchExecResult>;
-  computePatchHash?(hwnd: string, rx: number, ry: number): Promise<{ ok: boolean; patchHash64?: string; rx?: number; ry?: number }>;
-  relocateVisualAnchor?(hwnd: string, rx: number, ry: number, patchHash64: string, maxHamming?: number): Promise<{ ok: boolean; found: boolean; rx: number; ry: number; hamming: number }>;
+  computePatchHash?(hwnd: string, rx: number, ry: number, halfSize?: number): Promise<CuaPatchHashResult>;
+  relocateVisualAnchor?(
+    hwnd: string,
+    rx: number,
+    ry: number,
+    opts: {
+      patchHash64?: string;
+      patchDescriptor?: string;
+      maxHamming?: number;
+      minScore?: number;
+      minMargin?: number;
+      radiusPx?: number;
+      halfSize?: number;
+      mode?: "auto" | "zncc_color" | "dhash_legacy";
+    },
+  ): Promise<CuaVisualRelocateResult>;
   abortActive?(): void;
   dispose?(): void;
 }
@@ -285,6 +331,8 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
         annotateSom: opts?.annotateSom !== false,
         format: opts?.format ?? "png",
         ...(opts?.includeDirtyRoi ? { includeDirtyRoi: true } : {}),
+        ...(typeof opts?.drawGrid === "boolean" ? { drawGrid: opts.drawGrid } : {}),
+        ...(opts?.zoomRect ? { zoomRect: opts.zoomRect } : {}),
       },
       20_000,
     );
@@ -368,12 +416,13 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
     };
   }
 
-  async computePatchHash(hwnd: string, rx: number, ry: number): Promise<{ ok: boolean; patchHash64?: string; rx?: number; ry?: number }> {
-    return this.runBridge<{ ok: boolean; patchHash64?: string; rx?: number; ry?: number }>({
+  async computePatchHash(hwnd: string, rx: number, ry: number, halfSize = 32): Promise<CuaPatchHashResult> {
+    return this.runBridge<CuaPatchHashResult>({
       command: "compute_patch_hash",
       hwnd,
       rx,
       ry,
+      halfSize,
     });
   }
 
@@ -381,16 +430,30 @@ export class NativeWindowsCuaExecutor implements CuaBridgeExecutor {
     hwnd: string,
     rx: number,
     ry: number,
-    patchHash64: string,
-    maxHamming = 12,
-  ): Promise<{ ok: boolean; found: boolean; rx: number; ry: number; hamming: number }> {
-    return this.runBridge<{ ok: boolean; found: boolean; rx: number; ry: number; hamming: number }>({
+    opts: {
+      patchHash64?: string;
+      patchDescriptor?: string;
+      maxHamming?: number;
+      minScore?: number;
+      minMargin?: number;
+      radiusPx?: number;
+      halfSize?: number;
+      mode?: "auto" | "zncc_color" | "dhash_legacy";
+    },
+  ): Promise<CuaVisualRelocateResult> {
+    return this.runBridge<CuaVisualRelocateResult>({
       command: "relocate_visual_anchor",
       hwnd,
       rx,
       ry,
-      patchHash64,
-      maxHamming,
+      ...(opts.patchHash64 ? { patchHash64: opts.patchHash64 } : {}),
+      ...(opts.patchDescriptor ? { patchDescriptor: opts.patchDescriptor } : {}),
+      ...(opts.maxHamming !== undefined ? { maxHamming: opts.maxHamming } : {}),
+      ...(opts.minScore !== undefined ? { minScore: opts.minScore } : {}),
+      ...(opts.minMargin !== undefined ? { minMargin: opts.minMargin } : {}),
+      ...(opts.radiusPx !== undefined ? { radiusPx: opts.radiusPx } : {}),
+      ...(opts.halfSize !== undefined ? { halfSize: opts.halfSize } : {}),
+      ...(opts.mode ? { mode: opts.mode } : {}),
     });
   }
 
@@ -603,6 +666,38 @@ export class LocalCuaController {
 
   async inspectWindow(hwnd: string, pid: number, maxNodes = 200): Promise<CuaTreeSnapshot> {
     return this.executor.inspectTree(hwnd, pid, maxNodes);
+  }
+
+  async computeVisualAnchor(runId: string, hwnd: string, rx: number, ry: number, halfSize = 32): Promise<CuaPatchHashResult> {
+    const run = this.runs.get(runId);
+    if (!run || !run.autonomous || run.state !== "running" || run.grant.revoked || run.grant.hwnd.toLowerCase() !== hwnd.toLowerCase()) {
+      return { ok: false, error: "CUA_NOT_AUTHORIZED" };
+    }
+    if (!this.executor.computePatchHash) return { ok: false, error: "UNSUPPORTED" };
+    return this.executor.computePatchHash(hwnd, rx, ry, halfSize);
+  }
+
+  async relocateVisualAnchor(
+    runId: string,
+    hwnd: string,
+    rx: number,
+    ry: number,
+    opts: {
+      patchHash64?: string;
+      patchDescriptor?: string;
+      maxHamming?: number;
+      minScore?: number;
+      minMargin?: number;
+      radiusPx?: number;
+      halfSize?: number;
+    },
+  ): Promise<CuaVisualRelocateResult> {
+    const run = this.runs.get(runId);
+    if (!run || !run.autonomous || run.state !== "running" || run.grant.revoked || run.grant.hwnd.toLowerCase() !== hwnd.toLowerCase()) {
+      return { ok: false, found: false, rx, ry, hamming: 64, error: "CUA_NOT_AUTHORIZED" };
+    }
+    if (!this.executor.relocateVisualAnchor) return { ok: false, found: false, rx, ry, hamming: 64, error: "UNSUPPORTED" };
+    return this.executor.relocateVisualAnchor(hwnd, rx, ry, opts);
   }
 
   private acceptsTitle(run:CuaRunSnapshot,title:string,commit=false){

@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import WebSocket, { WebSocketServer } from "ws";
 import {
   createDefaultPolicyConfig,
@@ -358,5 +361,153 @@ test("Pillar 2 E2E: live /ws/voice partial transcript triggers read-only specula
     await cloud.stop();
     for (const c of rtWss.clients) c.terminate();
     await new Promise<void>((resolve) => rtWss.close(() => resolve()));
+  }
+});
+
+test("R120 E2E: compiled CUA skills persist sanitized to cua-skills.json across restart & wire cua_patch_hash/cua_relocate RPCs", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kivo-r120-skill-"));
+  const cfgPath = path.join(tmpDir, "cloud-config.json");
+  const skillsPath = path.join(tmpDir, "cua-skills.json");
+  const fakeDesc = Buffer.alloc(252, 77).toString("base64");
+  let patchHashCalls = 0;
+  let relocateCalls = 0;
+
+  const baseExec = makeMockExec({
+    controls: [
+      {
+        refId: "c-1",
+        runtimeId: "42/9/1",
+        controlType: "Custom",
+        name: "QtWeChatSurface",
+        bounds: { x: 100, y: 100, width: 900, height: 650 },
+        relativeCenter: { rx: 500, ry: 500 },
+        enabled: true,
+        focused: true,
+        patterns: [],
+        depth: 1,
+      },
+    ],
+  });
+  const exec: CuaBridgeExecutor = {
+    ...baseExec,
+    async computePatchHash(_hwnd, rx, ry) {
+      patchHashCalls++;
+      return { ok: true, patchHash64: "1234567890abcdef", patchDescriptor: fakeDesc, patchStdDev: 28.4, cornerStrength: 14.2, is2DFeature: true, lowContrast: false, rx, ry };
+    },
+    async relocateVisualAnchor(_hwnd, rx, ry) {
+      relocateCalls++;
+      return { ok: true, mode: "zncc_color", found: true, ambiguous: false, score: 0.96, secondBestScore: 0.42, margin: 0.54, rx: rx + 6, ry: ry + 4, hamming: 3 };
+    },
+  };
+
+  let vlmCalls = 0;
+  const mockLlm = { protocol: "openai-chat" as const, baseUrl: "http://127.0.0.1:1", model: "mock" };
+  const cloud1 = new KivoCloudServer({
+    port: 0,
+    consoleToken: "sk-console",
+    authToken: "sk-node",
+    configFilePath: cfgPath,
+    initialPolicy: createDefaultPolicyConfig("autopilot"),
+    voiceConfig: { llm: mockLlm },
+    cuaPlannerDecide: async ({ stepIndex }) => {
+      vlmCalls++;
+      if (stepIndex === 0) {
+        return {
+          steps: [
+            { kind: "click_and_type", label: "填入微信草稿", rx: 520, ry: 810, value: "机密客户名单-不应落盘", allowForegroundInput: true },
+          ],
+        };
+      }
+      return { done: true, summary: "草稿已填好" };
+    },
+  });
+  const addr1 = await cloud1.start();
+  const daemon1 = new KivoLocalDaemon({
+    port: 0,
+    pollIntervalMs: 0,
+    nodeId: "win-r120-skill",
+    displayName: "SkillHost",
+    initialPolicy: createDefaultPolicyConfig("autopilot"),
+    cloudUrl: `ws://${addr1.host}:${addr1.port}/ws/node`,
+    cloudToken: "sk-node",
+    cuaExecutor: exec,
+  });
+  await daemon1.start();
+
+  try {
+    await waitFor(() => cloud1.getClusterSnapshot().nodes.some((n) => n.nodeId === "win-r120-skill" && n.online));
+    const run1 = await cloud1.runAutonomousNodeCua(
+      "win-r120-skill",
+      "0x1a02f4",
+      8120,
+      "在微信里填写今日周报草稿",
+      8,
+      true,
+      { draft: "机密客户名单-不应落盘" },
+    );
+    assert.equal(run1.pendingCommitStep?.phase, "start");
+    const startApr1 = daemon1.getNodeSnapshot().pendingApprovals.find((a) => a.status === "pending")!;
+    await daemon1.resolveApproval(startApr1.approvalId, true);
+    await waitFor(() => daemon1.cua.getRun(run1.runId)?.state === "completed");
+    assert.equal(vlmCalls, 2);
+    assert.equal(patchHashCalls, 1, "Expected Run 1 to extract ZNCC+RGB patch anchor over cua_patch_hash RPC");
+    assert.ok(fs.existsSync(skillsPath), "Expected cua-skills.json to be written beside cloud-config.json");
+    const diskRaw = fs.readFileSync(skillsPath, "utf8");
+    assert.ok(diskRaw.includes(fakeDesc), "Expected patchDescriptor to be persisted on disk");
+    assert.ok(!diskRaw.includes("机密客户名单-不应落盘"), "Sensitive concrete value MUST be scrubbed before writing to disk");
+  } finally {
+    await daemon1.stop();
+    await cloud1.stop();
+  }
+
+  // Restart KivoCloudServer from the SAME configFilePath — compiled skill must reload from disk and replay with 0 VLM calls via cua_relocate RPC!
+  let vlmCallsRun2 = 0;
+  const cloud2 = new KivoCloudServer({
+    port: 0,
+    consoleToken: "sk-console",
+    authToken: "sk-node",
+    configFilePath: cfgPath,
+    initialPolicy: createDefaultPolicyConfig("autopilot"),
+    voiceConfig: { llm: mockLlm },
+    cuaPlannerDecide: async () => {
+      vlmCallsRun2++;
+      throw new Error("Should not call VLM on persisted skill fast-path hit!");
+    },
+  });
+  const addr2 = await cloud2.start();
+  const daemon2 = new KivoLocalDaemon({
+    port: 0,
+    pollIntervalMs: 0,
+    nodeId: "win-r120-skill",
+    displayName: "SkillHost",
+    initialPolicy: createDefaultPolicyConfig("autopilot"),
+    cloudUrl: `ws://${addr2.host}:${addr2.port}/ws/node`,
+    cloudToken: "sk-node",
+    cuaExecutor: exec,
+  });
+  await daemon2.start();
+
+  try {
+    await waitFor(() => cloud2.getClusterSnapshot().nodes.some((n) => n.nodeId === "win-r120-skill" && n.online));
+    const run2 = await cloud2.runAutonomousNodeCua(
+      "win-r120-skill",
+      "0x1a02f4",
+      8120,
+      "在微信里填写今日周报草稿",
+      8,
+      true,
+      { draft: "重启后第二次公开周报" },
+    );
+    assert.equal(run2.pendingCommitStep?.phase, "start");
+    const startApr2 = daemon2.getNodeSnapshot().pendingApprovals.find((a) => a.status === "pending")!;
+    await daemon2.resolveApproval(startApr2.approvalId, true);
+    await waitFor(() => daemon2.cua.getRun(run2.runId)?.state === "completed");
+    assert.equal(vlmCallsRun2, 0, "Expected 0 VLM calls after restart reload from cua-skills.json");
+    assert.equal(relocateCalls, 1, "Expected cua_relocate RPC to relocate L2 visual anchor on Run 2");
+    assert.equal(baseExec.executed.at(-1)?.value, "重启后第二次公开周报");
+  } finally {
+    await daemon2.stop();
+    await cloud2.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -11,6 +11,7 @@ import {
   mergeMemoryDocument,
   predictSpeculativePrefetches,
   sanitizeCompanionContext,
+  sanitizeCompiledSkillsForDisk,
   sanitizeDocument,
   SpeculativePrefetchCache,
   type CompanionContext,
@@ -432,6 +433,19 @@ export class KivoCloudServer {
     const hivePersistPath = this.configFilePath
       ? path.join(path.dirname(this.configFilePath), "hives.json")
       : undefined;
+    if (this.configFilePath) {
+      const skillsPath = path.join(path.dirname(this.configFilePath), "cua-skills.json");
+      if (fs.existsSync(skillsPath)) {
+        try {
+          const parsedSkills = JSON.parse(fs.readFileSync(skillsPath, "utf8")) as CompiledCuaSkill[];
+          if (Array.isArray(parsedSkills)) {
+            this.compiledCuaSkills.push(...sanitizeCompiledSkillsForDisk(parsedSkills));
+          }
+        } catch {
+          /* ignore corrupted skill cache */
+        }
+      }
+    }
     this.hiveManager = new HiveManager({
       persistPath: hivePersistPath,
       getNodes: () => [...this.nodes.values()],
@@ -1254,8 +1268,21 @@ export class KivoCloudServer {
 
   // Keep a continuation only for an approval we actually issued, never after reconnect.
   private readonly cuaContinuations = new Map<string, {nodeId:string; resume:()=>void; timer:NodeJS.Timeout}>();
-  /** Pillar 1: In-memory compiled dual-anchor CUA skill graph cache */
+  /** Pillar 1: Persistent sanitized dual-anchor CUA skill graph store */
   readonly compiledCuaSkills: CompiledCuaSkill[] = [];
+  private persistCompiledSkills(): void {
+    if (!this.configFilePath) return;
+    try {
+      const skillsPath = path.join(path.dirname(this.configFilePath), "cua-skills.json");
+      const clean = sanitizeCompiledSkillsForDisk(this.compiledCuaSkills);
+      const tmp = `${skillsPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+      fs.mkdirSync(path.dirname(skillsPath), { recursive: true });
+      fs.writeFileSync(tmp, JSON.stringify(clean, null, 2), "utf8");
+      fs.renameSync(tmp, skillsPath);
+    } catch {
+      /* non-fatal skill cache write failure */
+    }
+  }
   /** Pillar 2: Read-only voice speculative prefetch cache */
   readonly voiceSpeculativeCache = new SpeculativePrefetchCache(4500);
   private lastVoicePartialText = "";
@@ -1263,11 +1290,20 @@ export class KivoCloudServer {
   private companionCompactionState?: PrefixCompactionState;
 
   handleVoicePartialTranscript(text: string, final: boolean): void {
-    const knownNodes = [...this.nodes.values()].map((n) => ({
-      nodeId: n.nodeId,
-      displayName: n.displayName,
-      online: n.online,
-    }));
+    const localHost = os.hostname().toLowerCase();
+    const knownNodes = [...this.nodes.values()].map((n) => {
+      const host = (n.hostname || "").trim();
+      const isLocal =
+        (host !== "" && host.toLowerCase() === localHost) ||
+        n.displayName.toLowerCase() === localHost;
+      return {
+        nodeId: n.nodeId,
+        displayName: n.displayName,
+        ...(host && host !== n.displayName ? { aliases: [host] } : {}),
+        online: n.online,
+        isLocal,
+      };
+    });
     if (this.lastVoicePartialText) {
       const repair = detectVoiceSelfCorrection(this.lastVoicePartialText, text, knownNodes);
       if (repair.corrected) {
@@ -1313,6 +1349,7 @@ export class KivoCloudServer {
     goal: string,
     maxSteps = 10,
     autoCommit = this.policy.mode ? this.policy.mode === "turbo" : this.policy.tier === "autopilot",
+    skillParams?: Record<string, string>,
   ): Promise<import("@kivo/protocol").CuaRunSnapshot> {
     const epoch = this.cuaEpoch;
     const socket = this.nodeSockets.get(nodeId);
@@ -1330,17 +1367,40 @@ export class KivoCloudServer {
         llm: this.voiceConfig.llm,
         decideFn: this.cuaPlannerDecide,
         skillLibrary: this.compiledCuaSkills,
+        ...(skillParams ? { skillParams } : {}),
+        relocator: async (args) => {
+          const out = await this.requestNodeRpc(nodeId, "cua_relocate", { cua: args });
+          const r = out.result as { found?: boolean; ambiguous?: boolean; score?: number; margin?: number; rx?: number; ry?: number; hamming?: number } | undefined;
+          if (out.error || !r) return { found: false, rx: args.rx, ry: args.ry, hamming: 64 };
+          return {
+            found: Boolean(r.found),
+            ambiguous: r.ambiguous,
+            score: r.score,
+            margin: r.margin,
+            rx: typeof r.rx === "number" ? r.rx : args.rx,
+            ry: typeof r.ry === "number" ? r.ry : args.ry,
+            hamming: typeof r.hamming === "number" ? r.hamming : 64,
+          };
+        },
+        extractPatchAnchor: async (args) => {
+          const out = await this.requestNodeRpc(nodeId, "cua_patch_hash", { cua: args });
+          const r = out.result as { ok?: boolean; patchHash64?: string; patchDescriptor?: string } | undefined;
+          if (out.error || !r?.ok) return null;
+          return { patchHash64: r.patchHash64, patchDescriptor: r.patchDescriptor };
+        },
         onSkillCompiled: (skill) => {
           if (!this.compiledCuaSkills) return;
           const idx = this.compiledCuaSkills.findIndex((s) => s.skillId === skill.skillId);
           if (idx >= 0) this.compiledCuaSkills[idx] = skill;
           else this.compiledCuaSkills.push(skill);
           if (this.compiledCuaSkills.length > 64) this.compiledCuaSkills.shift();
+          this.persistCompiledSkills();
         },
         onSkillHealed: (skill) => {
           if (!this.compiledCuaSkills) return;
           const idx = this.compiledCuaSkills.findIndex((s) => s.skillId === skill.skillId);
           if (idx >= 0) this.compiledCuaSkills[idx] = skill;
+          this.persistCompiledSkills();
         },
         beginRun: async (p) => {
           if (approved) return approved;

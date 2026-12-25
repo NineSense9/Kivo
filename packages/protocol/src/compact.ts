@@ -14,14 +14,23 @@ export function compactContext(input:Dialogue[],manual=false){
     ["设备与项目",/主机|别名|设备|项目|目录|台式|电脑|笔记本|Theresa|WIN-|[A-Z]:\\/i],
     ["进度与结论",/在途|完成|审批|已派|已提交|失败|执行中|验收|结论|通过|取消|阻塞|已结束|已保存/],
     ["偏好与约束",/约束|偏好|要求|必须|禁止|不要|不得|不能|只允许|请勿|严格|仅限|不准/],
-    ["待决事项",/待决|待定|待办|等待|下一步|未解决|待确认|[?？]/]
+    ["待决事项",/待决|待定|待办|等待|下一步|未解决|待确认|[?？]/],
+    ["关键实体与指标",/(?:[A-Z]:\\[^\s，。；]+|\b(?:dev|main|release)\/[a-z0-9._-]+|\b[0-9a-f]{7}\b|\b[A-Z][A-Z0-9]+_[A-Z0-9_]{2,}\b|\d+(?:\.\d+)?\s*(?:ms|s|%|KB|MB|GB|tokens|×|x))/i]
   ] as const;
   const groups=fields.map(()=>new Set<string>());
+  const entityTokens = new Set<string>();
+  const ENTITY_EXTRACT_RE = /(?:[A-Z]:\\[^\s，。；"'()]+|\b(?:dev|release|fix)\/[a-z0-9._-]+|\b[A-Z][A-Z0-9]+_[A-Z0-9_]{2,}\b|\b\d+\/\d+\b|\$\d+(?:\.\d+)?)/g;
   for(const [index,x] of clean.slice(0,cut).entries()){
+    const foundEnts = x.content.match(ENTITY_EXTRACT_RE);
+    if (foundEnts) {
+      for (const tok of foundEnts) entityTokens.add(tok.slice(0, 80));
+    }
     if(x.content.startsWith(prefix)){
       for(const row of x.content.split("\n").slice(1)){
         const i=fields.findIndex(([label])=>row.startsWith(label+"｜"));
-        if(i>=0)row.split("｜").slice(1).forEach(s=>groups[i].add(s));
+        if(i>=0)row.split("｜").slice(1).forEach(s=>{
+          if (!s.startsWith("实体锚点:")) groups[i].add(s);
+        });
       }
       continue;
     }
@@ -33,7 +42,11 @@ export function compactContext(input:Dialogue[],manual=false){
   }
   const summary=fields.map(([label],i)=>{
     const values=[...groups[i]];
-    return [label,...(values.length>6?[...values.slice(0,2),...values.slice(-4)]:values)].join("｜");
+    const kept = values.length>6?[...values.slice(0,2),...values.slice(-4)]:values;
+    if (i === 5 && entityTokens.size > 0) {
+      kept.push("实体锚点:" + [...entityTokens].slice(-24).join(", "));
+    }
+    return [label,...kept].join("｜");
   });
   const items:Dialogue[]=[{role:"assistant",content:[prefix,...summary].join("\n")},...clean.slice(cut)];
   return {items,cut,chars:size(items)};

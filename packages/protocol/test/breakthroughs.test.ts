@@ -152,6 +152,22 @@ test("Pillar 1: compiles trajectory into parameterized dual-anchor skill, stops 
   assert.equal(healed.stats.selfHeals, 1);
   assert.equal(healed.nodes[1].anchor.visual?.patchHash64, "fedcba9876543210");
   assert.equal(hammingDistance64("0000000000000000", "000000000000000f"), 4);
+
+  // Lowe ambiguity rejection: when two identical icons match within small margin, refuse blind click!
+  const ambigRes = await resolveSkillBatchSteps(matched.skill, lowUiaObs, matched.boundParams, {
+    relocator: async ({ rx, ry }) => ({ found: false, ambiguous: true, score: 0.91, margin: 0.01, rx, ry, hamming: 6 }),
+  });
+  assert.equal(ambigRes.ok, false);
+  assert.match(ambigRes.failReason ?? "", /拒绝盲点/);
+
+  // Disk persistence sanitizer strips secret static values
+  const { sanitizeCompiledSkillsForDisk } = await import("../src/index.js");
+  const dirtySkill = {
+    ...skill,
+    nodes: skill.nodes.map((n, idx) => (idx === 0 ? { ...n, staticValue: "sk-secret1234567890abcdef" } : n)),
+  };
+  const cleanDisk = sanitizeCompiledSkillsForDisk([dirtySkill]);
+  assert.equal(cleanDisk[0].nodes[0].staticValue, undefined);
 });
 
 // --- Pillar 2: Voice Streaming Read-Only Speculative Prefetch & Self-Correction Guard ---
@@ -166,6 +182,17 @@ test("Pillar 2: predicts read-only prefetches mid-utterance, joins in-flight RPC
   const intents = predictSpeculativePrefetches("帮我把 Theresa 上刚跑完的实验报告发给微信", nodes);
   assert.ok(intents.some((i) => i.nodeId === "win-theresa" && i.kind === "cua_windows"));
   assert.ok(intents.some((i) => i.nodeId === "win-theresa" && i.kind === "workspace_files"));
+
+  // Precision guard: conceptual Q&A and chitchat must NOT fire spurious prefetches!
+  for (const chitchat of [
+    "微信 4.0 底层是用什么框架实现的？",
+    "解释一下代码里的这个缓存算法原理",
+    "今天晚上吃什么比较好",
+    "帮我写一篇关于浏览器渲染原理的文章",
+  ]) {
+    const spurious = predictSpeculativePrefetches(chitchat, nodes);
+    assert.equal(spurious.length, 0, `Unexpected spurious prefetch for "${chitchat}": ${JSON.stringify(spurious)}`);
+  }
 
   // Mid-utterance self-correction: "不对，换成本机的微信" invalidates Theresa and predicts win-local!
   const repair = detectVoiceSelfCorrection("帮我看看 Theresa 上的微信", "帮我看看 Theresa 上的微信，不对，换成本机的微信", nodes);
@@ -271,6 +298,15 @@ test("Pillar 3: analytical cost model preserves KV prefix cache until optimal st
   const promptBlock = formatMemoryForPrompt({ version: 2, updatedAt: 2000, entries });
   assert.ok(promptBlock.includes("pnpm"));
   assert.equal(promptBlock.includes("默认用 npm 装包"), false);
+
+  // Generalized custom predicate-subject slot reconciliation (not hardcoded!)
+  assert.equal(inferSemanticSlot("以后把画图后端改为 matplotlib"), "pref:custom:画图后端");
+  const customRec = reconcileBiTemporalMemory([
+    { id: "c1", category: "操作习惯与工作流", text: "以后把画图后端改为 matplotlib", enabled: true, version: 1, updatedAt: 100 },
+    { id: "c2", category: "操作习惯与工作流", text: "以后把画图后端改为 ggplot2", enabled: true, version: 1, updatedAt: 200 },
+  ]);
+  assert.equal(customRec.revisions, 1);
+  assert.equal(customRec.active[0].id, "c2");
 });
 
 // --- Pillar 4: Cross-Agent Information-Flow Taint Lattice & Monotonic Grant Confinement ---

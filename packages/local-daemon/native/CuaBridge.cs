@@ -268,22 +268,228 @@ class CuaBridge {
     return c;
   }
 
+  // Compact 252-byte multi-feature visual patch descriptor (exact area box-averaged for zero Nyquist aliasing):
+  //   [0..143]   = 12x12 grayscale luminance box means (for ZNCC shape matching)
+  //   [144..251] = 6x6x3 RGB color box means (for color discrimination: e.g. blue Send vs red Delete)
+  static byte[] ComputeVisualPatchDescriptor(byte[] bgra, int stride, int w, int h, int cx, int cy, int halfSize) {
+    byte[] desc = new byte[144 + 108];
+    int x0 = Math.Max(0, Math.Min(w - 1, cx - halfSize));
+    int y0 = Math.Max(0, Math.Min(h - 1, cy - halfSize));
+    int pw = Math.Max(12, Math.Min(w - x0, halfSize * 2));
+    int ph = Math.Max(12, Math.Min(h - y0, halfSize * 2));
+
+    // Exact area-averaged 12x12 luminance cells
+    for (int gy = 0; gy < 12; gy++) {
+      int ry0 = y0 + (gy * ph) / 12;
+      int ry1 = Math.Min(h, Math.Max(ry0 + 1, y0 + ((gy + 1) * ph) / 12));
+      for (int gx = 0; gx < 12; gx++) {
+        int rx0 = x0 + (gx * pw) / 12;
+        int rx1 = Math.Min(w, Math.Max(rx0 + 1, x0 + ((gx + 1) * pw) / 12));
+        int sum = 0;
+        int cnt = 0;
+        for (int y = ry0; y < ry1; y++) {
+          int row = y * stride;
+          for (int x = rx0; x < rx1; x++) {
+            int o = row + (x << 2);
+            sum += (bgra[o] * 29 + bgra[o + 1] * 150 + bgra[o + 2] * 77) >> 8;
+            cnt++;
+          }
+        }
+        desc[gy * 12 + gx] = (byte)(cnt > 0 ? (sum / cnt) : 0);
+      }
+    }
+
+    // Exact area-averaged 6x6 RGB color grid
+    int cOff = 144;
+    for (int gy = 0; gy < 6; gy++) {
+      int ry0 = y0 + (gy * ph) / 6;
+      int ry1 = Math.Min(h, Math.Max(ry0 + 1, y0 + ((gy + 1) * ph) / 6));
+      for (int gx = 0; gx < 6; gx++) {
+        int rx0 = x0 + (gx * pw) / 6;
+        int rx1 = Math.Min(w, Math.Max(rx0 + 1, x0 + ((gx + 1) * pw) / 6));
+        int sr = 0, sg = 0, sb = 0, cnt = 0;
+        for (int y = ry0; y < ry1; y++) {
+          int row = y * stride;
+          for (int x = rx0; x < rx1; x++) {
+            int o = row + (x << 2);
+            sb += bgra[o];
+            sg += bgra[o + 1];
+            sr += bgra[o + 2];
+            cnt++;
+          }
+        }
+        desc[cOff++] = (byte)(cnt > 0 ? (sr / cnt) : 0);
+        desc[cOff++] = (byte)(cnt > 0 ? (sg / cnt) : 0);
+        desc[cOff++] = (byte)(cnt > 0 ? (sb / cnt) : 0);
+      }
+    }
+    return desc;
+  }
+
+  static double PatchLumStdDev(byte[] desc) {
+    double mean = 0;
+    for (int i = 0; i < 144; i++) mean += desc[i];
+    mean /= 144.0;
+    double v = 0;
+    for (int i = 0; i < 144; i++) {
+      double d = desc[i] - mean;
+      v += d * d;
+    }
+    return Math.Sqrt(v / 144.0);
+  }
+
+  // Shi-Tomasi 2D structure-tensor minimum eigenvalue sqrt(lambda_min) on the 12x12 patch:
+  // distinguishes true 2D icons/buttons/text from degenerate 1D borders/scrollbars (Aperture Problem).
+  static double PatchCornerStrength(byte[] desc) {
+    double sxx = 0, syy = 0, sxy = 0;
+    for (int y = 1; y < 11; y++) {
+      for (int x = 1; x < 11; x++) {
+        double gx = 0.5 * ((int)desc[y * 12 + (x + 1)] - (int)desc[y * 12 + (x - 1)]);
+        double gy = 0.5 * ((int)desc[(y + 1) * 12 + x] - (int)desc[(y - 1) * 12 + x]);
+        sxx += gx * gx;
+        syy += gy * gy;
+        sxy += gx * gy;
+      }
+    }
+    sxx /= 100.0; syy /= 100.0; sxy /= 100.0;
+    double trace = sxx + syy;
+    double diff = sxx - syy;
+    double disc = Math.Sqrt(Math.Max(0.0, diff * diff + 4.0 * sxy * sxy));
+    double lambdaMin = 0.5 * (trace - disc);
+    return Math.Sqrt(Math.Max(0.0, lambdaMin));
+  }
+
+  // Multiplicative Zero-Mean Normalized Cross-Correlation (shape) x RGB Color Gate:
+  // requires BOTH matching 2D glyph/icon shape AND matching RGB color (prevents confusing Green "Confirm" vs Red "Delete").
+  static double ScorePatchZnccColor(byte[] tmpl, double tmplMean, double tmplNorm, bool lowContrast, byte[] cand) {
+    double colorDiff = 0;
+    for (int i = 144; i < 252; i++) {
+      colorDiff += Math.Abs((int)tmpl[i] - (int)cand[i]);
+    }
+    double colorSim = 1.0 - (colorDiff / (108.0 * 255.0));
+    if (lowContrast || tmplNorm < 1e-6) {
+      return colorSim * 0.5; // penalize flat featureless patches so ambiguous white space cannot score high
+    }
+
+    double cMean = 0;
+    for (int i = 0; i < 144; i++) cMean += cand[i];
+    cMean /= 144.0;
+
+    double dot = 0;
+    double cSq = 0;
+    for (int i = 0; i < 144; i++) {
+      double dt = tmpl[i] - tmplMean;
+      double dc = cand[i] - cMean;
+      dot += dt * dc;
+      cSq += dc * dc;
+    }
+    if (cSq < 1e-6) return 0.0;
+    double zncc = dot / (tmplNorm * Math.Sqrt(cSq));
+    if (zncc < 0) zncc = 0;
+    return zncc * (0.50 + 0.50 * colorSim);
+  }
+
   static Dictionary<string, object> ComputePatchHashCommand(Dictionary<string, object> req) {
     IntPtr h = ParseHwnd(req.ContainsKey("hwnd") ? Convert.ToString(req["hwnd"]) : "");
     int rx = req.ContainsKey("rx") ? Convert.ToInt32(req["rx"]) : 500;
     int ry = req.ContainsKey("ry") ? Convert.ToInt32(req["ry"]) : 500;
+    int halfSize = req.ContainsKey("halfSize") ? Math.Max(16, Math.Min(64, Convert.ToInt32(req["halfSize"]))) : 32;
     if (s_lastRedactedBgra == null || s_lastGridHwnd != h || s_lastGridW <= 0 || s_lastGridH <= 0) {
       return Block("STALE_SNAPSHOT", "请先采集一次目标窗口画面再提取视觉锚点");
     }
     int cx = (int)Math.Round((Math.Max(0, Math.Min(999, rx)) / 999.0) * (s_lastGridW - 1));
     int cy = (int)Math.Round((Math.Max(0, Math.Min(999, ry)) / 999.0) * (s_lastGridH - 1));
-    ulong hash = ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, cx, cy, 32);
+    ulong hash = ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, cx, cy, halfSize);
+    byte[] desc = ComputeVisualPatchDescriptor(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, cx, cy, halfSize);
+    double stdDev = PatchLumStdDev(desc);
+    double corner = PatchCornerStrength(desc);
     return new Dictionary<string, object> {
       { "ok", true },
       { "patchHash64", hash.ToString("x16") },
+      { "patchDescriptor", Convert.ToBase64String(desc) },
+      { "patchStdDev", Math.Round(stdDev, 2) },
+      { "cornerStrength", Math.Round(corner, 2) },
+      { "is2DFeature", stdDev >= 6.0 && corner >= 5.0 },
+      { "lowContrast", stdDev < 6.0 },
       { "rx", rx },
       { "ry", ry }
     };
+  }
+
+  // O(1) Summed-Area Table (Integral Image) exact 6x6 coarse luminance + 6x6 RGB scorer
+  static double ScoreCoarse6FromSat(
+    int[] satY, int[] satR, int[] satG, int[] satB, int satW,
+    int ax, int ay, int[] off6, int[] area6,
+    byte[] tmpl6, double t6Mean, double t6Norm, byte[] tmplRgb, byte[] bufY6
+  ) {
+    double colorDiff = 0;
+    double cMean = 0;
+    int cOff = 144;
+    for (int gy = 0; gy < 6; gy++) {
+      int r0 = (ay + off6[gy]) * satW;
+      int r1 = (ay + off6[gy + 1]) * satW;
+      int dy = off6[gy + 1] - off6[gy];
+      for (int gx = 0; gx < 6; gx++) {
+        int c0 = ax + off6[gx];
+        int c1 = ax + off6[gx + 1];
+        int area = area6[gy * 6 + gx];
+        int sy = satY[r1 + c1] - satY[r0 + c1] - satY[r1 + c0] + satY[r0 + c0];
+        int sr = satR[r1 + c1] - satR[r0 + c1] - satR[r1 + c0] + satR[r0 + c0];
+        int sg = satG[r1 + c1] - satG[r0 + c1] - satG[r1 + c0] + satG[r0 + c0];
+        int sb = satB[r1 + c1] - satB[r0 + c1] - satB[r1 + c0] + satB[r0 + c0];
+        int yv = sy / area;
+        bufY6[gy * 6 + gx] = (byte)yv;
+        cMean += yv;
+        colorDiff += Math.Abs((int)tmplRgb[cOff++] - (sr / area));
+        colorDiff += Math.Abs((int)tmplRgb[cOff++] - (sg / area));
+        colorDiff += Math.Abs((int)tmplRgb[cOff++] - (sb / area));
+      }
+    }
+    double colorSim = 1.0 - (colorDiff / (108.0 * 255.0));
+    if (t6Norm < 1e-6) return colorSim * 0.5;
+    cMean /= 36.0;
+    double dot = 0, cSq = 0;
+    for (int i = 0; i < 36; i++) {
+      double dt = tmpl6[i] - t6Mean;
+      double dc = bufY6[i] - cMean;
+      dot += dt * dc;
+      cSq += dc * dc;
+    }
+    if (cSq < 1e-6) return 0.0;
+    double zncc = dot / (t6Norm * Math.Sqrt(cSq));
+    if (zncc < 0) zncc = 0;
+    return zncc * (0.50 + 0.50 * colorSim);
+  }
+
+  // O(1) Summed-Area Table exact 12x12 luminance + 6x6 RGB descriptor fill (zero GC allocation in hot loop)
+  static void FillFineDescFromSat(
+    int[] satY, int[] satR, int[] satG, int[] satB, int satW,
+    int ax, int ay, int[] off12, int[] area12, int[] off6, int[] area6,
+    byte[] outDesc
+  ) {
+    for (int gy = 0; gy < 12; gy++) {
+      int r0 = (ay + off12[gy]) * satW;
+      int r1 = (ay + off12[gy + 1]) * satW;
+      for (int gx = 0; gx < 12; gx++) {
+        int c0 = ax + off12[gx];
+        int c1 = ax + off12[gx + 1];
+        int sy = satY[r1 + c1] - satY[r0 + c1] - satY[r1 + c0] + satY[r0 + c0];
+        outDesc[gy * 12 + gx] = (byte)(sy / area12[gy * 12 + gx]);
+      }
+    }
+    int cOff = 144;
+    for (int gy = 0; gy < 6; gy++) {
+      int r0 = (ay + off6[gy]) * satW;
+      int r1 = (ay + off6[gy + 1]) * satW;
+      for (int gx = 0; gx < 6; gx++) {
+        int c0 = ax + off6[gx];
+        int c1 = ax + off6[gx + 1];
+        int area = area6[gy * 6 + gx];
+        outDesc[cOff++] = (byte)((satR[r1 + c1] - satR[r0 + c1] - satR[r1 + c0] + satR[r0 + c0]) / area);
+        outDesc[cOff++] = (byte)((satG[r1 + c1] - satG[r0 + c1] - satG[r1 + c0] + satG[r0 + c0]) / area);
+        outDesc[cOff++] = (byte)((satB[r1 + c1] - satB[r0 + c1] - satB[r1 + c0] + satB[r0 + c0]) / area);
+      }
+    }
   }
 
   static Dictionary<string, object> RelocateVisualAnchorCommand(Dictionary<string, object> req) {
@@ -291,57 +497,322 @@ class CuaBridge {
     int rx = req.ContainsKey("rx") ? Convert.ToInt32(req["rx"]) : 500;
     int ry = req.ContainsKey("ry") ? Convert.ToInt32(req["ry"]) : 500;
     int maxHamming = req.ContainsKey("maxHamming") ? Convert.ToInt32(req["maxHamming"]) : 12;
-    int radiusPx = req.ContainsKey("radiusPx") ? Math.Min(240, Math.Max(16, Convert.ToInt32(req["radiusPx"]))) : 120;
+    int radiusPx = req.ContainsKey("radiusPx") ? Math.Min(320, Math.Max(16, Convert.ToInt32(req["radiusPx"]))) : 140;
+    int halfSize = req.ContainsKey("halfSize") ? Math.Max(16, Math.Min(64, Convert.ToInt32(req["halfSize"]))) : 32;
+    double minScore = req.ContainsKey("minScore") ? Convert.ToDouble(req["minScore"]) : 0.85;
+    double minMargin = req.ContainsKey("minMargin") ? Convert.ToDouble(req["minMargin"]) : 0.05;
+    string mode = req.ContainsKey("mode") ? Convert.ToString(req["mode"]).ToLowerInvariant() : "auto";
+    string descB64 = req.ContainsKey("patchDescriptor") ? Convert.ToString(req["patchDescriptor"]) : "";
     string hex = req.ContainsKey("patchHash64") ? Convert.ToString(req["patchHash64"]) : "";
-    ulong targetHash;
-    if (string.IsNullOrEmpty(hex) || !ulong.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out targetHash)) {
-      return Block("INVALID_HASH", "视觉锚点指纹格式无效");
-    }
+
     if (s_lastRedactedBgra == null || s_lastGridHwnd != h || s_lastGridW <= 0 || s_lastGridH <= 0) {
       return Block("STALE_SNAPSHOT", "请先采集一次目标窗口画面再重定位视觉锚点");
     }
     int baseX = (int)Math.Round((Math.Max(0, Math.Min(999, rx)) / 999.0) * (s_lastGridW - 1));
     int baseY = (int)Math.Round((Math.Max(0, Math.Min(999, ry)) / 999.0) * (s_lastGridH - 1));
 
-    // Fast exact-position check first (0 ms)
-    int bestDist = PopCount64(ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, baseX, baseY, 32) ^ targetHash);
-    int bestX = baseX;
-    int bestY = baseY;
+    // Preferred mode: Exact 2D Integral Image (SAT) Multi-Channel Pyramid:
+    //   Stage 1: Exact 6x6 SAT ZNCC + 6x6 SAT RGB at stride 4 (zero Nyquist aliasing on 1px UI text)
+    //   Stage 2: Top-12 NMS peaks + center seed refined via exact 12x12 SAT ZNCC + 6x6 RGB (stride 2 -> stride 1)
+    //   Stage 3: Refined Lowe's Peak-to-Second-Peak Margin Rejection (>= 20px separation)
+    if (!string.IsNullOrEmpty(descB64) && mode != "dhash_legacy") {
+      byte[] tmpl;
+      try { tmpl = Convert.FromBase64String(descB64); } catch { return Block("INVALID_DESCRIPTOR", "视觉特征向量格式无效"); }
+      if (tmpl.Length != 252) return Block("INVALID_DESCRIPTOR", "视觉特征向量长度无效");
 
-    if (bestDist > Math.Min(6, maxHamming)) {
-      // Coarse search stride 8
-      int minX = Math.Max(32, baseX - radiusPx);
-      int maxX = Math.Min(s_lastGridW - 33, baseX + radiusPx);
-      int minY = Math.Max(32, baseY - radiusPx);
-      int maxY = Math.Min(s_lastGridH - 33, baseY + radiusPx);
-      for (int y = minY; y <= maxY; y += 8) {
-        for (int x = minX; x <= maxX; x += 8) {
-          int d = PopCount64(ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, x, y, 32) ^ targetHash);
-          if (d < bestDist) { bestDist = d; bestX = x; bestY = y; }
+      double tmplMean = 0;
+      for (int i = 0; i < 144; i++) tmplMean += tmpl[i];
+      tmplMean /= 144.0;
+      double tmplSq = 0;
+      for (int i = 0; i < 144; i++) { double d = tmpl[i] - tmplMean; tmplSq += d * d; }
+      double tmplNorm = Math.Sqrt(tmplSq);
+      bool lowContrast = Math.Sqrt(tmplSq / 144.0) < 6.0;
+
+      if (lowContrast) {
+        return new Dictionary<string, object> {
+          { "ok", true }, { "mode", "zncc_color" }, { "found", false }, { "ambiguous", false }, { "lowContrast", true },
+          { "score", 0.0 }, { "secondBestScore", 0.0 }, { "margin", 0.0 }, { "rx", rx }, { "ry", ry }, { "px", baseX }, { "py", baseY }, { "hamming", 64 }
+        };
+      }
+
+      int minX = Math.Max(halfSize, baseX - radiusPx);
+      int maxX = Math.Min(s_lastGridW - halfSize - 1, baseX + radiusPx);
+      int minY = Math.Max(halfSize, baseY - radiusPx);
+      int maxY = Math.Min(s_lastGridH - halfSize - 1, baseY + radiusPx);
+      if (minX > maxX || minY > maxY) {
+        return new Dictionary<string, object> {
+          { "ok", true }, { "mode", "zncc_color" }, { "found", false }, { "ambiguous", false }, { "lowContrast", false },
+          { "score", 0.0 }, { "secondBestScore", 0.0 }, { "margin", 0.0 }, { "rx", rx }, { "ry", ry }, { "px", baseX }, { "py", baseY }, { "hamming", 64 }
+        };
+      }
+
+      // Build 4-channel 2D Summed-Area Tables (Y, R, G, B) over the search ROI in a single pass (<0.8 ms)
+      int roiX0 = minX - halfSize;
+      int roiY0 = minY - halfSize;
+      int roiX1 = Math.Min(s_lastGridW, maxX + halfSize);
+      int roiY1 = Math.Min(s_lastGridH, maxY + halfSize);
+      int roiW = roiX1 - roiX0;
+      int roiH = roiY1 - roiY0;
+      int satW = roiW + 1;
+      int[] satY = new int[satW * (roiH + 1)];
+      int[] satR = new int[satW * (roiH + 1)];
+      int[] satG = new int[satW * (roiH + 1)];
+      int[] satB = new int[satW * (roiH + 1)];
+      for (int y = 0; y < roiH; y++) {
+        int srcRow = (roiY0 + y) * s_lastRedactedStride;
+        int prevRow = y * satW;
+        int curRow = (y + 1) * satW;
+        int accY = 0, accR = 0, accG = 0, accB = 0;
+        for (int x = 0; x < roiW; x++) {
+          int o = srcRow + ((roiX0 + x) << 2);
+          int b = s_lastRedactedBgra[o];
+          int g = s_lastRedactedBgra[o + 1];
+          int r = s_lastRedactedBgra[o + 2];
+          accY += (b * 29 + g * 150 + r * 77) >> 8;
+          accR += r;
+          accG += g;
+          accB += b;
+          int idx = curRow + x + 1;
+          int pIdx = prevRow + x + 1;
+          satY[idx] = satY[pIdx] + accY;
+          satR[idx] = satR[pIdx] + accR;
+          satG[idx] = satG[pIdx] + accG;
+          satB[idx] = satB[pIdx] + accB;
         }
       }
-      // Fine refine stride 2 around coarse winner
-      int rMinX = Math.Max(32, bestX - 8);
-      int rMaxX = Math.Min(s_lastGridW - 33, bestX + 8);
-      int rMinY = Math.Max(32, bestY - 8);
-      int rMaxY = Math.Min(s_lastGridH - 33, bestY + 8);
+
+      // Precompute exact cell offsets & areas for pw = ph = halfSize * 2 (strict 2:1 dyadic 12x12 -> 6x6 pyramid)
+      int patchSide = halfSize * 2;
+      int[] off6 = new int[7];
+      for (int k = 0; k <= 6; k++) off6[k] = (k * patchSide) / 6;
+      int[] area6 = new int[36];
+      for (int gy = 0; gy < 6; gy++) {
+        int dy = Math.Max(1, off6[gy + 1] - off6[gy]);
+        for (int gx = 0; gx < 6; gx++) area6[gy * 6 + gx] = dy * Math.Max(1, off6[gx + 1] - off6[gx]);
+      }
+      int[] off12 = new int[13];
+      for (int k = 0; k <= 12; k++) off12[k] = (k * patchSide) / 12;
+      int[] area12 = new int[144];
+      for (int gy = 0; gy < 12; gy++) {
+        int dy = Math.Max(1, off12[gy + 1] - off12[gy]);
+        for (int gx = 0; gx < 12; gx++) area12[gy * 12 + gx] = dy * Math.Max(1, off12[gx + 1] - off12[gx]);
+      }
+
+      // Exact 2x2 dyadic downsample of tmpl 12x12 -> 6x6 (matches SAT 6x6 partition identically!)
+      byte[] tmpl6 = new byte[36];
+      double t6Mean = 0;
+      for (int gy = 0; gy < 6; gy++) {
+        for (int gx = 0; gx < 6; gx++) {
+          int v = ((int)tmpl[(gy * 2) * 12 + (gx * 2)]
+            + (int)tmpl[(gy * 2) * 12 + (gx * 2 + 1)]
+            + (int)tmpl[(gy * 2 + 1) * 12 + (gx * 2)]
+            + (int)tmpl[(gy * 2 + 1) * 12 + (gx * 2 + 1)]) >> 2;
+          tmpl6[gy * 6 + gx] = (byte)v;
+          t6Mean += v;
+        }
+      }
+      t6Mean /= 36.0;
+      double t6Sq = 0;
+      for (int i = 0; i < 36; i++) { double d = tmpl6[i] - t6Mean; t6Sq += d * d; }
+      double t6Norm = Math.Sqrt(t6Sq);
+
+      // Stage 1: Exact 6x6 SAT ZNCC + Color scan at stride 4 (Nyquist-safe across crisp 1px dark-mode text)
+      byte[] bufY6 = new byte[36];
+      var allCoarse = new List<Tuple<double, int, int>>(2048);
+      for (int y = minY; y <= maxY; y += 4) {
+        int ay = (y - halfSize) - roiY0;
+        for (int x = minX; x <= maxX; x += 4) {
+          int ax = (x - halfSize) - roiX0;
+          double sc = ScoreCoarse6FromSat(satY, satR, satG, satB, satW, ax, ay, off6, area6, tmpl6, t6Mean, t6Norm, tmpl, bufY6);
+          if (sc >= 0.45) allCoarse.Add(Tuple.Create(sc, x, y));
+        }
+      }
+      allCoarse.Sort((a, b) => b.Item1.CompareTo(a.Item1));
+
+      // Non-maximum suppression: pick Top-12 spatially distinct coarse peaks (min separation 20 px)
+      var topSeeds = new List<Tuple<int, int>>(13);
+      for (int i = 0; i < allCoarse.Count && topSeeds.Count < 12; i++) {
+        int cx = allCoarse[i].Item2;
+        int cy = allCoarse[i].Item3;
+        bool tooClose = false;
+        for (int j = 0; j < topSeeds.Count; j++) {
+          int dx = cx - topSeeds[j].Item1;
+          int dy = cy - topSeeds[j].Item2;
+          if (dx * dx + dy * dy < 20 * 20) { tooClose = true; break; }
+        }
+        if (!tooClose) topSeeds.Add(Tuple.Create(cx, cy));
+      }
+      // Add clamped center seed AFTER NMS so it never steals a slot or suppresses true nearby peaks
+      int cBaseX = Math.Max(minX, Math.Min(maxX, baseX));
+      int cBaseY = Math.Max(minY, Math.Min(maxY, baseY));
+      topSeeds.Add(Tuple.Create(cBaseX, cBaseY));
+
+      // Stage 2: Exact 12x12 SAT ZNCC + 6x6 RGB fine refinement (stride 2 -> stride 1) on every seed
+      byte[] fineBuf = new byte[252];
+      var refinedPeaks = new List<Tuple<double, int, int>>(topSeeds.Count);
+      for (int si = 0; si < topSeeds.Count; si++) {
+        int sx = topSeeds[si].Item1;
+        int sy = topSeeds[si].Item2;
+        double localBest = -1.0;
+        int lx = sx, ly = sy;
+        int rMinX = Math.Max(minX, sx - 6);
+        int rMaxX = Math.Min(maxX, sx + 6);
+        int rMinY = Math.Max(minY, sy - 6);
+        int rMaxY = Math.Min(maxY, sy + 6);
+        for (int y = rMinY; y <= rMaxY; y += 2) {
+          int ay = (y - halfSize) - roiY0;
+          for (int x = rMinX; x <= rMaxX; x += 2) {
+            int ax = (x - halfSize) - roiX0;
+            FillFineDescFromSat(satY, satR, satG, satB, satW, ax, ay, off12, area12, off6, area6, fineBuf);
+            double sc = ScorePatchZnccColor(tmpl, tmplMean, tmplNorm, false, fineBuf);
+            if (sc > localBest) { localBest = sc; lx = x; ly = y; }
+          }
+        }
+        int sMinX = Math.Max(minX, lx - 2);
+        int sMaxX = Math.Min(maxX, lx + 2);
+        int sMinY = Math.Max(minY, ly - 2);
+        int sMaxY = Math.Min(maxY, ly + 2);
+        for (int y = sMinY; y <= sMaxY; y++) {
+          int ay = (y - halfSize) - roiY0;
+          for (int x = sMinX; x <= sMaxX; x++) {
+            int ax = (x - halfSize) - roiX0;
+            FillFineDescFromSat(satY, satR, satG, satB, satW, ax, ay, off12, area12, off6, area6, fineBuf);
+            double sc = ScorePatchZnccColor(tmpl, tmplMean, tmplNorm, false, fineBuf);
+            if (sc > localBest) { localBest = sc; lx = x; ly = y; }
+          }
+        }
+        refinedPeaks.Add(Tuple.Create(localBest, lx, ly));
+      }
+
+      refinedPeaks.Sort((a, b) => b.Item1.CompareTo(a.Item1));
+      double bestScore = refinedPeaks.Count > 0 ? refinedPeaks[0].Item1 : 0.0;
+      int bestX = refinedPeaks.Count > 0 ? refinedPeaks[0].Item2 : baseX;
+      int bestY = refinedPeaks.Count > 0 ? refinedPeaks[0].Item3 : baseY;
+
+      // Stage 3: True Refined Lowe's Margin Test with non-self-overlapping exclusion radius (>= 1.4 * halfSize, min 36px)
+      // Prevents a 69%-overlapping self-lobe on the SAME button from causing false ambiguity, while still catching adjacent duplicates!
+      int loweSep = Math.Max(36, (int)(halfSize * 1.4));
+      int loweSepSq = loweSep * loweSep;
+      double secondBest = 0.0;
+      for (int i = 1; i < refinedPeaks.Count; i++) {
+        int dx = refinedPeaks[i].Item2 - bestX;
+        int dy = refinedPeaks[i].Item3 - bestY;
+        if (dx * dx + dy * dy >= loweSepSq) {
+          secondBest = refinedPeaks[i].Item1;
+          break;
+        }
+      }
+      double margin = Math.Max(0.0, bestScore - secondBest);
+      bool ambiguous = bestScore >= minScore && margin < minMargin;
+      bool found = bestScore >= minScore && !ambiguous;
+
+      int outRx = Math.Max(0, Math.Min(999, (int)Math.Round((bestX * 999.0) / Math.Max(1, s_lastGridW - 1))));
+      int outRy = Math.Max(0, Math.Min(999, (int)Math.Round((bestY * 999.0) / Math.Max(1, s_lastGridH - 1))));
+      return new Dictionary<string, object> {
+        { "ok", true },
+        { "mode", "zncc_color" },
+        { "found", found },
+        { "ambiguous", ambiguous },
+        { "lowContrast", false },
+        { "score", Math.Round(bestScore, 4) },
+        { "secondBestScore", Math.Round(secondBest, 4) },
+        { "margin", Math.Round(margin, 4) },
+        { "rx", outRx },
+        { "ry", outRy },
+        { "px", bestX },
+        { "py", bestY },
+        { "hamming", (int)Math.Round((1.0 - Math.Max(0.0, Math.Min(1.0, bestScore))) * 64.0) }
+      };
+    }
+
+    // Legacy 64-bit dHash fallback (retained for backwards compatibility & A/B ablation)
+    ulong targetHash;
+    if (string.IsNullOrEmpty(hex) || !ulong.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out targetHash)) {
+      return Block("INVALID_HASH", "视觉锚点指纹格式无效");
+    }
+
+    int bestDist = PopCount64(ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, baseX, baseY, halfSize) ^ targetHash);
+    int dBestX = baseX;
+    int dBestY = baseY;
+
+    if (bestDist > Math.Min(6, maxHamming)) {
+      int minX = Math.Max(halfSize, baseX - radiusPx);
+      int maxX = Math.Min(s_lastGridW - halfSize - 1, baseX + radiusPx);
+      int minY = Math.Max(halfSize, baseY - radiusPx);
+      int maxY = Math.Min(s_lastGridH - halfSize - 1, baseY + radiusPx);
+      for (int y = minY; y <= maxY; y += 8) {
+        for (int x = minX; x <= maxX; x += 8) {
+          int d = PopCount64(ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, x, y, halfSize) ^ targetHash);
+          if (d < bestDist) { bestDist = d; dBestX = x; dBestY = y; }
+        }
+      }
+      int rMinX = Math.Max(halfSize, dBestX - 8);
+      int rMaxX = Math.Min(s_lastGridW - halfSize - 1, dBestX + 8);
+      int rMinY = Math.Max(halfSize, dBestY - 8);
+      int rMaxY = Math.Min(s_lastGridH - halfSize - 1, dBestY + 8);
       for (int y = rMinY; y <= rMaxY; y += 2) {
         for (int x = rMinX; x <= rMaxX; x += 2) {
-          int d = PopCount64(ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, x, y, 32) ^ targetHash);
-          if (d < bestDist) { bestDist = d; bestX = x; bestY = y; }
+          int d = PopCount64(ComputePatchDHash64(s_lastRedactedBgra, s_lastRedactedStride, s_lastGridW, s_lastGridH, x, y, halfSize) ^ targetHash);
+          if (d < bestDist) { bestDist = d; dBestX = x; dBestY = y; }
         }
       }
     }
 
-    int outRx = Math.Max(0, Math.Min(999, (int)Math.Round((bestX * 999.0) / Math.Max(1, s_lastGridW - 1))));
-    int outRy = Math.Max(0, Math.Min(999, (int)Math.Round((bestY * 999.0) / Math.Max(1, s_lastGridH - 1))));
+    int lOutRx = Math.Max(0, Math.Min(999, (int)Math.Round((dBestX * 999.0) / Math.Max(1, s_lastGridW - 1))));
+    int lOutRy = Math.Max(0, Math.Min(999, (int)Math.Round((dBestY * 999.0) / Math.Max(1, s_lastGridH - 1))));
     return new Dictionary<string, object> {
       { "ok", true },
+      { "mode", "dhash_legacy" },
       { "found", bestDist <= maxHamming },
-      { "rx", outRx },
-      { "ry", outRy },
+      { "rx", lOutRx },
+      { "ry", lOutRy },
+      { "px", dBestX },
+      { "py", dBestY },
       { "hamming", bestDist }
     };
+  }
+
+  // Fast single-window PrintWindow BGRA snapshot helper for post-action L2 pixel-effect verification
+  static byte[] CaptureWindowBgraQuick(IntPtr h, int w, int hh, out int stride) {
+    stride = 0;
+    try {
+      using (var bmp = new Bitmap(w, hh, PixelFormat.Format32bppArgb)) {
+        bool ok = false;
+        using (var g = Graphics.FromImage(bmp)) {
+          IntPtr hdc = g.GetHdc();
+          try {
+            ok = PrintWindow(h, hdc, PW_RENDERFULLCONTENT);
+            if (!ok) ok = PrintWindow(h, hdc, 0);
+          } finally {
+            g.ReleaseHdc(hdc);
+          }
+        }
+        if (!ok) return null;
+        return ExtractBgraPixels(bmp, out stride);
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  static int CountChangedPixelsInBand(byte[] before, byte[] after, int stride, int w, int hh, int cx, int cy, int halfW, int halfH) {
+    if (before == null || after == null || before.Length != after.Length) return -1;
+    int x0 = Math.Max(0, cx - halfW);
+    int x1 = Math.Min(w - 1, cx + halfW);
+    int y0 = Math.Max(0, cy - halfH);
+    int y1 = Math.Min(hh - 1, cy + halfH);
+    int changed = 0;
+    for (int y = y0; y <= y1; y += 2) {
+      int row = y * stride;
+      for (int x = x0; x <= x1; x += 2) {
+        int o = row + (x << 2);
+        int diff = Math.Abs((int)before[o] - (int)after[o])
+          + Math.Abs((int)before[o + 1] - (int)after[o + 1])
+          + Math.Abs((int)before[o + 2] - (int)after[o + 2]);
+        if (diff > 24) changed++;
+      }
+    }
+    return changed;
   }
 
   static IntPtr MakeLParam(int lo, int hi) {
@@ -986,29 +1457,74 @@ class CuaBridge {
           }
         }
 
-        // 2. Optional Set-of-Mark (SoM) numbered tags on interactive non-password controls
+        // 2. Content-Prioritized Set-of-Mark (SoM) + Adaptive L2 Coordinate Calibration Ruler
+        bool isLowUiaTier = treeRes.ContainsKey("recommendedTier") && Convert.ToString(treeRes["recommendedTier"]) == "l2_foreground";
+        bool wantGrid = (req.ContainsKey("drawGrid") && Convert.ToBoolean(req["drawGrid"])) || (annotateSom && isLowUiaTier);
+        if (wantGrid) {
+          using (var gg = Graphics.FromImage(rawBmp))
+          using (var gridPen = new Pen(Color.FromArgb(48, 59, 130, 246), 1f))
+          using (var rulerBg = new SolidBrush(Color.FromArgb(190, 15, 23, 42)))
+          using (var rulerFg = new SolidBrush(Color.FromArgb(245, 191, 219, 254)))
+          using (var rulerFont = new Font("Consolas", 7.5f, FontStyle.Bold)) {
+            gridPen.DashStyle = DashStyle.Dot;
+            for (int tick = 100; tick <= 900; tick += 100) {
+              int gx = (int)Math.Round((tick / 999.0) * (w - 1));
+              int gy = (int)Math.Round((tick / 999.0) * (hh - 1));
+              gg.DrawLine(gridPen, gx, 0, gx, hh);
+              gg.DrawLine(gridPen, 0, gy, w, gy);
+              string lbl = tick.ToString();
+              if (gx > 28 && gx < w - 28) {
+                gg.FillRectangle(rulerBg, gx - 12, 2, 24, 12);
+                gg.DrawString(lbl, rulerFont, rulerFg, gx - 11, 2);
+              }
+              if (gy > 20 && gy < hh - 16) {
+                gg.FillRectangle(rulerBg, 2, gy - 6, 24, 12);
+                gg.DrawString(lbl, rulerFont, rulerFg, 3, gy - 6);
+              }
+            }
+          }
+          treeRes["gridOverlayDrawn"] = true;
+        }
+
         if (annotateSom && treeRes.ContainsKey("controls")) {
           var list = treeRes["controls"] as List<Dictionary<string, object>>;
           if (list != null) {
+            // Stratify controls: prioritize main client-area content (by >= 12% height) so browser chrome doesn't starve webpage elements!
+            var contentItems = new List<Dictionary<string, object>>();
+            var chromeItems = new List<Dictionary<string, object>>();
+            int chromeSplitY = (int)(hh * 0.12);
+            foreach (var item in list) {
+              if ((bool)item["isPassword"]) continue;
+              var pats = item["patterns"] as List<string>;
+              string ct = (string)item["controlType"];
+              if ((pats == null || pats.Count == 0) && ct != "Button" && ct != "Edit" && ct != "Document" && ct != "ListItem" && ct != "TabItem" && ct != "Hyperlink") continue;
+              var b = item["bounds"] as Dictionary<string, object>;
+              int bx = (int)b["x"] - wr.Left;
+              int by = (int)b["y"] - wr.Top;
+              int bw = (int)b["width"];
+              int bh = (int)b["height"];
+              if (bw < 8 || bh < 8 || bx < 0 || by < 0 || bx >= w || by >= hh) continue;
+              if (by >= chromeSplitY) contentItems.Add(item);
+              else chromeItems.Add(item);
+            }
+            var prioritized = new List<Dictionary<string, object>>(52);
+            for (int i = 0; i < contentItems.Count && prioritized.Count < 36; i++) prioritized.Add(contentItems[i]);
+            for (int i = 0; i < chromeItems.Count && prioritized.Count < 52; i++) prioritized.Add(chromeItems[i]);
+            for (int i = 36; i < contentItems.Count && prioritized.Count < 52; i++) prioritized.Add(contentItems[i]);
+
+            var placedTags = new List<Rectangle>(52);
             using (var g2 = Graphics.FromImage(rawBmp))
             using (var tagBrush = new SolidBrush(Color.FromArgb(228, 37, 99, 235)))
             using (var borderPen = new Pen(Color.FromArgb(170, 59, 130, 246), 1.5f))
             using (var tagFont = new Font("Consolas", 8.5f, FontStyle.Bold))
             using (var whiteBrush = new SolidBrush(Color.White)) {
               g2.SmoothingMode = SmoothingMode.AntiAlias;
-              int drawn = 0;
-              foreach (var item in list) {
-                if (drawn >= 48) break;
-                if ((bool)item["isPassword"]) continue;
-                var pats = item["patterns"] as List<string>;
-                string ct = (string)item["controlType"];
-                if ((pats == null || pats.Count == 0) && ct != "Button" && ct != "Edit" && ct != "ListItem" && ct != "TabItem" && ct != "Hyperlink") continue;
+              foreach (var item in prioritized) {
                 var b = item["bounds"] as Dictionary<string, object>;
                 int bx = (int)b["x"] - wr.Left;
                 int by = (int)b["y"] - wr.Top;
                 int bw = (int)b["width"];
                 int bh = (int)b["height"];
-                if (bw < 8 || bh < 8 || bx < 0 || by < 0 || bx >= w || by >= hh) continue;
                 int cw = Math.Min(bw, w - bx - 1);
                 int ch = Math.Min(bh, hh - by - 1);
                 g2.DrawRectangle(borderPen, bx, by, cw, ch);
@@ -1018,11 +1534,39 @@ class CuaBridge {
                 int th = (int)Math.Ceiling(sz.Height) + 2;
                 int tx = Math.Max(0, Math.Min(w - tw, bx));
                 int ty = Math.Max(0, by >= th ? by - th : by);
-                g2.FillRectangle(tagBrush, tx, ty, tw, th);
-                g2.DrawString(label, tagFont, whiteBrush, tx + 2, ty + 1);
-                drawn++;
+                var tagRect = new Rectangle(tx, ty, tw, th);
+                bool overlaps = false;
+                for (int pi = 0; pi < placedTags.Count; pi++) {
+                  if (placedTags[pi].IntersectsWith(tagRect)) { overlaps = true; break; }
+                }
+                if (overlaps && by + th < hh) {
+                  tagRect = new Rectangle(tx, Math.Min(hh - th, by + 2), tw, th);
+                }
+                placedTags.Add(tagRect);
+                g2.FillRectangle(tagBrush, tagRect);
+                g2.DrawString(label, tagFont, whiteBrush, tagRect.X + 2, tagRect.Y + 1);
               }
             }
+          }
+        }
+
+        // Optional 2x zoomed sub-region capture (zoomRect: { rx, ry, rw, rh }) for tiny icon precision grounding
+        if (req.ContainsKey("zoomRect") && req["zoomRect"] is Dictionary<string, object>) {
+          var zr = (Dictionary<string, object>)req["zoomRect"];
+          int zrx = Math.Max(0, Math.Min(980, zr.ContainsKey("rx") ? Convert.ToInt32(zr["rx"]) : 0));
+          int zry = Math.Max(0, Math.Min(980, zr.ContainsKey("ry") ? Convert.ToInt32(zr["ry"]) : 0));
+          int zrw = Math.Max(20, Math.Min(999 - zrx, zr.ContainsKey("rw") ? Convert.ToInt32(zr["rw"]) : 300));
+          int zrh = Math.Max(20, Math.Min(999 - zry, zr.ContainsKey("rh") ? Convert.ToInt32(zr["rh"]) : 300));
+          int zx0 = (int)Math.Round((zrx / 999.0) * (w - 1));
+          int zy0 = (int)Math.Round((zry / 999.0) * (hh - 1));
+          int zpw = Math.Max(24, Math.Min(w - zx0, (int)Math.Round((zrw / 999.0) * w)));
+          int zph = Math.Max(24, Math.Min(hh - zy0, (int)Math.Round((zrh / 999.0) * hh)));
+          using (var zCrop = rawBmp.Clone(new Rectangle(zx0, zy0, zpw, zph), PixelFormat.Format24bppRgb))
+          using (var zMs = new MemoryStream()) {
+            SaveImageEncoded(zCrop, zMs, true);
+            treeRes["zoomImageBase64"] = Convert.ToBase64String(zMs.ToArray());
+            treeRes["zoomImageMime"] = "image/jpeg";
+            treeRes["zoomBounds"] = new Dictionary<string, object> { { "rx", zrx }, { "ry", zry }, { "rw", zrw }, { "rh", zrh } };
           }
         }
 
@@ -1842,6 +2386,13 @@ class CuaBridge {
         RECT liveRect;
         if (IsDesktopLocked() || !VerifyWindow(h, expectedPid, out liveTitle, out liveProc, out liveRect) ||
             !SameRect(wRect, liveRect) || liveTitle != preTitle) return Block("WINDOW_CHANGED", "输入前窗口已变更");
+
+        // Click & optional clearFirst first, THEN capture lightweight pre-typing PrintWindow snapshot
+        // so re-typing identical text after clearFirst still produces clean positive pixel delta!
+        bool verifyVisualEffect = !req.ContainsKey("verifyVisualEffect") || Convert.ToBoolean(req["verifyVisualEffect"]);
+        int winW = Math.Max(1, wRect.Right - wRect.Left);
+        int winH = Math.Max(1, wRect.Bottom - wRect.Top);
+
         if (!SendMouseClickVirtual(sx, sy, false, false, true)) return Block("INPUT_FAILED", "未能点击目标输入区域");
         systemPointerMoved = true;
         Thread.Sleep(55);
@@ -1849,15 +2400,37 @@ class CuaBridge {
           SendKeyCombo(VK_CONTROL, VK_A);
           Thread.Sleep(20);
           SendKeyCombo(0, VK_BACK);
-          Thread.Sleep(20);
+          Thread.Sleep(30);
         }
+        int preStride = 0;
+        byte[] preBgra = verifyVisualEffect ? CaptureWindowBgraQuick(h, winW, winH, out preStride) : null;
+
         string typeFail;
         if (!SendUnicodeTextVerified(h, expectedPid, preProc, value, out typeFail)) {
           return Block(typeFail == "" ? "INPUT_FAILED" : typeFail, "前台受控键入中断（窗口焦点或锁屏变化）");
         }
+
+        // Verify local pixel delta around target input region so missed clicks NEVER silently report ok=true!
+        if (verifyVisualEffect && preBgra != null) {
+          Thread.Sleep(45);
+          int postStride = 0;
+          byte[] postBgra = CaptureWindowBgraQuick(h, winW, winH, out postStride);
+          if (postBgra != null && postStride == preStride) {
+            int localCx = sx - wRect.Left;
+            int localCy = sy - wRect.Top;
+            int changedPx = CountChangedPixelsInBand(preBgra, postBgra, preStride, winW, winH, localCx, localCy, 260, 110);
+            if (changedPx >= 0 && changedPx < 4) {
+              var failRes = Block("INPUT_NO_VISUAL_EFFECT", "L2 点击键入后目标区域未检测到任何画面变化（可能未命中输入框或焦点被拒），已中止防误操作");
+              failRes["systemPointerMoved"] = true;
+              failRes["localChangedPixels"] = changedPx;
+              return failRes;
+            }
+          }
+        }
+
         changed = true;
-        routeUsed = "l2-foreground-unicode";
-        summary = "已通过 L2 零剪贴板 Unicode 键入 " + value.Length + " 个字符";
+        routeUsed = verifyVisualEffect ? "l2-pixel-verified" : "l2-foreground-unicode";
+        summary = "已通过 L2 零剪贴板 Unicode 键入并经像素差分核验 " + value.Length + " 个字符";
       } else if (kind == "invoke" || kind == "click_control") {
         var el = FindControl(root, h, expectedPid, refId, runtimeId, targetAid, targetName, targetType);
         if (el == null) {

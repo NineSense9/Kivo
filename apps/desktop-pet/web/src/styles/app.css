@@ -469,6 +469,12 @@ select {
 .pill.err { background: rgba(248, 113, 113, 0.14); color: #fca5a5; }
 .pill.ok { background: rgba(52, 211, 153, 0.13); color: #6ee7b7; }
 .pill.muted { background: rgba(100, 116, 139, 0.14); color: var(--text-2); }
+.app[data-surface="light"] .pill.run { background: rgba(37, 99, 235, 0.11); color: #1d4ed8; }
+.app[data-surface="light"] .pill.think { background: rgba(109, 40, 217, 0.11); color: #6d28d9; }
+.app[data-surface="light"] .pill.warn { background: rgba(217, 119, 6, 0.13); color: #92400e; }
+.app[data-surface="light"] .pill.err { background: rgba(220, 38, 38, 0.11); color: #b91c1c; }
+.app[data-surface="light"] .pill.ok { background: rgba(5, 150, 105, 0.12); color: #047857; }
+.app[data-surface="light"] .tps-chip { background: rgba(37, 99, 235, 0.1); color: #1d4ed8; }
 .pill.sm {
   height: 20px;
   padding: 0 8px;
@@ -2219,6 +2225,21 @@ select {
   background: rgba(79, 110, 247, 0.16);
   color: var(--text-0);
 }
+.app[data-surface="light"] .c-pill {
+  background: var(--bg-2);
+  border-color: var(--line-2);
+  color: var(--text-1);
+}
+.app[data-surface="light"] .c-pill.on {
+  background: var(--brand-soft);
+  border-color: color-mix(in srgb, var(--sel) 48%, transparent);
+  color: var(--sel);
+}
+.app[data-surface="light"] .composer-model-select {
+  background-color: var(--bg-2);
+  border-color: var(--line-2);
+  color: var(--text-0);
+}
 .composer-ws-box {
   flex: 1;
   display: flex;
@@ -2248,6 +2269,57 @@ select {
 .composer-ws-input::placeholder {
   color: var(--text-3);
   font-family: var(--font-ui);
+}
+
+/* Unified Kivo vector checkbox across all dark & light surfaces */
+input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  margin: 0;
+  border-radius: 5px;
+  border: 1.5px solid var(--line-3, rgba(148, 163, 184, 0.42));
+  background: var(--bg-1, rgba(15, 23, 42, 0.55));
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+  vertical-align: middle;
+  position: relative;
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+input[type="checkbox"]:hover:not(:disabled) {
+  border-color: var(--sel, #60a5fa);
+  background: color-mix(in srgb, var(--sel, #60a5fa) 10%, var(--bg-1));
+}
+input[type="checkbox"]:checked,
+input[type="checkbox"]:indeterminate {
+  background: var(--sel, #4f8cff);
+  border-color: var(--sel, #4f8cff);
+}
+input[type="checkbox"]:checked::after {
+  content: "";
+  width: 8.5px;
+  height: 4.5px;
+  border-left: 2px solid #ffffff;
+  border-bottom: 2px solid #ffffff;
+  transform: translateY(-1px) rotate(-45deg);
+}
+input[type="checkbox"]:indeterminate::after {
+  content: "";
+  width: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: #ffffff;
+}
+input[type="checkbox"]:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sel, #60a5fa) 25%, transparent);
+}
+input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 .composer-ws-clear {
   width: 24px;
@@ -4664,6 +4736,109 @@ svg.spin {
   font-size: 11.4px;
   color: var(--text-3);
   margin-top: 2px;
+}
+.skill-discover-row.is-selected {
+  border-color: color-mix(in srgb, var(--sel, #4f8cff) 58%, var(--line-1));
+  background: color-mix(in srgb, var(--sel, #4f8cff) 7%, var(--bg-2));
+}
+.skill-batch-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line-1);
+  background: color-mix(in srgb, var(--bg-1) 75%, transparent);
+}
+.skill-sticky-footer {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  border-top: 1px solid color-mix(in srgb, var(--sel, #4f8cff) 35%, var(--line-2));
+  background: color-mix(in srgb, var(--bg-2) 94%, var(--sel, #4f8cff));
+  border-radius: 0 0 14px 14px;
+  z-index: 4;
+}
+.skill-conflict-compact-list {
+  padding: 8px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.skill-conflict-accordion {
+  border: 1px solid var(--line-2);
+  border-radius: 11px;
+  background: var(--bg-2);
+  overflow: hidden;
+}
+.skill-conflict-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 12px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.skill-conflict-summary::-webkit-details-marker { display: none; }
+.skill-conflict-accordion[open] .skill-conflict-summary {
+  border-bottom: 1px solid var(--line-1);
+  background: var(--bg-1);
+}
+.skill-variant-box.is-recommended {
+  border-color: color-mix(in srgb, var(--ok) 48%, var(--line-2));
+  background: color-mix(in srgb, var(--ok) 5%, var(--bg-2));
+}
+.skill-peer-shared-list {
+  padding: 10px 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.skill-peer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--line-1);
+  background: var(--bg-1);
+}
+.skill-diff-scroll {
+  max-height: 52vh;
+  overflow: auto;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--bg-1);
+}
+.skill-diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 11.4px;
+  table-layout: fixed;
+}
+.skill-diff-table td {
+  padding: 3px 8px;
+  vertical-align: top;
+  border-bottom: 1px solid var(--line-1);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.skill-diff-table td.ln {
+  width: 38px;
+  text-align: right;
+  color: var(--text-3);
+  user-select: none;
+}
+.skill-diff-table tr.is-diff {
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
 }
 
 /* ============ v0.6.2 User Memory Memo Page ============ */

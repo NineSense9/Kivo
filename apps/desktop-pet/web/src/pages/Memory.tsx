@@ -107,6 +107,9 @@ export function Memory({ navigate }: { navigate?: (path: string) => void }) {
     isDemo ? "已同步" : link.cloud === "online" ? "已同步" : "本机",
   );
   const [candidates, setCandidates] = useState<MemoryEntry[]>([]);
+  const [ignoreTestBanner, setIgnoreTestBanner] = useState(
+    () => localStorage.getItem("kivo.memory.ignoreTestHint") === "1",
+  );
 
   async function pullAndMerge(manual = false) {
     if (isDemo) {
@@ -182,6 +185,10 @@ export function Memory({ navigate }: { navigate?: (path: string) => void }) {
   }, [cloudMemory, isDemo, dirty]);
 
   const activeEntries = useMemo(() => doc.entries.filter((e) => !e.deleted), [doc.entries]);
+  const suspectedTestEntries = useMemo(
+    () => activeEntries.filter((e) => /^(?:R\d{2,3}[A-Z]?\s|TEST[-_:\s])/i.test(e.text.trim())),
+    [activeEntries],
+  );
   const visible = useMemo(
     () => activeEntries.filter((e) => filter === "全部" || e.category === filter),
     [activeEntries, filter],
@@ -239,6 +246,57 @@ export function Memory({ navigate }: { navigate?: (path: string) => void }) {
     }));
     setCandidates((list) => list.filter((x) => x.id !== item.id));
     setMessage("已加入编辑区，点击「保存并同步」即可写入本地并同步至所有配对设备");
+  }
+
+  async function cleanSuspectedTestEntries() {
+    if (suspectedTestEntries.length === 0) return;
+    const ids = new Set(suspectedTestEntries.map((e) => e.id));
+    const now = Date.now();
+    const cleanedDoc = sanitizeDocument({
+      ...doc,
+      version: (doc.version || 0) + 1,
+      updatedAt: now,
+      entries: doc.entries.map((e) =>
+        ids.has(e.id)
+          ? {
+              ...e,
+              text: "",
+              enabled: false,
+              deleted: true,
+              deletedAt: now,
+              version: (e.version || 0) + 1,
+              updatedAt: now,
+            }
+          : e,
+      ),
+    });
+    setBusy(true);
+    try {
+      const saved = !isDemo && desktop?.memory ? ((await desktop.memory("save", cleanedDoc)) as MemoryDocument) : cleanedDoc;
+      saveBrowserMemory(saved);
+      let finalDoc = saved;
+      if (!isDemo && link.cloud === "online" && settings.cloudToken) {
+        const res = await fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/preferences`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${settings.cloudToken}` },
+          body: JSON.stringify({ memory: saved }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.memory) {
+            finalDoc = mergeMemoryDocument(saved, data.memory);
+            saveBrowserMemory(finalDoc);
+            if (desktop?.memory) await desktop.memory("save", finalDoc);
+          }
+          setSyncState("已同步");
+        }
+      }
+      setDoc(finalDoc);
+      setDirty(false);
+      setMessage(`已墓碑清理 ${ids.size} 条历史验收测试记录并同步至所有关联设备（不会复活）`);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function saveAll() {
@@ -336,6 +394,29 @@ export function Memory({ navigate }: { navigate?: (path: string) => void }) {
         <p role="status" className="banner info">
           {message}
         </p>
+      )}
+
+      {!isDemo && !ignoreTestBanner && suspectedTestEntries.length > 0 && (
+        <div className="banner" role="region" aria-label="测试数据清理提醒" style={{ marginBottom: 14 }}>
+          <Trash2 size={15} />
+          <span className="grow">
+            检测到 <b>{suspectedTestEntries.length}</b> 条疑似历史验收测试记录（如「
+            {suspectedTestEntries[0].text.trim().slice(0, 24)}…」），可一键墓碑删除并跨设备同步清除。
+          </span>
+          <button
+            type="button"
+            className="btn sm ghost"
+            onClick={() => {
+              setIgnoreTestBanner(true);
+              localStorage.setItem("kivo.memory.ignoreTestHint", "1");
+            }}
+          >
+            保留不提示
+          </button>
+          <button type="button" className="btn primary sm" disabled={busy} onClick={() => void cleanSuspectedTestEntries()}>
+            一键清理并同步
+          </button>
+        </div>
       )}
 
       {candidates.length > 0 && (

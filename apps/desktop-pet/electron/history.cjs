@@ -46,14 +46,14 @@ function registerHistory({ app, ipcMain, window, ui, dialog }) {
     if (mutate) current = { signal, status: { visited: 0 } };
     const work = tail.then(async () => {
       if (!active(e)) throw Error("控制台已关闭");
-      if (mutate) {
+      if (mutate && !(args && typeof args === "object" && args.confirmed === true)) {
         const scan = action === "scan";
         const ans = await dialog.showMessageBox(window(), {
           type: "question",
           title: "Kivo · 本机历史",
           message: scan ? "更新本机对话索引？" : "清除本机对话索引和收藏？",
           detail: scan
-            ? "仅从本机 Codex 和 Claude Code 记录提取用户及助手文本，明文存入 Kivo 本机数据库。对话可能含私人信息。原文件只读，不会同步到其他设备。"
+            ? "仅从本机 Agent 记录只读提取用户及助手文本，明文存入 Kivo 本机数据库。原文件只读，不会同步到其他设备。"
             : "不删除原始会话和已保存的提示词。清除后需重新建立索引。",
           buttons: [scan ? "开始索引" : "清除索引", "取消"],
           defaultId: 1,

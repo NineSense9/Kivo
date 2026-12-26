@@ -6,7 +6,7 @@ import { Find, Filter, Head } from "../components/Desk";
 import { AgentIcon } from "../components/ui";
 import { basename, relTime, fmtNum } from "../lib/format";
 import { useKivo } from "../lib/store";
-import { sessionDisplayTitle } from "../lib/settings";
+import { isExperimentWorkspacePath, isWorkBuddyTempWorkspace, sessionDisplayTitle } from "../lib/settings";
 import { agentMeta, STATE_META } from "../lib/agents";
 import type { SessionDetail, AgentSessionSnapshot } from "../lib/types";
 import { useLibrary, sessionRoute, type StudioProps, type Note } from "../lib/studio";
@@ -17,7 +17,8 @@ export function Sessions({ groups, navigate }: StudioProps) {
   const { settings, nodes, fetchDetail, source } = useKivo();
   const [type, filter] = useState(""),
     [q, query] = useState(""),
-    [mode, group] = useState(true);
+    [mode, group] = useState(true),
+    [hideExp, setHideExp] = useState(() => localStorage.getItem("kivo.sessions.hideTestDirs") === "1");
   const [pick, select] = useState(""),
     [detail, load] = useState<SessionDetail | null>(),
     [tab, set] = useState("全部");
@@ -67,8 +68,13 @@ export function Sessions({ groups, navigate }: StudioProps) {
     settings.localUrl,
     settings.cloudToken,
   ]);
+  const expCount = useMemoIfPossible(all);
+  function useMemoIfPossible(list: AgentSessionSnapshot[]) {
+    return list.filter((s) => isExperimentWorkspacePath(s.workspacePath)).length;
+  }
   const matched = all.filter(
     (s) =>
+      (!hideExp || !isExperimentWorkspacePath(s.workspacePath)) &&
       (!type || s.adapterType === type) &&
       [
         title(s),
@@ -84,11 +90,28 @@ export function Sessions({ groups, navigate }: StudioProps) {
         .toLowerCase()
         .includes(q.trim().toLowerCase()),
   );
-  const clusters = new Map<string, AgentSessionSnapshot[]>();
+  const clusters = new Map<string, { label: string; sub: string; rows: AgentSessionSnapshot[] }>();
   for (const s of matched) {
-    const key = mode ? JSON.stringify([s.nodeId, s.workspacePath || ""]) : "all";
-    if (!clusters.has(key)) clusters.set(key, []);
-    clusters.get(key)!.push(s);
+    let key = "all";
+    let label = "全部会话";
+    let sub = "";
+    if (mode) {
+      if (isWorkBuddyTempWorkspace(s.workspacePath, s.adapterType)) {
+        key = JSON.stringify([s.nodeId, "__workbuddy_temp__"]);
+        label = "WorkBuddy 临时会话";
+        sub = `${host(s)}　自动合并按时间戳生成的单次目录`;
+      } else if (!s.workspacePath) {
+        key = JSON.stringify([s.nodeId, "__unreported__", s.adapterType]);
+        label = `${agentMeta(s.adapterType).name} · 独立会话`;
+        sub = `${host(s)}　客户端未绑定固定工作目录`;
+      } else {
+        key = JSON.stringify([s.nodeId, s.workspacePath]);
+        label = basename(s.workspacePath) || s.workspacePath;
+        sub = `${host(s)}　${s.workspacePath}`;
+      }
+    }
+    if (!clusters.has(key)) clusters.set(key, { label, sub, rows: [] });
+    clusters.get(key)!.rows.push(s);
   }
   const steps = (detail?.steps || []).filter(
     (s) =>
@@ -143,26 +166,36 @@ export function Sessions({ groups, navigate }: StudioProps) {
                 </button>
               ))}
             </div>
+            {expCount > 0 && (
+              <button
+                type="button"
+                className={`btn sm${hideExp ? " primary" : " ghost"}`}
+                onClick={() => {
+                  const next = !hideExp;
+                  setHideExp(next);
+                  localStorage.setItem("kivo.sessions.hideTestDirs", next ? "1" : "0");
+                }}
+                title="一键折叠或显示 test / Kivo-Test / R108D 等实验目录会话"
+              >
+                {hideExp ? `已隐藏实验目录 (${expCount})` : `隐藏实验目录 (${expCount})`}
+              </button>
+            )}
           </div>
           <div className="desk-meta">
-            当前设备快照 · {matched.length} 个会话 · 可搜索标题、设备、目录和会话 ID
+            跨设备会话快照 · {matched.length} 个会话 · 可搜索标题、设备、目录和会话 ID
           </div>
           <section className="archive">
-            {[...clusters].map(([key, ss]) => (
+            {[...clusters].map(([key, groupInfo]) => (
               <details open key={key}>
                 <summary>
                   <ChevronDown />
                   <Folder />
-                  <b>{mode ? basename(ss[0].workspacePath) || "未上报目录" : "全部会话"}</b>
-                  {mode && (
-                    <small className="truncate">
-                      {host(ss[0])}　{ss[0].workspacePath}
-                    </small>
-                  )}
+                  <b>{groupInfo.label}</b>
+                  {mode && groupInfo.sub && <small className="truncate">{groupInfo.sub}</small>}
                   <div className="spacer" />
-                  {ss.length}
+                  {groupInfo.rows.length}
                 </summary>
-                {ss.map((s) => (
+                {groupInfo.rows.map((s) => (
                   <button key={sessionKey(s)} className="archive-item" onClick={() => select(sessionKey(s))}>
                     <AgentIcon type={s.adapterType} size={21} />
                     <b className="truncate"><code className="thread-id">{s.sessionId.slice(-7)}</code>{title(s)}

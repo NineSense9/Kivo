@@ -171,11 +171,97 @@ function parseSkillMd(raw, file) {
   };
   const fallbackName = path.basename(path.dirname(file));
   const rawName = (get("name") || fallbackName).slice(0, 120);
+  const rawVersion = get("version").slice(0, 48);
   return {
     name: rawName,
+    ...(rawVersion ? { version: rawVersion } : {}),
     description: (get("description") || body.split("\n").find((l) => l.trim() && !l.startsWith("#")) || "").slice(0, 400),
     preview: body.slice(0, 260),
   };
+}
+
+function compareSemverLoose(a, b) {
+  if (!a || !b || a === b) return 0;
+  const pa = String(a).replace(/^v/i, "").split(/[.-]/);
+  const pb = String(b).replace(/^v/i, "").split(/[.-]/);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const na = Number(pa[i]);
+    const nb = Number(pb[i]);
+    if (Number.isFinite(na) && Number.isFinite(nb)) {
+      if (na !== nb) return na > nb ? 1 : -1;
+    } else {
+      const sa = pa[i] ?? "";
+      const sb = pb[i] ?? "";
+      if (sa !== sb) return sa.localeCompare(sb);
+    }
+  }
+  return 0;
+}
+
+function sourcePriorityTier(labels = []) {
+  // 3 = user/custom folder, 2 = native agent skills folder, 1 = plugin bundled copy
+  let best = 1;
+  const nativeSet = new Set(["Codex", "Claude Code", "Antigravity", "DeepSeek Harness", "Cursor", "WorkBuddy"]);
+  for (const lbl of labels) {
+    if (!lbl || lbl === "Antigravity 插件") best = Math.max(best, 1);
+    else if (nativeSet.has(lbl)) best = Math.max(best, 2);
+    else best = Math.max(best, 3);
+  }
+  return best;
+}
+
+function annotateConflictRecommendations(rows) {
+  const byName = new Map();
+  for (const r of rows) {
+    if (!r.conflict) continue;
+    if (!byName.has(r.name)) byName.set(r.name, []);
+    byName.get(r.name).push(r);
+  }
+  for (const variants of byName.values()) {
+    const ranked = [...variants].sort((a, b) => {
+      if (a.version && b.version) {
+        const cmp = compareSemverLoose(b.version, a.version);
+        if (cmp !== 0) return cmp;
+      }
+      const ta = Date.parse(a.updatedAt || "") || 0;
+      const tb = Date.parse(b.updatedAt || "") || 0;
+      if (Math.abs(tb - ta) >= 60_000) return tb - ta;
+      const pa = sourcePriorityTier(a.sourceLabels);
+      const pb = sourcePriorityTier(b.sourceLabels);
+      if (pb !== pa) return pb - pa;
+      return (b.bundleBytes || 0) - (a.bundleBytes || 0);
+    });
+    const top = ranked[0];
+    const second = ranked[1];
+    let reason = "";
+    let ambiguous = false;
+    if (top && second) {
+      if (top.version && second.version && compareSemverLoose(top.version, second.version) > 0) {
+        reason = `版本号较新 (v${top.version.replace(/^v/i, "")})`;
+      } else {
+        const t1 = Date.parse(top.updatedAt || "") || 0;
+        const t2 = Date.parse(second.updatedAt || "") || 0;
+        if (t1 - t2 >= 60_000) {
+          reason = "文件更新时间较新";
+        } else {
+          const p1 = sourcePriorityTier(top.sourceLabels);
+          const p2 = sourcePriorityTier(second.sourceLabels);
+          if (p1 > p2) {
+            reason = p1 === 3 ? "用户自定义目录优先" : "Agent 原生目录优先于插件副本";
+          } else {
+            ambiguous = true;
+            reason = "时间接近且同级来源，请比对确认";
+          }
+        }
+      }
+    }
+    for (const v of variants) {
+      v.recommended = !ambiguous && v === top;
+      v.recommendAmbiguous = ambiguous;
+      if (v === top) v.recommendReason = reason;
+    }
+  }
 }
 
 async function filesInSkillDir(dir, signal) {
@@ -292,6 +378,7 @@ async function scan(roots, { signal, home = os.homedir(), progress } = {}) {
         const digest = await digestDirectory(skillDir, signal);
         records.push({
           name: meta.name,
+          ...(meta.version ? { version: meta.version } : {}),
           description: meta.description,
           preview: meta.preview,
           sha256: digest.sha256,
@@ -334,6 +421,7 @@ async function scan(roots, { signal, home = os.homedir(), progress } = {}) {
     if (!existing) {
       groups.set(k, {
         name: rec.name,
+        ...(rec.version ? { version: rec.version } : {}),
         description: rec.description,
         preview: rec.preview,
         sha256: rec.sha256,
@@ -356,7 +444,8 @@ async function scan(roots, { signal, home = os.homedir(), progress } = {}) {
   for (const g of rows) {
     g.conflict = rows.some((other) => other !== g && other.name === g.name && other.sha256 !== g.sha256);
   }
-  rows.sort((a, b) => Number(b.conflict) - Number(a.conflict) || a.name.localeCompare(b.name) || a.sha256.localeCompare(b.sha256));
+  annotateConflictRecommendations(rows);
+  rows.sort((a, b) => Number(b.conflict) - Number(a.conflict) || a.name.localeCompare(b.name) || Number(Boolean(b.recommended)) - Number(Boolean(a.recommended)) || a.sha256.localeCompare(b.sha256));
   report("扫描完成");
   return rows;
 }
@@ -435,6 +524,7 @@ async function adopt(rows, home) {
     adopted.push({
       name: finalName,
       originalName: row.name,
+      ...(row.version ? { version: row.version } : {}),
       description: row.description || "",
       preview: row.preview || "",
       sha256: digest.sha256,
@@ -631,6 +721,329 @@ async function sync(payload, home) {
   return { ok: true, receipt, operations, changes };
 }
 
+async function diffSkillFiles(payload = {}) {
+  const leftPath = path.resolve(String(payload.leftPath || ""));
+  const rightPath = path.resolve(String(payload.rightPath || ""));
+  if (path.basename(leftPath).toLowerCase() !== "skill.md" || path.basename(rightPath).toLowerCase() !== "skill.md") {
+    throw Error("仅支持对比 SKILL.md 文件");
+  }
+  const [stL, stR] = await Promise.all([fs.lstat(leftPath), fs.lstat(rightPath)]);
+  if (!stL.isFile() || stL.isSymbolicLink() || !stR.isFile() || stR.isSymbolicLink()) {
+    throw Error("待对比的 SKILL.md 必须是普通文件");
+  }
+  if (stL.size > 2 * 1024 * 1024 || stR.size > 2 * 1024 * 1024) {
+    throw Error("SKILL.md 超过 2 MiB 预览上限");
+  }
+  const [leftRaw, rightRaw] = await Promise.all([fs.readFile(leftPath, "utf8"), fs.readFile(rightPath, "utf8")]);
+  const leftLines = leftRaw.replace(/\r\n/g, "\n").split("\n");
+  const rightLines = rightRaw.replace(/\r\n/g, "\n").split("\n");
+  const maxLines = Math.max(leftLines.length, rightLines.length);
+  const rows = [];
+  let diffCount = 0;
+  for (let i = 0; i < Math.min(maxLines, 400); i++) {
+    const l = leftLines[i];
+    const r = rightLines[i];
+    const same = l === r;
+    if (!same) diffCount++;
+    rows.push({
+      line: i + 1,
+      left: l ?? "",
+      right: r ?? "",
+      same,
+    });
+  }
+  return {
+    leftPath,
+    rightPath,
+    leftTotalLines: leftLines.length,
+    rightTotalLines: rightLines.length,
+    diffCount,
+    truncated: maxLines > 400,
+    rows,
+  };
+}
+
+// --- Cross-Agent MCP Server Discovery & Atomic Sync ---
+const MCP_JSON_AGENTS = {
+  "claude-code": {
+    label: "Claude Code",
+    file: (home) => path.join(home, ".claude.json"),
+    display: "~/.claude.json",
+  },
+  antigravity: {
+    label: "Antigravity",
+    file: (home) => path.join(home, ".gemini", "antigravity", "mcp_config.json"),
+    display: "~/.gemini/antigravity/mcp_config.json",
+  },
+  cursor: {
+    label: "Cursor",
+    file: (home) => path.join(home, ".cursor", "mcp.json"),
+    display: "~/.cursor/mcp.json",
+  },
+  workbuddy: {
+    label: "WorkBuddy",
+    file: (home) => path.join(home, ".workbuddy", "mcp.json"),
+    display: "~/.workbuddy/mcp.json",
+  },
+};
+
+function redactEnvPreview(envObj) {
+  if (!envObj || typeof envObj !== "object") return undefined;
+  const out = {};
+  for (const [k, v] of Object.entries(envObj)) {
+    const s = String(v ?? "");
+    const sensitive = /key|token|secret|password|auth|credential/i.test(k) || /^sk-[a-z0-9_-]{10,}/i.test(s);
+    out[k] = sensitive ? (s.length > 6 ? `${s.slice(0, 3)}•••${s.slice(-2)}` : "•••") : s;
+  }
+  return out;
+}
+
+function normalizeMcpSpec(spec) {
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) return null;
+  const clean = {};
+  if (typeof spec.command === "string" && spec.command.trim()) clean.command = spec.command.trim();
+  if (Array.isArray(spec.args)) clean.args = spec.args.map(String);
+  if (typeof spec.url === "string" && spec.url.trim()) clean.url = spec.url.trim();
+  if (typeof spec.serverUrl === "string" && spec.serverUrl.trim()) clean.serverUrl = spec.serverUrl.trim();
+  if (typeof spec.type === "string" && spec.type.trim()) clean.type = spec.type.trim();
+  if (spec.env && typeof spec.env === "object" && !Array.isArray(spec.env)) {
+    const env = {};
+    for (const [k, v] of Object.entries(spec.env)) {
+      if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") env[k] = String(v);
+    }
+    if (Object.keys(env).length) clean.env = env;
+  }
+  if (!clean.command && !clean.url && !clean.serverUrl) return null;
+  return clean;
+}
+
+function mcpSpecFingerprint(spec) {
+  return crypto.createHash("sha256").update(JSON.stringify(spec)).digest("hex").slice(0, 12);
+}
+
+async function readAgentMcpMap(agent, home = os.homedir()) {
+  const def = MCP_JSON_AGENTS[agent];
+  if (!def) return { filePath: "", exists: false, doc: {}, servers: {} };
+  const filePath = def.file(home);
+  try {
+    const st = await fs.lstat(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return { filePath, exists: false, doc: {}, servers: {} };
+    const raw = await fs.readFile(filePath, "utf8");
+    const doc = JSON.parse(raw);
+    const rawServers = doc && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers) ? doc.mcpServers : {};
+    const servers = {};
+    for (const [name, val] of Object.entries(rawServers)) {
+      const norm = normalizeMcpSpec(val);
+      if (norm) servers[name] = norm;
+    }
+    return { filePath, exists: true, rawBytes: Buffer.from(raw, "utf8"), doc, servers };
+  } catch {
+    return { filePath, exists: false, doc: {}, servers: {} };
+  }
+}
+
+async function mcpScan(home = os.homedir()) {
+  const agents = Object.keys(MCP_JSON_AGENTS);
+  const perAgent = {};
+  for (const a of agents) {
+    perAgent[a] = await readAgentMcpMap(a, home);
+  }
+  const serverMap = new Map();
+  for (const a of agents) {
+    for (const [name, spec] of Object.entries(perAgent[a].servers)) {
+      if (!serverMap.has(name)) {
+        serverMap.set(name, {
+          name,
+          transport: spec.url || spec.serverUrl ? "http/sse" : "stdio",
+          commandOrUrl: spec.command ? [spec.command, ...(spec.args || [])].join(" ").slice(0, 140) : (spec.url || spec.serverUrl || ""),
+          envPreview: redactEnvPreview(spec.env),
+          primaryAgent: a,
+          fingerprint: mcpSpecFingerprint(spec),
+          installedIn: [a],
+          conflict: false,
+        });
+      } else {
+        const entry = serverMap.get(name);
+        if (!entry.installedIn.includes(a)) entry.installedIn.push(a);
+        if (mcpSpecFingerprint(spec) !== entry.fingerprint) entry.conflict = true;
+      }
+    }
+  }
+  let hasLastBackup = false;
+  try {
+    await fs.access(path.join(rootDir(home), "mcp-backups", "last-backup.json"));
+    hasLastBackup = true;
+  } catch {
+    /* none */
+  }
+  return {
+    agents: agents.map((a) => ({
+      agent: a,
+      label: MCP_JSON_AGENTS[a].label,
+      display: MCP_JSON_AGENTS[a].display,
+      exists: perAgent[a].exists,
+      count: Object.keys(perAgent[a].servers).length,
+    })),
+    servers: [...serverMap.values()].sort((a, b) => a.name.localeCompare(b.name)),
+    hasLastBackup,
+  };
+}
+
+async function mcpPreview(payload = {}, home = os.homedir()) {
+  const bindings = Array.isArray(payload.bindings) ? payload.bindings : [];
+  const agents = Object.keys(MCP_JSON_AGENTS);
+  const perAgent = {};
+  for (const a of agents) perAgent[a] = await readAgentMcpMap(a, home);
+
+  // Authoritative spec per server name comes from an existing agent that defines it
+  const canonicalSpec = new Map();
+  for (const a of agents) {
+    for (const [name, spec] of Object.entries(perAgent[a].servers)) {
+      if (!canonicalSpec.has(name)) canonicalSpec.set(name, { spec, fromAgent: a });
+    }
+  }
+
+  const wantedByAgent = new Map(agents.map((a) => [a, new Set()]));
+  for (const b of bindings) {
+    if (wantedByAgent.has(b?.agent) && canonicalSpec.has(b?.server)) {
+      wantedByAgent.get(b.agent).add(b.server);
+    }
+  }
+
+  const changes = [];
+  for (const a of agents) {
+    const wanted = wantedByAgent.get(a);
+    const cur = perAgent[a].servers;
+    for (const name of wanted) {
+      const targetSpec = canonicalSpec.get(name).spec;
+      if (!cur[name]) {
+        changes.push({
+          agent: a,
+          agentLabel: MCP_JSON_AGENTS[a].label,
+          display: MCP_JSON_AGENTS[a].display,
+          server: name,
+          action: "add",
+        });
+      }
+    }
+    // Only remove servers managed in the current matrix if unchecked
+    for (const name of Object.keys(cur)) {
+      if (canonicalSpec.has(name) && !wanted.has(name)) {
+        changes.push({
+          agent: a,
+          agentLabel: MCP_JSON_AGENTS[a].label,
+          display: MCP_JSON_AGENTS[a].display,
+          server: name,
+          action: "remove",
+        });
+      }
+    }
+  }
+  return {
+    changes,
+    summary: {
+      add: changes.filter((c) => c.action === "add").length,
+      remove: changes.filter((c) => c.action === "remove").length,
+    },
+  };
+}
+
+async function mcpApply(payload = {}, home = os.homedir()) {
+  const bindings = Array.isArray(payload.bindings) ? payload.bindings : [];
+  const agents = Object.keys(MCP_JSON_AGENTS);
+  const perAgent = {};
+  for (const a of agents) perAgent[a] = await readAgentMcpMap(a, home);
+
+  const canonicalSpec = new Map();
+  for (const a of agents) {
+    for (const [name, spec] of Object.entries(perAgent[a].servers)) {
+      if (!canonicalSpec.has(name)) canonicalSpec.set(name, spec);
+    }
+  }
+  const wantedByAgent = new Map(agents.map((a) => [a, new Set()]));
+  for (const b of bindings) {
+    if (wantedByAgent.has(b?.agent) && canonicalSpec.has(b?.server)) {
+      wantedByAgent.get(b.agent).add(b.server);
+    }
+  }
+
+  const backupId = `mcp-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  const backupBase = path.join(rootDir(home), "mcp-backups", backupId);
+  await fs.mkdir(backupBase, { recursive: true });
+  const backupRecords = [];
+  let appliedChanges = 0;
+
+  for (const a of agents) {
+    const info = perAgent[a];
+    const wanted = wantedByAgent.get(a);
+    const prevDoc = info.doc && typeof info.doc === "object" && !Array.isArray(info.doc) ? { ...info.doc } : {};
+    const prevServers = prevDoc.mcpServers && typeof prevDoc.mcpServers === "object" && !Array.isArray(prevDoc.mcpServers)
+      ? { ...prevDoc.mcpServers }
+      : {};
+    let touched = false;
+    for (const name of wanted) {
+      if (!info.servers[name]) {
+        prevServers[name] = canonicalSpec.get(name);
+        touched = true;
+        appliedChanges++;
+      }
+    }
+    for (const name of Object.keys(info.servers)) {
+      if (canonicalSpec.has(name) && !wanted.has(name)) {
+        delete prevServers[name];
+        touched = true;
+        appliedChanges++;
+      }
+    }
+    if (!touched) continue;
+    const bakName = `${a}.json.bak`;
+    if (info.exists && info.rawBytes) {
+      await fs.writeFile(path.join(backupBase, bakName), info.rawBytes);
+    }
+    prevDoc.mcpServers = prevServers;
+    const nextBytes = Buffer.from(JSON.stringify(prevDoc, null, 2) + "\n", "utf8");
+    await fs.mkdir(path.dirname(info.filePath), { recursive: true });
+    const tmp = `${info.filePath}.kivo-tmp-${process.pid}-${Date.now()}`;
+    await fs.writeFile(tmp, nextBytes);
+    await fs.rename(tmp, info.filePath);
+    backupRecords.push({
+      agent: a,
+      filePath: info.filePath,
+      existed: info.exists,
+      backupFile: info.exists ? bakName : null,
+      beforeSha256: info.exists && info.rawBytes ? crypto.createHash("sha256").update(info.rawBytes).digest("hex") : null,
+      afterSha256: crypto.createHash("sha256").update(nextBytes).digest("hex"),
+    });
+  }
+
+  if (!backupRecords.length) {
+    await fs.rm(backupBase, { recursive: true, force: true }).catch(() => {});
+    return { ok: true, changed: 0 };
+  }
+  const manifest = { backupId, createdAt: new Date().toISOString(), files: backupRecords };
+  await fs.writeFile(path.join(backupBase, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+  await fs.writeFile(path.join(rootDir(home), "mcp-backups", "last-backup.json"), JSON.stringify(manifest, null, 2), "utf8");
+  return { ok: true, changed: appliedChanges, backupId };
+}
+
+async function mcpRollback(home = os.homedir()) {
+  const lastFile = path.join(rootDir(home), "mcp-backups", "last-backup.json");
+  const last = JSON.parse(await fs.readFile(lastFile, "utf8"));
+  const backupBase = path.join(rootDir(home), "mcp-backups", last.backupId);
+  for (const f of last.files || []) {
+    if (!f.existed) {
+      await fs.rm(f.filePath, { force: true });
+    } else {
+      const bakBytes = await fs.readFile(path.join(backupBase, f.backupFile));
+      const tmp = `${f.filePath}.kivo-tmp-${process.pid}-${Date.now()}`;
+      await fs.writeFile(tmp, bakBytes);
+      await fs.rename(tmp, f.filePath);
+    }
+  }
+  await fs.rm(lastFile, { force: true }).catch(() => {});
+  return { ok: true, restored: (last.files || []).length };
+}
+
 module.exports = {
   CANONICAL_TARGETS,
   AGENT_LABELS,
@@ -657,4 +1070,11 @@ module.exports = {
     return tx.rollback(input, key);
   }),
   lastReceipt: (home = os.homedir()) => tx.run(home, tx.lastReceipt),
+  diffSkillFiles,
+  annotateConflictRecommendations,
+  compareSemverLoose,
+  mcpScan,
+  mcpPreview,
+  mcpApply,
+  mcpRollback,
 };

@@ -284,7 +284,7 @@ export function UpdateStrip() {
                   : countdown
                     ? `${seconds} 秒后自动安装并重启`
                     : offlineWait
-                      ? "更新已就绪 · 主控未连接"
+                      ? "更新已就绪 · 关联设备暂未连接"
                       : "更新已就绪 · 等待活跃任务完成"}
               </h2>
               <p className="update-modal-sub">
@@ -293,7 +293,7 @@ export function UpdateStrip() {
                   : countdown
                     ? "更新包已通过 SHA-256 与签名校验；若有新任务进入审批或运行，倒计时会自动暂停。"
                     : offlineWait
-                      ? "更新包已通过校验并缓存在本机，当前仅因未连接到远程主控而暂停。若确认本机空闲且无需等待主控重连，可直接立即安装。"
+                      ? "更新包已通过校验并缓存在本机，当前仅因对等控制面离线而暂停。若确认本机空闲，可直接立即安装。"
                       : message || "检测到当前仍有运行中的任务或待审批项，将在任务安全结束后自动开始安装。"}
               </p>
               <div className="update-progress-box">
@@ -312,7 +312,7 @@ export function UpdateStrip() {
                         : countdown
                           ? "校验通过 · 准备重启"
                           : offlineWait
-                            ? "本机空闲 · 仅等待主控重连"
+                            ? "本机空闲 · 可立即安装"
                             : "任务守护中 · 不中断执行"}
                     </span>
                   </strong>
@@ -341,7 +341,7 @@ export function UpdateStrip() {
                       后台等待
                     </button>
                     <button type="button" className="btn primary" disabled={pending} onClick={() => void action("install-offline")}>
-                      跳过主控检查，立即安装
+                      跳过等待，立即安装
                     </button>
                   </>
                 ) : (
@@ -384,7 +384,7 @@ export function UpdateStrip() {
   const title = downloading
     ? `${message || "正在下载"} · ${pct}%`
     : offlineWait
-      ? "更新已就绪 · 等待主控恢复"
+      ? "更新已就绪 · 本机空闲可立即安装"
       : waiting
         ? "更新已就绪 · 等待任务完成"
         : countdown

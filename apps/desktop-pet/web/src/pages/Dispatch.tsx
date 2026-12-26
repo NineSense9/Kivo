@@ -170,7 +170,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const ruleError = !rule ? "" : !canCheck ? "该执行端暂不支持核验" :
     !workspace.trim() ? "请先选择工作目录" :
     auto && !canAuto ? "自动保存需要两端都升级到 0.5.9" :
-    collect && !canCollect ? "请确认主控已解锁、设备在线并已配对" :
+    collect && !canCollect ? "请确认本机控制面在线、目标设备在线并已关联" :
     collect && collectionHint(rule.output) ? collectionHint(rule.output) :
     !validFilename(rule.output) || (rule.source!==undefined && !validFilename(rule.source))
       ? "请填写工作区内的相对文件路径" :
@@ -312,7 +312,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const duplicate=!!submitted&&submitted===fingerprint;
   const unavailable=!isDemo&&!isTargetLocal&&(link.cloud!=="online"||deliveryMode==="error");
   const preview = useMemo(() => {
-    if(unavailable)return {tone:"err" as const,outcome:"暂不可派发",text:"请在派发记录中检查主控连接与存储状态。"};
+    if(unavailable)return {tone:"err" as const,outcome:"暂不可派发",text:"请在派发记录中检查本机控制面连接与存储状态。"};
     if(duplicate)return {tone:"info" as const,outcome:"已提交",text:"请先核对派发记录或审批状态。"};
     if (!chosenNode && intended?.node.online) return { tone:"warn" as const, outcome:unavailableLabel(intended.adapter), text:targetStatus(undefined, false, intended) };
     if (!chosenNode) return { tone: "warn" as const, outcome: "尚未选择设备", text: "请选择支持派发的目标设备。" };
@@ -327,7 +327,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
         outcome: "将被拦截",
         text: "当前为「只读观察」模式，所有远程派活都会被拒绝。",
       };
-    if(policy.mode)return {tone:"info" as const,outcome:policy.mode==="strict"?"请求批准":policy.mode==="smart"?"智能守护":"完全访问",text:"按主控与执行设备中更严格的策略处理。"};
+    if(policy.mode)return {tone:"info" as const,outcome:policy.mode==="strict"?"请求批准":policy.mode==="smart"?"智能守护":"完全访问",text:"按发起设备与目标设备中更严格的策略处理。"};
     const wl = policy.workspaceWhitelist;
     const inWl =
       wl.length === 0 ||
@@ -347,12 +347,12 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
       return {
         tone: "warn" as const,
         outcome: "离线排队",
-        text: deliveryMode==="disk"?"排队期间，主控会将任务正文以明文保存在本机，重连后复核设备和权限。":"仅在主控内存中排队，主控重启后会丢失。",
+        text: deliveryMode==="disk"?"排队期间，本机控制面会将任务正文以明文保存在本地，重连后复核设备和权限。":"仅在内存中排队，后台重启后会丢失。",
       };
     if (writing || check!=="off") return {tone:"warn" as const,outcome:"需逐次审批",text:"请在审批中心核对设备、目录和指令。"};
     if (!isTargetLocal && policy.tier === "copilot")
       return { tone: "warn" as const, outcome: "可能需审批", text: "跨设备派发默认需要人工审批。" };
-    return { tone: "ok" as const, outcome: "等待下发", text: "实际执行与审批以主控端和目标节点的检查结果为准。" };
+    return { tone: "ok" as const, outcome: "等待下发", text: "实际执行与审批以发起端和目标设备的检查结果为准。" };
   }, [policy, workspace, chosenNode, intended, isTargetLocal, deliveryMode, unavailable, duplicate, missingDir, writing,ruleError,check,review]);
 
   const submit = async () => {
@@ -559,7 +559,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 <input
                   className="composer-ws-input mono"
                   readOnly={locked}
-                  placeholder="可选，点右侧选择或拖入文件夹"
+                  placeholder="可选，点右侧选择目录"
                   value={workspace}
                   onChange={(e) => setWorkspace(e.target.value)}
                 />
@@ -660,8 +660,8 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 title="保留任务正文，移除核验和取回要求">取消交付要求</button>
             </div>
           )}
-          {(canLean||lean)&&<label className="pilot-mode"><input type="checkbox" disabled={busy} checked={lean} onChange={e=>setLean(e.target.checked)}/>
-            轻量执行模式 <small>{canLean?"本次禁用 MCP、应用与插件，保留工作区工具。需指定目录并审批。":"此节点不支持，请关闭或切换目标。"}</small></label>}
+          {(canLean||lean)&&<label className="pilot-mode composer-lean-mode"><input type="checkbox" disabled={busy} checked={lean} onChange={e=>setLean(e.target.checked)}/>
+            <span>轻量执行模式</span> <small>{canLean?"本次禁用 MCP、应用与插件，保留工作区工具。需指定目录并审批。":"此节点不支持，请关闭或切换目标。"}</small></label>}
           {supportsAccess && (
             <div className="exec-access">
               <span><ShieldCheck size={14}/> 执行权限</span>
@@ -705,7 +705,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 {canCollect && !collect && !ruleError && collectionHint(rule.output) && <p className="warn">{collectionHint(rule.output)}</p>}
                 {(canCollect || collect) && <label className="collect-choice">
                   <input type="checkbox" checked={collect} disabled={busy || (!collect && !!collectionHint(rule.output))} onChange={e=>setCollect(e.target.checked)}/>
-                  允许主控取回文件
+                  允许取回文件到本机
                   <span>完成后 30 分钟内 · ≤ 4 MiB</span>
                 </label>}
                 {delivery?.suggestAuto && collect && !auto && <p className="auto-intent" role="status">
@@ -714,11 +714,11 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 {collect && (canAuto||auto) && <label className="collect-choice fc-opt-in">
                   <input type="checkbox" checked={auto} disabled={busy} onChange={e=>setAuto(e.target.checked)}/>
                   核验后自动取回
-                  <span>主控 · 下载 / Kivo · 按任务分开保存</span>
+                  <span>本机 · 下载 / Kivo · 按任务分开保存</span>
                 </label>}
-                {collect && <p>{auto ? "主控后台会在首次核验通过后保存一份。请保持两端后台运行，保存失败可在文件中心手动取回。" :
+                {collect && <p>{auto ? "本机后台会在首次核验通过后自动保存一份。请保持两端后台运行，保存失败可在文件中心手动取回。" :
                   "在文件中心手动取回。授权到期或后台重启后，可重新申请 30 分钟。"}</p>}
-                {!isTargetLocal && !canCollect && !collect && <p>取回文件需在主控电脑解锁，双方升级至 0.5.5 后选择已配对的在线设备。</p>}
+                {!isTargetLocal && !canCollect && !collect && <p>取回文件需两端均已关联在线且支持加密取回通道。</p>}
               </div>}
               </div>
             </details>
@@ -846,7 +846,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                   {preview.tone === "err" ? <ShieldAlert /> : <ShieldCheck />}
                 </span>
                 <div>
-                  <div className="flight-step-name">主控权限</div>
+                  <div className="flight-step-name">权限策略</div>
                   <div className="flight-step-sub">
                     {policy?.tier === "observer" ? "只读模式将拦截所有写入与派活" : "校验权限档位与目录白名单"}
                   </div>
@@ -873,7 +873,7 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
                 </span>
                 <div>
                   <div className="flight-step-name">{preview.outcome}</div>
-                  <div className="flight-step-sub">{rule ? (collect ? auto ? "核验通过后自动保存到主控的下载文件夹" : "核验通过后，在主控的任务中心取回文件" : "任务结束后自动核验指定文件") : writing?"工作区写入需经本次审批，拒绝策略优先":"是否触发审批取决于生效的权限规则"}</div>
+                  <div className="flight-step-sub">{rule ? (collect ? auto ? "核验通过后自动保存到本机的下载文件夹" : "核验通过后，在本机的文件中心取回文件" : "任务结束后自动核验指定文件") : writing?"工作区写入需经本次审批，拒绝策略优先":"是否触发审批取决于生效的权限规则"}</div>
                 </div>
               </div>
             </div>

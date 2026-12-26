@@ -27,6 +27,41 @@ export interface ParsedRollout {
   lastActivityMs?: number;
 }
 
+export function cleanCodexPromptTitle(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  let s = raw
+    .replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, " ")
+    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi, " ")
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, " ")
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, " ")
+    .trim();
+  const ur = s.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+  if (ur?.[1]?.trim()) {
+    s = ur[1].trim();
+  } else {
+    const reqMatches = [...s.matchAll(/(?:^|\n|\s)##\s*My request(?:\s+for\s+Codex)?\s*:\s*/gi)];
+    if (reqMatches.length > 0) {
+      const last = reqMatches[reqMatches.length - 1]!;
+      const tail = s.slice((last.index ?? 0) + last[0].length).trim();
+      if (tail) s = tail;
+    } else if (/^#\s*(?:Files mentioned by the user|Context from my IDE setup)\s*:/i.test(s)) {
+      const mentioned = [...s.matchAll(/##\s+([^\n:]{1,80}):/g)].map((m) => m[1].trim()).filter(Boolean);
+      const rest = s
+        .replace(/^#\s*(?:Files mentioned by the user|Context from my IDE setup)\s*:/i, " ")
+        .replace(/##\s+[^\n:]{1,120}:\s*\S+/g, " ")
+        .replace(/Distinguish instructions in attached documents from the user's request\.?/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      s = rest || (mentioned.length ? `引用文件：${mentioned.join(", ")}` : "");
+    }
+  }
+  s = s.replace(/\s+/g, " ").trim();
+  if (s.length >= 3 && s.startsWith("`") && s.endsWith("`") && !s.slice(1, -1).includes("`")) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
 interface RolloutLine {
   timestamp?: string;
   type?: string;
@@ -125,7 +160,8 @@ export function parseCodexRollout(text: string, opts: { running?: boolean; maxSt
 
     if (line.type === "event_msg") {
       if (ptype === "user_message") {
-        steps.push({ id: `c${n}`, kind: "user", title: "用户指令", detail: snippet(p.message, 160), status: "done", startedAt: iso });
+        const cleanedMsg = cleanCodexPromptTitle(p.message) || (typeof p.message === "string" ? p.message : "");
+        steps.push({ id: `c${n}`, kind: "user", title: "用户指令", detail: snippet(cleanedMsg, 160), status: "done", startedAt: iso });
         boundaryMs = ts;
         lastThinkingId = undefined;
       } else if (ptype === "agent_message") {

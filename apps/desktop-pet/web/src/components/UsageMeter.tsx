@@ -225,7 +225,7 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
     </div>}
     <section className="desk-pane meter-chart">
       <div className="meter-source" data-frozen={!!frozen}>
-        <span>{frozen?"已固定 "+clock(now):"实时"} · {history.mode==="sqlite"?(source==="local"?"本机历史 + 会话":"主控历史 + 会话"):"仅会话快照"}</span>
+        <span>{frozen?"已固定 "+clock(now):"实时"} · {history.mode==="sqlite"?(source==="local"?"本机账本 + 会话":"跨设备账本 + 会话"):"仅会话快照"}</span>
         <span>{covered} 台设备有记录</span>
         {coverage&&<span title="当前筛选内最早与最新记录，期间可能有缺口">记录时段 {coverage}</span>}
         {missing>0&&<button className="meter-missing" aria-pressed={chosen==="未上报"}
@@ -275,6 +275,6 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
         </table></div>}
       {count>limit && <button className="btn sm" onClick={()=>more(limit+60)}>显示更多</button>}
     </section>
-    <small className="meter-foot">本机与主控各保留近 30 天用量。Codex、Antigravity 与 Claude Code 分批补录本地日志。未手动设置单价的主流模型默认按官方参考价估算（可在右上角「模型单价」修改或关闭），仅作参考不代表实际账单。</small>
+    <small className="meter-foot">各关联设备均独立保留并同步近 30 天脱敏用量计数。Codex、Antigravity 与 Claude Code 分批补录本地日志。未手动设置单价的主流模型默认按官方参考价估算（可在右上角「模型单价」修改或关闭），仅作参考不代表实际账单。</small>
   </div>;
 }

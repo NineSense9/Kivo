@@ -18,7 +18,12 @@
 
 ---
 
-## Highlights (v0.8.2)
+## Highlights (v0.8.3)
+
+- **Cross-Device Skill Hub & MCP Sync, Global Agent Rules & UI Precision Polish (`v0.8.3`)**:
+  - **Skill Hub Batch Toolbar, Newest-First Conflict Resolution & Peer Bundle Sync**: Select-all / invert / unmanaged-only / Shift-range batch toolbar, 4-tier newest-version recommendation (`version > mtime > source tier`) with side-by-side `SKILL.md` diff modal, `"Updatable"` badges, HMAC-authenticated cross-device managed Skill bundle pull with `SHA-256` verification, and atomic **MCP Server cross-agent sync** (`Claude Code / Antigravity / Cursor / WorkBuddy`).
+  - **App-Wide Prompt Library Sync & 1-Click Global Agent Rules**: Automatic background peer sync for pre-existing local prompts, same-title variant preservation, and marker-bounded 1-click injection/rollback into `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.gemini/GEMINI.md`.
+  - **Session & UI Polish**: Strict UUID filtering eliminating Antigravity `tempmediaStorage` phantom sessions, Codex context-preamble title purification, WorkBuddy temp-folder collapsing, unified custom vector checkboxes, and zero legacy controller copy.
 
 - **De-Controllerized Symmetric Peer Mesh & DHCP Auto-Rediscovery (`v0.8.2`)**:
   - **Zero Single-Point-of-Failure**: Every desktop instance runs on its own local control plane + multi-peer uplink pool — powering off or sleeping *any* machine leaves every other machine 100% online with zero degraded banners or blocked software updates.

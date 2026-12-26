@@ -22,11 +22,13 @@ import {
 import { parseAntigravityTranscript, type ParsedTranscript } from "./transcript.js";
 
 const execFileAsync = promisify(execFile);
+const BRAIN_SESSION_UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-export { parseAntigravityTranscript, toolLabel } from "./transcript.js";
+export { parseAntigravityTranscript, toolLabel, extractUserText } from "./transcript.js";
 
 export interface AntigravityAdapterOptions {
   appDataDir?: string;
+  cliStorePath?: string;
   lsAddress?: string;
   csrfToken?: string;
   projectId?: string;
@@ -161,7 +163,11 @@ export class AntigravityAdapter implements AgentAdapter {
       process.env.ANTIGRAVITY_APP_DATA_DIR ??
       path.join(os.homedir(), ".gemini", "antigravity");
     this.maxSessions = options.maxSessions ?? 15;
-    this.cliStorePath = path.join(os.homedir(), ".kivo", "agy-cli-sessions.json");
+    this.cliStorePath =
+      options.cliStorePath ??
+      (options.appDataDir
+        ? path.join(options.appDataDir, "agy-cli-sessions.json")
+        : path.join(os.homedir(), ".kivo", "agy-cli-sessions.json"));
     this.loadCliSessions();
   }
 
@@ -320,7 +326,9 @@ export class AntigravityAdapter implements AgentAdapter {
         { pageSize: this.maxSessions, includeArchived: false }
       );
       if (apiResult?.conversations) {
-        sessions = apiResult.conversations.map((conv) => this.mapConversation(nodeId, conv));
+        sessions = apiResult.conversations
+          .map((conv) => this.mapConversation(nodeId, conv))
+          .filter((s) => BRAIN_SESSION_UUID_RE.test(s.sessionId));
       }
     }
     if (!sessions) sessions = await this.scanBrainDir(nodeId);
@@ -391,9 +399,39 @@ export class AntigravityAdapter implements AgentAdapter {
     }
   }
 
+  private async readHeadFirstUserTitle(sessionId: string): Promise<string | undefined> {
+    const file = this.transcriptPath(sessionId);
+    let fh: fsp.FileHandle | undefined;
+    try {
+      fh = await fsp.open(file, "r");
+      const buf = Buffer.alloc(24 * 1024);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+      if (bytesRead <= 0) return undefined;
+      const head = buf.subarray(0, bytesRead).toString("utf8");
+      for (const line of head.split(/\r?\n/)) {
+        if (!line.includes("USER_INPUT")) continue;
+        try {
+          const rec = JSON.parse(line) as { type?: string; content?: string };
+          if (rec.type === "USER_INPUT") {
+            const parsed = parseAntigravityTranscript(line, { running: false, maxSteps: 4 });
+            const u = parsed.steps.find((st) => st.kind === "user" && st.detail)?.detail;
+            if (u) return u.slice(0, 60);
+          }
+        } catch {
+          /* partial line */
+        }
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      await fh?.close().catch(() => {});
+    }
+    return undefined;
+  }
+
   private async enrichSessions(sessions: AgentSessionSnapshot[]): Promise<void> {
     const sorted = [...sessions].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-    const targets = new Set<AgentSessionSnapshot>(sorted.slice(0, 6));
+    const targets = new Set<AgentSessionSnapshot>(sorted.slice(0, this.maxSessions));
     for (const s of sessions) if (s.state === "running") targets.add(s);
 
     await Promise.all(
@@ -410,8 +448,13 @@ export class AntigravityAdapter implements AgentAdapter {
         if (activeSub > 0) s.activeSubagents = activeSub;
         if (s.state === "running") s.tokPerSec = parsed.metrics.lastTokPerSec;
         if (s.title.startsWith("Antigravity ") || s.title.startsWith("Conversation ")) {
-          const firstUser = parsed.steps.find((st) => st.kind === "user" && st.detail);
-          if (firstUser?.detail) s.title = firstUser.detail.slice(0, 60);
+          const firstUser = parsed.steps.find((st) => st.kind === "user" && st.detail)?.detail;
+          if (firstUser) {
+            s.title = firstUser.slice(0, 60);
+          } else {
+            const headTitle = await this.readHeadFirstUserTitle(s.sessionId);
+            if (headTitle) s.title = headTitle;
+          }
         }
       })
     );
@@ -991,9 +1034,14 @@ export class AntigravityAdapter implements AgentAdapter {
       const entries = await fsp.readdir(brainDir, { withFileTypes: true });
       const now = Date.now();
       for (const entry of entries.slice(0, 50)) {
-        if (!entry.isDirectory()) continue;
-        const st = await fsp.stat(path.join(brainDir, entry.name));
-        if (now - st.mtimeMs <= withinMs) return true;
+        if (!entry.isDirectory() || !BRAIN_SESSION_UUID_RE.test(entry.name)) continue;
+        const transcript = this.transcriptPath(entry.name);
+        try {
+          const st = await fsp.stat(transcript);
+          if (st.isFile() && now - st.mtimeMs <= withinMs) return true;
+        } catch {
+          /* ignore non-transcript dirs */
+        }
       }
     } catch {
       return false;
@@ -1007,20 +1055,21 @@ export class AntigravityAdapter implements AgentAdapter {
 
     try {
       const entries = await fsp.readdir(brainDir, { withFileTypes: true });
-      const stats = await Promise.all(
+      const rawStats = await Promise.all(
         entries
-          .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+          .filter((e) => e.isDirectory() && BRAIN_SESSION_UUID_RE.test(e.name))
           .map(async (e) => {
             const transcript = this.transcriptPath(e.name);
-            let mtimeMs = 0;
             try {
-              mtimeMs = (await fsp.stat(transcript)).mtimeMs;
+              const st = await fsp.stat(transcript);
+              if (!st.isFile()) return null;
+              return { id: e.name, mtimeMs: st.mtimeMs, hasTranscript: true };
             } catch {
-              mtimeMs = (await fsp.stat(path.join(brainDir, e.name))).mtimeMs;
+              return null;
             }
-            return { id: e.name, mtimeMs };
           })
       );
+      const stats = rawStats.filter((x): x is { id: string; mtimeMs: number; hasTranscript: boolean } => x !== null);
 
       stats.sort((a, b) => b.mtimeMs - a.mtimeMs);
       const now = Date.now();

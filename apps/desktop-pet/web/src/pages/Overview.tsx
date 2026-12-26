@@ -9,7 +9,7 @@ import { activityFor } from "../lib/activity";
 import type { AgentGroup } from "../lib/aggregate";
 import { STATE_META } from "../lib/agents";
 import { fmtNum, fmtTps, relTime } from "../lib/format";
-import { sessionDisplayTitle } from "../lib/settings";
+import { isExperimentWorkspacePath, sessionDisplayTitle } from "../lib/settings";
 import { useKivo } from "../lib/store";
 
 
@@ -41,6 +41,7 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<Scope>("all");
   const [limit, setLimit] = useState(20);
+  const [hideExp, setHideExp] = useState(() => localStorage.getItem("kivo.sessions.hideTestDirs") === "1");
   const [showEvents, setShowEvents] = useState(false);
   const selected = nodes.find(n => n.nodeId === nodeId);
   const visible = new Set(groups.map(g => g.type));
@@ -52,8 +53,11 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
     h.adapter.capabilities.l2Dispatch));
   const [sort,setSort]=useState("updated-desc");
   const prices=localPrices(), metric=sort.split("-")[0] as "updated"|"tokens"|"cost";
-  const scoped = groups.flatMap(g => g.sessions.map(s => ({ s, g, node: nodes.find(n => n.nodeId === s.nodeId) })))
-    .filter(row => !nodeId || row.s.nodeId === nodeId)
+  const allNodeSessions = groups.flatMap(g => g.sessions.map(s => ({ s, g, node: nodes.find(n => n.nodeId === s.nodeId) })))
+    .filter(row => !nodeId || row.s.nodeId === nodeId);
+  const expSessionCount = allNodeSessions.filter(row => isExperimentWorkspacePath(row.s.workspacePath)).length;
+  const scoped = allNodeSessions
+    .filter(row => !hideExp || !isExperimentWorkspacePath(row.s.workspacePath))
     .map(({s, g, node}) => {
       const title = sessionDisplayTitle(s, settings.sessionMeta);
       const state = node?.online ? s.state : "offline";
@@ -85,13 +89,9 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
           <button aria-label="会话列表" title="会话列表" aria-pressed={view === "list"} onClick={() => switchView("list")}><List /></button>
           <button aria-label="像素工位" title="像素工位" aria-pressed={view === "office"} onClick={() => switchView("office")}><LayoutGrid /></button>
         </div>
-        <button className="btn sm" onClick={() => navigate("/chat")} title="用自然语言或语音让 Kivo 调度跨机任务">
+        <button className="btn primary sm" onClick={() => navigate("/chat")} title="用自然语言或语音让 Kivo 调度跨机任务">
           <MessageSquareText />对话调度
         </button>
-        <button className="btn sm" disabled={view === "list" && !!nodeId && !target}
-          title={view === "list" && nodeId ? target ? "派发到 " + selected?.displayName : "当前设备没有可派发的 Agent" : "手动新建任务"}
-          onClick={() => navigate(view === "list" && selected && target ?
-            "/dispatch?" + new URLSearchParams({ agent: target.type, node: selected.nodeId }) : "/dispatch")}><Plus />新建任务</button>
       </header>
       <section className="pulse-strip" aria-label="全部设备概况">
         <button onClick={() => navigate("/devices")} title="管理设备">
@@ -206,6 +206,20 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
                 onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === "Escape") setQuery(""); }} />
               {query && <button aria-label="清空搜索" onClick={() => setQuery("")}><X /></button>}
             </div>
+            {expSessionCount > 0 && (
+              <button
+                type="button"
+                className={`btn sm${hideExp ? " primary" : " ghost"}`}
+                onClick={() => {
+                  const next = !hideExp;
+                  setHideExp(next);
+                  localStorage.setItem("kivo.sessions.hideTestDirs", next ? "1" : "0");
+                }}
+                title="隐藏或显示 test / Kivo-Test / R108D 等实验目录会话"
+              >
+                {hideExp ? `已隐藏实验 (${expSessionCount})` : `隐藏实验 (${expSessionCount})`}
+              </button>
+            )}
           </div>
           <div className="session-table">
             <div className="session-columns session-labels">

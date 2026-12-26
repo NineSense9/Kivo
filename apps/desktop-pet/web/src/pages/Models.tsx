@@ -352,7 +352,7 @@ export function Models() {
       {link.cloud !== "online" && (
         <div className="banner">
           <Plug />
-          <span className="grow">云端服务未连接：模型配置会先保存在本地，启动主控后点「设为当前」即可生效。</span>
+          <span className="grow">本地控制面暂未连接：模型配置会先保存在本机，服务就绪后点「设为当前」即可生效并自动同步至关联设备。</span>
         </div>
       )}
 

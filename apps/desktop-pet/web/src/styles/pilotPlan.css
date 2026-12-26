@@ -84,7 +84,12 @@
 .pilot-memory .input,.pilot-options .input,.pilot .desk-tools .input{min-width:0;width:100%}
 .pilot-shortcuts,.pilot-choice,.pilot-mode,.pilot-shortcuts button{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .pilot-shortcuts{margin:0 0 10px}
-.pilot-mode{font-size:13px;margin:14px 0;cursor:pointer}
+.pilot-mode{font-size:13px;margin:14px 0;cursor:pointer;line-height:1.45}
+.mission-box .pilot-mode,.composer-lean-mode,.composer .pilot-mode,.composer-card .pilot-mode{margin:0;padding:10px 18px;gap:8px;font-size:12px;color:var(--text-1);border-bottom:1px solid var(--line-1);background:rgba(10,13,20,0.12)}
+.mission-box .pilot-mode span,.composer-lean-mode span{font-weight:600;color:var(--text-1)}
+.mission-box .pilot-mode small,.composer-lean-mode small{font-size:12px;color:var(--text-2)}
+.app[data-surface="light"] .mission-box .pilot-mode,.app[data-surface="light"] .composer-lean-mode,[data-surface="light"] .composer .pilot-mode,[data-surface="light"] .composer-card .pilot-mode{background:rgba(15,23,42,0.02)}
+.mission-box > .exec-access,.mission-box .file-check summary,.mission-box .file-check .exec-access,.mission-box .pilot-review,.mission-box .exec-target{padding-inline:18px}
 .pilot-options{border-radius:12px;border:1px solid var(--line-2);padding:12px;margin-top:12px;font-size:13px}
 .pilot-choice,.pilot-shortcuts button{border-radius:8px;padding:7px 9px;font-size:12px;text-align:left;background:color-mix(in srgb,var(--text-1) 4%,transparent);overflow-wrap:anywhere}
 .pilot-choice span{color:var(--text-2)}

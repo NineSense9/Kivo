@@ -261,7 +261,7 @@ export function ExistingFiles(){
     <aside>
       {plan&&<section className="pull-pane pull-review" aria-label="取回审批">
         <h3><ShieldCheck size={17}/>取回审批</h3>
-        <p>{host(plan.nodeId)}{host(plan.nodeId)!==plan.nodeId?" · "+plan.nodeId:""} / {roots.find(r=>r.rootId===plan.rootId)?.label} <ArrowRight size={12}/> 主控 · 下载 / Kivo</p>
+        <p>{host(plan.nodeId)}{host(plan.nodeId)!==plan.nodeId?" · "+plan.nodeId:""} / {roots.find(r=>r.rootId===plan.rootId)?.label} <ArrowRight size={12}/> 本机 · 下载 / Kivo</p>
         {plan.files.map(f=><Proof key={f.fileRef} f={f}/>)}
         <div className="pull-timer"><span>确认剩余</span><time>{clock(remaining)}</time></div>
         <p>批准后最多传输 30 分钟。暂停或空闲满 10 分钟后需重新核对。撤销授权将立即阻止读取。</p>
@@ -272,7 +272,7 @@ export function ExistingFiles(){
       <section className="pull-pane">
         <h3><ArrowDownToLine size={17}/>取回记录 <small>最近 50 批</small></h3>
         {uncertain&&<p className="pull-warn">状态待核实，正在重新查询。请勿重复操作。</p>}
-        {!jobs.length&&<p><Monitor size={14}/> 核验成功后，文件将按批次保存到主控的「下载 / Kivo」。</p>}
+        {!jobs.length&&<p><Monitor size={14}/> 核验成功后，文件将按批次直接保存到当前操作电脑的「下载 / Kivo」文件夹。</p>}
         {jobs.map(j=><article key={j.transferId} className="pull-job" data-state={j.state}>
           <div className="pull-line"><strong>{j.files[0].name}{j.files.length>1?" 等 "+j.files.length+" 份":""}</strong>
             <b role="status">{labels[j.state]}</b></div>

@@ -312,7 +312,7 @@ function Delivered({ rows, openTask }: Props) {
     <div className="tk-blank fc-empty">
       <FolderOpen/>
       <b>还没有可查看的交付文件</b>
-      <p>新建任务时，在「交付文件」中勾选「允许主控取回文件」。通过核验的文件会显示在这里。</p>
+      <p>派发任务时，在「交付文件」中勾选「允许取回文件到本机」。通过核验的成果文件会显示在这里，也可在上方「取回已有文件」按授权目录直接跨机拉取。</p>
     </div>
   );
   return (

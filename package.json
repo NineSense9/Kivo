@@ -1,6 +1,6 @@
 {
   "name": "kivo",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "private": true,
   "description": "Calm multi-machine AI agent control plane and minimalist desktop companion",
   "type": "module",

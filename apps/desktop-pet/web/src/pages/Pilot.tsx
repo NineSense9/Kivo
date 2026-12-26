@@ -72,7 +72,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
     try{
       const res=await createHive(reviewDraft(reviewedPrompt(body,advice,protect),id,agent,dir,reviewer));
       if(res.ok && res.hive) navigate("/hive?id="+encodeURIComponent(res.hive.hiveId));
-      else setProblem(res.error||"无法保存草稿，请检查主控连接");
+      else setProblem(res.error||"无法保存草稿，请检查本地控制面连接");
     }finally{setCreating(false)}
   }
   const [lean,setLean]=useState(false);
@@ -343,7 +343,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
         <aside>
           <section className="desk-pane pilot-memory">
             <h2><OsIcon platform={node?.osPlatform||"win32"} />设备别名</h2>
-            <small>仅保存在当前主控，可用不同称呼指向同一设备</small>
+            <small>保存在本机，可用于语音通话或快捷调度时指代同一设备</small>
             <select className="input" aria-label="别名对应设备" value={owner} onChange={e=>setOwner(e.target.value)}>
               <option value="">选择设备</option>
               {nodes.filter(online).map(n=><option key={n.nodeId} value={n.nodeId}>{n.displayName}{n.displayName!==n.nodeId?" · "+n.nodeId:""}</option>)}

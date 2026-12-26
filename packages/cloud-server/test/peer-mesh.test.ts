@@ -538,3 +538,197 @@ test(
   },
 );
 
+
+test("v0.8.3 symmetric peer mesh: Prompt Library create/edit/tombstone sync + Cross-Device Skill Hub authenticated bundle pull with SHA-256 verification", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-peer-prompts-skills-"));
+  const dirA = path.join(tmpRoot, "a");
+  const dirB = path.join(tmpRoot, "b");
+  const skillsA = path.join(dirA, "skills-hub");
+  const skillsB = path.join(dirB, "skills-hub");
+  await fs.mkdir(skillsA, { recursive: true });
+  await fs.mkdir(skillsB, { recursive: true });
+
+  // Prepare a real multi-file managed Skill on Machine A ("NineSense")
+  const skillName = "thesis-format-guard";
+  const rel1 = "SKILL.md";
+  const rel1Bytes = Buffer.from("---\nname: thesis-format-guard\nversion: 1.4.0\ndescription: 毕业论文三线表与参考文献核验\n---\n检查所有图表与引用。\n", "utf8");
+  const rel2 = "scripts/verify.py";
+  const rel2Bytes = Buffer.from("print('verified ok')\n", "utf8");
+
+  const hash = crypto.createHash("sha256");
+  const sortedTestFiles = ([[rel1, rel1Bytes], [rel2, rel2Bytes]] as Array<[string, Buffer]>).sort((a, b) =>
+    a[0].localeCompare(b[0]),
+  );
+  for (const [r, b] of sortedTestFiles) {
+    hash.update(r);
+    hash.update("\0");
+    hash.update(b);
+    hash.update("\0");
+  }
+  const skillSha = hash.digest("hex");
+  const managedDirA = path.join(skillsA, "managed", `${skillName}-${skillSha.slice(0, 12)}`);
+  await fs.mkdir(path.join(managedDirA, "scripts"), { recursive: true });
+  await fs.writeFile(path.join(managedDirA, "SKILL.md"), rel1Bytes);
+  await fs.writeFile(path.join(managedDirA, "scripts", "verify.py"), rel2Bytes);
+  await fs.writeFile(
+    path.join(skillsA, "catalog.json"),
+    JSON.stringify(
+      [
+        {
+          name: skillName,
+          version: "1.4.0",
+          description: "毕业论文三线表与参考文献核验",
+          sha256: skillSha,
+          bundleBytes: rel1Bytes.length + rel2Bytes.length,
+          files: 2,
+          fileList: [rel1, rel2],
+          updatedAt: new Date().toISOString(),
+          adoptedAt: new Date().toISOString(),
+          managedPath: managedDirA,
+          sourceLabels: ["Codex"],
+        },
+      ],
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  let daemonA: KivoLocalDaemon | undefined;
+  let cloudA: KivoCloudServer | undefined;
+  let daemonB: KivoLocalDaemon | undefined;
+  let cloudB: KivoCloudServer | undefined;
+
+  try {
+    daemonA = new KivoLocalDaemon({
+      host: "127.0.0.1",
+      port: 0,
+      pollIntervalMs: 0,
+      nodeId: "ninesense-win32",
+      displayName: "NineSense",
+      nodeConfigFilePath: path.join(dirA, "node-config.json"),
+    });
+    const dAddrA = await daemonA.start();
+    cloudA = new KivoCloudServer({
+      host: "127.0.0.1",
+      port: 0,
+      managed: true,
+      skillsHubDir: skillsA,
+      configFilePath: path.join(dirA, "cloud-config.json"),
+      localDaemonUrl: `http://127.0.0.1:${dAddrA.port}`,
+      discoveryPort: false,
+    });
+    const cAddrA = await cloudA.start();
+    await daemonA.updateUplink({ cloudUrl: `ws://127.0.0.1:${cAddrA.port}/ws/node` });
+
+    daemonB = new KivoLocalDaemon({
+      host: "127.0.0.1",
+      port: 0,
+      pollIntervalMs: 0,
+      nodeId: "theresa-win32",
+      displayName: "Theresa",
+      nodeConfigFilePath: path.join(dirB, "node-config.json"),
+    });
+    const dAddrB = await daemonB.start();
+    cloudB = new KivoCloudServer({
+      host: "127.0.0.1",
+      port: 0,
+      managed: true,
+      skillsHubDir: skillsB,
+      configFilePath: path.join(dirB, "cloud-config.json"),
+      localDaemonUrl: `http://127.0.0.1:${dAddrB.port}`,
+      discoveryPort: false,
+    });
+    const cAddrB = await cloudB.start();
+    await daemonB.updateUplink({ cloudUrl: `ws://127.0.0.1:${cAddrB.port}/ws/node` });
+
+    const baseA = `http://127.0.0.1:${cAddrA.port}`;
+    const baseB = `http://127.0.0.1:${cAddrB.port}`;
+    await waitFor(() => cloudA!.getClusterSnapshot().visual.onlineNodes === 1, 4000);
+    await waitFor(() => cloudB!.getClusterSnapshot().visual.onlineNodes === 1, 4000);
+
+    const { code, sessionToken: tokA } = (await (
+      await fetch(`${baseA}/api/pairing/code`, { method: "POST" })
+    ).json()) as { code: string; sessionToken: string };
+    const { sessionToken: tokB } = (await (
+      await fetch(`${baseB}/api/peers/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targetUrl: baseA, code }),
+      })
+    ).json()) as { sessionToken: string };
+
+    await waitFor(() => cloudB!.getClusterSnapshot().visual.onlineNodes === 2, 6000);
+
+    // 1. Prompt Library peer sync: A pushes 2 prompts -> B receives them automatically!
+    const now = Date.now();
+    const putPromptsA = await fetch(`${baseA}/api/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokA}` },
+      body: JSON.stringify({
+        prompts: {
+          version: 1,
+          updatedAt: now,
+          items: [
+            { id: "p-humanize", title: "降AI味", body: "自然平实，不端架子。", category: "写作", star: true, version: 1, updatedAt: now },
+            { id: "p-doc-rule", title: "文档制作规范", body: "中文使用宋体，首行缩进2字符。", category: "写作", version: 1, updatedAt: now },
+          ],
+        },
+      }),
+    });
+    assert.equal(putPromptsA.status, 200);
+
+    await waitFor(() => (cloudB!.getClusterSnapshot().preferences.prompts?.items.length ?? 0) === 2, 4000, "B received A prompts");
+
+    // B edits p-doc-rule and tombstones p-humanize -> A converges without resurrection!
+    const editResB = await fetch(`${baseB}/api/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokB}` },
+      body: JSON.stringify({
+        prompts: {
+          version: 2,
+          updatedAt: now + 100,
+          items: [
+            { id: "p-humanize", title: "", body: "", version: 2, updatedAt: now + 100, deleted: true, deletedAt: now + 100 },
+            { id: "p-doc-rule", title: "文档制作规范", body: "中文使用宋体，英文 Times New Roman。", category: "写作", version: 2, updatedAt: now + 100 },
+          ],
+        },
+      }),
+    });
+    assert.equal(editResB.status, 200);
+
+    await waitFor(() => {
+      const items = cloudA!.getClusterSnapshot().preferences.prompts?.items ?? [];
+      const docRule = items.find((i) => i.id === "p-doc-rule");
+      const human = items.find((i) => i.id === "p-humanize");
+      return Boolean(docRule?.body.includes("Times New Roman") && human?.deleted === true);
+    }, 4000, "A converged with B prompt edit + tombstone");
+
+    // 2. Cross-Device Skill Hub Sync: B sees A's managed Skill in peerSkills and pulls full bundle with SHA-256 check!
+    await waitFor(() => (cloudB!.getClusterSnapshot().peerSkills?.length ?? 0) === 1, 4000, "B discovered A managed skill");
+    const shared = cloudB.getClusterSnapshot().peerSkills![0];
+    assert.equal(shared.name, skillName);
+    assert.equal(shared.sha256, skillSha);
+    assert.equal(shared.originDisplayName, "NineSense");
+
+    const pullRes = await fetch(`${baseB}/api/peers/skills/pull`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokB}` },
+      body: JSON.stringify({ peerId: shared.originPeerId, name: shared.name, sha256: shared.sha256 }),
+    });
+    assert.equal(pullRes.status, 200);
+    const pullData = (await pullRes.json()) as { ok: boolean; adoptedName: string; sha256: string };
+    assert.equal(pullData.ok, true);
+    assert.equal(pullData.sha256, skillSha);
+
+    const targetDirB = path.join(skillsB, "managed", `${skillName}-${skillSha.slice(0, 12)}`);
+    assert.deepEqual(await fs.readFile(path.join(targetDirB, "SKILL.md")), rel1Bytes);
+    assert.deepEqual(await fs.readFile(path.join(targetDirB, "scripts", "verify.py")), rel2Bytes);
+  } finally {
+    await daemonA?.stop();
+    await cloudA?.stop();
+    await daemonB?.stop();
+    await cloudB?.stop();
+    await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined);
+  }
+});

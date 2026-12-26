@@ -20,10 +20,10 @@ import {
   type DispatchTaskRequest,
   type SessionDetail,
 } from "@kivo/protocol";
-import { parseCodexRollout, type ParsedRollout } from "./rollout.js";
+import { parseCodexRollout, cleanCodexPromptTitle, type ParsedRollout } from "./rollout.js";
 import { readZstdTail } from "./zstd.js";
 
-export { parseCodexRollout } from "./rollout.js";
+export { parseCodexRollout, cleanCodexPromptTitle } from "./rollout.js";
 
 export interface CodexAdapterOptions {
   codexHome?: string;
@@ -98,7 +98,7 @@ export class CodexAdapter implements AgentAdapter {
             const id=String(row.id).toLowerCase(), n=Number(row.updated_at), ts=n<1e12?n*1000:n;
             const file=this.rolloutIndex.get(id);
             if(!file?.startsWith(path.join(this.codexHome,"sessions")+path.sep)|| !Number.isFinite(ts)||ts<=0||ts>8e15)return [];
-            return [{id,title:String(row.title||"").trim().replace(/\s+/g," ").slice(0,112),updatedAt:new Date(ts).toISOString()}];
+            return [{id,title:cleanCodexPromptTitle(String(row.title||"")).slice(0,112),updatedAt:new Date(ts).toISOString()}];
           });
       } finally { db.close(); }
     } catch { return []; } // absent SQLite, busy database or unknown schema
@@ -396,11 +396,12 @@ export class CodexAdapter implements AgentAdapter {
         for (const rec of sorted.slice(0, this.maxSessions)) {
           const id = rec.id ?? "unknown";
           if (this.managedRuns.has(id)) continue;
+          const cleanedIdxTitle = cleanCodexPromptTitle(rec.thread_name);
           results.push({
             sessionId: id,
             nodeId,
             adapterType: this.type,
-            title: rec.thread_name || `Codex ${id.slice(0, 8)}`,
+            title: cleanedIdxTitle || `Codex ${id.slice(0, 8)}`,
             state: "idle",
             updatedAt: rec.updated_at ?? new Date().toISOString(),
             metadata: { source: "session_index.jsonl" },
@@ -448,10 +449,11 @@ export class CodexAdapter implements AgentAdapter {
         const prevKnown = this.lastKnown.get(s.sessionId);
         const parsed = await this.loadRollout(s.sessionId, 1024 * 1024);
         if (!parsed) return;
-        if (/^Codex [\da-f]{8}$/i.test(s.title)) {
+        if (/^Codex [\da-f]{8}$/i.test(s.title) || /^#\s*(?:Files mentioned by the user|Context from my IDE setup)/i.test(s.title)) {
           const first=parsed.steps.find(step=>step.kind==="user"&&step.detail)?.detail;
-          s.title=prevKnown?.title && !/^Codex [\da-f]{8}$/i.test(prevKnown.title) ? prevKnown.title :
-            first?.replace(/\s+/g," ").trim().slice(0,80)||s.title;
+          const prevClean = prevKnown?.title ? cleanCodexPromptTitle(prevKnown.title) : "";
+          s.title=(prevClean && !/^Codex [\da-f]{8}$/i.test(prevClean)) ? prevClean :
+            cleanCodexPromptTitle(first).slice(0,80)||s.title;
         }
         s.usage = parsed.usage;
         s.state = parsed.inferredState;

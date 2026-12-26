@@ -45,7 +45,7 @@ export function Alerts() {
       {link.cloud !== "online" && (
         <div className="banner">
           <BellRing />
-          <span className="grow">告警由 Kivo 云端负责发送，请先启动云端服务（npm run dev:cloud 或 docker compose）。</span>
+          <span className="grow">本地控制面暂未连接，请在「派发记录与后台」确认本机后台服务已启动。</span>
         </div>
       )}
 

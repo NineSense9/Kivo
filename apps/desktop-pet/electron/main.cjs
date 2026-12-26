@@ -494,6 +494,11 @@ if (!app.requestSingleInstanceLock()) {
         return hub.sync(payload);
       }
       if (action === "rollback") return hub.rollback(payload?.receipt || payload || {});
+      if (action === "diff-skill") return hub.diffSkillFiles(payload);
+      if (action === "mcp-scan") return hub.mcpScan();
+      if (action === "mcp-preview") return hub.mcpPreview(payload);
+      if (action === "mcp-apply") return hub.mcpApply(payload);
+      if (action === "mcp-rollback") return hub.mcpRollback();
       throw Error("无效 Skill 操作");
     });
     ipcMain.handle("kivo:memory", async (event, action, payload) => {
@@ -502,6 +507,11 @@ if (!app.requestSingleInstanceLock()) {
       if (action === "get") return store.get();
       if (action === "save") return store.save(payload);
       if (action === "sync") return store.sync(payload);
+      if (action === "global-rules-status") return store.globalRulesStatus(payload);
+      if (action === "global-rules-preview") return store.globalRulesPreview(payload);
+      if (action === "global-rules-apply") return store.globalRulesApply(payload);
+      if (action === "global-rules-remove") return store.globalRulesRemove(payload);
+      if (action === "global-rules-rollback") return store.globalRulesRollback(payload);
       throw Error("无效备忘录操作");
     });
     ipcMain.handle("kivo:roots",async (event,action,id)=>{
@@ -510,7 +520,7 @@ if (!app.requestSingleInstanceLock()) {
       const roots=new FileRoots(path.join(require("node:os").homedir(),".kivo","node-config.json"));
       if(action==="remove")roots.remove(id);
       if(action==="add"){
-        const picked=await dialog.showOpenDialog(consoleWin,{title:"选择允许主控只读取回的文件夹",properties:["openDirectory"]});
+        const picked=await dialog.showOpenDialog(consoleWin,{title:"选择允许关联设备只读取回的文件夹",properties:["openDirectory"]});
         if(!picked.canceled){
           const dir=picked.filePaths[0];
           const decision=await dialog.showMessageBox(consoleWin,{title:"Kivo",type:"warning",buttons:["取消","允许读取"],defaultId:0,cancelId:0,

@@ -26,6 +26,77 @@ import { desktop } from "./desktop";
 import { deadlineAlert } from "./collect";
 import type { ReceiptResult } from "./taskRows";
 import { savePolicyTargets, type PolicySaveResult } from "./policySave";
+import {
+  mergePromptLibrary,
+  sanitizePromptLibrary,
+  type PromptLibraryDocument,
+} from "../../../../../packages/protocol/src/memory";
+
+const PROMPT_DOC_KEY = "kivo.prompts.doc.v1";
+const LEGACY_NOTES_KEY = "kivo.desk.notes";
+
+function readLocalPromptDocForSync(): PromptLibraryDocument {
+  try {
+    const raw = localStorage.getItem(PROMPT_DOC_KEY);
+    if (raw) {
+      const parsed = sanitizePromptLibrary(JSON.parse(raw) as PromptLibraryDocument);
+      if (parsed.items.length > 0 || parsed.version > 0) return parsed;
+    }
+  } catch {
+    /* fall through */
+  }
+  try {
+    const legacyRaw = localStorage.getItem(LEGACY_NOTES_KEY);
+    const legacy = legacyRaw ? (JSON.parse(legacyRaw) as Array<Record<string, unknown>>) : [];
+    if (Array.isArray(legacy) && legacy.length > 0) {
+      const now = Date.now();
+      const migrated = sanitizePromptLibrary({
+        version: 1,
+        updatedAt: now,
+        items: legacy.map((n, idx) => ({
+          id: typeof n?.id === "string" && n.id ? n.id : crypto.randomUUID(),
+          title: typeof n?.title === "string" ? n.title : "",
+          body: typeof n?.body === "string" ? n.body : "",
+          category: typeof n?.category === "string" ? n.category : undefined,
+          star: Boolean(n?.star),
+          version: 1,
+          updatedAt: now - idx,
+        })),
+      });
+      localStorage.setItem(PROMPT_DOC_KEY, JSON.stringify(migrated));
+      return migrated;
+    }
+  } catch {
+    /* ignore */
+  }
+  return { version: 0, updatedAt: 0, items: [] };
+}
+
+function writeLocalPromptDocFromSync(doc: PromptLibraryDocument): void {
+  try {
+    localStorage.setItem(PROMPT_DOC_KEY, JSON.stringify(doc));
+    const activeNotes = doc.items
+      .filter((x) => !x.deleted)
+      .map((x) => ({
+        id: x.id,
+        title: x.title,
+        body: x.body,
+        ...(x.category ? { category: x.category } : {}),
+        ...(x.star ? { star: true } : {}),
+      }));
+    localStorage.setItem(LEGACY_NOTES_KEY, JSON.stringify(activeNotes));
+    window.dispatchEvent(new CustomEvent("kivo:prompts-synced", { detail: { syncedAt: Date.now() } }));
+  } catch {
+    /* ignore */
+  }
+}
+
+function promptSyncFp(doc?: PromptLibraryDocument): string {
+  if (!doc) return "";
+  return JSON.stringify(
+    doc.items.map((x) => [x.id, x.version, x.updatedAt, Boolean(x.deleted), Boolean(x.star), x.category ?? "", x.title, x.body.length]),
+  );
+}
 
 type LinkState = "connecting" | "online" | "offline";
 
@@ -97,6 +168,7 @@ interface CloudSnapshot {
     companion?: { version: number; updatedAt: number; anchor?: string; recent: import("@kivo/protocol").Dialogue[] };
     prompts?: import("@kivo/protocol").PromptLibraryDocument;
   };
+  peerSkills?: PeerSharedSkillItem[];
   hives?: HiveSession[];
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
@@ -112,6 +184,24 @@ interface LocalSnapshot {
   policy?: PolicyConfig;
   cloudConnected?: boolean;
   recentEvents?: AgentEvent[];
+}
+
+export interface PeerSharedSkillItem {
+  name: string;
+  originalName?: string;
+  version?: string;
+  description: string;
+  preview?: string;
+  sha256: string;
+  bundleBytes?: number;
+  files?: number;
+  fileList?: string[];
+  updatedAt?: string;
+  adoptedAt?: string;
+  sourceLabels?: string[];
+  originPeerId?: string;
+  originNodeId?: string;
+  originDisplayName?: string;
 }
 
 export interface LlmProfileInput {
@@ -145,6 +235,9 @@ export interface KivoContextValue {
   cloudMemory?: import("@kivo/protocol").MemoryDocument;
   cloudCompanion?: import("@kivo/protocol").CompanionContext;
   cloudPrompts?: import("@kivo/protocol").PromptLibraryDocument;
+  peerSkills: PeerSharedSkillItem[];
+  notifySkillsChanged: () => Promise<void>;
+  pullPeerSkill: (item: { peerId?: string; originNodeId?: string; name: string; sha256: string; aliasName?: string }) => Promise<{ ok: boolean; adoptedName?: string; error?: string }>;
   authLocked: boolean;
   alertsConfigured?: CloudSnapshot["alertsConfigured"];
   link: { local: LinkState; cloud: LinkState };
@@ -535,6 +628,54 @@ export function KivoProvider({ children }: { children: ReactNode }) {
 
   const localNodeId = isDemo ? "studio-win32" : local?.node.nodeId;
   const policy = local?.policy ?? cloud?.policy;
+  const promptPushBusyRef = useRef(false);
+  const promptLastPushedRef = useRef("");
+
+  // App-wide background Prompt Library bidirectional sync:
+  // Ensures pre-upgrade or offline localStorage prompts automatically push to the local control plane
+  // (and out to paired peers) as soon as cloudToken is ready, even without visiting #/prompts.
+  useEffect(() => {
+    if (isDemo || cloudLink !== "online" || authLocked || !settings.cloudToken.trim() || !cloud) return;
+    const localDoc = readLocalPromptDocForSync();
+    const remoteDoc = cloud.preferences?.prompts;
+    if (!remoteDoc && localDoc.items.length === 0) return;
+
+    const merged = remoteDoc ? mergePromptLibrary(localDoc, remoteDoc) : localDoc;
+    const localFp = promptSyncFp(localDoc);
+    const remoteFp = promptSyncFp(remoteDoc);
+    const mergedFp = promptSyncFp(merged);
+
+    if (mergedFp !== localFp) {
+      writeLocalPromptDocFromSync(merged);
+    }
+    if (mergedFp !== remoteFp && mergedFp !== promptLastPushedRef.current && !promptPushBusyRef.current) {
+      promptPushBusyRef.current = true;
+      void fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/preferences`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", ...cloudHeaders },
+        body: JSON.stringify({ prompts: merged }),
+      })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const body = (await res.json().catch(() => ({}))) as { prompts?: PromptLibraryDocument };
+          if (body.prompts) {
+            const finalMerged = mergePromptLibrary(merged, body.prompts);
+            promptLastPushedRef.current = promptSyncFp(finalMerged);
+            if (promptLastPushedRef.current !== mergedFp) {
+              writeLocalPromptDocFromSync(finalMerged);
+            }
+          } else {
+            promptLastPushedRef.current = mergedFp;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          promptPushBusyRef.current = false;
+        });
+    } else if (mergedFp === remoteFp) {
+      promptLastPushedRef.current = mergedFp;
+    }
+  }, [isDemo, cloudLink, authLocked, settings.cloudUrl, settings.cloudToken, cloud, cloud?.preferences?.prompts, cloudHeaders]);
 
   const events = useMemo(() => {
     const merged = [...localEvents, ...(cloud?.majorEvents ?? [])];
@@ -804,7 +945,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     async (message: string) => {
       if (isDemo) return "演示模式仅支持本机指令。";
       if (cloudLink !== "online") {
-        return "Kivo 云端服务未连接。启动 `npm run dev:cloud` 后，就能用你自己配置的模型和我对话。";
+        return "Kivo 本地控制面暂未就绪，请稍候或在「派发记录与后台」检查后台服务状态。";
       }
       const r = await jsonFetch<{ reply?: string; error?: string }>(`${settings.cloudUrl}/api/chat`, { method: "POST", headers: cloudHeaders, body: JSON.stringify({ message }) }, 60000);
       return r.reply ?? r.error ?? "（无回复）";
@@ -819,7 +960,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (cloudLink !== "online") {
-        const msg = "Kivo 云端服务未连接。启动 `npm run dev:cloud` 后，就能用你自己配置的模型和我对话。";
+        const msg = "Kivo 本地控制面暂未就绪，请稍候或在「派发记录与后台」检查后台服务状态。";
         onEvent({ type: "token", text: msg });
         onEvent({ type: "done", reply: msg, actions: [] });
         return;
@@ -1004,7 +1145,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
 
   const testModel = useCallback(
     async (p: LlmProfileInput) => {
-      if (cloudLink !== "online") return { ok: false, error: "云端服务未连接（npm run dev:cloud）" };
+      if (cloudLink !== "online") return { ok: false, error: "本地控制面暂未连接" };
       return jsonFetch<{ ok: boolean; firstTokenMs?: number; sample?: string; error?: string }>(
         `${settings.cloudUrl}/api/llm/test`,
         { method: "POST", body: JSON.stringify({ llm: p }) },
@@ -1271,7 +1412,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       workers?: Array<Partial<HiveWorkerTask>>;
       autoPlan?: boolean;
     }) => {
-      if (cloudLink !== "online") return { ok: false, error: "云端控制面未在线，请先启动或连接主控端" };
+      if (cloudLink !== "online") return { ok: false, error: "本地控制面暂未在线，请检查本机后台服务状态" };
       try {
         const data = await jsonFetch<{ ok?: boolean; hive?: HiveSession; error?: string }>(
           `${settings.cloudUrl}/api/hives`,
@@ -1600,6 +1741,36 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     [isDemo, localLink, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders,localNodeId,cloud]
   );
 
+  const notifySkillsChanged = useCallback(async () => {
+    if (isDemo || cloudLink !== "online" || !settings.cloudToken.trim()) return;
+    await fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/skills/notify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...cloudHeaders },
+      body: "{}",
+    }).catch(() => {});
+  }, [isDemo, cloudLink, settings.cloudUrl, settings.cloudToken, cloudHeaders]);
+
+  const pullPeerSkill = useCallback(
+    async (item: { peerId?: string; originNodeId?: string; name: string; sha256: string; aliasName?: string }) => {
+      if (isDemo) return { ok: true, adoptedName: item.aliasName || item.name };
+      if (cloudLink !== "online" || !settings.cloudToken.trim()) {
+        return { ok: false, error: "本地控制面暂未连接" };
+      }
+      try {
+        const res = await jsonFetch<{ ok?: boolean; adoptedName?: string; error?: string }>(
+          `${settings.cloudUrl.replace(/\/+$/, "")}/api/peers/skills/pull`,
+          { method: "POST", headers: { "Content-Type": "application/json", ...cloudHeaders }, body: JSON.stringify(item) },
+          25_000,
+        );
+        if (res.ok) await refresh();
+        return { ok: Boolean(res.ok), adoptedName: res.adoptedName, error: res.error };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "拉取远程 Skill 失败" };
+      }
+    },
+    [isDemo, cloudLink, settings.cloudUrl, settings.cloudToken, cloudHeaders, refresh],
+  );
+
   const value: KivoContextValue = {
     settings,
     updateSettings,
@@ -1625,6 +1796,9 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     cloudMemory: cloud?.preferences?.memory,
     cloudCompanion: cloud?.preferences?.companion,
     cloudPrompts: cloud?.preferences?.prompts,
+    peerSkills: cloud?.peerSkills ?? [],
+    notifySkillsChanged,
+    pullPeerSkill,
     authLocked,
     alertsConfigured: cloud?.alertsConfigured,
     link: { local: localLink, cloud: cloudLink },

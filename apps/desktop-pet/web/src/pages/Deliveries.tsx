@@ -26,14 +26,14 @@ const hints = {
   approval: "请在审批中心核对任务内容和执行目录。",
   sending: "正在等待设备响应，请勿重复提交。",
   unknown: "设备可能已接收。核实只查询回执，不会重发任务。",
-  cancelled: "已从主控队列撤销，设备不会再收到这条请求。",
+  cancelled: "已从派发队列撤销，目标设备不会再收到这条请求。",
   accepted: "设备确认接收。可在对应 Agent 的会话中查看执行进展。",
   closed: "未确认启动。请检查审批结果、设备身份、权限和 Agent 能力。",
 };
 const states = {
   running: "运行中",
   unhealthy: "无响应",
-  blocked: "等待主控",
+  blocked: "等待控制面",
   failed: "重试已停止",
   conflict: "端口冲突",
   external: "外部服务",
@@ -131,7 +131,7 @@ function ServicePanel({ demo }: { demo: boolean }) {
     const ok = ["running", "external"].includes(w.state);
     return (
       <div className="resident-unit">
-        {label === "主控" ? <Server /> : <Monitor />}
+        {label === "本地控制面" ? <Server /> : <Monitor />}
         <div>
           <b>{label}</b>
           <span className={"worker-dot " + (ok ? "up" : w.state === "stopped" ? "off" : "")} />
@@ -143,7 +143,7 @@ function ServicePanel({ demo }: { demo: boolean }) {
               : w.connected !== undefined && ok
                 ? w.connected
                   ? " · 已连接"
-                  : " · 未连接主控"
+                  : " · 未连接控制面"
                 : ""}
             {w.restarts ? " · 重启 " + w.restarts + " 次" : ""}
           </small>
@@ -154,7 +154,7 @@ function ServicePanel({ demo }: { demo: boolean }) {
   return (
     <section aria-label="本机后台" className="resident-pane">
       <div className="resident-line">
-        {worker("主控", info!.cloud)}
+        {worker("本地控制面", info!.cloud)}
         {worker("节点", info!.node)}
         <div className="resident-actions">
           {info?.active && (
@@ -283,14 +283,14 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
           {isDemo
             ? "演示队列"
             : !online
-              ? "主控未连接"
+              ? "控制面未连接"
               : deliveryMode === "disk"
                 ? "已启用本地保存"
                 : deliveryMode === "error"
                   ? "存储不可用"
                   : deliveryMode === "memory"
                     ? "仅内存，重启后清空"
-                    : "主控不支持记录"}
+                    : "当前服务不支持记录"}
         </small>
       </div>
       <div className="delivery-tools">
@@ -444,9 +444,9 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
             {online || isDemo ? <Inbox /> : <WifiOff />}
             <b>
               {!isDemo && authLocked
-                ? "主控需要登录"
+                ? "需要验证访问令牌"
                 : !online && !isDemo
-                  ? "主控连接中断"
+                  ? "本地控制面连接中断"
                   : rows.length
                     ? "没有匹配的派发"
                     : "暂无跨设备派发"}
@@ -471,7 +471,7 @@ export function Deliveries({ navigate }: { navigate: (route: string) => void }) 
       </div>
       <div className="delivery-foot">
         <ListFilter size={14} />
-        仅显示经主控派发的普通任务。签收后按匹配的会话和执行回执更新状态。
+        仅显示经控制面派发的托管任务。签收后按匹配的会话和执行回执更新状态。
       </div>
     </div>
   );

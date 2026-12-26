@@ -111,11 +111,20 @@ function toolTitle(name: string, args: Record<string, unknown>): string {
   return `${toolLabel(name)} · ${snippet(short, 48)}`;
 }
 
-function extractUserText(content: string | undefined): string | undefined {
+export function extractUserText(content: string | undefined): string | undefined {
   if (!content) return undefined;
-  const m = content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
-  const body = (m ? m[1] : content).replace(/<[^>]+>/g, " ");
-  return snippet(body, 160);
+  const m = content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+  if (m) {
+    const inner = m[1].replace(/<[^>]+>/g, " ");
+    return snippet(inner, 160);
+  }
+  const stripped = content
+    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi, " ")
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, " ")
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, " ")
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, " ")
+    .replace(/<[^>]+>/g, " ");
+  return snippet(stripped, 160);
 }
 
 const count=(n?:number)=>Number.isSafeInteger(n)&&n!>=0&&n!<=1e12?n:undefined;

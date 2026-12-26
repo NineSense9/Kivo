@@ -182,7 +182,7 @@ function summary(t: TaskRow, online: boolean) {
       : "尚未收到可靠的执行状态。请先核实回执，避免重复派发。";
   if (t.phase === "accepted") return "设备已签收，尚无匹配本次请求的执行结果。";
   if (t.phase === "queued")
-    return t.worker ? "等待依赖或空闲工位。" : "目标设备上线后，主控会重新检查权限和可用性。";
+    return t.worker ? "等待依赖或空闲工位。" : "目标设备上线后，控制面会重新检查权限和可用性。";
   if (t.phase === "approval") return t.approval?.detail || "等待审批结果。";
   return (
     t.session?.currentStep ||
@@ -401,7 +401,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                 if(data.schema!==1 || !Array.isArray(data.transfers)||!Array.isArray(data.tasks))throw Error();
                 saveFile("Kivo-diagnostics-"+Date.now()+".json",JSON.stringify(data,null,2));
                 say("已发起导出 · 近 24 小时脱敏摘要");
-              }catch{say("导出失败，请在主控电脑解锁并确认版本。")}
+              }catch{say("导出失败，请检查本机控制面连接状态。")}
             }}><Download size={14}/>导出脱敏摘要</button>}
         <button
           className={"btn sm ghost " + (busy ? "tk-spin" : "")}

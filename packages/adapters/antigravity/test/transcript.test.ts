@@ -54,3 +54,50 @@ test("parses steps, plan, focus, tool status and tok/s from a transcript", () =>
   assert.equal(parsed.metrics.model, "test-model");
   assert.equal(parsed.steps[0].detail, "帮我重构登录模块");
 });
+
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { AntigravityAdapter, extractUserText } from "../src/index.js";
+
+test("v0.8.3 Antigravity brain scan ignores tempmediaStorage and non-UUID dirs while extracting clean user title", async () => {
+  const appDataDir = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-agy-brain-"));
+  try {
+    const brain = path.join(appDataDir, "brain");
+    // Interference directories that must NEVER show up as fake running sessions
+    await fs.mkdir(path.join(brain, "tempmediaStorage", "uploads"), { recursive: true });
+    await fs.writeFile(path.join(brain, "tempmediaStorage", "media_1.jpg"), "fake", "utf8");
+    await fs.mkdir(path.join(brain, "not-a-uuid-folder", ".system_generated", "logs"), { recursive: true });
+    await fs.writeFile(path.join(brain, "not-a-uuid-folder", ".system_generated", "logs", "transcript.jsonl"), "{}", "utf8");
+
+    // Real UUID session
+    const validId = "9637c84a-1486-4eb7-badb-898a871fb824";
+    const logDir = path.join(brain, validId, ".system_generated", "logs");
+    await fs.mkdir(logDir, { recursive: true });
+    await fs.writeFile(
+      path.join(logDir, "transcript.jsonl"),
+      JSON.stringify({
+        step_index: 1,
+        type: "USER_INPUT",
+        created_at: new Date().toISOString(),
+        content:
+          "<CONTEXT_SUMMARY>huge compacted context</CONTEXT_SUMMARY><USER_REQUEST>修复派发页复选框对齐并升级 Skill Hub</USER_REQUEST><ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>",
+      }) + "\n",
+      "utf8",
+    );
+
+    const adapter = new AntigravityAdapter({ appDataDir, lsAddress: "127.0.0.1:1", csrfToken: "" });
+    const sessions = await adapter.listSessions("ninesense-win32");
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].sessionId, validId);
+    assert.equal(sessions[0].title, "修复派发页复选框对齐并升级 Skill Hub");
+
+    // Also test compacted prompt without <USER_REQUEST> wrapper
+    assert.equal(
+      extractUserText("<CONTEXT_SUMMARY>old summary</CONTEXT_SUMMARY>直接看真实请求正文<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>"),
+      "直接看真实请求正文",
+    );
+  } finally {
+    await fs.rm(appDataDir, { recursive: true, force: true });
+  }
+});

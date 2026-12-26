@@ -70,7 +70,7 @@ export function Policy() {
         showToast("演示模式未写入设备配置");
       } else if (result.local === "saved" && result.cloud === "saved") {
         setDirty(false);
-        showToast("本机与主控均已确认策略");
+        showToast("本机节点与控制面均已确认策略");
       } else {
         setReceipt(result);
         setDirty(true);
@@ -85,7 +85,7 @@ export function Policy() {
       <div className="page-head">
         <div>
           <div className="page-title">权限策略</div>
-          <div className="page-desc">决定 Kivo 能替你做到哪一步。策略同时下发到云端与本机节点，两端独立校验，以更严格的结果为准。</div>
+          <div className="page-desc">决定 Kivo 能替你做到哪一步。权限档位在关联设备间自动同步，目录白名单与禁止规则按各电脑本机独立保存，两端独立校验并以更严格的结果为准。</div>
         </div>
         <div className="page-actions"><PermissionMode/>
           <button className="btn primary" disabled={saving || !policy} onClick={() => void save()}>
@@ -97,12 +97,12 @@ export function Policy() {
 
       {receipt && (
         <div className="banner" role="alert" style={{ marginBottom: 12 }}>
-          策略未完全同步。本机{status[receipt.local]}，主控{status[receipt.cloud]}。已确认的一端会独立生效。
+          策略未完全同步。本机节点{status[receipt.local]}，本地控制面{status[receipt.cloud]}。已确认的一端会独立生效。
         </div>
       )}
       {differs && (
         <div className="banner" role="status" style={{ marginBottom: 12 }}>
-          本机与主控策略不同。当前按本机配置编辑，保存会同时更新两端，请先核对。
+          节点与控制面策略存在差异。当前按本机配置编辑，保存会同时对齐两端，请先核对。
         </div>
       )}
       {draft.mode&&<p>执行模式 · {draft.mode==="turbo"?"完全访问":draft.mode==="smart"?"智能守护":"请求批准"}。切换基础策略将重置为请求批准。</p>}

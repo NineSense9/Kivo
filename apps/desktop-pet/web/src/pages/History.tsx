@@ -14,7 +14,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { Find, Filter } from "../components/Desk";
+import { Dialog, Find, Filter } from "../components/Desk";
 import { AgentIcon } from "../components/ui";
 import { useKivo } from "../lib/store";
 import { desktop } from "../lib/desktop";
@@ -140,7 +140,8 @@ export function History() {
   const [focus, select] = useState<Entry>(),
     [doc, load] = useState<Page>(),
     [start, setStart] = useState(0),
-    [revision, refresh] = useState(0);
+    [revision, refresh] = useState(0),
+    [confirmAction, setConfirmAction] = useState<"scan" | "clear" | null>(null);
   const [draft, edit] = useState<Note>(),
     notes = useLibrary<Note>("notes");
   const mounted = useRef(true);
@@ -273,7 +274,7 @@ export function History() {
     select(undefined);
     show(undefined);
     try {
-      const next = await api<Info | null>(action);
+      const next = await api<Info | null>(action, { confirmed: true });
       if (next) {
         stats(next);
         go(0);
@@ -379,10 +380,10 @@ export function History() {
         </button>
         {api && busy === null && (
           <>
-            <button className="btn sm" onClick={() => void mutate("scan")}>
+            <button className="btn sm" onClick={() => setConfirmAction("scan")}>
               <RefreshCw /> {info?.last ? "更新索引" : "建立索引"}
             </button>
-            {info?.last && button("清除索引", () => void mutate("clear"), false, <Trash2 />)}
+            {info?.last && button("清除索引", () => setConfirmAction("clear"), false, <Trash2 />)}
           </>
         )}
         {busy !== null && api && (
@@ -409,6 +410,34 @@ export function History() {
         <span>{notice}</span>
       </div>
       {issue && <p role="alert">{issue}</p>}
+      {confirmAction && (
+        <Dialog
+          title={confirmAction === "scan" ? (info?.last ? "更新本机对话索引" : "建立本机对话索引") : "清除本机对话索引与收藏"}
+          close={() => setConfirmAction(null)}
+        >
+          <p style={{ margin: "4px 0 14px", lineHeight: 1.65, color: "var(--text-1)", fontSize: 13 }}>
+            {confirmAction === "scan"
+              ? "仅从本机已安装 Agent 的会话记录只读提取用户与助手文本，存入 Kivo 本机 SQLite 全文索引库。原始会话文件零改动，索引内容不会上传或同步至其他设备。"
+              : "将移除本机全文索引库与收藏标记，不会删除任何 Agent 的原始会话文件或已保存的提示词。清除后可随时重新建立索引。"}
+          </p>
+          <div className="desk-actions">
+            <button type="button" className="btn sm" onClick={() => setConfirmAction(null)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className={`btn sm ${confirmAction === "clear" ? "danger" : "primary"}`}
+              onClick={() => {
+                const act = confirmAction;
+                setConfirmAction(null);
+                void mutate(act);
+              }}
+            >
+              {confirmAction === "scan" ? "开始建立索引" : "确认清除索引"}
+            </button>
+          </div>
+        </Dialog>
+      )}
       {busy !== null ? (
         <div className="desk-empty">
           <RefreshCw className="spin" />

@@ -207,10 +207,10 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
             <div className="fleet-last" title={active.last?new Date(active.last).toLocaleString():"暂无记录"}><Clock3 size={13}/>{active.online?"最近心跳":"最后在线"} · {relTime(active.last)}</div>
           </div>
           <div className="fleet-alias">
-            <span>调度别名</span>
-            {active.aliases.map(a=><b key={a}>{a}</b>)}
+            <span title="显示名称用于界面展示并跨机同步；语音别名用于语音通话或自然语言调度时的额外口语称呼（如 主力机 / 笔记本）">语音称呼别名</span>
+            {active.aliases.length ? active.aliases.map(a=><b key={a}>{a}</b>) : <small className="dim">可直接用「{active.name}」调度，或添加额外口语别名</small>}
             <button className="btn sm ghost" onClick={()=>navigate("/pilot?alias="+encodeURIComponent(active.id))}>
-              {active.aliases.length?"管理别名":"添加别名"}<ArrowUpRight size={14}/></button>
+              {active.aliases.length?"管理别名":"添加语音别名"}<ArrowUpRight size={14}/></button>
           </div>
           <div className="host-stats">
             <div>运行会话<strong>{active.online?active.running:"—"}</strong></div>

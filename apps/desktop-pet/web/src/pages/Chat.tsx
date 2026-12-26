@@ -1,6 +1,5 @@
 import {compactContext,memoryBudget,type Dialogue} from "../../../../../packages/protocol/src/compact";
 import {extractMemoryCandidates,mergeMemoryDocument,sanitizeDocument,type MemoryDocument} from "../../../../../packages/protocol/src/memory";
-import {PermissionMode} from "../components/PermissionMode";
 import { localAction, currentProjects, validProject } from "../lib/localActions";
 import { getDraft,clearDraft,transfer } from "../lib/studio";
 import { agentMeta } from "../lib/agents";
@@ -412,7 +411,7 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
               </button>
             )}
           </div>
-          <div className="chat-hint"><PermissionMode/>
+          <div className="chat-hint">
             <button type="button" className="btn sm ghost" disabled={busy||turns.length===0} onClick={()=>{
               const picked = candidates.length ? candidates : [{id:newChatId(),category:"操作习惯与工作流",text:turns.slice(-1)[0].content,enabled:true,version:1,updatedAt:Date.now()}];
               sessionStorage.setItem("kivo.memory.candidate",JSON.stringify(picked));
@@ -436,26 +435,24 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
           <section><h3><Monitor/>总管工作台</h3>
             <select className="input" aria-label="切换本地对话" disabled={busy} value={threads[0].id} onChange={ev=>switchThread(ev.target.value)}>
             {threads.map((t,i)=><option key={t.id} value={t.id}>{(i?t.msgs:msgs).find(m=>m.role==="me")?.text.slice(0,26)||"新会话"}</option>)}</select>
-            <div className="manager-controls">
-              <PermissionMode/>
-              <button type="button" onClick={onCall} aria-label="发起语音通话"><Phone/>通话</button>
-            </div>
             <h3>在途任务 · {running.length}</h3>
-            {running.slice(0,3).map(r=><button key={r.requestId} onClick={()=>navigate("/tasks?id="+encodeURIComponent(r.taskId))}><span className="truncate">{r.adapterType} · {r.targetNodeId}</span><small>{r.status==="approval"?"待审批":"跟踪中"}</small></button>)}
+            {running.slice(0,4).map(r=><button key={r.requestId} onClick={()=>navigate("/tasks?id="+encodeURIComponent(r.taskId))}><span className="truncate">{r.adapterType} · {r.targetNodeId}</span><small>{r.status==="approval"?"待审批":"跟踪中"}</small></button>)}
             {!running.length&&<p>当前没有待跟进的任务</p>}
           </section>
-          <section>
-            <h3>
-              <Sparkles />
-              本机快捷指令
-            </h3>
-            {QUICK.map((q) => (
-              <button key={q} onClick={() => void send(q)}>
-                {q}
-                <ArrowUpRight />
-              </button>
-            ))}
-          </section>
+          {msgs.length > 1 && (
+            <section>
+              <h3>
+                <Sparkles />
+                快捷跳转
+              </h3>
+              {QUICK.map((q) => (
+                <button key={q} onClick={() => void send(q)}>
+                  {q}
+                  <ArrowUpRight />
+                </button>
+              ))}
+            </section>
+          )}
           <section>
             <h3>
               <FolderOpen />

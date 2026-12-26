@@ -42,6 +42,24 @@ export interface EncryptedSecretBox {
   ciphertext: string;
 }
 
+export interface PeerManagedSkillMeta {
+  name: string;
+  originalName?: string;
+  version?: string;
+  description: string;
+  preview?: string;
+  sha256: string;
+  bundleBytes?: number;
+  files?: number;
+  fileList?: string[];
+  updatedAt?: string;
+  adoptedAt?: string;
+  sourceLabels?: string[];
+  originPeerId?: string;
+  originNodeId?: string;
+  originDisplayName?: string;
+}
+
 export interface PeerSyncBundle {
   senderPeerId: string;
   senderNodeId?: string;
@@ -54,6 +72,7 @@ export interface PeerSyncBundle {
   memory?: MemoryDocument;
   companion?: CompanionContext;
   prompts?: PromptLibraryDocument;
+  managedSkills?: PeerManagedSkillMeta[];
   encryptedVoiceConfig?: EncryptedSecretBox & { updatedAt: number };
 }
 

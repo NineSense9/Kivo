@@ -92,6 +92,7 @@ export function PopoverView() {
               {shownNodes.map((n) => {
                 const isLocal = n.nodeId === localNodeId;
                 const Icon = n.osPlatform === "linux" || n.tags.includes("server") ? Server : Laptop;
+                const activeCount = n.sessions.filter((s) => s.state === "running" || s.state === "thinking").length;
                 return (
                   <button key={n.nodeId} className="pop-row" onClick={() => open("/devices")}>
                     <span className="dev-icon" style={{ width: 32, height: 32, background: "transparent" }}>
@@ -101,8 +102,8 @@ export function PopoverView() {
                     <span style={{ minWidth: 0 }}>
                       <span className="pop-row-title truncate" style={{ display: "block" }}>{n.displayName}</span>
                       <span className="pop-row-sub truncate" style={{ display: "block" }}>
-                        {isLocal ? "此电脑 · " : ""}
-                        {n.online ? `已允许访问${policy ? "" : ""}` : "无访问权限"}
+                        {isLocal ? "此电脑 · " : "关联设备 · "}
+                        {n.online ? (activeCount > 0 ? `${activeCount} 个活跃会话` : `在线 · 空闲${policy ? "" : ""}`) : "离线"}
                       </span>
                     </span>
                     {isLocal ? <MoreHorizontal style={{ width: 18, height: 18, color: "var(--text-3)" }} /> : <span />}
@@ -120,7 +121,7 @@ export function PopoverView() {
 
             <div className="pop-foot">
               <span>{source === "demo" ? "演示数据" : source === "cloud" ? "对等协同" : source === "local" ? "本机模式" : "离线"}</span>
-              <span className="num">Alt+K · v0.8.2</span>
+              <span className="num">Alt+K · v0.8.3</span>
             </div>
           </>
         )}

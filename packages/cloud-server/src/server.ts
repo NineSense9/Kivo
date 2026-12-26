@@ -74,6 +74,7 @@ import {
   toPeerLinkSummary,
   type DeviceNameStamp,
   type PeerLinkRecord,
+  type PeerManagedSkillMeta,
   type PeerSyncBundle,
 } from "./peer-mesh.js";
 
@@ -174,6 +175,7 @@ interface PersistedCloudConfig {
 
 export interface KivoCloudOptions {
   downloadDir?:string;
+  skillsHubDir?: string;
   port?: number;
   host?: string;
   authToken?: string;
@@ -428,6 +430,8 @@ export class KivoCloudServer {
   private memory?: MemoryDocument;
   private companion?: CompanionContext;
   private prompts?: PromptLibraryDocument;
+  private readonly skillsHubDir: string;
+  private readonly peerManagedSkills = new Map<string, PeerManagedSkillMeta[]>();
   private adminPasswordHash?: string;
   private sessionSecret: string;
   private requirePairing = false;
@@ -451,6 +455,7 @@ export class KivoCloudServer {
 
   constructor(options: KivoCloudOptions = {}) {
     this.downloadDir=options.downloadDir ?? path.join(os.homedir(),"Downloads","Kivo");
+    this.skillsHubDir = options.skillsHubDir ?? path.join(os.homedir(), ".kivo", "skills-hub");
     this.managed = !!options.managed;
     this.explicitHost = options.host;
     this.realtimeSocketFactory = options.realtimeSocketFactory;
@@ -869,6 +874,7 @@ export class KivoCloudServer {
         ...(this.companion ? { companion: this.companion } : {}),
         ...(this.prompts ? { prompts: this.prompts } : {}),
       },
+      peerSkills: this.listAggregatedPeerSkills(),
       hives: this.hiveManager.listHives(),
       alertsConfigured: {
         ntfy: Boolean(this.alerts.ntfyUrl),
@@ -877,6 +883,315 @@ export class KivoCloudServer {
         webhook: Boolean(this.alerts.webhookUrl),
       },
     };
+  }
+
+  private readLocalManagedSkillsSync(localInfo?: { nodeId: string; displayName: string } | null): PeerManagedSkillMeta[] {
+    try {
+      const catPath = path.join(this.skillsHubDir, "catalog.json");
+      if (!fs.existsSync(catPath)) return [];
+      const rows = JSON.parse(fs.readFileSync(catPath, "utf8")) as Array<Record<string, unknown>>;
+      if (!Array.isArray(rows)) return [];
+      const out: PeerManagedSkillMeta[] = [];
+      for (const r of rows.slice(0, 300)) {
+        const name = typeof r?.name === "string" ? r.name.trim().slice(0, 80) : "";
+        const sha256 = typeof r?.sha256 === "string" ? r.sha256 : "";
+        if (!name || !/^[a-f0-9]{64}$/.test(sha256)) continue;
+        out.push({
+          name,
+          originalName: typeof r.originalName === "string" ? r.originalName.slice(0, 80) : undefined,
+          version: typeof r.version === "string" ? r.version.slice(0, 48) : undefined,
+          description: typeof r.description === "string" ? r.description.slice(0, 400) : "",
+          preview: typeof r.preview === "string" ? r.preview.slice(0, 260) : undefined,
+          sha256,
+          bundleBytes: typeof r.bundleBytes === "number" ? r.bundleBytes : undefined,
+          files: typeof r.files === "number" ? r.files : undefined,
+          fileList: Array.isArray(r.fileList) ? r.fileList.filter((x): x is string => typeof x === "string").slice(0, 20) : undefined,
+          updatedAt: typeof r.updatedAt === "string" ? r.updatedAt : undefined,
+          adoptedAt: typeof r.adoptedAt === "string" ? r.adoptedAt : undefined,
+          sourceLabels: Array.isArray(r.sourceLabels) ? r.sourceLabels.filter((x): x is string => typeof x === "string").slice(0, 8) : undefined,
+          originPeerId: this.peerClusterId,
+          originNodeId: localInfo?.nodeId,
+          originDisplayName: localInfo?.displayName,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private listAggregatedPeerSkills(): PeerManagedSkillMeta[] {
+    const out: PeerManagedSkillMeta[] = [];
+    const seen = new Set<string>();
+    for (const [peerId, list] of this.peerManagedSkills.entries()) {
+      const peer = this.peerLinks.get(peerId);
+      if (!peer || peer.status !== "allowed") continue;
+      const liveName = this.deviceNames[peer.nodeId]?.name ?? peer.displayName;
+      for (const item of list) {
+        const key = `${peerId}:${item.name}:${item.sha256}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          ...item,
+          originPeerId: peerId,
+          originNodeId: peer.nodeId,
+          originDisplayName: liveName,
+        });
+      }
+    }
+    return out;
+  }
+
+  private safeSkillDirSlug(name: string): string {
+    const cleaned = String(name || "")
+      .trim()
+      .replace(/[\\/:*?"<>|\x00-\x1f]/g, "-")
+      .replace(/\.{2,}/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 80);
+    if (!cleaned || cleaned === "." || cleaned === "..") throw new Error(`非法 Skill 名称：${name}`);
+    return cleaned;
+  }
+
+  private async computeSkillDirDigest(dir: string): Promise<{
+    sha256: string;
+    bundleBytes: number;
+    files: number;
+    fileList: string[];
+    updatedAt: string;
+    entries: Array<{ rel: string; fullPath: string; mtime: string }>;
+  }> {
+    const entries: Array<{ rel: string; fullPath: string; mtime: string; size: number }> = [];
+    let totalBytes = 0;
+    const walk = async (cur: string) => {
+      const items = await fs.promises.readdir(cur, { withFileTypes: true });
+      for (const item of items) {
+        if (item.name.startsWith("~$") || item.name.endsWith(".tmp") || item.name === "node_modules" || item.name === ".git") continue;
+        if (item.isSymbolicLink()) continue;
+        const full = path.join(cur, item.name);
+        if (item.isDirectory()) {
+          await walk(full);
+        } else if (item.isFile()) {
+          const st = await fs.promises.lstat(full);
+          if (st.isSymbolicLink()) continue;
+          totalBytes += st.size;
+          if (totalBytes > 16 * 1024 * 1024) throw new Error("跨设备传输单个 Skill 包限制为 16 MiB");
+          if (entries.length >= 200) throw new Error("Skill 文件数超过 200 安全上限");
+          entries.push({
+            rel: path.relative(dir, full).replace(/\\/g, "/"),
+            fullPath: full,
+            mtime: st.mtime.toISOString(),
+            size: st.size,
+          });
+        }
+      }
+    };
+    await walk(dir);
+    entries.sort((a, b) => a.rel.localeCompare(b.rel));
+    const hash = crypto.createHash("sha256");
+    for (const e of entries) {
+      hash.update(e.rel);
+      hash.update("\0");
+      hash.update(await fs.promises.readFile(e.fullPath));
+      hash.update("\0");
+    }
+    return {
+      sha256: hash.digest("hex"),
+      bundleBytes: totalBytes,
+      files: entries.length,
+      fileList: entries.slice(0, 20).map((e) => e.rel),
+      updatedAt: entries.map((e) => e.mtime).sort().at(-1) || new Date().toISOString(),
+      entries,
+    };
+  }
+
+  private async exportLocalSkillBundle(
+    name: string,
+    sha256: string,
+  ): Promise<{
+    name: string;
+    version?: string;
+    description: string;
+    preview?: string;
+    sha256: string;
+    sourceLabels?: string[];
+    files: Array<{ rel: string; base64: string; mtime: string }>;
+  } | null> {
+    if (!name.trim() || !/^[a-f0-9]{64}$/.test(sha256)) return null;
+    try {
+      const catPath = path.join(this.skillsHubDir, "catalog.json");
+      if (!fs.existsSync(catPath)) return null;
+      const rows = JSON.parse(await fs.promises.readFile(catPath, "utf8")) as Array<Record<string, unknown>>;
+      const matched = Array.isArray(rows)
+        ? rows.find((r) => r?.name === name.trim() && r?.sha256 === sha256)
+        : undefined;
+      if (!matched) return null;
+      const slug = this.safeSkillDirSlug(name.trim());
+      const expectedDir = path.join(this.skillsHubDir, "managed", `${slug}-${sha256.slice(0, 12)}`);
+      const st = await fs.promises.lstat(expectedDir).catch(() => null);
+      if (!st || !st.isDirectory() || st.isSymbolicLink()) return null;
+      const digest = await this.computeSkillDirDigest(expectedDir);
+      if (digest.sha256 !== sha256) return null;
+      const files: Array<{ rel: string; base64: string; mtime: string }> = [];
+      for (const e of digest.entries) {
+        const raw = await fs.promises.readFile(e.fullPath);
+        files.push({ rel: e.rel, base64: raw.toString("base64"), mtime: e.mtime });
+      }
+      return {
+        name: name.trim(),
+        version: typeof matched.version === "string" ? matched.version : undefined,
+        description: typeof matched.description === "string" ? matched.description : "",
+        preview: typeof matched.preview === "string" ? matched.preview : undefined,
+        sha256,
+        sourceLabels: Array.isArray(matched.sourceLabels) ? (matched.sourceLabels as string[]) : [],
+        files,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async pullPeerSkillBundle(input: {
+    peerId?: string;
+    originNodeId?: string;
+    name?: string;
+    sha256?: string;
+    aliasName?: string;
+  }): Promise<{ ok: true; adoptedName: string; sha256: string; catalogCount: number }> {
+    const skillName = String(input.name ?? "").trim();
+    const expectedSha = String(input.sha256 ?? "").trim();
+    if (!skillName || !/^[a-f0-9]{64}$/.test(expectedSha)) {
+      throw new Error("无效的远程 Skill 名称或 SHA-256 摘要");
+    }
+    const peer = [...this.peerLinks.values()].find(
+      (p) =>
+        p.status === "allowed" &&
+        ((input.peerId && p.peerId === input.peerId) || (input.originNodeId && p.nodeId === input.originNodeId)),
+    ) ?? [...this.peerLinks.values()].find(
+      (p) => p.status === "allowed" && (this.peerManagedSkills.get(p.peerId) ?? []).some((s) => s.name === skillName && s.sha256 === expectedSha),
+    );
+    if (!peer) throw new Error("未找到拥有该 Skill 的已关联在线设备");
+
+    const endpoints = [...new Set([peer.activeEndpoint, ...peer.endpoints].filter((x): x is string => Boolean(x)))];
+    if (!endpoints.length) throw new Error("关联设备暂无可达连接地址");
+
+    const pathname = "/api/peers/skills/bundle";
+    const reqBody = JSON.stringify({ name: skillName, sha256: expectedSha });
+    type RemoteSkillWireBundle = {
+      name: string;
+      version?: string;
+      description: string;
+      preview?: string;
+      sha256: string;
+      sourceLabels?: string[];
+      files: Array<{ rel: string; base64: string; mtime?: string }>;
+    };
+    let remoteBundle: RemoteSkillWireBundle | null = null;
+    let lastErr = "连接关联设备失败";
+
+    for (const base of endpoints) {
+      try {
+        const headers = signPeerHttpHeaders({
+          senderPeerId: this.peerClusterId,
+          senderHttpPort: this.port,
+          sharedSecret: peer.sharedSecret,
+          method: "POST",
+          pathname,
+          rawBody: reqBody,
+        });
+        const res = await fetch(`${base}${pathname}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...headers },
+          body: reqBody,
+          signal: AbortSignal.timeout(15_000),
+        });
+        const data = (await res.json().catch(() => ({}))) as { ok?: boolean; bundle?: RemoteSkillWireBundle; error?: string };
+        if (res.ok && data.ok && data.bundle && Array.isArray(data.bundle.files)) {
+          remoteBundle = data.bundle;
+          peer.activeEndpoint = base;
+          break;
+        }
+        lastErr = data.error || `HTTP ${res.status}`;
+      } catch (e) {
+        lastErr = e instanceof Error ? e.message : "连接超时";
+      }
+    }
+    if (!remoteBundle) throw new Error(`无法从 ${peer.displayName} 拉取 Skill：${lastErr}`);
+
+    const finalSlug = this.safeSkillDirSlug(input.aliasName?.trim() || skillName);
+    const managedRoot = path.join(this.skillsHubDir, "managed");
+    await fs.promises.mkdir(managedRoot, { recursive: true });
+    const tempDir = await fs.promises.mkdtemp(path.join(managedRoot, ".peer-pull-"));
+    try {
+      if (!remoteBundle.files.length || remoteBundle.files.length > 200) {
+        throw new Error("远程 Skill 文件清单异常");
+      }
+      let writtenBytes = 0;
+      for (const f of remoteBundle.files) {
+        const rel = String(f.rel ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+        if (!rel || rel.includes("..") || path.isAbsolute(rel)) {
+          throw new Error(`拒绝非法相对路径：${rel}`);
+        }
+        const targetFile = path.resolve(tempDir, rel);
+        const relCheck = path.relative(path.resolve(tempDir), targetFile);
+        if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+          throw new Error(`拒绝越界文件写入：${rel}`);
+        }
+        const bytes = Buffer.from(String(f.base64 ?? ""), "base64");
+        writtenBytes += bytes.length;
+        if (writtenBytes > 16 * 1024 * 1024) throw new Error("Skill 包体积超出 16 MiB 上限");
+        await fs.promises.mkdir(path.dirname(targetFile), { recursive: true });
+        await fs.promises.writeFile(targetFile, bytes);
+      }
+      const verified = await this.computeSkillDirDigest(tempDir);
+      if (verified.sha256 !== expectedSha) {
+        throw new Error(`远程 Skill 内容 SHA-256 校验不匹配（期望 ${expectedSha.slice(0, 12)}，实得 ${verified.sha256.slice(0, 12)}）`);
+      }
+      const finalTarget = path.join(managedRoot, `${finalSlug}-${expectedSha.slice(0, 12)}`);
+      await fs.promises.rm(finalTarget, { recursive: true, force: true }).catch(() => {});
+      await fs.promises.rename(tempDir, finalTarget);
+
+      const catPath = path.join(this.skillsHubDir, "catalog.json");
+      let existing: Array<Record<string, unknown>> = [];
+      if (fs.existsSync(catPath)) {
+        try {
+          const parsed = JSON.parse(await fs.promises.readFile(catPath, "utf8"));
+          if (Array.isArray(parsed)) existing = parsed;
+        } catch {
+          existing = [];
+        }
+      }
+      const peerDisplay = this.deviceNames[peer.nodeId]?.name ?? peer.displayName;
+      const sourceLabels = [...new Set([...(remoteBundle.sourceLabels ?? []), `来自 ${peerDisplay}`])];
+      const newEntry = {
+        name: finalSlug,
+        originalName: skillName,
+        ...(remoteBundle.version ? { version: remoteBundle.version } : {}),
+        description: remoteBundle.description || "",
+        preview: remoteBundle.preview || "",
+        sha256: verified.sha256,
+        bundleBytes: verified.bundleBytes,
+        files: verified.files,
+        fileList: verified.fileList,
+        updatedAt: verified.updatedAt,
+        adoptedAt: new Date().toISOString(),
+        managedPath: finalTarget,
+        sourceLabels,
+        sources: [],
+        conflict: false,
+      };
+      const nextCat = [...existing.filter((x) => x?.name !== finalSlug), newEntry].sort((a, b) =>
+        String(a.name ?? "").localeCompare(String(b.name ?? "")),
+      );
+      const tmpCat = `${catPath}.tmp-${process.pid}-${Date.now()}`;
+      await fs.promises.writeFile(tmpCat, JSON.stringify(nextCat, null, 2), "utf8");
+      await fs.promises.rename(tmpCat, catPath);
+      this.broadcastCluster();
+      this.pushSyncToAllPeers();
+      return { ok: true, adoptedName: finalSlug, sha256: verified.sha256, catalogCount: nextCat.length };
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   buildSpokenClusterSummary(): string {
@@ -1282,6 +1597,7 @@ export class KivoCloudServer {
       ...(this.memory ? { memory: this.memory } : {}),
       ...(this.companion ? { companion: this.companion } : {}),
       ...(this.prompts ? { prompts: this.prompts } : {}),
+      managedSkills: this.readLocalManagedSkillsSync(localInfo),
       ...(voiceStamp > 0
         ? {
             encryptedVoiceConfig: {
@@ -1426,6 +1742,34 @@ export class KivoCloudServer {
       const before = JSON.stringify(this.prompts ?? null);
       this.prompts = mergePromptLibrary(this.prompts, sanitizePromptLibrary(bundle.prompts));
       if (JSON.stringify(this.prompts) !== before) changed = true;
+    }
+
+    if (Array.isArray(bundle.managedSkills)) {
+      const cleanSkills: PeerManagedSkillMeta[] = [];
+      for (const raw of bundle.managedSkills.slice(0, 300)) {
+        if (!raw || typeof raw !== "object" || typeof raw.name !== "string" || typeof raw.sha256 !== "string") continue;
+        if (!/^[a-f0-9]{64}$/.test(raw.sha256) || !raw.name.trim()) continue;
+        cleanSkills.push({
+          name: raw.name.trim().slice(0, 80),
+          originalName: typeof raw.originalName === "string" ? raw.originalName.slice(0, 80) : undefined,
+          version: typeof raw.version === "string" ? raw.version.slice(0, 48) : undefined,
+          description: typeof raw.description === "string" ? raw.description.slice(0, 400) : "",
+          preview: typeof raw.preview === "string" ? raw.preview.slice(0, 260) : undefined,
+          sha256: raw.sha256,
+          bundleBytes: typeof raw.bundleBytes === "number" ? raw.bundleBytes : undefined,
+          files: typeof raw.files === "number" ? raw.files : undefined,
+          fileList: Array.isArray(raw.fileList) ? raw.fileList.filter((x): x is string => typeof x === "string").slice(0, 20) : undefined,
+          updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : undefined,
+          adoptedAt: typeof raw.adoptedAt === "string" ? raw.adoptedAt : undefined,
+          sourceLabels: Array.isArray(raw.sourceLabels) ? raw.sourceLabels.filter((x): x is string => typeof x === "string").slice(0, 8) : undefined,
+          originPeerId: peer.peerId,
+          originNodeId: peer.nodeId,
+          originDisplayName: this.deviceNames[peer.nodeId]?.name ?? peer.displayName,
+        });
+      }
+      const prevJson = JSON.stringify(this.peerManagedSkills.get(peer.peerId) ?? []);
+      this.peerManagedSkills.set(peer.peerId, cleanSkills);
+      if (JSON.stringify(cleanSkills) !== prevJson) changed = true;
     }
 
     if (
@@ -3100,6 +3444,7 @@ export class KivoCloudServer {
         pathnameOnly === "/api/peers/exchange" ||
         pathnameOnly === "/api/peers/hello" ||
         pathnameOnly === "/api/peers/sync" ||
+        pathnameOnly === "/api/peers/skills/bundle" ||
         pathnameOnly === "/api/peers/unpair";
       if (
         this.managed &&
@@ -3400,6 +3745,24 @@ export class KivoCloudServer {
           return;
         }
 
+        if (req.method === "POST" && url.pathname === "/api/peers/skills/bundle") {
+          const rawBuf = await readRawBody(req, 64 * 1024);
+          const rawText = rawBuf.toString("utf8");
+          const verified = this.peerAuth.verify(req, url.pathname, rawText, (id) => this.peerLinks.get(id));
+          if (!verified.ok) {
+            sendJson(res, 403, { ok: false, error: verified.error });
+            return;
+          }
+          const body = (rawText.trim() ? JSON.parse(rawText) : {}) as { name?: string; sha256?: string };
+          const bundle = await this.exportLocalSkillBundle(String(body.name ?? ""), String(body.sha256 ?? ""));
+          if (!bundle) {
+            sendJson(res, 404, { ok: false, error: "目标设备托管仓中未找到该 Skill 或摘要已变化" });
+            return;
+          }
+          sendJson(res, 200, { ok: true, bundle });
+          return;
+        }
+
         if (req.method === "POST" && url.pathname === "/api/peers/unpair") {
           const rawBuf = await readRawBody(req, 64 * 1024);
           const rawText = rawBuf.toString("utf8");
@@ -3445,6 +3808,30 @@ export class KivoCloudServer {
 
         if (req.method === "GET" && url.pathname === "/api/cluster") {
           sendJson(res, 200, this.getClusterSnapshot());
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/skills/notify") {
+          this.broadcastCluster();
+          this.pushSyncToAllPeers();
+          sendJson(res, 200, { ok: true, peerSkills: this.listAggregatedPeerSkills() });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/peers/skills/pull") {
+          const body = (await readJsonBody(req)) as {
+            peerId?: string;
+            originNodeId?: string;
+            name?: string;
+            sha256?: string;
+            aliasName?: string;
+          };
+          try {
+            const pulled = await this.pullPeerSkillBundle(body);
+            sendJson(res, 200, pulled);
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : "拉取远程 Skill 失败" });
+          }
           return;
         }
 

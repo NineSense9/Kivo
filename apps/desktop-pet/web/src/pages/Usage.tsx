@@ -104,6 +104,18 @@ export function Usage({
     if (qTab === "accounts" || qTab === "probe" || qTab === "live" || qTab === "usage") return qTab;
     return initialTab;
   });
+  useEffect(() => {
+    const syncTab = () => {
+      const qTab = hashQuery().get("tab");
+      if (qTab === "accounts" || qTab === "probe" || qTab === "live" || qTab === "usage") {
+        setTab(qTab);
+      } else if (window.location.hash.startsWith("#/usage") && !qTab) {
+        setTab(initialTab);
+      }
+    };
+    window.addEventListener("hashchange", syncTab);
+    return () => window.removeEventListener("hashchange", syncTab);
+  }, [initialTab]);
   const live = tab === "live";
   const [prices,showPrices]=useState(false),[busy,setBusy]=useState(false);
   const [quotaRefresh, setQuotaRefresh] = useState(0);

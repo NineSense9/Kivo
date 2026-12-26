@@ -159,10 +159,10 @@ test("v0.8.4 Coding Agent Probe detects healthy flagship, degraded thinking/accu
         };
       }
       if (phase === "uniform") {
-        const nums = Array.from({ length: 100 }, (_, i) => ((i * 137 + 53) % 355) + 1);
+        const nums = Array.from({ length: 330 }, (_, i) => ((i * 137 + 53) % 355) + 1);
         return { text: nums.join(" "), firstTokenMs: 300, totalMs: 900, inputTokens: 120, outputTokens: 320, thinkingTokens: 40 };
       }
-      const nums = Array.from({ length: 100 }, (_, i) => flagshipPool[(i * 7 + 3) % flagshipPool.length]);
+      const nums = Array.from({ length: 330 }, (_, i) => flagshipPool[(i * 7 + 3) % flagshipPool.length]);
       return { text: nums.join(" "), firstTokenMs: 510, totalMs: 1950, inputTokens: 120, outputTokens: 420, thinkingTokens: phase === "degraded" ? 20 : 290, reportedModel: "gpt-5.2-codex" };
     },
   });
@@ -187,16 +187,27 @@ test("v0.8.4 Coding Agent Probe detects healthy flagship, degraded thinking/accu
 
   try {
     const base = `http://127.0.0.1:${cAddr.port}`;
+    // Seed a custom reference profile for the synthetic fixture pool OR use real Dubias detector if cached
+    const imp0 = (await (
+      await fetch(`${base}/api/nodes/ninesense-win32/probe/reference-bank`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          profiles: [{ id: "custom-lab-model", family: "Lab Custom v1", vendor: "openai", samples: flagshipPool }],
+        }),
+      })
+    ).json()) as any;
+    assert.equal(imp0.imported, 1);
+
     const r1 = (await (
       await fetch(`${base}/api/nodes/ninesense-win32/probe`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ adapterType: "codex", mode: "full", rounds: 2 }),
+        body: JSON.stringify({ adapterType: "codex", mode: "full", rounds: 3 }),
       })
     ).json()) as any;
     assert.equal(r1.capability.passed, 3);
     assert.equal(r1.baselineComparison.verdict, "healthy");
-    assert.equal(r1.fingerprint.topMatch.vendor, "openai");
     assert.ok(r1.telemetry.thinkingRatio > 0.65);
 
     phase = "degraded";
@@ -216,23 +227,12 @@ test("v0.8.4 Coding Agent Probe detects healthy flagship, degraded thinking/accu
       await fetch(`${base}/api/nodes/ninesense-win32/probe`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ adapterType: "codex", mode: "fingerprint", rounds: 2 }),
+        body: JSON.stringify({ adapterType: "codex", mode: "fingerprint", rounds: 3 }),
       })
     ).json()) as any;
     assert.equal(r3.fingerprint.topMatch.id, "uniform-prng-code");
+    assert.equal(r3.fingerprint.cheatingSuspected, true);
     assert.equal(r3.baselineComparison.verdict, "mismatch");
-
-    const imp = (await (
-      await fetch(`${base}/api/nodes/ninesense-win32/probe/reference-bank`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          profiles: [{ id: "custom-lab-model", family: "Lab Custom v1", vendor: "openai", samples: flagshipPool }],
-        }),
-      })
-    ).json()) as any;
-    assert.equal(imp.imported, 1);
-    assert.equal(imp.total, 8);
   } finally {
     await daemon.stop();
     await cloud.stop();

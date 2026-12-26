@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Activity, ArrowUpRight, ChevronRight, Gauge, LayoutGrid, List, MessageSquareText, MonitorSmartphone,
   Plus, Radio, Search, ShieldCheck, SlidersHorizontal, X } from "lucide-react";
 import { AgentBot, AgentIcon, OsIcon, TpsChip } from "../components/ui";
+import { MoreMenu } from "../components/Desk";
 import { QuotaStrip } from "../components/QuotaStrip";
 import { ACTIVITY_LABEL } from "../components/pixel/sprites";
 import { activityFor } from "../lib/activity";
@@ -85,13 +86,32 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
       <header className="studio-heading">
         <h1>工作室总览</h1>
         {source === "demo" && <span className="sample-badge" title="当前使用模拟数据">演示数据</span>}
-        <div className="view-switch" style={{ marginLeft: "auto" }}>
-          <button aria-label="会话列表" title="会话列表" aria-pressed={view === "list"} onClick={() => switchView("list")}><List /></button>
-          <button aria-label="像素工位" title="像素工位" aria-pressed={view === "office"} onClick={() => switchView("office")}><LayoutGrid /></button>
-        </div>
-        <button className="btn primary sm" onClick={() => navigate("/chat")} title="用自然语言或语音让 Kivo 调度跨机任务">
+        <button className="btn primary sm" style={{ marginLeft: "auto" }} onClick={() => navigate("/chat")} title="用自然语言或语音让 Kivo 调度跨机任务">
           <MessageSquareText />对话调度
         </button>
+        <MoreMenu
+          items={[
+            {
+              label: view === "office" ? "切换为会话列表视图" : "切换为像素工位视图",
+              icon: view === "office" ? <List size={14} /> : <LayoutGrid size={14} />,
+              onClick: () => switchView(view === "office" ? "list" : "office"),
+            },
+            {
+              label: "派发新任务",
+              icon: <Plus size={14} />,
+              onClick: () => navigate("/dispatch"),
+            },
+            ...(onManageAgents
+              ? [
+                  {
+                    label: `管理 Agent 显示${hiddenCount > 0 ? `（已隐藏 ${hiddenCount}）` : ""}`,
+                    icon: <SlidersHorizontal size={14} />,
+                    onClick: onManageAgents,
+                  },
+                ]
+              : []),
+          ]}
+        />
       </header>
       <section className="pulse-strip" aria-label="全部设备概况">
         <button onClick={() => navigate("/devices")} title="管理设备">

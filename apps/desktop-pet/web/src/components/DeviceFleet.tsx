@@ -231,7 +231,7 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
           </div>
         </article>
         {!!active.pending.length&&<div className="fleet-warnings">{active.pending.map(({h,w})=><button
-          key={h.hiveId+"-"+w.workerId} onClick={()=>navigate("/hive?id="+encodeURIComponent(h.hiveId))}>
+          key={h.hiveId+"-"+w.workerId} onClick={()=>navigate("/tasks")}>
           <CircleHelp size={16}/><span className="truncate">{agentMeta(w.adapterType).name} · {w.title}</span>
           <b>{w.status==="reconciling"?"核对签收中":"停止待核实"}</b><ChevronRight size={14}/></button>)}</div>}
         <div className="fleet-section"><h3>Agent 实例</h3><span>{active.agents.length}</span>

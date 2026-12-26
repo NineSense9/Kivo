@@ -118,12 +118,35 @@ export function AgentBot({
 }) {
   const { settings } = useKivo();
   const meta = agentMeta(type);
+  const botVariant = settings.agentBotVariant === "signature" ? "v2" : "v1";
   if (settings.botStyle === "pixel") {
     const act = activity ?? activityFor(state, { tool, step, lastActivityMs });
-    return <PixelBot activity={act} size={size} accent={meta.accent} body={settings.botBody} look={look} seed={seed ?? type} />;
+    return (
+      <PixelBot
+        activity={act}
+        size={size}
+        accent={meta.accent}
+        body={settings.botBody}
+        look={look}
+        seed={seed ?? type}
+        variant={botVariant}
+        agentType={type}
+      />
+    );
   }
   const mood: BotMood = moodFor(state, lastActivityMs);
-  return <KivoBot mood={mood} size={size} accent={meta.accent} body={settings.botBody} look={look} shadow={shadow ?? size > 48} />;
+  return (
+    <KivoBot
+      mood={mood}
+      size={size}
+      accent={meta.accent}
+      body={settings.botBody}
+      look={look}
+      shadow={shadow ?? size > 48}
+      variant={botVariant}
+      agentType={type}
+    />
+  );
 }
 
 /** The main Kivo character (pet, popover, call, chat): a soft bean with a cyan mark. */

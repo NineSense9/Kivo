@@ -724,7 +724,8 @@ export type WireMessage =
         | "rename_node"
         | "agent_probe"
         | "agent_probe_history"
-        | "agent_probe_import";
+        | "agent_probe_import"
+        | "agent_probe_update_bank";
       params: {
         packet?: string;
         adapterType?: AgentAdapterType;

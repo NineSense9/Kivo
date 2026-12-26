@@ -1,11 +1,11 @@
 import {PermissionMode} from "../components/PermissionMode";
 import "../styles/pilotPlan.css";
-import { type Alias, projectRootHint, recommend, reviewDraft, reviewedPrompt, pullIntent, windowsAdvice, agentBusy, planTask, draftIssue, type DeliverySuggestion } from "../lib/pilotPlan";
+import { type Alias, projectRootHint, recommend, pullIntent, windowsAdvice, agentBusy, planTask, draftIssue, type DeliverySuggestion } from "../lib/pilotPlan";
 import { fields } from "../lib/intents";
 import { Variables, type TextItem } from "../components/Template";
 import { useState, useRef } from "react";
 import { ArrowRight, Bookmark, ChevronRight, FileCheck2, FolderOpen, Plus, Sparkles, Trash2, WandSparkles } from "lucide-react";
-import { Head } from "../components/Desk";
+import { Head, MoreMenu } from "../components/Desk";
 import { KivoAvatar, AgentIcon, OsIcon } from "../components/ui";
 import { RemoteFolderModal } from "../components/RemoteFolderModal";
 import { useKivo } from "../lib/store";
@@ -21,7 +21,7 @@ export function Pilot({ groups, navigate }: StudioProps) {
 }
 
 function Planner({ origin, groups, navigate }: StudioProps & { origin: string }) {
-  const { fetchQuota, createHive, nodes, settings, isDemo, controllerCollect, hives, pairedDevices, localNodeId, link } = useKivo();
+  const { fetchQuota, nodes, settings, isDemo, controllerCollect, hives, pairedDevices, localNodeId, link } = useKivo();
   const notes = useLibrary<TextItem>("notes");
   const [template, showTemplate] = useState<TextItem>();
   const append = (text: string) => updateBody(body ? body + "\n\n" + text : text);
@@ -54,8 +54,6 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
   const [alias, setAlias] = useState(""), [owner, setOwner] = useState(()=>new URLSearchParams(location.hash.split("?")[1]).get("alias")||"");
   const quotaRequest = useRef(0);
   const [quotas, setQuotas] = useState<Record<string,number>>({});
-  const [review, setReview] = useState(false), [reviewer, setReviewer] = useState("");
-  const [creating, setCreating] = useState(false), [problem, setProblem] = useState("");
   const memory = aliases.items.filter(a=>a.origin===origin);
   const context = {origin, projects:list, aliases:memory, nodes, pairedDevices, controllerCollect,
     hiddenAgents:settings.hiddenAgents, localNodeId:isDemo || link.local==="online" ? localNodeId : undefined};
@@ -65,16 +63,6 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
   const aliasConflict = !!alias.trim() && (/^[0-9]+$|[\\/:\x00-\x1f]/.test(alias.trim()) ||
     [...memory.map(a=>a.name),...list.map(p=>p.name),...nodes.flatMap(n=>[n.displayName,n.hostname])]
       .some(s=>s?.toLowerCase()===alias.trim().toLowerCase()));
-  const collaborators = adapters.filter(a=>a.capabilities.l2Dispatch && a.capabilities.workspaceDispatch!==false);
-  async function addReview(){
-    if(creating || !valid || !body.trim() || !collaborators.some(a=>a.type===reviewer))return;
-    setCreating(true);
-    try{
-      const res=await createHive(reviewDraft(reviewedPrompt(body,advice,protect),id,agent,dir,reviewer));
-      if(res.ok && res.hive) navigate("/hive?id="+encodeURIComponent(res.hive.hiveId));
-      else setProblem(res.error||"无法保存草稿，请检查本地控制面连接");
-    }finally{setCreating(false)}
-  }
   const [lean,setLean]=useState(false);
   const [protect,setProtect]=useState(true);
   const advice=windowsAdvice(node?.osPlatform,agent,dir,proposal?.output||"",body);
@@ -86,8 +74,6 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
     }
     setLean(false);setProtect(true);
     const plan = planTask(body, context);
-    setReview(/独立复核|协同|分工|再.{0,14}(复核|验收)/.test(body));
-    setReviewer("");
     const generation=++quotaRequest.current;
     setQuotas({});
     for(const choice of recommend(body,context)){
@@ -114,13 +100,13 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
       path("");
       title("");
     }
-    setReview(false); setProblem(""); edit(next);
+    edit(next);
   }
   const active = list.find((p) => p.node === id && p.agent === agent && p.dir === dir);
   const select = (key: string) => {
     if (key === id) return;
     setAdjusted(true);
-    setReviewer(""); setId(key);
+    setId(key);
     choose("");
     path("");
     title("");
@@ -142,12 +128,8 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
   return (
     <div className="page-inner workdesk pilot">
       <Head title="Kivo 调度">
-        <button className="btn sm" onClick={() => navigate("/tasks")}>任务中心</button>
-        <button className="btn sm" onClick={() => navigate("/deliveries")}>派发记录</button>
-        <button className="btn sm" onClick={() => navigate("/hive")}>
-          蜂巢协作
-          <ChevronRight />
-        </button>
+        <button className="btn primary sm" onClick={() => navigate("/tasks")}>任务中心</button>
+        <MoreMenu items={[{ label: "派发记录与后台服务", onClick: () => navigate("/deliveries") }]} />
       </Head>
       <div className="pilot-intro">
         <KivoAvatar mood={count ? "running" : "idle"} size={70} shadow={false} />
@@ -290,7 +272,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
               </button>
             ))}
           </div>
-          {proposal && !review && (
+          {proposal && (
             <div className="pilot-output">
               <label htmlFor="pilot-output"><FileCheck2 size={15} />交付文件</label>
               <input id="pilot-output" aria-label="交付文件名" className="input" maxLength={240}
@@ -310,25 +292,12 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
             (dir && node && !directoryValid(dir, node.osPlatform))) && (
             <p role="alert">请核对设备、Agent 和绝对目录，目标不可用时不会改投其他设备。</p>
           )}
-          {!review && agent==="codex" && adapters.some(a=>a.type===agent&&a.capabilities.leanCodex) &&
+          {agent==="codex" && adapters.some(a=>a.type===agent&&a.capabilities.leanCodex) &&
             <label className="pilot-mode"><input type="checkbox" checked={lean} onChange={e=>setLean(e.target.checked)}/>
               轻量执行模式 <small>本次禁用 MCP、应用与插件，保留工作区工具</small></label>}
           {advice && <label className="pull-utf"><span><input type="checkbox" checked={protect} onChange={e=>setProtect(e.target.checked)}/> Windows UTF-8 保护</span>
             <small>{protect?advice:"已关闭，不追加提示"}</small></label>}
-          <label className="pilot-mode"><input type="checkbox" checked={review}
-            onChange={e=>setReview(e.target.checked)}/>蜂巢协同 · 执行后独立复核</label>
-          {review?<section className="pilot-options">
-            <b>01　执行与交付</b><small>{node?.displayName||"待选设备"} · {agent||"待选 Agent"} · {dir||"待选目录"}</small>
-            <b><span>02　</span><span>独立复核与汇总</span></b>
-            <select className="input" aria-label="复核 Agent" value={reviewer} onChange={e=>setReviewer(e.target.value)}>
-              <option value="">选择同目录复核 Agent</option>
-              {collaborators.map(a=><option key={a.type} value={a.type}>{a.displayName}{a.type===agent?" · 新会话":""}</option>)}
-            </select>
-            <small>执行成功后才可复核。仅创建草稿，在蜂巢启动后逐项审批。复核按提示只读，实际权限以客户端为准。蜂巢不继承单任务的交付核验与自动取回。</small>
-            {problem&&<small role="alert">{problem}</small>}
-            <button className="btn primary" disabled={!valid||!body.trim()||creating||!collaborators.some(a=>a.type===reviewer)}
-              onClick={addReview}>创建蜂巢草稿</button>
-          </section>:<div className="desk-actions">
+          <div className="desk-actions">
             <small>{delivery ? "下一步核对权限和交付要求" : "下一步核对目标和任务内容"}</small>
             <button
               className="btn primary"
@@ -338,7 +307,7 @@ function Planner({ origin, groups, navigate }: StudioProps & { origin: string })
               核对派发
               <ArrowRight />
             </button>
-          </div>}</>}
+          </div></>}
         </section>
         <aside>
           <section className="desk-pane pilot-memory">

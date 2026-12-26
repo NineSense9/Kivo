@@ -34,9 +34,10 @@ interface PixelBotProps {
   agentType?: string;
 }
 
-/** Snap to whole-pixel scales so the art stays crisp. */
+/** Snap to crisp pixel multiples while preserving 16px / 24px micro-scale previews. */
 export function snapPixelSize(size: number): number {
-  return Math.max(32, Math.round(size / 32) * 32);
+  if (size < 32) return Math.max(16, Math.round(size / 8) * 8);
+  return Math.max(32, Math.round(size / 16) * 16);
 }
 
 export function PixelBot({

@@ -3350,7 +3350,7 @@ export class KivoCloudServer {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(requestId);
         resolve({ error: "Timed out waiting for node response" });
-      }, method==="agent_probe"?240000:method==="existing_files"?60000:method==="collect_file"||method==="cua_start"||method==="cua_approve"||method==="cua_inspect"||method==="cua_capture"||method==="cua_step"||method==="cua_batch"||method==="cua_begin_auto"?25000:8000);
+      }, method==="agent_probe"||method==="agent_probe_update_bank"?240000:method==="existing_files"?60000:method==="collect_file"||method==="cua_start"||method==="cua_approve"||method==="cua_inspect"||method==="cua_capture"||method==="cua_step"||method==="cua_batch"||method==="cua_begin_auto"?25000:8000);
       this.pendingRpc.set(requestId, { socket: sock, resolve: (msg) => {
         clearTimeout(timer);
         resolve(msg);
@@ -4359,6 +4359,14 @@ export class KivoCloudServer {
         const nodeProbeHistoryMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/probe\/history$/);
         if (req.method === "GET" && nodeProbeHistoryMatch) {
           const out = await this.requestNodeRpc(decodeURIComponent(nodeProbeHistoryMatch[1]), "agent_probe_history", {});
+          if (out.error) sendJson(res, 502, { error: out.error });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const nodeProbeUpdateMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/probe\/update-bank$/);
+        if (req.method === "POST" && nodeProbeUpdateMatch) {
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeProbeUpdateMatch[1]), "agent_probe_update_bank", {});
           if (out.error) sendJson(res, 502, { error: out.error });
           else sendJson(res, 200, out.result);
           return;

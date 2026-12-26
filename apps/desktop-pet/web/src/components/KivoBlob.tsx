@@ -9,7 +9,6 @@ interface KivoBlobProps {
   look?: { x: number; y: number };
   amplitude?: number;
   shadow?: boolean;
-  variant?: "v1" | "v2";
 }
 
 interface SkinPalette {
@@ -220,14 +219,11 @@ export function KivoBlob({
   look,
   amplitude = 0,
   shadow = true,
-  variant = "v1",
 }: KivoBlobProps) {
   const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
   const shapeRef = useRef<SVGPathElement | null>(null);
   const phaseRef = useRef(0);
   const s = SKIN[body];
-  const isV2 = variant === "v2";
-  const micro = size <= 36;
   const amp = Math.max(0, Math.min(1, amplitude));
   const lx = Math.max(-1, Math.min(1, look?.x ?? 0)) * 4.2;
   const ly = Math.max(-1, Math.min(1, look?.y ?? 0)) * 2.8;
@@ -341,49 +337,16 @@ export function KivoBlob({
               href={`#${shapeId}`}
               fill="none"
               stroke={s.rim}
-              strokeWidth={isV2 ? "8.5" : "7.5"}
-              opacity={isV2 ? "0.7" : "0.62"}
+              strokeWidth="7.5"
+              opacity="0.62"
               filter={`url(#${rimBlur})`}
               transform="translate(2.4, 3.6)"
             />
-            <ellipse cx={isV2 ? "48" : "52"} cy={isV2 ? "40" : "44"} rx={isV2 ? "30" : "28"} ry={isV2 ? "21" : "20"} fill={`url(#${specGrad})`} />
-            {isV2 && !micro && (
-              <>
-                {/* Crisp top-left porcelain key-light crescent & warm bounce light */}
-                <path
-                  d="M34 42 C38 28, 54 22, 68 25 C55 26, 42 33, 36 45 Z"
-                  fill="#ffffff"
-                  opacity={body === "obsidian" ? "0.24" : "0.72"}
-                />
-                <ellipse
-                  cx="62"
-                  cy="88"
-                  rx="26"
-                  ry="10"
-                  fill={haloColor}
-                  opacity={showHalo ? "0.18" : "0.08"}
-                  filter={`url(#${rimBlur})`}
-                />
-              </>
-            )}
+            <ellipse cx="52" cy="44" rx="28" ry="20" fill={`url(#${specGrad})`} />
           </g>
 
-          {/* Delicate bright edge highlight (with subtle luminous rim in v2) */}
-          <use
-            href={`#${shapeId}`}
-            fill="none"
-            stroke={isV2 && showHalo ? haloColor : s.edge}
-            strokeOpacity={isV2 && showHalo ? 0.55 : 1}
-            strokeWidth={isV2 ? (micro ? "1.6" : "1.25") : "0.9"}
-          />
-
-          {/* Soft plush rosy cheeks in v2 */}
-          {isV2 && !micro && mood !== "offline" && (
-            <g opacity={mood === "done" || mood === "speaking" ? "0.42" : mood === "error" ? "0.5" : "0.24"}>
-              <ellipse cx="39.5" cy="64.5" rx="5.2" ry="3.1" fill={mood === "error" ? "#fb7185" : "#f48fb1"} />
-              <ellipse cx="80.5" cy="64.5" rx="5.2" ry="3.1" fill={mood === "error" ? "#fb7185" : "#f48fb1"} />
-            </g>
-          )}
+          {/* Delicate bright edge highlight */}
+          <use href={`#${shapeId}`} fill="none" stroke={s.edge} strokeWidth="0.9" />
 
           {/* Glossy bead eyes */}
           <g className="kblob-eyes" style={{ transform: eyeShift }}>
@@ -392,113 +355,22 @@ export function KivoBlob({
               eyeGrad={`url(#${eyeGrad})`}
               strokeColor={s.eyeMid}
               catchlight={s.catchlight}
-              isV2={isV2}
-              micro={micro}
             />
           </g>
 
-          {isV2 ? (
-            <BlobMouthAndBadges mood={mood} strokeColor={s.eyeMid} haloColor={haloColor} amp={amp} micro={micro} />
-          ) : (
-            mood === "speaking" && (
-              <path
-                d="M56.5 72 Q60 74.8 63.5 72"
-                stroke={s.eyeMid}
-                strokeWidth={1.6 + amp * 0.9}
-                fill="none"
-                strokeLinecap="round"
-                opacity="0.75"
-              />
-            )
+          {mood === "speaking" && (
+            <path
+              d="M56.5 72 Q60 74.8 63.5 72"
+              stroke={s.eyeMid}
+              strokeWidth={1.6 + amp * 0.9}
+              fill="none"
+              strokeLinecap="round"
+              opacity="0.75"
+            />
           )}
         </g>
       </g>
     </svg>
-  );
-}
-
-function BlobMouthAndBadges({
-  mood,
-  strokeColor,
-  haloColor,
-  amp,
-  micro,
-}: {
-  mood: BotMood;
-  strokeColor: string;
-  haloColor: string;
-  amp: number;
-  micro: boolean;
-}) {
-  if (micro) return null;
-  return (
-    <g pointerEvents="none">
-      {/* Expressive micro-mouths */}
-      {mood === "speaking" && (
-        <g>
-          <ellipse cx="60" cy="70.5" rx={3.6 + amp * 1.6} ry={2.4 + amp * 2.6} fill={strokeColor} opacity="0.88" />
-          <ellipse cx="60" cy={71.4 + amp * 0.8} rx={2.2 + amp * 0.8} ry={1.1 + amp * 0.9} fill="#fb7185" opacity="0.8" />
-        </g>
-      )}
-      {(mood === "idle" || mood === "done") && (
-        <path
-          d={mood === "done" ? "M55.5 68.5 Q60 72.8 64.5 68.5" : "M57.2 68.8 Q60 70.8 62.8 68.8"}
-          stroke={strokeColor}
-          strokeWidth="2"
-          strokeLinecap="round"
-          fill="none"
-          opacity="0.72"
-        />
-      )}
-      {mood === "error" && (
-        <path d="M56.2 71.5 Q60 68.2 63.8 71.5" stroke={strokeColor} strokeWidth="2.1" strokeLinecap="round" fill="none" opacity="0.78" />
-      )}
-      {mood === "waiting_approval" && <circle cx="60" cy="70" r="2" fill={strokeColor} opacity="0.7" />}
-
-      {/* Ambient state badges */}
-      {mood === "thinking" && (
-        <g fill="#c4b5fd">
-          <circle cx="84" cy="36" r="2.2" opacity="0.65" />
-          <circle cx="90" cy="28" r="3.1" opacity="0.82" />
-          <rect x="92" y="13" width="19" height="12" rx="6" fill="#1e1b4b" stroke="#a78bfa" strokeWidth="1.2" />
-          <circle cx="97.5" cy="19" r="1.3" fill="#ddd6fe" />
-          <circle cx="101.5" cy="19" r="1.3" fill="#ddd6fe" />
-          <circle cx="105.5" cy="19" r="1.3" fill="#ddd6fe" />
-        </g>
-      )}
-      {mood === "listening" && (
-        <g stroke={haloColor} strokeWidth="2" strokeLinecap="round" fill="none" opacity="0.75">
-          <path d="M18 51 Q13 60 18 69" />
-          <path d="M12 46 Q5 60 12 74" opacity="0.48" />
-          <path d="M102 51 Q107 60 102 69" />
-          <path d="M108 46 Q115 60 108 74" opacity="0.48" />
-        </g>
-      )}
-      {mood === "waiting_approval" && (
-        <g transform="translate(88, 16)">
-          <circle cx="8" cy="8" r="8.5" fill="#451a03" stroke="#fbbf24" strokeWidth="1.4" />
-          <path d="M8 4.2 V9.2" stroke="#fde68a" strokeWidth="2.1" strokeLinecap="round" />
-          <circle cx="8" cy="12.2" r="1.2" fill="#fde68a" />
-        </g>
-      )}
-      {mood === "done" && (
-        <path
-          d="M93 17 L95.2 22.8 L101 25 L95.2 27.2 L93 33 L90.8 27.2 L85 25 L90.8 22.8 Z"
-          fill="#34d399"
-          stroke="#a7f3d0"
-          strokeWidth="0.8"
-        />
-      )}
-      {mood === "error" && (
-        <path d="M92 22 C92 22 96 28 96 31 A4 4 0 1 1 88 31 C88 28 92 22 92 22 Z" fill="#38bdf8" opacity="0.85" />
-      )}
-      {mood === "sleeping" && (
-        <g fill="#94a3b8" fontFamily="var(--font-mono)" fontWeight="800">
-          <text x="84" y="34" fontSize="10" opacity="0.7">z</text>
-          <text x="92" y="24" fontSize="13" opacity="0.9">Z</text>
-        </g>
-      )}
-    </g>
   );
 }
 
@@ -507,15 +379,11 @@ function BlobEyes({
   eyeGrad,
   strokeColor,
   catchlight,
-  isV2 = false,
-  micro = false,
 }: {
   mood: BotMood;
   eyeGrad: string;
   strokeColor: string;
   catchlight: string;
-  isV2?: boolean;
-  micro?: boolean;
 }) {
   const L = 49.5;
   const R = 70.5;
@@ -524,7 +392,7 @@ function BlobEyes({
   switch (mood) {
     case "done":
       return (
-        <g stroke={strokeColor} strokeWidth={isV2 ? "3.2" : "2.9"} strokeLinecap="round" fill="none">
+        <g stroke={strokeColor} strokeWidth="2.9" strokeLinecap="round" fill="none">
           <path d={`M${L - 5.2} ${Y + 1.8} Q${L} ${Y - 4.8} ${L + 5.2} ${Y + 1.8}`} />
           <path d={`M${R - 5.2} ${Y + 1.8} Q${R} ${Y - 4.8} ${R + 5.2} ${Y + 1.8}`} />
         </g>
@@ -538,7 +406,7 @@ function BlobEyes({
       );
     case "error":
       return (
-        <g stroke={strokeColor} strokeWidth={isV2 ? "3.1" : "2.8"} strokeLinecap="round" strokeLinejoin="round" fill="none">
+        <g stroke={strokeColor} strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" fill="none">
           <path d={`M${L - 4.2} ${Y - 4.2} L${L + 3.0} ${Y} L${L - 4.2} ${Y + 4.2}`} />
           <path d={`M${R + 4.2} ${Y - 4.2} L${R - 3.0} ${Y} L${R + 4.2} ${Y + 4.2}`} />
         </g>
@@ -551,43 +419,6 @@ function BlobEyes({
         </g>
       );
     default: {
-      if (isV2) {
-        const rx = micro ? 5.0 : mood === "listening" ? 5.2 : 4.7;
-        const ry = micro ? 5.5 : mood === "listening" ? 5.7 : mood === "running" ? 4.8 : 5.4;
-        const rRightY = mood === "waiting_approval" && !micro ? ry * 1.12 : ry;
-        const opacity = mood === "offline" ? 0.45 : 1;
-        return (
-          <g className="kblob-eye-open" opacity={opacity}>
-            <ellipse cx={L} cy={Y} rx={rx} ry={ry} fill={eyeGrad} />
-            <ellipse cx={R} cy={Y} rx={rx} ry={rRightY} fill={eyeGrad} />
-            {/* Dual layered anime-plush catchlights */}
-            <circle cx={L - 1.6} cy={Y - 1.9} r={rx * 0.35} fill={catchlight} opacity="0.96" />
-            <circle cx={R - 1.6} cy={Y - 1.9} r={rx * 0.35} fill={catchlight} opacity="0.96" />
-            {!micro && (
-              <>
-                <circle cx={L + 1.6} cy={Y + 1.9} r={rx * 0.16} fill={catchlight} opacity="0.45" />
-                <circle cx={R + 1.6} cy={Y + 1.9} r={rx * 0.16} fill={catchlight} opacity="0.45" />
-                {mood === "running" && (
-                  <g stroke={strokeColor} strokeWidth="1.9" strokeLinecap="round" opacity="0.68">
-                    <path d={`M${L - 4.8} ${Y - 7.0} L${L + 3.8} ${Y - 5.6}`} />
-                    <path d={`M${R + 4.8} ${Y - 7.0} L${R - 3.8} ${Y - 5.6}`} />
-                  </g>
-                )}
-                {mood === "waiting_approval" && (
-                  <path
-                    d={`M${R - 4.6} ${Y - 7.8} Q${R} ${Y - 10.2} ${R + 4.6} ${Y - 7.4}`}
-                    stroke={strokeColor}
-                    strokeWidth="1.9"
-                    strokeLinecap="round"
-                    fill="none"
-                    opacity="0.72"
-                  />
-                )}
-              </>
-            )}
-          </g>
-        );
-      }
       const r = mood === "waiting_approval" ? 5.1 : 4.6;
       const opacity = mood === "offline" ? 0.48 : 1;
       return (

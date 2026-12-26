@@ -18,6 +18,13 @@ import { useKivo } from "../lib/store";
 import type { AgentGroup } from "../lib/aggregate";
 
 type ProbeMode = "full" | "capability" | "fingerprint";
+type ProbeEffort = "" | "low" | "medium" | "high" | "xhigh";
+
+interface CliCap {
+  supported: boolean;
+  executable?: string;
+  reason?: string;
+}
 
 interface ProbeRecord {
   probeId: string;
@@ -26,6 +33,7 @@ interface ProbeRecord {
   nodeName: string;
   adapterType: "codex" | "claude-code" | "antigravity";
   requestedModel?: string;
+  effort?: ProbeEffort;
   reportedModel?: string;
   mode: ProbeMode;
   capability?: {
@@ -51,8 +59,27 @@ interface ProbeRecord {
     primeRatio: number;
     median: number;
     duplicateRate: number;
-    topMatch: { id: string; family: string; vendor: string; similarity: number; isSyntheticUniform?: boolean };
-    rankings: Array<{ id: string; family: string; vendor: string; similarity: number }>;
+    referenceSource?: "dubias_official" | "custom_profile" | "offline_unloaded";
+    decision?: "scored" | "partial" | "unscorable" | "not_model";
+    topMatch: {
+      id: string;
+      displayName?: string;
+      family: string;
+      vendor: string;
+      similarity: number;
+      probability?: number | null;
+      rankingScore?: number | null;
+      isSyntheticUniform?: boolean;
+    };
+    rankings: Array<{
+      id: string;
+      displayName?: string;
+      family: string;
+      vendor: string;
+      similarity: number;
+      probability?: number | null;
+      rankingScore?: number | null;
+    }>;
     cheatingSuspected: boolean;
     attribution: string;
   };
@@ -81,7 +108,8 @@ const DEMO_RECORDS: ProbeRecord[] = [
     nodeId: "demo-ninesense",
     nodeName: "NineSense",
     adapterType: "codex",
-    reportedModel: "gpt-5.2-codex-high",
+    reportedModel: "gpt-5.4",
+    effort: "high",
     mode: "full",
     capability: {
       passed: 3,
@@ -95,19 +123,20 @@ const DEMO_RECORDS: ProbeRecord[] = [
     },
     fingerprint: {
       rounds: 3,
-      sampleCount: 300,
-      end37Ratio: 0.343,
-      end05Ratio: 0.087,
-      primeRatio: 0.293,
+      sampleCount: 938,
+      end37Ratio: 0.341,
+      end05Ratio: 0.089,
+      primeRatio: 0.292,
       median: 181,
-      duplicateRate: 0.41,
-      topMatch: { id: "openai-gpt5-codex-flagship", family: "GPT-5 / Codex 旗舰推理家族", vendor: "openai", similarity: 0.942 },
+      duplicateRate: 0.62,
+      referenceSource: "dubias_official",
+      decision: "scored",
+      topMatch: { id: "gpt-5.4", displayName: "gpt-5.4", family: "gpt-5.4 (GPT)", vendor: "openai", similarity: 0.942, probability: 0.942, rankingScore: 2.84 },
       rankings: [
-        { id: "openai-gpt5-codex-flagship", family: "GPT-5 / Codex 旗舰推理家族", vendor: "openai", similarity: 0.942 },
-        { id: "anthropic-claude-opus-sonnet", family: "Claude Opus / Sonnet 旗舰家族", vendor: "anthropic", similarity: 0.781 },
+        { id: "gpt-5.4", displayName: "gpt-5.4", family: "gpt-5.4 (GPT)", vendor: "openai", similarity: 0.942, probability: 0.942, rankingScore: 2.84 },
       ],
       cheatingSuspected: false,
-      attribution: "Dubias 随机整数直觉分布指纹算法 (Ikaleio/dubias, MIT License)",
+      attribution: "Ikaleio/dubias 官方检测引擎与 89 模型参考库 (MIT License, Copyright © 2026 xqy2006)",
     },
     telemetry: {
       avgFirstTokenMs: 643,
@@ -118,12 +147,12 @@ const DEMO_RECORDS: ProbeRecord[] = [
       thinkingRatio: 0.683,
     },
     baselineComparison: {
-      priorRuns: 4,
+      priorRuns: 2,
       baselineScorePct: 100,
       baselineThinkingRatio: 0.665,
       thinkingDeltaPct: 3,
       verdict: "healthy",
-      summary: "能力探针 3/3 通过，思考 Token 占比 68.3%（较基线 +3%），指纹与 Codex 旗舰推理家族高度吻合",
+      summary: "能力探针 3/3 通过，Dubias 指纹最接近 gpt-5.4",
     },
   },
 ];
@@ -134,42 +163,19 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
   const { nodes, settings, source, isDemo } = useKivo();
   const [mode, setMode] = useState<ProbeMode>("full");
   const [modelOverride, setModelOverride] = useState("");
+  const [effort, setEffort] = useState<ProbeEffort>("");
   const [rounds, setRounds] = useState(3);
+  const [concurrency, setConcurrency] = useState(3);
   const [selectedTargets, setSelectedTargets] = useState<Record<string, boolean>>({});
   const [running, setRunning] = useState(false);
+  const [updatingBank, setUpdatingBank] = useState(false);
   const [statusText, setStatusText] = useState("");
   const [errorText, setErrorText] = useState("");
   const [records, setRecords] = useState<ProbeRecord[]>(() => (isDemo ? DEMO_RECORDS : []));
-  const [refCount, setRefCount] = useState(7);
-
-  const candidates = useMemo(() => {
-    const out: Array<{ key: string; nodeId: string; nodeName: string; adapterType: "codex" | "claude-code" | "antigravity"; online: boolean; version?: string; cliReady: boolean }> = [];
-    for (const n of nodes) {
-      if (deviceFilter && n.nodeId !== deviceFilter) continue;
-      for (const ad of n.adapters) {
-        if (!PROBEABLE_TYPES.has(ad.type) || !ad.installed) continue;
-        const key = `${n.nodeId}::${ad.type}`;
-        out.push({
-          key,
-          nodeId: n.nodeId,
-          nodeName: n.displayName,
-          adapterType: ad.type as "codex" | "claude-code" | "antigravity",
-          online: n.online,
-          version: ad.version,
-          cliReady: ad.capabilities.l2Dispatch,
-        });
-      }
-    }
-    return out;
-  }, [nodes, deviceFilter, groups]);
-
-  useEffect(() => {
-    if (Object.keys(selectedTargets).length === 0 && candidates.length > 0) {
-      const firstReady = candidates.find((c) => c.online && c.cliReady) ?? candidates[0];
-      if (firstReady) setSelectedTargets({ [firstReady.key]: true });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [candidates.length]);
+  const [refCount, setRefCount] = useState(isDemo ? 89 : 0);
+  const [refBuiltAt, setRefBuiltAt] = useState<string>(isDemo ? "2026-12-22" : "");
+  const [refReady, setRefReady] = useState<boolean>(isDemo);
+  const [nodeCaps, setNodeCaps] = useState<Record<string, Record<string, CliCap>>>({});
 
   const authHeaders = useMemo(() => {
     const h: Record<string, string> = { "Content-Type": "application/json" };
@@ -182,17 +188,35 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
   async function loadAllHistory() {
     if (isDemo) {
       setRecords(DEMO_RECORDS);
+      setRefCount(89);
+      setRefBuiltAt("2026-12-22");
+      setRefReady(true);
       return;
     }
     try {
       const merged: ProbeRecord[] = [];
-      let maxRefs = 7;
+      const capsMap: Record<string, Record<string, CliCap>> = {};
+      let maxRefs = 0;
+      let latestBuilt = "";
+      let anyReady = false;
+
+      const absorb = (nId: string, data: any) => {
+        if (typeof data?.referenceCount === "number") maxRefs = Math.max(maxRefs, data.referenceCount);
+        if (data?.referenceReady) anyReady = true;
+        if (typeof data?.referenceBuiltAt === "string" && data.referenceBuiltAt > latestBuilt) {
+          latestBuilt = data.referenceBuiltAt;
+        }
+        if (data?.cliCapabilities && typeof data.cliCapabilities === "object") {
+          capsMap[nId] = data.cliCapabilities;
+        }
+        if (Array.isArray(data?.records)) merged.push(...data.records);
+      };
+
       if (source === "local") {
         const res = await fetch(`${settings.localUrl.replace(/\/+$/, "")}/api/probe/history`);
         if (res.ok) {
           const data = await res.json();
-          if (typeof data?.referenceCount === "number") maxRefs = Math.max(maxRefs, data.referenceCount);
-          if (Array.isArray(data?.records)) merged.push(...data.records);
+          absorb(data?.nodeId || nodes[0]?.nodeId || "local", data);
         }
       } else if (source === "cloud") {
         const onlineNodes = nodes.filter((n) => n.online);
@@ -203,11 +227,7 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
                 `${settings.cloudUrl.replace(/\/+$/, "")}/api/nodes/${encodeURIComponent(n.nodeId)}/probe/history`,
                 { headers: authHeaders },
               );
-              if (res.ok) {
-                const data = await res.json();
-                if (typeof data?.referenceCount === "number") maxRefs = Math.max(maxRefs, data.referenceCount);
-                if (Array.isArray(data?.records)) merged.push(...data.records);
-              }
+              if (res.ok) absorb(n.nodeId, await res.json());
             } catch {
               /* ignore offline node */
             }
@@ -217,6 +237,9 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
       merged.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
       setRecords(merged);
       setRefCount(maxRefs);
+      setRefReady(anyReady);
+      if (latestBuilt) setRefBuiltAt(latestBuilt.slice(0, 10));
+      setNodeCaps(capsMap);
     } catch {
       /* ignore */
     }
@@ -227,10 +250,63 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [source, nodes.length, isDemo]);
 
-  const pickedList = candidates.filter((c) => selectedTargets[c.key] && c.online);
+  const candidates = useMemo(() => {
+    const out: Array<{
+      key: string;
+      nodeId: string;
+      nodeName: string;
+      adapterType: "codex" | "claude-code" | "antigravity";
+      online: boolean;
+      version?: string;
+      probeSupported: boolean;
+      unavailableReason?: string;
+    }> = [];
+    for (const n of nodes) {
+      if (deviceFilter && n.nodeId !== deviceFilter) continue;
+      const capsForNode = nodeCaps[n.nodeId];
+      for (const ad of n.adapters) {
+        if (!PROBEABLE_TYPES.has(ad.type) || !ad.installed) continue;
+        const cap = capsForNode?.[ad.type];
+        // If daemon reported explicit CLI probe support, trust it; before history arrives, inspect workspaceDispatch / l2Dispatch
+        const probeSupported = cap
+          ? cap.supported
+          : ad.type === "antigravity"
+            ? Boolean(ad.capabilities.workspaceDispatch)
+            : ad.capabilities.l2Dispatch;
+        const unavailableReason =
+          cap?.reason ??
+          (!probeSupported && ad.type === "antigravity"
+            ? "当前设备未安装 agy 命令行（仅桌面端暂不支持无副作用隔离单轮探针）"
+            : undefined);
+        const key = `${n.nodeId}::${ad.type}`;
+        out.push({
+          key,
+          nodeId: n.nodeId,
+          nodeName: n.displayName,
+          adapterType: ad.type as "codex" | "claude-code" | "antigravity",
+          online: n.online,
+          version: ad.version,
+          probeSupported,
+          unavailableReason,
+        });
+      }
+    }
+    return out;
+  }, [nodes, deviceFilter, groups, nodeCaps]);
+
+  useEffect(() => {
+    const runnable = candidates.filter((c) => c.online && c.probeSupported);
+    const anyValidSelected = runnable.some((c) => selectedTargets[c.key]);
+    if (!anyValidSelected && runnable.length > 0) {
+      setSelectedTargets({ [runnable[0].key]: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [candidates.map((c) => `${c.key}:${c.probeSupported}`).join("|")]);
+
+  const pickedList = candidates.filter((c) => selectedTargets[c.key] && c.online && c.probeSupported);
 
   function toggleAllCandidates() {
-    const onlineOnes = candidates.filter((c) => c.online);
+    const onlineOnes = candidates.filter((c) => c.online && c.probeSupported);
     const allOn = onlineOnes.length > 0 && onlineOnes.every((c) => selectedTargets[c.key]);
     if (allOn) {
       setSelectedTargets({});
@@ -238,6 +314,43 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
       const next: Record<string, boolean> = {};
       for (const c of onlineOnes) next[c.key] = true;
       setSelectedTargets(next);
+    }
+  }
+
+  async function refreshOfficialDubiasBank() {
+    if (updatingBank || isDemo) return;
+    setUpdatingBank(true);
+    setErrorText("");
+    setStatusText("正在从 Dubias 官方镜像校验 SHA-256 并同步最新模型指纹参考库…");
+    try {
+      if (source === "local") {
+        const res = await fetch(`${settings.localUrl.replace(/\/+$/, "")}/api/probe/update-bank`, {
+          method: "POST",
+          headers: authHeaders,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+      } else {
+        const onlineNodes = nodes.filter((n) => n.online);
+        if (!onlineNodes.length) throw new Error("当前没有在线设备可更新参考库");
+        await Promise.all(
+          onlineNodes.map(async (n) => {
+            const res = await fetch(
+              `${settings.cloudUrl.replace(/\/+$/, "")}/api/nodes/${encodeURIComponent(n.nodeId)}/probe/update-bank`,
+              { method: "POST", headers: authHeaders },
+            );
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(`${n.displayName}：${data?.error || `HTTP ${res.status}`}`);
+          }),
+        );
+      }
+      await loadAllHistory();
+      setStatusText("Dubias 官方参考指纹库已校验更新至最新版 ✓");
+    } catch (e) {
+      setErrorText(e instanceof Error ? e.message : "更新参考库失败");
+      setStatusText("");
+    } finally {
+      setUpdatingBank(false);
     }
   }
 
@@ -259,13 +372,15 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
       for (let i = 0; i < pickedList.length; i++) {
         const target = pickedList[i];
         setStatusText(
-          `正在实测 (${i + 1}/${pickedList.length})：${target.nodeName} · ${agentMeta(target.adapterType).name}（只读空目录隔离执行，请稍候）…`,
+          `正在实测 (${i + 1}/${pickedList.length})：${target.nodeName} · ${agentMeta(target.adapterType).name}（无痕只读临时目录隔离执行，请稍候）…`,
         );
         const body = JSON.stringify({
           adapterType: target.adapterType,
           mode,
           model: modelOverride.trim() || undefined,
+          effort: effort || undefined,
           rounds,
+          concurrency: Math.min(rounds, concurrency),
         });
         const url =
           source === "local"
@@ -279,7 +394,7 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
         fresh.push(data as ProbeRecord);
       }
       await loadAllHistory();
-      setStatusText(`已完成 ${fresh.length} 个 Agent 实例的实测并更新基线记录`);
+      setStatusText(`已完成 ${fresh.length} 个 Agent 实例的真实探针并写入基线记录`);
     } catch (e) {
       setErrorText(e instanceof Error ? e.message : "探针运行失败");
       setStatusText("");
@@ -308,8 +423,8 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
         const res = await fetch(url, { method: "POST", headers: authHeaders, body: JSON.stringify({ profiles }) });
         const data = await res.json();
         if (!res.ok) throw new Error(data?.error || "导入失败");
-        setRefCount(data.total ?? refCount);
-        setStatusText(`已导入 ${data.imported} 条自定义 Dubias 模型指纹参考项（当前共 ${data.total} 个参考家族）`);
+        await loadAllHistory();
+        setStatusText(`已导入 ${data.imported} 条自定义模型样本（当前参考库共 ${data.total} 个模型）`);
       } catch (e) {
         setErrorText(e instanceof Error ? e.message : "读取参考库 JSON 失败");
       }
@@ -332,29 +447,43 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
             </button>
             <button type="button" aria-pressed={mode === "fingerprint"} onClick={() => setMode("fingerprint")}>
               <Fingerprint size={13} style={{ marginRight: 5, verticalAlign: "-2px" }} />
-              模型指纹（Dubias 分布）
+              模型指纹（Dubias 真实库）
             </button>
           </div>
           <div className="spacer" />
-          <span className="pill sm muted" title="基于 Ikaleio/dubias (MIT License) 随机数字直觉分布特征识别底层模型家族">
-            参考指纹库 · {refCount} 组模型家族 (MIT)
+          <span
+            className={`pill sm ${refReady ? "ok" : "muted"}`}
+            title="基于 Ikaleio/dubias (MIT License) 官方检测器与真实采样参考库，SHA-256 完整性校验"
+          >
+            {refReady
+              ? `Dubias 参考库 · ${refCount} 个真实模型${refBuiltAt ? ` · ${refBuiltAt}` : ""} (MIT)`
+              : "Dubias 参考库未缓存 · 首次运行自动拉取"}
           </span>
+          <button
+            type="button"
+            className="btn sm ghost"
+            disabled={updatingBank || running}
+            onClick={() => void refreshOfficialDubiasBank()}
+          >
+            <RefreshCw size={13} className={updatingBank ? "spin" : undefined} />
+            {updatingBank ? "校验中…" : "检查更新"}
+          </button>
           <button type="button" className="btn sm ghost" onClick={() => void importCustomDubiasJson()}>
             <Upload size={13} />
-            导入参考库 JSON
+            导入样本 JSON
           </button>
         </div>
 
         <div className="desk-meta" style={{ margin: 0 }}>
-          直接对所选设备上的真实 <b>Codex / Claude Code / Antigravity</b> 发起隔离只读探针（不测 Kivo 自身轻量调度模型）。
+          直接对所选设备上的真实 <b>Codex / Claude Code / Antigravity</b> 发起无痕只读探针（<code>--ephemeral</code> / <code>--no-session-persistence</code>，不污染会话列表，不测 Kivo 自身轻量调度模型）。
           <span style={{ marginLeft: 6 }}>
             <ShieldCheck size={13} style={{ verticalAlign: "-2px", marginRight: 3 }} />
-            在空临时目录只读执行，不触碰任何业务代码；每次实测预计消耗对应 Agent 约 1K–3K Tokens 额度。
+            禁用工具与联网，每次完整实测约消耗对应 Agent 2K–4K Tokens 额度。
           </span>
         </div>
 
         <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
-          <label className="studio-input" style={{ minWidth: 296 }}>
+          <label className="studio-input" style={{ minWidth: 276 }}>
             <input
               type="text"
               placeholder="可选：指定测试模型（留空跟随客户端默认）"
@@ -362,23 +491,66 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
               onChange={(e) => setModelOverride(e.target.value)}
             />
           </label>
+          <label className="hstack" style={{ gap: 6, fontSize: 12, color: "var(--text-2)" }}>
+            思考强度
+            <select
+              className="input"
+              style={{ width: 112, height: 32, padding: "0 8px" }}
+              value={effort}
+              onChange={(e) => setEffort(e.target.value as ProbeEffort)}
+            >
+              <option value="">默认</option>
+              <option value="low">低 (low)</option>
+              <option value="medium">中 (medium)</option>
+              <option value="high">高 (high)</option>
+              <option value="xhigh">超高 (xhigh)</option>
+            </select>
+          </label>
           {mode !== "capability" && (
-            <label className="hstack" style={{ gap: 6, fontSize: 12, color: "var(--text-2)" }}>
-              指纹采样轮数
-              <select
-                className="input"
-                style={{ width: 118, height: 32, padding: "0 8px" }}
-                value={rounds}
-                onChange={(e) => setRounds(Number(e.target.value))}
-              >
-                <option value={3}>3 轮 (300数)</option>
-                <option value={2}>2 轮 (200数)</option>
-                <option value={1}>1 轮 (快速)</option>
-              </select>
-            </label>
+            <>
+              <label className="hstack" style={{ gap: 6, fontSize: 12, color: "var(--text-2)" }}>
+                采样轮数
+                <select
+                  className="input"
+                  style={{ width: 124, height: 32, padding: "0 8px" }}
+                  value={rounds}
+                  onChange={(e) => {
+                    const r = Number(e.target.value);
+                    setRounds(r);
+                    if (concurrency > r) setConcurrency(r);
+                  }}
+                >
+                  <option value={3}>3 轮 (~930数)</option>
+                  <option value={2}>2 轮 (~620数)</option>
+                  <option value={1}>1 轮 (~310数)</option>
+                </select>
+              </label>
+              <label className="hstack" style={{ gap: 6, fontSize: 12, color: "var(--text-2)" }}>
+                并发数
+                <select
+                  className="input"
+                  style={{ width: 74, height: 32, padding: "0 8px" }}
+                  value={Math.min(rounds, concurrency)}
+                  onChange={(e) => setConcurrency(Number(e.target.value))}
+                >
+                  {[1, 2, 3]
+                    .filter((n) => n <= rounds)
+                    .map((n) => (
+                      <option key={n} value={n}>
+                        {n}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            </>
           )}
-          <button type="button" className="btn sm" onClick={toggleAllCandidates} disabled={!candidates.length || running}>
-            全选在线实例 ({candidates.filter((c) => c.online).length})
+          <button
+            type="button"
+            className="btn sm"
+            onClick={toggleAllCandidates}
+            disabled={!candidates.some((c) => c.online && c.probeSupported) || running}
+          >
+            全选可测 ({candidates.filter((c) => c.online && c.probeSupported).length})
           </button>
           <div className="spacer" />
           <button
@@ -393,13 +565,15 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
         </div>
 
         {/* Target Device x Agent Selection Grid */}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))", gap: 8 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 8 }}>
           {candidates.map((c) => {
             const meta = agentMeta(c.adapterType);
-            const checked = Boolean(selectedTargets[c.key]);
+            const selectable = c.online && c.probeSupported;
+            const checked = selectable && Boolean(selectedTargets[c.key]);
             return (
               <label
                 key={c.key}
+                title={c.unavailableReason}
                 style={{
                   display: "flex",
                   alignItems: "center",
@@ -408,13 +582,13 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
                   borderRadius: 10,
                   border: `1px solid ${checked ? "var(--sel)" : "var(--line-2)"}`,
                   background: checked ? "var(--brand-soft)" : "var(--bg-1)",
-                  cursor: c.online ? "pointer" : "not-allowed",
-                  opacity: c.online ? 1 : 0.55,
+                  cursor: selectable ? "pointer" : "not-allowed",
+                  opacity: selectable ? 1 : 0.58,
                 }}
               >
                 <input
                   type="checkbox"
-                  disabled={!c.online || running}
+                  disabled={!selectable || running}
                   checked={checked}
                   onChange={(e) => setSelectedTargets((prev) => ({ ...prev, [c.key]: e.target.checked }))}
                 />
@@ -423,8 +597,12 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
                   <div style={{ fontWeight: 700, fontSize: 12.5 }} className="truncate">
                     {meta.name} · {c.nodeName}
                   </div>
-                  <small style={{ fontSize: 11, color: "var(--text-2)" }}>
-                    {!c.online ? "设备离线" : c.cliReady ? "CLI 就绪 · 只读沙箱" : "按 CLI 探测执行"}
+                  <small style={{ fontSize: 11, color: selectable ? "var(--text-2)" : "var(--warn)" }} className="truncate">
+                    {!c.online
+                      ? "设备离线"
+                      : selectable
+                        ? "CLI 就绪 · 无痕只读隔离"
+                        : c.unavailableReason || "当前设备不支持隔离 CLI 探针"}
                   </small>
                 </div>
               </label>
@@ -463,12 +641,24 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
         </div>
 
         {!records.length ? (
-          <div className="desk-empty">尚未发起过 Agent 测智。勾选上方设备与 Coding Agent 后点击「开始实测」即可建立防降智基线。</div>
+          <div className="desk-empty">尚未发起过 Agent 测智。勾选上方设备与可测 Coding Agent 后点击「开始实测」即可建立真实防降智基线。</div>
         ) : (
           <div style={{ display: "grid", gap: 10 }}>
             {records.slice(0, 16).map((rec) => {
               const meta = agentMeta(rec.adapterType);
               const healthy = rec.baselineComparison.verdict === "healthy";
+              const fp = rec.fingerprint;
+              const fpBadge = fp
+                ? fp.cheatingSuspected
+                  ? "指纹：疑似 PRNG / 规则序列"
+                  : fp.referenceSource === "offline_unloaded"
+                    ? "指纹：仅记录分布基线（未加载参考库）"
+                    : fp.topMatch.probability != null
+                      ? `指纹：${fp.topMatch.displayName || fp.topMatch.family} · 后验 ${(fp.topMatch.probability * 100).toFixed(1)}%`
+                      : fp.topMatch.rankingScore != null
+                        ? `指纹：${fp.topMatch.displayName || fp.topMatch.family} · 排位分 ${fp.topMatch.rankingScore.toFixed(2)}`
+                        : `指纹：${fp.topMatch.family} · ${(fp.topMatch.similarity * 100).toFixed(1)}%`
+                : null;
               return (
                 <article
                   key={rec.probeId}
@@ -489,24 +679,21 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
                     {(rec.reportedModel || rec.requestedModel) && (
                       <code style={{ fontSize: 11.5 }}>{rec.reportedModel || rec.requestedModel}</code>
                     )}
+                    {rec.effort && <span className="pill sm muted">思考：{rec.effort}</span>}
                     <span className={`pill sm ${healthy ? "ok" : "warn"}`}>
                       {healthy ? <CheckCircle2 size={12} /> : <AlertTriangle size={12} />}
                       {healthy
                         ? "智力与思考正常"
                         : rec.baselineComparison.verdict === "degraded"
                           ? "疑似思考缩水 / 降智"
-                          : "指纹偏离预期家族"}
+                          : "指纹或序列异常"}
                     </span>
                     {rec.capability && (
                       <span className={`pill sm ${rec.capability.passed === rec.capability.total ? "ok" : "warn"}`}>
                         能力微基准 {rec.capability.passed}/{rec.capability.total} ({rec.capability.scorePct}%)
                       </span>
                     )}
-                    {rec.fingerprint && (
-                      <span className="pill sm run">
-                        指纹：{rec.fingerprint.topMatch.family} · {(rec.fingerprint.topMatch.similarity * 100).toFixed(1)}%
-                      </span>
-                    )}
+                    {fpBadge && <span className="pill sm run">{fpBadge}</span>}
                     <small style={{ marginLeft: "auto", color: "var(--text-2)" }}>{relTime(rec.createdAt)}</small>
                   </div>
 
@@ -516,9 +703,9 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
                     <span>
                       思考占比{" "}
                       <b>
-                        {rec.telemetry.totalOutputTokens > 0
+                        {rec.telemetry.totalThinkingTokens > 0 && rec.telemetry.totalOutputTokens > 0
                           ? `${(rec.telemetry.thinkingRatio * 100).toFixed(1)}% (${rec.telemetry.totalThinkingTokens}/${rec.telemetry.totalOutputTokens} tok)`
-                          : "未单独上报"}
+                          : "客户端未单独拆分思考 Token"}
                       </b>
                       {rec.baselineComparison.thinkingDeltaPct !== undefined && (
                         <em style={{ marginLeft: 4, fontStyle: "normal", color: rec.baselineComparison.thinkingDeltaPct <= -45 ? "var(--warn)" : "var(--text-3)" }}>
@@ -527,14 +714,30 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
                         </em>
                       )}
                     </span>
-                    {rec.fingerprint && (
+                    {fp && (
                       <span>
-                        1..355 采样 {rec.fingerprint.sampleCount} 数 · 尾数 3/7 占 {(rec.fingerprint.end37Ratio * 100).toFixed(1)}% · 质数占 {(rec.fingerprint.primeRatio * 100).toFixed(1)}%
+                        1..355 有效采样 <b>{fp.sampleCount}</b> 数（{fp.rounds} 轮）· 尾数 3/7 占 {(fp.end37Ratio * 100).toFixed(1)}% · 尾数 0/5 占 {(fp.end05Ratio * 100).toFixed(1)}%
                       </span>
                     )}
                   </div>
 
                   <div style={{ fontSize: 12.2, color: "var(--text-1)" }}>{rec.baselineComparison.summary}</div>
+
+                  {fp && fp.rankings.length > 1 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 11.5, color: "var(--text-2)" }}>
+                      <span>Top 候选：</span>
+                      {fp.rankings.slice(0, 5).map((rk, i) => (
+                        <span key={rk.id} className="pill sm muted">
+                          #{i + 1} {rk.displayName || rk.id}
+                          {rk.probability != null
+                            ? ` (${(rk.probability * 100).toFixed(1)}%)`
+                            : rk.rankingScore != null
+                              ? ` (${rk.rankingScore.toFixed(2)})`
+                              : ""}
+                        </span>
+                      ))}
+                    </div>
+                  )}
 
                   {rec.capability && (
                     <details style={{ fontSize: 12 }}>

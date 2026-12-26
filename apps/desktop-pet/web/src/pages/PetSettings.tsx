@@ -181,6 +181,26 @@ export function PetSettings() {
             </div>
             <div className="setting-row">
               <div>
+                <div className="setting-name">Agent 造型轮廓</div>
+                <div className="setting-desc">为 Codex、Antigravity、Claude Code、DSH、WorkBuddy 启用按剪影区分的专属造型（含子代理工位）。</div>
+              </div>
+              <div className="seg">
+                <button
+                  className={settings.agentBotVariant === "signature" ? "on" : ""}
+                  onClick={() => updateSettings({ agentBotVariant: "signature" })}
+                >
+                  Agent 专属
+                </button>
+                <button
+                  className={settings.agentBotVariant !== "signature" ? "on" : ""}
+                  onClick={() => updateSettings({ agentBotVariant: "classic" })}
+                >
+                  经典通用
+                </button>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div>
                 <div className="setting-name">侧栏进度指示</div>
                 <div className="setting-desc">左侧 Agent 列表右边显示小机器人，或一个带进度环的小光点。</div>
               </div>
@@ -310,6 +330,8 @@ export function PetSettings() {
                     accent={agentMeta(type).accent}
                     body={settings.botBody}
                     seed={a}
+                    variant={settings.agentBotVariant === "signature" ? "v2" : "v1"}
+                    agentType={type}
                   />
                   <span>{ACTIVITY_LABEL[a]}</span>
                 </button>

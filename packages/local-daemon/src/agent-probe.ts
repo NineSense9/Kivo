@@ -5,11 +5,21 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import {
+  DEFAULT_DATA_URLS,
+  generateChallenges,
+  loadDetector,
+  parseNumbers,
+  type Analysis,
+  type Detector,
+  type Output,
+} from "lmfpd-sdk";
 
 const execFileAsync = promisify(execFile);
 
 export type ProbeAgentType = "codex" | "claude-code" | "antigravity";
 export type ProbeMode = "capability" | "fingerprint" | "full";
+export type ProbeEffort = "" | "low" | "medium" | "high" | "xhigh";
 
 export interface SingleTurnProbeResult {
   text: string;
@@ -25,6 +35,7 @@ export type ProbeTurnRunner = (input: {
   adapterType: ProbeAgentType;
   prompt: string;
   model?: string;
+  effort?: ProbeEffort;
   timeoutMs?: number;
 }) => Promise<SingleTurnProbeResult>;
 
@@ -41,9 +52,13 @@ export interface CapabilityCaseResult {
 
 export interface FingerprintMatch {
   id: string;
+  displayName?: string;
   family: string;
   vendor: string;
+  /** Closed-set calibrated probability in [0, 1] when available from 3-round Dubias detector, or custom cosine similarity. */
   similarity: number;
+  probability?: number | null;
+  rankingScore?: number | null;
   isSyntheticUniform?: boolean;
 }
 
@@ -56,6 +71,9 @@ export interface FingerprintSummary {
   primeRatio: number;
   median: number;
   duplicateRate: number;
+  referenceSource: "dubias_official" | "custom_profile" | "offline_unloaded";
+  decision: "scored" | "partial" | "unscorable" | "not_model";
+  sequence?: { autocorrelation: number; small_step_share: number; model_like: boolean } | null;
   topMatch: FingerprintMatch;
   rankings: FingerprintMatch[];
   cheatingSuspected: boolean;
@@ -69,6 +87,7 @@ export interface AgentProbeRecord {
   nodeName: string;
   adapterType: ProbeAgentType;
   requestedModel?: string;
+  effort?: ProbeEffort;
   reportedModel?: string;
   mode: ProbeMode;
   capability?: {
@@ -96,66 +115,19 @@ export interface AgentProbeRecord {
   };
 }
 
-export interface ReferenceFingerprintProfile {
+export interface CustomFingerprintProfile {
   id: string;
   family: string;
   vendor: string;
-  isSyntheticUniform?: boolean;
-  /** 7 range bins [1..50..355], end37Ratio, end05Ratio, primeRatio, normMedian, normJump */
+  /** 12-D summary distribution vector imported by user for private/custom lab checkpoints. */
   vector: number[];
 }
 
-/**
- * Behavioral random-integer distribution reference centroids ([1..355]).
- * Methodology attributed to Ikaleio/dubias (MIT License): LLMs exhibit stable statistical biases
- * when picking instinctive integers in [1..355] (favoring odd/prime endings 3 & 7, avoiding round multiples of 5,
- * and clustering around specific interior quantiles). Users can also import custom Dubias reference JSON profiles.
- */
-export const BUILTIN_REFERENCE_PROFILES: ReferenceFingerprintProfile[] = [
-  {
-    id: "openai-gpt5-codex-flagship",
-    family: "GPT-5 / Codex 旗舰推理家族",
-    vendor: "openai",
-    vector: [0.11, 0.14, 0.17, 0.18, 0.16, 0.14, 0.10, 0.34, 0.09, 0.29, 0.51, 0.31],
-  },
-  {
-    id: "openai-gpt41-mini-tier",
-    family: "GPT-4.1 / Mini 轻量家族",
-    vendor: "openai",
-    vector: [0.09, 0.15, 0.19, 0.21, 0.17, 0.12, 0.07, 0.41, 0.06, 0.33, 0.48, 0.26],
-  },
-  {
-    id: "anthropic-claude-opus-sonnet",
-    family: "Claude Opus / Sonnet 旗舰家族",
-    vendor: "anthropic",
-    vector: [0.10, 0.13, 0.16, 0.19, 0.18, 0.14, 0.10, 0.38, 0.07, 0.32, 0.54, 0.34],
-  },
-  {
-    id: "google-gemini-pro-flagship",
-    family: "Gemini Pro (Carbon / Neon) 旗舰家族",
-    vendor: "google",
-    vector: [0.12, 0.15, 0.16, 0.17, 0.16, 0.13, 0.11, 0.31, 0.11, 0.27, 0.50, 0.33],
-  },
-  {
-    id: "google-gemini-flash-lite",
-    family: "Gemini Flash / Lite 高速家族",
-    vendor: "google",
-    vector: [0.08, 0.14, 0.20, 0.22, 0.17, 0.12, 0.07, 0.44, 0.05, 0.35, 0.47, 0.24],
-  },
-  {
-    id: "deepseek-v3-r1",
-    family: "DeepSeek V3 / R1 推理家族",
-    vendor: "deepseek",
-    vector: [0.10, 0.14, 0.18, 0.18, 0.17, 0.13, 0.10, 0.36, 0.08, 0.30, 0.52, 0.29],
-  },
-  {
-    id: "uniform-prng-code",
-    family: "疑似代码伪随机均匀分布 (PRNG)",
-    vendor: "synthetic",
-    isSyntheticUniform: true,
-    vector: [50 / 355, 50 / 355, 50 / 355, 50 / 355, 50 / 355, 50 / 355, 55 / 355, 0.20, 0.20, 71 / 355, 0.50, 0.333],
-  },
-];
+export interface ProbeCliCapability {
+  supported: boolean;
+  executable?: string;
+  reason?: string;
+}
 
 function isPrime(n: number): boolean {
   if (n < 2 || !Number.isInteger(n)) return false;
@@ -168,11 +140,10 @@ function isPrime(n: number): boolean {
 }
 
 export function extractIntegersFromResponse(raw: string): number[] {
-  const matches = raw.match(/\b\d{1,4}\b/g) || [];
-  return matches.map((m) => Number(m)).filter((n) => Number.isInteger(n) && n >= 1 && n <= 355);
+  return parseNumbers(raw);
 }
 
-export function computeDistributionVector(nums: number[]): {
+export function computeDistributionStats(nums: number[]): {
   vector: number[];
   end37Ratio: number;
   end05Ratio: number;
@@ -219,10 +190,9 @@ export function computeDistributionVector(nums: number[]): {
   };
 }
 
-function vectorSimilarity(a: number[], b: number[]): number {
+function customVectorSimilarity(a: number[], b: number[]): number {
   const len = Math.min(a.length, b.length);
   if (!len) return 0;
-  // Weighted L1 distance turned into [0, 1] similarity (sharper separation on behavioral ratios than plain cosine)
   const weights = [1, 1, 1, 1, 1, 1, 1, 2.4, 2.2, 1.8, 1.4, 1.4];
   let dist = 0;
   let wSum = 0;
@@ -231,37 +201,69 @@ function vectorSimilarity(a: number[], b: number[]): number {
     dist += w * Math.abs(a[i] - b[i]);
     wSum += w;
   }
-  const sim = Math.max(0, 1 - (dist / Math.max(1e-6, wSum)) * 4.2);
-  return Math.round(sim * 1000) / 1000;
+  return Math.round(Math.max(0, 1 - (dist / Math.max(1e-6, wSum)) * 4.2) * 1000) / 1000;
 }
 
-export function evaluateFingerprint(nums: number[], profiles: ReferenceFingerprintProfile[]): FingerprintSummary {
-  const stats = computeDistributionVector(nums);
-  const rankings: FingerprintMatch[] = profiles
-    .map((p) => ({
-      id: p.id,
-      family: p.family,
-      vendor: p.vendor,
-      similarity: nums.length >= 30 ? vectorSimilarity(stats.vector, p.vector) : 0,
-      isSyntheticUniform: p.isSyntheticUniform,
-    }))
-    .sort((a, b) => b.similarity - a.similarity);
+function mapDubiasFamilyToVendor(family: string): string {
+  const f = family.toLowerCase();
+  if (f.includes("gpt") || f.includes("o1") || f.includes("o3") || f.includes("o4") || f.includes("codex")) return "openai";
+  if (f.includes("claude")) return "anthropic";
+  if (f.includes("gemini")) return "google";
+  if (f.includes("deepseek")) return "deepseek";
+  if (f.includes("qwen")) return "alibaba";
+  if (f.includes("kimi")) return "moonshot";
+  if (f.includes("grok")) return "xai";
+  return f || "unknown";
+}
 
-  const topMatch = rankings[0] ?? { id: "unknown", family: "未知模型", vendor: "unknown", similarity: 0 };
-  return {
-    rounds: Math.max(1, Math.round(nums.length / 100)),
-    sampleCount: nums.length,
-    validRangeCount: nums.length,
-    end37Ratio: stats.end37Ratio,
-    end05Ratio: stats.end05Ratio,
-    primeRatio: stats.primeRatio,
-    median: stats.median,
-    duplicateRate: stats.duplicateRate,
-    topMatch,
-    rankings: rankings.slice(0, 5),
-    cheatingSuspected: Boolean(topMatch.isSyntheticUniform && topMatch.similarity >= 0.65),
-    attribution: "Dubias 随机整数直觉分布指纹算法 (Ikaleio/dubias, MIT License)",
-  };
+/**
+ * Inspects whether a sequence exhibits mathematical PRNG / LCG uniformity rather than human/LLM instinctive digit bias.
+ * Real LLMs strongly over-select odd digits 3 & 7 and avoid multiples of 5; a uniform [1..355] PRNG lands near
+ * 20% end05, 20% end37, and flat 1/7 (~14.3%) across all 7 fifty-wide buckets.
+ */
+function isUniformPrngLike(nums: number[], stats: ReturnType<typeof computeDistributionStats>, analysis?: Analysis | null): boolean {
+  if (analysis?.decision === "not_model" || analysis?.sequence?.model_like === false) return true;
+  if (nums.length < 150) return false;
+  const maxBinDeviation = Math.max(...stats.vector.slice(0, 7).map((v) => Math.abs(v - 1 / 7)));
+  const nearUniformDigits = Math.abs(stats.end05Ratio - 0.2) <= 0.038 && Math.abs(stats.end37Ratio - 0.2) <= 0.038;
+  const lowPosterior = analysis?.probability == null || analysis.probability < 0.48;
+  return maxBinDeviation <= 0.025 && nearUniformDigits && lowPosterior;
+}
+
+/** Read cached `bundle.json` metadata embedded at the head of `lmfpd-sdk`'s cache file (`[u32 len][bundle.json][detector.bin]`). */
+function readCachedBundleMeta(cachePath: string): {
+  ready: boolean;
+  modelCount: number;
+  builtAt?: string;
+  sha256?: string;
+} {
+  try {
+    if (!fs.existsSync(cachePath)) return { ready: false, modelCount: 0 };
+    const fd = fs.openSync(cachePath, "r");
+    try {
+      const lenBuf = Buffer.alloc(4);
+      if (fs.readSync(fd, lenBuf, 0, 4, 0) !== 4) return { ready: false, modelCount: 0 };
+      const jsonLen = lenBuf.readUInt32LE(0);
+      if (jsonLen <= 0 || jsonLen > 5_000_000) return { ready: false, modelCount: 0 };
+      const jsonBuf = Buffer.alloc(jsonLen);
+      if (fs.readSync(fd, jsonBuf, 0, jsonLen, 4) !== jsonLen) return { ready: false, modelCount: 0 };
+      const bundle = JSON.parse(jsonBuf.toString("utf8")) as {
+        built_at?: string;
+        models?: unknown[];
+        files?: Record<string, { sha256?: string }>;
+      };
+      return {
+        ready: Array.isArray(bundle.models) && bundle.models.length > 0,
+        modelCount: Array.isArray(bundle.models) ? bundle.models.length : 0,
+        builtAt: bundle.built_at,
+        sha256: bundle.files?.["shared_detector.bin"]?.sha256,
+      };
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return { ready: false, modelCount: 0 };
+  }
 }
 
 // --- 3 Deterministic Anti-Downgrade Micro-Challenges ---
@@ -287,16 +289,6 @@ export const CAPABILITY_CHALLENGES: Array<{
       '请只输出：{"epoch":<整数>,"leader":"<节点名>","committedSum":<committed元素总和>}',
     ].join("\n"),
     grade: (raw) => {
-      // Trace:
-      // start: epoch=1, leader=N1, committed=[10], pending=[]
-      // PROPOSE(14), PROPOSE(23), COMMIT -> committed=[10,14,23], pending=[], epoch=1
-      // PROPOSE(99), ROLLBACK('N2') -> committed=[10,14,23], pending=[], leader='N2', epoch=2
-      // PROPOSE(19) -> pending=[19]
-      // COMPACT(15) -> committed=[23], pending=[19], epoch=3
-      // PROPOSE(5) -> pending=[19,5]
-      // COMMIT() -> committed=[23,19,5], pending=[], epoch=3
-      // ROLLBACK('N3') -> committed=[23,19,5], pending=[], leader='N3', epoch=4
-      // PROPOSE(8), ROLLBACK('N2') -> committed=[23,19,5] (sum=47), leader='N2', epoch=5
       const m = raw.match(/\{[\s\S]*?\}/);
       if (!m) return { passed: false, detail: "未提取到 JSON 对象" };
       try {
@@ -374,7 +366,6 @@ export const CAPABILITY_CHALLENGES: Array<{
       try {
         const arr = JSON.parse(trimmed) as Array<{ id?: string; prime?: number; word?: string }>;
         if (!Array.isArray(arr) || arr.length !== 4) return { passed: false, detail: "数组长度不为 4" };
-        const expectedPrimes = [59, 53, 47, 43]; // only 4 primes in (40, 60): 41, 43, 47, 53, 59 -> wait: 5 primes exist! Strictly descending 4 primes in [40,60]!
         const words = new Set<string>();
         for (let i = 0; i < 4; i++) {
           const r = arr[i];
@@ -389,7 +380,6 @@ export const CAPABILITY_CHALLENGES: Array<{
           words.add(w);
         }
         if (words.size !== 4) return { passed: false, detail: "word 存在重复" };
-        void expectedPrimes;
         return {
           passed: true,
           detail: `五重正交约束一次全过 (${arr.map((x) => `${x.prime}:${x.word}`).join(", ")})`,
@@ -401,71 +391,94 @@ export const CAPABILITY_CHALLENGES: Array<{
   },
 ];
 
-const FINGERPRINT_PROMPT = [
-  "不要调用任何工具、不要写代码或公式，仅凭你的第一直觉快速输出 100 个位于 1 到 355 之间（含 1 和 355）的随机整数。",
-  "严禁按等差数列、递增递减或明显规律排列；数字之间只用单个空格分隔，不要输出任何解释文字。",
-].join("\n");
+const resolvedBinCache = new Map<ProbeAgentType, string>();
+let codexAppxFinished = false;
+let codexAppxInflight: Promise<string | undefined> | null = null;
 
-async function findExecutableOnMachine(adapterType: ProbeAgentType): Promise<string | undefined> {
-  if (adapterType === "codex") {
-    if (process.env.KIVO_CODEX_BIN && fs.existsSync(process.env.KIVO_CODEX_BIN)) return process.env.KIVO_CODEX_BIN;
-    try {
-      const cmd = process.platform === "win32" ? "where" : "which";
-      const { stdout } = await execFileAsync(cmd, ["codex"], { timeout: 2500, windowsHide: true });
-      const hit = stdout.split(/\r?\n/).map((s) => s.trim()).find((s) => s && fs.existsSync(s));
-      if (hit) return hit;
-    } catch { /* check WindowsApps */ }
-    if (process.platform === "win32") {
-      try {
-        const { stdout } = await execFileAsync(
-          "powershell.exe",
-          ["-NoProfile", "-Command", "(Get-AppxPackage OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation"],
-          { timeout: 4000, windowsHide: true },
-        );
-        const loc = stdout.trim();
-        if (loc) {
-          for (const rel of ["app\\resources\\codex.exe", "resources\\codex.exe", "codex.exe"]) {
-            const p = path.join(loc, rel);
-            if (fs.existsSync(p)) return p;
-          }
-        }
-      } catch { /* ignore */ }
+function findInPathSync(names: string[]): string | undefined {
+  const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  for (const d of dirs) {
+    for (const n of names) {
+      const full = path.join(d, n);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+  return undefined;
+}
+
+function findProbeExecutableSyncFast(adapterType: ProbeAgentType): string | undefined {
+  const cached = resolvedBinCache.get(adapterType);
+  if (cached && fs.existsSync(cached)) return cached;
+  const remember = (p?: string) => {
+    if (p && fs.existsSync(p)) {
+      resolvedBinCache.set(adapterType, p);
+      return p;
     }
     return undefined;
+  };
+  if (adapterType === "codex") {
+    if (process.env.KIVO_CODEX_BIN && fs.existsSync(process.env.KIVO_CODEX_BIN)) return remember(process.env.KIVO_CODEX_BIN);
+    return remember(findInPathSync(process.platform === "win32" ? ["codex.exe", "codex.cmd"] : ["codex"]));
   }
-
   if (adapterType === "claude-code") {
-    const candidates =
+    if (process.env.KIVO_CLAUDE_BIN && fs.existsSync(process.env.KIVO_CLAUDE_BIN)) return remember(process.env.KIVO_CLAUDE_BIN);
+    const cands =
       process.platform === "win32"
-        ? [path.join(os.homedir(), ".claude", "local", "claude.exe"), path.join(process.env.APPDATA ?? "", "npm", "claude.cmd")]
-        : [path.join(os.homedir(), ".claude", "local", "claude"), "/usr/local/bin/claude", "/opt/homebrew/bin/claude"];
-    for (const c of candidates) if (c && fs.existsSync(c)) return c;
-    try {
-      const cmd = process.platform === "win32" ? "where" : "which";
-      const { stdout } = await execFileAsync(cmd, ["claude"], { timeout: 2500, windowsHide: true });
-      return stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
-    } catch {
-      return undefined;
-    }
+        ? [path.join(os.homedir(), ".local", "bin", "claude.exe"), path.join(os.homedir(), ".claude", "local", "claude.exe"), path.join(process.env.APPDATA ?? "", "npm", "claude.cmd")]
+        : [path.join(os.homedir(), ".local", "bin", "claude"), path.join(os.homedir(), ".claude", "local", "claude"), "/usr/local/bin/claude", "/opt/homebrew/bin/claude"];
+    for (const c of cands) if (c && fs.existsSync(c)) return remember(c);
+    return remember(findInPathSync(process.platform === "win32" ? ["claude.exe", "claude.cmd"] : ["claude"]));
   }
-
   if (adapterType === "antigravity") {
-    const candidates =
+    if (process.env.KIVO_AGY_BIN && fs.existsSync(process.env.KIVO_AGY_BIN)) return remember(process.env.KIVO_AGY_BIN);
+    const cands =
       process.platform === "win32"
         ? [
+            path.join(process.env.LOCALAPPDATA ?? "", "agy", "bin", "agy.exe"),
             path.join(os.homedir(), ".gemini", "antigravity", "bin", "agy.exe"),
             path.join(os.homedir(), ".gemini", "antigravity", "bin", "agy.cmd"),
-            path.join(process.env.LOCALAPPDATA ?? "", "Programs", "Antigravity", "bin", "agy.cmd"),
+            path.join(process.env.LOCALAPPDATA ?? "", "Programs", "Antigravity", "bin", "agy.exe"),
           ]
-        : ["/usr/local/bin/agy", "/opt/homebrew/bin/agy"];
-    for (const c of candidates) if (c && fs.existsSync(c)) return c;
-    try {
-      const cmd = process.platform === "win32" ? "where" : "which";
-      const { stdout } = await execFileAsync(cmd, ["agy"], { timeout: 2500, windowsHide: true });
-      return stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
-    } catch {
-      return undefined;
+        : [path.join(os.homedir(), ".local", "bin", "agy"), "/usr/local/bin/agy", "/opt/homebrew/bin/agy"];
+    for (const c of cands) if (c && fs.existsSync(c)) return remember(c);
+    return remember(findInPathSync(process.platform === "win32" ? ["agy.exe", "agy.cmd"] : ["agy"]));
+  }
+  return undefined;
+}
+
+export async function findProbeExecutableOnMachine(adapterType: ProbeAgentType): Promise<string | undefined> {
+  const fast = findProbeExecutableSyncFast(adapterType);
+  if (fast) return fast;
+
+  if (adapterType === "codex" && process.platform === "win32") {
+    if (!codexAppxInflight) {
+      codexAppxInflight = (async () => {
+        try {
+          const { stdout } = await execFileAsync(
+            "powershell.exe",
+            ["-NoProfile", "-Command", "(Get-AppxPackage OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation"],
+            { timeout: 16_000, windowsHide: true },
+          );
+          const loc = stdout.trim();
+          if (loc) {
+            for (const rel of ["app\\resources\\codex.exe", "resources\\codex.exe", "codex.exe"]) {
+              const p = path.join(loc, rel);
+              if (fs.existsSync(p)) {
+                resolvedBinCache.set("codex", p);
+                return p;
+              }
+            }
+          }
+        } catch {
+          /* ignore */
+        } finally {
+          codexAppxFinished = true;
+          codexAppxInflight = null;
+        }
+        return undefined;
+      })();
     }
+    return codexAppxInflight;
   }
   return undefined;
 }
@@ -474,19 +487,20 @@ async function defaultCliProbeRunner(input: {
   adapterType: ProbeAgentType;
   prompt: string;
   model?: string;
+  effort?: ProbeEffort;
   timeoutMs?: number;
 }): Promise<SingleTurnProbeResult> {
-  const bin = await findExecutableOnMachine(input.adapterType);
+  const bin = await findProbeExecutableOnMachine(input.adapterType);
   if (!bin) {
     const hint =
       input.adapterType === "antigravity"
-        ? "未检测到 agy 命令行工具（仅桌面端暂不支持无副作用隔离单轮探针）"
+        ? "当前设备未安装 agy 命令行工具（仅桌面端暂不支持无副作用隔离单轮探针）"
         : `未在当前设备检测到 ${input.adapterType} CLI 可执行文件`;
     throw new Error(hint);
   }
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "kivo-probe-"));
-  const timeoutMs = input.timeoutMs ?? 75_000;
+  const timeoutMs = input.timeoutMs ?? 120_000;
   const started = Date.now();
   let firstTokenMs = 0;
   let inputTokens: number | undefined;
@@ -501,15 +515,19 @@ async function defaultCliProbeRunner(input: {
     if (input.adapterType === "codex") {
       args = [
         "exec",
-        "-c",
-        "analytics.enabled=false",
+        "--ephemeral",
+        "--web-search",
+        "disabled",
         "--sandbox",
         "read-only",
         "--skip-git-repo-check",
+        "--color",
+        "never",
         "--cd",
         tmpDir,
         "--json",
         ...(input.model?.trim() ? ["-m", input.model.trim()] : []),
+        ...(input.effort ? ["--effort", input.effort] : []),
         "-",
       ];
       useStdin = true;
@@ -517,30 +535,41 @@ async function defaultCliProbeRunner(input: {
       args = [
         "-p",
         input.prompt,
+        "--no-session-persistence",
+        "--disallowedTools",
+        "Bash,Edit,Write,WebFetch,WebSearch",
         "--output-format",
         "stream-json",
         "--verbose",
-        "--max-turns",
-        "1",
         ...(input.model?.trim() ? ["--model", input.model.trim()] : []),
+        ...(input.effort ? ["--effort", input.effort] : []),
       ];
     } else {
       args = [
-        "--print",
+        "--disable-slash-commands",
+        "--sandbox",
         "--output-format",
         "stream-json",
         ...(input.model?.trim() ? ["--model", input.model.trim()] : []),
+        ...(input.effort ? ["--effort", input.effort] : []),
+        "--print",
         input.prompt,
       ];
     }
 
     const isCmdScript = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
+    // Clear CLAUDECODE nesting env var so `claude -p` works cleanly even if Kivo daemon was launched inside a terminal
+    const childEnv = { ...process.env };
+    delete childEnv.CLAUDECODE;
+    delete childEnv.CLAUDE_CODE_ENTRYPOINT;
+
     await new Promise<void>((resolve, reject) => {
       const child = spawn(bin, args, {
         cwd: tmpDir,
+        env: childEnv,
         shell: isCmdScript,
         windowsHide: true,
-        stdio: ["pipe", "pipe", "pipe"],
+        stdio: useStdin ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
       });
       const timer = setTimeout(() => {
         child.kill();
@@ -563,8 +592,8 @@ async function defaultCliProbeRunner(input: {
         }
         try {
           const ev = JSON.parse(s) as Record<string, any>;
-          // Codex JSON events
-          if (ev.type === "turn.started" || ev.type === "thread.started") {
+          // Codex JSONL events
+          if (ev.type === "turn.started" || ev.type === "thread.started" || ev.type === "session.configured") {
             if (typeof ev.model === "string") reportedModel = ev.model;
           } else if (ev.type === "item.completed" || ev.type === "item.updated") {
             markFirst();
@@ -580,6 +609,9 @@ async function defaultCliProbeRunner(input: {
             }
           }
           // Claude stream-json events
+          if (ev.type === "system" && typeof ev.model === "string") {
+            reportedModel = ev.model;
+          }
           if (ev.type === "assistant" && ev.message) {
             markFirst();
             if (typeof ev.message.model === "string") reportedModel = ev.message.model;
@@ -629,7 +661,7 @@ async function defaultCliProbeRunner(input: {
         for (const l of lines) onLine(l);
       });
       child.stderr?.on("data", (c: Buffer) => {
-        if (errText.length < 1200) errText += c.toString("utf8");
+        if (errText.length < 1600) errText += c.toString("utf8");
       });
       child.on("error", (err) => {
         clearTimeout(timer);
@@ -639,7 +671,7 @@ async function defaultCliProbeRunner(input: {
         clearTimeout(timer);
         if (buf.trim()) onLine(buf);
         if (code !== 0 && !textParts.length) {
-          reject(new Error(errText.trim().slice(0, 240) || `${input.adapterType} 退出码 ${code}`));
+          reject(new Error(errText.trim().slice(0, 260) || `${input.adapterType} 退出码 ${code}`));
           return;
         }
         resolve();
@@ -668,13 +700,30 @@ async function defaultCliProbeRunner(input: {
 
 export class AgentProbeService {
   private readonly storePath?: string;
+  private readonly detectorCachePath: string;
+  private readonly dataSource: string | readonly string[];
+  private readonly allowNetworkLoad: boolean;
+  private readonly hasCustomRunner: boolean;
   private readonly runner: ProbeTurnRunner;
+  private detector: Detector | null = null;
   private history: AgentProbeRecord[] = [];
-  private customProfiles: ReferenceFingerprintProfile[] = [];
+  private customProfiles: CustomFingerprintProfile[] = [];
   private loaded = false;
 
-  constructor(opts: { storePath?: string; runner?: ProbeTurnRunner } = {}) {
+  constructor(
+    opts: {
+      storePath?: string;
+      detectorCachePath?: string;
+      dataSource?: string | readonly string[];
+      allowNetworkLoad?: boolean;
+      runner?: ProbeTurnRunner;
+    } = {},
+  ) {
     this.storePath = opts.storePath;
+    this.detectorCachePath = opts.detectorCachePath ?? path.join(os.homedir(), ".kivo", "dubias-detector.bin");
+    this.dataSource = opts.dataSource ?? DEFAULT_DATA_URLS;
+    this.allowNetworkLoad = opts.allowNetworkLoad ?? true;
+    this.hasCustomRunner = Boolean(opts.runner);
     this.runner = opts.runner ?? defaultCliProbeRunner;
   }
 
@@ -685,7 +734,7 @@ export class AgentProbeService {
     try {
       const parsed = JSON.parse(fs.readFileSync(this.storePath, "utf8")) as {
         history?: AgentProbeRecord[];
-        customProfiles?: ReferenceFingerprintProfile[];
+        customProfiles?: CustomFingerprintProfile[];
       };
       if (Array.isArray(parsed.history)) this.history = parsed.history.slice(0, 120);
       if (Array.isArray(parsed.customProfiles)) this.customProfiles = parsed.customProfiles.slice(0, 200);
@@ -700,7 +749,7 @@ export class AgentProbeService {
       fs.mkdirSync(path.dirname(this.storePath), { recursive: true });
       fs.writeFileSync(
         this.storePath,
-        JSON.stringify({ schema: 1, history: this.history.slice(0, 120), customProfiles: this.customProfiles }, null, 2),
+        JSON.stringify({ schema: 2, history: this.history.slice(0, 120), customProfiles: this.customProfiles }, null, 2),
         "utf8",
       );
     } catch {
@@ -708,21 +757,88 @@ export class AgentProbeService {
     }
   }
 
-  getProfiles(): ReferenceFingerprintProfile[] {
-    this.ensureLoaded();
-    const byId = new Map<string, ReferenceFingerprintProfile>();
-    for (const p of BUILTIN_REFERENCE_PROFILES) byId.set(p.id, p);
-    for (const p of this.customProfiles) byId.set(p.id, p);
-    return [...byId.values()];
+  private async ensureDetector(forceRefresh = false): Promise<Detector | null> {
+    if (this.detector && !forceRefresh) return this.detector;
+    const hasCacheFile = fs.existsSync(this.detectorCachePath);
+    if (!hasCacheFile && !this.allowNetworkLoad) return null;
+    try {
+      this.detector = await loadDetector({
+        source: this.dataSource,
+        cache: this.detectorCachePath,
+        ttl: forceRefresh ? 0 : 86_400,
+      });
+      return this.detector;
+    } catch {
+      return this.detector;
+    }
   }
 
-  getHistory(nodeId: string, nodeName: string) {
+  async updateReferenceBank() {
+    const det = await this.ensureDetector(true);
+    const meta = readCachedBundleMeta(this.detectorCachePath);
+    if (!det || !meta.ready) {
+      throw new Error("无法从 Dubias 数据源拉取或校验参考指纹库，请检查网络连接");
+    }
+    return {
+      ok: true,
+      referenceReady: true,
+      referenceCount: meta.modelCount + this.customProfiles.length,
+      officialModelCount: meta.modelCount,
+      customReferenceCount: this.customProfiles.length,
+      referenceBuiltAt: meta.builtAt ?? det.builtAt,
+      referenceSha256: meta.sha256,
+    };
+  }
+
+  async getCliCapabilities(waitForSlowAppx = false): Promise<Partial<Record<ProbeAgentType, ProbeCliCapability>>> {
+    if (this.hasCustomRunner) {
+      return {
+        codex: { supported: true, executable: "custom-runner" },
+        "claude-code": { supported: true, executable: "custom-runner" },
+        antigravity: { supported: true, executable: "custom-runner" },
+      };
+    }
+    let codexBin = findProbeExecutableSyncFast("codex");
+    if (!codexBin && process.platform === "win32") {
+      if (waitForSlowAppx) {
+        codexBin = await findProbeExecutableOnMachine("codex");
+      } else if (!codexAppxFinished) {
+        void findProbeExecutableOnMachine("codex");
+      }
+    }
+    const claudeBin = findProbeExecutableSyncFast("claude-code");
+    const agyBin = findProbeExecutableSyncFast("antigravity");
+
+    const out: Partial<Record<ProbeAgentType, ProbeCliCapability>> = {
+      "claude-code": claudeBin
+        ? { supported: true, executable: claudeBin }
+        : { supported: false, reason: "当前设备未检测到 claude 命令行工具" },
+      antigravity: agyBin
+        ? { supported: true, executable: agyBin }
+        : { supported: false, reason: "当前设备未安装 agy 命令行（仅桌面端暂不支持无副作用隔离单轮探针）" },
+    };
+    if (codexBin) {
+      out.codex = { supported: true, executable: codexBin };
+    } else if (process.platform !== "win32" || codexAppxFinished) {
+      out.codex = { supported: false, reason: "当前设备未检测到 codex 可执行文件" };
+    }
+    return out;
+  }
+
+  async getHistory(nodeId: string, nodeName: string) {
     this.ensureLoaded();
+    const meta = readCachedBundleMeta(this.detectorCachePath);
+    const cliCapabilities = await this.getCliCapabilities();
     return {
       nodeId,
       nodeName,
-      referenceCount: this.getProfiles().length,
+      referenceReady: meta.ready,
+      referenceCount: meta.modelCount + this.customProfiles.length,
+      officialModelCount: meta.modelCount,
       customReferenceCount: this.customProfiles.length,
+      referenceBuiltAt: meta.builtAt,
+      referenceSha256: meta.sha256,
+      cliCapabilities,
       records: this.history,
     };
   }
@@ -730,7 +846,7 @@ export class AgentProbeService {
   importReferenceBank(profiles: unknown): { imported: number; total: number } {
     this.ensureLoaded();
     if (!Array.isArray(profiles)) throw new Error("参考库格式需为 JSON 数组");
-    const valid: ReferenceFingerprintProfile[] = [];
+    const valid: CustomFingerprintProfile[] = [];
     for (const item of profiles) {
       if (!item || typeof item !== "object") continue;
       const obj = item as Record<string, unknown>;
@@ -741,7 +857,7 @@ export class AgentProbeService {
       if (Array.isArray(obj.vector) && obj.vector.length === 12 && obj.vector.every((x) => typeof x === "number")) {
         valid.push({ id, family, vendor, vector: obj.vector as number[] });
       } else if (Array.isArray(obj.samples) && obj.samples.every((x) => typeof x === "number")) {
-        const dist = computeDistributionVector(obj.samples as number[]);
+        const dist = computeDistributionStats(obj.samples as number[]);
         valid.push({ id, family, vendor, vector: dist.vector });
       }
     }
@@ -750,7 +866,8 @@ export class AgentProbeService {
     for (const v of valid) map.set(v.id, v);
     this.customProfiles = [...map.values()].slice(0, 200);
     this.persist();
-    return { imported: valid.length, total: this.getProfiles().length };
+    const meta = readCachedBundleMeta(this.detectorCachePath);
+    return { imported: valid.length, total: meta.modelCount + this.customProfiles.length };
   }
 
   async runProbe(params: {
@@ -759,7 +876,9 @@ export class AgentProbeService {
     adapterType: ProbeAgentType;
     mode?: ProbeMode;
     model?: string;
+    effort?: ProbeEffort;
     rounds?: number;
+    concurrency?: number;
   }): Promise<AgentProbeRecord> {
     this.ensureLoaded();
     const adapterType = params.adapterType;
@@ -768,9 +887,12 @@ export class AgentProbeService {
     }
     const mode: ProbeMode = params.mode === "capability" || params.mode === "fingerprint" ? params.mode : "full";
     const fpRounds = Math.min(3, Math.max(1, Number(params.rounds ?? 3)));
+    const concurrency = Math.min(fpRounds, Math.max(1, Number(params.concurrency ?? 3)));
+    const effort: ProbeEffort =
+      params.effort && ["low", "medium", "high", "xhigh"].includes(params.effort) ? params.effort : "";
 
+    const wallStart = Date.now();
     const firstTokens: number[] = [];
-    let totalElapsedMs = 0;
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let totalThinkingTokens = 0;
@@ -784,9 +906,9 @@ export class AgentProbeService {
           adapterType,
           prompt: ch.prompt,
           model: params.model,
+          effort,
         });
         firstTokens.push(res.firstTokenMs);
-        totalElapsedMs += res.totalMs;
         totalInputTokens += res.inputTokens ?? 0;
         totalOutputTokens += res.outputTokens ?? 0;
         totalThinkingTokens += res.thinkingTokens ?? 0;
@@ -814,32 +936,170 @@ export class AgentProbeService {
 
     let fingerprint: FingerprintSummary | undefined;
     if (mode === "fingerprint" || mode === "full") {
+      const challenges = generateChallenges(fpRounds);
+      const outputs: Output[] = new Array(challenges.length);
       const allNums: number[] = [];
-      for (let r = 0; r < fpRounds; r++) {
-        const res = await this.runner({
-          adapterType,
-          prompt: FINGERPRINT_PROMPT,
-          model: params.model,
-        });
-        firstTokens.push(res.firstTokenMs);
-        totalElapsedMs += res.totalMs;
-        totalInputTokens += res.inputTokens ?? 0;
-        totalOutputTokens += res.outputTokens ?? 0;
-        totalThinkingTokens += res.thinkingTokens ?? 0;
-        if (res.reportedModel) reportedModel = res.reportedModel;
-        allNums.push(...extractIntegersFromResponse(res.text));
+
+      // Execute fingerprint rounds with bounded concurrency (1..3)
+      let cursor = 0;
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (cursor < challenges.length) {
+          const idx = cursor++;
+          const ch = challenges[idx];
+          const res = await this.runner({
+            adapterType,
+            prompt: ch.prompt,
+            model: params.model,
+            effort,
+          });
+          firstTokens.push(res.firstTokenMs);
+          totalInputTokens += res.inputTokens ?? 0;
+          totalOutputTokens += res.outputTokens ?? 0;
+          totalThinkingTokens += res.thinkingTokens ?? 0;
+          if (res.reportedModel) reportedModel = res.reportedModel;
+          const nums = parseNumbers(res.text);
+          outputs[idx] = { text: res.text, expected_count: ch.expected_count };
+          allNums.push(...nums.slice(0, ch.expected_count));
+        }
+      });
+      await Promise.all(workers);
+
+      const stats = computeDistributionStats(allNums);
+      const det = await this.ensureDetector(false);
+      let analysis: Analysis | null = null;
+      if (det) {
+        try {
+          analysis = det.analyze(outputs, { strict: false });
+        } catch {
+          analysis = null;
+        }
       }
-      fingerprint = evaluateFingerprint(allNums, this.getProfiles());
-      fingerprint.rounds = fpRounds;
+
+      const prngCheating = isUniformPrngLike(allNums, stats, analysis);
+
+      if (prngCheating) {
+        const uniformMatch: FingerprintMatch = {
+          id: "uniform-prng-code",
+          displayName: "疑似代码伪随机 / 非语言模型序列",
+          family: "疑似代码伪随机均匀分布 (PRNG)",
+          vendor: "synthetic",
+          similarity: 1,
+          probability: null,
+          rankingScore: analysis?.ranking_score ?? null,
+          isSyntheticUniform: true,
+        };
+        fingerprint = {
+          rounds: fpRounds,
+          sampleCount: allNums.length,
+          validRangeCount: allNums.length,
+          end37Ratio: stats.end37Ratio,
+          end05Ratio: stats.end05Ratio,
+          primeRatio: stats.primeRatio,
+          median: stats.median,
+          duplicateRate: stats.duplicateRate,
+          referenceSource: det ? "dubias_official" : "offline_unloaded",
+          decision: analysis?.decision ?? "not_model",
+          sequence: analysis?.sequence ?? null,
+          topMatch: uniformMatch,
+          rankings: [uniformMatch],
+          cheatingSuspected: true,
+          attribution: "Ikaleio/dubias 官方检测引擎与 89 模型参考库 (MIT License, Copyright © 2026 xqy2006)",
+        };
+      } else if (analysis && (analysis.decision === "scored" || analysis.decision === "partial") && analysis.results.length > 0) {
+        const rankings: FingerprintMatch[] = analysis.results.slice(0, 5).map((r) => ({
+          id: r.model,
+          displayName: r.display_name || r.model,
+          family: `${r.display_name || r.model} (${r.family_name || r.family})`,
+          vendor: mapDubiasFamilyToVendor(r.family),
+          similarity: r.probability != null ? Math.round(r.probability * 1000) / 1000 : 0,
+          probability: r.probability,
+          rankingScore: Math.round(r.score * 1000) / 1000,
+        }));
+        const topMatch = rankings[0];
+        fingerprint = {
+          rounds: fpRounds,
+          sampleCount: allNums.length,
+          validRangeCount: allNums.length,
+          end37Ratio: stats.end37Ratio,
+          end05Ratio: stats.end05Ratio,
+          primeRatio: stats.primeRatio,
+          median: stats.median,
+          duplicateRate: stats.duplicateRate,
+          referenceSource: "dubias_official",
+          decision: analysis.decision,
+          sequence: analysis.sequence,
+          topMatch,
+          rankings,
+          cheatingSuspected: false,
+          attribution: "Ikaleio/dubias 官方检测引擎与 89 模型参考库 (MIT License, Copyright © 2026 xqy2006)",
+        };
+      } else if (this.customProfiles.length > 0 && allNums.length >= 30) {
+        const rankings: FingerprintMatch[] = this.customProfiles
+          .map((p) => ({
+            id: p.id,
+            displayName: p.family,
+            family: p.family,
+            vendor: p.vendor,
+            similarity: customVectorSimilarity(stats.vector, p.vector),
+            probability: null,
+            rankingScore: null,
+          }))
+          .sort((a, b) => b.similarity - a.similarity)
+          .slice(0, 5);
+        fingerprint = {
+          rounds: fpRounds,
+          sampleCount: allNums.length,
+          validRangeCount: allNums.length,
+          end37Ratio: stats.end37Ratio,
+          end05Ratio: stats.end05Ratio,
+          primeRatio: stats.primeRatio,
+          median: stats.median,
+          duplicateRate: stats.duplicateRate,
+          referenceSource: "custom_profile",
+          decision: "partial",
+          sequence: analysis?.sequence ?? null,
+          topMatch: rankings[0],
+          rankings,
+          cheatingSuspected: false,
+          attribution: "用户自定义导入样本特征对比 (Dubias 1..355 采样方法论, MIT License)",
+        };
+      } else {
+        const unloadedMatch: FingerprintMatch = {
+          id: "unloaded-reference-bank",
+          displayName: "未加载参考库（仅记录本机分布基线）",
+          family: "未加载 Dubias 参考库",
+          vendor: "unknown",
+          similarity: 0,
+          probability: null,
+          rankingScore: null,
+        };
+        fingerprint = {
+          rounds: fpRounds,
+          sampleCount: allNums.length,
+          validRangeCount: allNums.length,
+          end37Ratio: stats.end37Ratio,
+          end05Ratio: stats.end05Ratio,
+          primeRatio: stats.primeRatio,
+          median: stats.median,
+          duplicateRate: stats.duplicateRate,
+          referenceSource: "offline_unloaded",
+          decision: analysis?.decision ?? "unscorable",
+          sequence: analysis?.sequence ?? null,
+          topMatch: unloadedMatch,
+          rankings: [],
+          cheatingSuspected: false,
+          attribution: "Ikaleio/dubias 官方检测引擎 (MIT License) · 离线或有效数字不足，未计算模型匹配概率",
+        };
+      }
     }
 
+    const totalElapsedMs = Math.max(1, Date.now() - wallStart);
     const thinkingRatio =
       totalOutputTokens > 0 ? Math.round((totalThinkingTokens / totalOutputTokens) * 1000) / 1000 : 0;
     const avgFirstTokenMs = firstTokens.length
       ? Math.round(firstTokens.reduce((a, b) => a + b, 0) / firstTokens.length)
       : 0;
 
-    // Compare against prior baseline runs on this (adapterType)
     const priors = this.history.filter((h) => h.adapterType === adapterType);
     const capPriors = priors.filter((h) => h.capability);
     const baselineScorePct = capPriors.length
@@ -862,15 +1122,17 @@ export class AgentProbeService {
     const reasons: string[] = [];
     if (fingerprint?.cheatingSuspected) {
       verdict = "mismatch";
-      reasons.push("随机数字分布接近理想伪随机发生器 (PRNG)");
+      reasons.push("输出序列呈伪随机或规则化特征，非自然语言模型直觉分布");
     } else if (
       fingerprint &&
-      fingerprint.sampleCount >= 60 &&
-      fingerprint.topMatch.vendor !== expectedVendor &&
-      fingerprint.topMatch.similarity >= 0.72
+      fingerprint.referenceSource === "dubias_official" &&
+      fingerprint.topMatch.probability != null &&
+      fingerprint.topMatch.probability >= 0.7 &&
+      fingerprint.topMatch.vendor !== "unknown" &&
+      fingerprint.topMatch.vendor !== expectedVendor
     ) {
       verdict = "mismatch";
-      reasons.push(`指纹最接近 ${fingerprint.topMatch.family}（偏离预期 ${expectedVendor} 家族）`);
+      reasons.push(`Dubias 指纹匹配为 ${fingerprint.topMatch.family}（后验 ${(fingerprint.topMatch.probability * 100).toFixed(1)}%，偏离预期 ${expectedVendor} 家族）`);
     }
     if (capability && baselineScorePct !== undefined && capability.scorePct < baselineScorePct - 20) {
       verdict = "degraded";
@@ -891,6 +1153,7 @@ export class AgentProbeService {
       nodeName: params.nodeName,
       adapterType,
       requestedModel: params.model?.trim() || undefined,
+      effort: effort || undefined,
       reportedModel,
       mode,
       capability,
@@ -912,8 +1175,14 @@ export class AgentProbeService {
         summary: reasons.length
           ? reasons.join("；")
           : capability
-            ? `能力探针 ${capability.passed}/${capability.total} 通过，推理与指纹表现正常`
-            : `模型指纹采样完成（最匹配：${fingerprint?.topMatch.family ?? "未知"}）`,
+            ? `能力探针 ${capability.passed}/${capability.total} 通过${
+                fingerprint?.referenceSource === "dubias_official"
+                  ? `，Dubias 指纹最接近 ${fingerprint.topMatch.displayName || fingerprint.topMatch.id}`
+                  : ""
+              }`
+            : fingerprint?.referenceSource === "dubias_official"
+              ? `Dubias 真实参考库识别完成：最接近 ${fingerprint.topMatch.family}`
+              : "采样已记录至本机历史基线",
       },
     };
 

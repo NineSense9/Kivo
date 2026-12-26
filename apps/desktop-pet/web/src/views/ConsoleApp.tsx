@@ -18,7 +18,6 @@ import { desktop } from "../lib/desktop";
 import { useKivo } from "../lib/store";
 import { Overview } from "../pages/Overview";
 import { AgentDetail } from "../pages/AgentDetail";
-import { HivePage } from "../pages/Hive";
 import { Dispatch } from "../pages/Dispatch";
 import { Approvals } from "../pages/Approvals";
 import { Chat } from "../pages/Chat";
@@ -47,7 +46,6 @@ const TITLES: Record<string, string> = {
   memory: "用户备忘录",
   usage: "用量与额度",
 
-  hive: "蜂巢模式",
   files:"文件中心",tasks: "任务中心",
   deliveries: "派发记录",
   dispatch: "派发任务",
@@ -187,9 +185,6 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
       break;
     case "usage":
       content = <Usage key="usage" groups={groups} navigate={navigate} />;
-      break;
-    case "hive":
-      content = <HivePage groups={groups} navigate={navigate} />;
       break;
     case "files":
     case "tasks":

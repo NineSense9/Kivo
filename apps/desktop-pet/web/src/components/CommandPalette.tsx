@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   BellRing,
   Cpu,
-  Hexagon,
   History,
   FolderDown,
   LayoutDashboard,
@@ -71,18 +70,6 @@ export function CommandPalette({
         run: () => {
           onClose();
           onCall();
-        },
-      },
-      {
-        id: "act-hive",
-        group: "快捷操作",
-        label: "进入蜂巢模式（Hive Swarm）",
-        sub: "自选顶级 Agent / API 当蜂后，跨机混编多工蜂并行干活",
-        keywords: "hive swarm queen bee 蜂巢 蜂群 蜂后 并行 xqc",
-        icon: <Hexagon style={{ width: 16, height: 16, color: "#fbbf24" }} />,
-        run: () => {
-          onClose();
-          navigate("/hive");
         },
       },
       {

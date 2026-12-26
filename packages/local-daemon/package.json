@@ -21,6 +21,7 @@
     "@kivo/adapter-dsh": "*",
     "@kivo/adapter-workbuddy": "*",
     "@kivo/protocol": "*",
+    "lmfpd-sdk": "0.4.0",
     "ws": "^8.18.1"
   },
   "devDependencies": {

@@ -5,7 +5,6 @@ import {
   ChevronRight,
   Copy,
   Folder,
-  Hexagon,
   Inbox,
   Monitor,
   Plus,
@@ -178,7 +177,7 @@ function summary(t: TaskRow, online: boolean) {
         : "进程正常退出。请在目标目录核对实际产物。";
   if (t.phase === "unknown")
     return t.worker?.status === "stop_unconfirmed"
-      ? "尚未确认停止，请在蜂巢中复核。"
+      ? "尚未确认停止，请核对目标设备状态。"
       : "尚未收到可靠的执行状态。请先核实回执，避免重复派发。";
   if (t.phase === "accepted") return "设备已签收，尚无匹配本次请求的执行结果。";
   if (t.phase === "queued")
@@ -420,11 +419,6 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                     icon: <Sparkles size={14} />,
                     onClick: () => navigate("/pilot"),
                   },
-                  {
-                    label: "蜂巢多 Agent 协同",
-                    icon: <Hexagon size={14} />,
-                    onClick: () => navigate("/hive"),
-                  },
                 ]
               : []),
             {
@@ -642,7 +636,7 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                   <div className="tk-kicker">
                     <span>
                       {t.hive
-                        ? "蜂巢 · " + t.hive.title
+                        ? "协同 · " + t.hive.title
                         : t.approval
                           ? "权限审批"
                           : d
@@ -789,11 +783,6 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
                       <button className="btn sm" onClick={() => navigate(sessionRoute(s))}>
                         查看会话
                         <ArrowUpRight />
-                      </button>
-                    )}
-                    {t.hive && (
-                      <button className="btn sm" onClick={() => navigate("/hive")}>
-                        查看蜂巢
                       </button>
                     )}
                     {again && (

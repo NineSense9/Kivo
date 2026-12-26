@@ -1590,6 +1590,15 @@ select {
     linear-gradient(180deg, #0b0f19 0%, #101625 68%, #0d121e 68%, #090d16 100%);
   overflow-x: auto;
 }
+[data-surface="light"] .suboffice-floor {
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(100, 116, 139, 0.04) 0 24px,
+      transparent 24px 48px
+    ),
+    linear-gradient(180deg, #f8fafc 0%, #eef2f7 68%, #e2e8f0 68%, #dbe3ee 100%);
+}
 .suboffice-ceiling {
   position: absolute;
   top: 0;
@@ -1675,6 +1684,10 @@ select {
   font-size: 10.8px;
   color: var(--text-1);
   margin-bottom: 4px;
+}
+[data-surface="light"] .seat-bubble {
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
 }
 .seat-bay.active .seat-bubble {
   border-color: color-mix(in srgb, var(--accent, #60a5fa) 42%, var(--line-2));

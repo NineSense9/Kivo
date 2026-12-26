@@ -37,7 +37,7 @@ import {
 import { DispatchJournal, fingerprint, unknownDispatch } from "./receipts.js";
 import { extractAgentIcons, ICON_DIR } from "./icons.js";
 import { LocalCuaController, type CuaBridgeExecutor, type StartCuaRunInput } from "./cua.js";
-import { AgentProbeService, type ProbeAgentType, type ProbeMode, type ProbeTurnRunner } from "./agent-probe.js";
+import { AgentProbeService, type ProbeAgentType, type ProbeEffort, type ProbeMode, type ProbeTurnRunner } from "./agent-probe.js";
 
 export interface PeerUplinkConfig {
   peerId: string;
@@ -62,6 +62,7 @@ export interface KivoDaemonOptions {
   peers?: PeerUplinkConfig[];
   cuaExecutor?: CuaBridgeExecutor;
   probeRunner?: ProbeTurnRunner;
+  probeDetectorCachePath?: string;
 }
 
 interface PersistedNodeConfig {
@@ -261,6 +262,7 @@ export class KivoLocalDaemon {
     this.usage=new UsageLedger(this.nodeConfigFilePath);
     this.probe = new AgentProbeService({
       storePath: this.nodeConfigFilePath ? path.join(path.dirname(this.nodeConfigFilePath), "agent-probes-v1.json") : undefined,
+      detectorCachePath: options.probeDetectorCachePath,
       runner: options.probeRunner,
     });
     if (this.nodeConfigFilePath) {
@@ -1878,18 +1880,22 @@ export class KivoLocalDaemon {
                                                         : msg.method === "list_dirs"
                                                           ? await this.listDirectories(msg.params.dirPath)
                                                           : msg.method === "agent_probe_history"
-                                                            ? this.probe.getHistory(this.nodeId, this.displayName)
-                                                            : msg.method === "agent_probe_import"
-                                                              ? this.probe.importReferenceBank(msg.params.probe?.profiles)
-                                                              : msg.method === "agent_probe"
-                                                                ? await this.probe.runProbe({
-                                                                    nodeId: this.nodeId,
-                                                                    nodeName: this.displayName,
-                                                                    adapterType: String(msg.params.probe?.adapterType ?? "codex") as ProbeAgentType,
-                                                                    mode: msg.params.probe?.mode as ProbeMode | undefined,
-                                                                    model: typeof msg.params.probe?.model === "string" ? msg.params.probe.model : undefined,
-                                                                    rounds: typeof msg.params.probe?.rounds === "number" ? msg.params.probe.rounds : undefined,
-                                                                  })
+                                                            ? await this.probe.getHistory(this.nodeId, this.displayName)
+                                                            : msg.method === "agent_probe_update_bank"
+                                                              ? await this.probe.updateReferenceBank()
+                                                              : msg.method === "agent_probe_import"
+                                                                ? this.probe.importReferenceBank(msg.params.probe?.profiles)
+                                                                : msg.method === "agent_probe"
+                                                                  ? await this.probe.runProbe({
+                                                                      nodeId: this.nodeId,
+                                                                      nodeName: this.displayName,
+                                                                      adapterType: String(msg.params.probe?.adapterType ?? "codex") as ProbeAgentType,
+                                                                      mode: msg.params.probe?.mode as ProbeMode | undefined,
+                                                                      model: typeof msg.params.probe?.model === "string" ? msg.params.probe.model : undefined,
+                                                                      effort: typeof msg.params.probe?.effort === "string" ? (msg.params.probe.effort as ProbeEffort) : undefined,
+                                                                      rounds: typeof msg.params.probe?.rounds === "number" ? msg.params.probe.rounds : undefined,
+                                                                      concurrency: typeof msg.params.probe?.concurrency === "number" ? msg.params.probe.concurrency : undefined,
+                                                                    })
                                                                 : msg.method === "quota"
                                                             ? await this.getQuota(msg.params.adapterType ?? "")
                                                             : await this.getSessionDetail(
@@ -2075,7 +2081,13 @@ export class KivoLocalDaemon {
         }
 
         if (req.method === "GET" && url.pathname === "/api/probe/history") {
-          sendJson(res, 200, this.probe.getHistory(this.nodeId, this.displayName));
+          sendJson(res, 200, await this.probe.getHistory(this.nodeId, this.displayName));
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/probe/update-bank") {
+          const out = await this.probe.updateReferenceBank();
+          sendJson(res, 200, out);
           return;
         }
 
@@ -2087,14 +2099,23 @@ export class KivoLocalDaemon {
         }
 
         if (req.method === "POST" && url.pathname === "/api/probe/run") {
-          const body = (await readJsonBody(req)) as { adapterType?: string; mode?: ProbeMode; model?: string; rounds?: number };
+          const body = (await readJsonBody(req)) as {
+            adapterType?: string;
+            mode?: ProbeMode;
+            model?: string;
+            effort?: ProbeEffort;
+            rounds?: number;
+            concurrency?: number;
+          };
           const out = await this.probe.runProbe({
             nodeId: this.nodeId,
             nodeName: this.displayName,
             adapterType: String(body?.adapterType ?? "codex") as ProbeAgentType,
             mode: body?.mode,
             model: body?.model,
+            effort: body?.effort,
             rounds: body?.rounds,
+            concurrency: body?.concurrency,
           });
           sendJson(res, 200, out);
           return;

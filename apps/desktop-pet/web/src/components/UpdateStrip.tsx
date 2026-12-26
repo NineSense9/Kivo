@@ -8,6 +8,7 @@ import {
   Minimize2,
   RotateCw,
   ShieldCheck,
+  X,
 } from "lucide-react";
 import { KivoAvatar } from "./ui";
 import { desktop, type UpdateState } from "../lib/desktop";
@@ -89,6 +90,7 @@ export function UpdateStrip() {
     const cleanup = desktop?.onUpdate?.((s) => {
       fresh = false;
       warn("");
+      wait(false);
       set(s);
       if (s.phase === "offer" || s.phase === "failed") setMinimized(false);
     });
@@ -104,10 +106,46 @@ export function UpdateStrip() {
     };
   }, [isDemo]);
 
+  const phase = current?.phase;
+  const offer = phase === "offer";
+  const downloading = phase === "downloading";
+  const countdown = phase === "countdown";
+  const waiting = phase === "waiting";
+  const installing = phase === "installing";
+  const failed = phase === "failed";
+  const showModal = Boolean(
+    current &&
+      phase !== "idle" &&
+      (offer || (!minimized && (downloading || waiting || countdown || installing || failed))),
+  );
+
+  function closeOrMinimizeModal() {
+    if (!current || installing) return;
+    if (current.phase === "offer") {
+      void action({ offerId: current.offerId || "", decision: "later" });
+    } else if (current.phase === "failed") {
+      void action("dismiss");
+    } else {
+      setMinimized(true);
+    }
+  }
+
+  useEffect(() => {
+    if (!showModal || installing) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeOrMinimizeModal();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showModal, installing, current?.phase, current?.offerId]);
+
   if (!current || current.phase === "idle") return null;
 
   const {
-    phase,
     version,
     message,
     bytes = 0,
@@ -116,18 +154,12 @@ export function UpdateStrip() {
     seconds = 0,
   } = current;
 
-  const offer = phase === "offer";
-  const downloading = phase === "downloading";
-  const countdown = phase === "countdown";
-  const waiting = phase === "waiting";
   const offlineWait =
     waiting &&
     (Boolean(current.canBypassOffline) ||
       message.includes("关联控制面连接中断") ||
       message.includes("等待执行设备重新连接") ||
       message.includes("执行设备已离线"));
-  const installing = phase === "installing";
-  const failed = phase === "failed";
 
   async function action(
     value: "check" | "cancel" | "dismiss" | "release" | "install-offline" | { offerId: string; decision: "update" | "later" | "skip" },
@@ -151,7 +183,8 @@ export function UpdateStrip() {
     try {
       const r = await desktop?.updates?.(value as any);
       if (value === "check" && r?.state?.phase === "idle" && r.message) {
-        set({ phase: "failed", message: r.message });
+        if (r.message.includes("已是最新")) set(undefined);
+        else set({ phase: "failed", message: r.message });
       }
     } catch {
       warn("操作未完成，请重试");
@@ -164,14 +197,19 @@ export function UpdateStrip() {
     downloading && total ? Math.min(1, Math.max(0, bytes / total)) : countdown ? Math.min(1, Math.max(0, (10 - seconds) / 10)) : 0;
   const pct = Math.round(ratio * 100);
 
-  const showModal = offer || (!minimized && (downloading || waiting || countdown || installing || failed));
-
   if (showModal) {
     const decide = (decision: "update" | "later" | "skip") =>
       void action({ offerId: current.offerId || "", decision });
 
     return (
-      <div className="update-modal-backdrop" data-surface={settings.surface} role="presentation">
+      <div
+        className="update-modal-backdrop"
+        data-surface={settings.surface}
+        role="presentation"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget && !installing) closeOrMinimizeModal();
+        }}
+      >
         <section className="update-modal" role="dialog" aria-modal="true" aria-labelledby="update-title">
           <div className="update-modal-brand">
             <KivoAvatar size={36} shadow={false} mood={failed ? "error" : downloading || installing ? "thinking" : "idle"} />
@@ -182,6 +220,17 @@ export function UpdateStrip() {
             <span className={`version-pill${failed ? " err" : ""}`}>
               {failed ? "更新中断" : `v${version || currentVersion}`}
             </span>
+            {!installing && (
+              <button
+                type="button"
+                className="update-modal-close"
+                onClick={closeOrMinimizeModal}
+                aria-label={offer ? "稍后提醒并关闭" : failed ? "关闭提示" : "收起至右下角后台运行"}
+                title={offer ? "稍后提醒 (Esc)" : failed ? "关闭 (Esc)" : "后台继续运行 (Esc)"}
+              >
+                <X size={15} />
+              </button>
+            )}
           </div>
 
           {offer && (

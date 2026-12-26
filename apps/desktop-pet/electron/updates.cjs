@@ -548,6 +548,41 @@ function register({
       wakeWaiting = null;
     }
   }
+  function clearOffers() {
+    for (const entry of offerWaiters.values()) {
+      if (entry && entry.timer) clearTimeout(entry.timer);
+    }
+    offerWaiters.clear();
+  }
+  async function settleOffer(offerId, decision) {
+    const entry = offerWaiters.get(offerId);
+    if (!entry) {
+      if (state.phase === "offer") {
+        publish({ phase: "idle", message: "" });
+      }
+      return "";
+    }
+    if (entry.timer) clearTimeout(entry.timer);
+    offerWaiters.delete(offerId);
+    const { update, canDownload } = entry;
+    if (decision === "later" || !decision) {
+      save({ later: Date.now() + 86400000 });
+      publish({ phase: "idle", message: "已推迟一天" });
+      return "已推迟一天";
+    }
+    if (decision === "skip") {
+      save({ skip: update.version });
+      publish({ phase: "idle", message: "已跳过 " + update.version });
+      return "已跳过 " + update.version;
+    }
+    if (!canDownload) {
+      await shell.openExternal(repo + "/tag/" + update.tag);
+      publish({ phase: "idle", message: "已打开 GitHub 发布页" });
+      return "已打开 GitHub 发布页";
+    }
+    void run(update);
+    return "正在准备更新";
+  }
   const check = async (manual) => {
     if (busy || controller) return "正在检查或下载更新";
     if (!manual && prefs().enabled === false) return "";
@@ -572,29 +607,22 @@ function register({
         process.platform,
         process.arch,
       );
+      clearOffers();
       const offerId = randomUUID();
-      publish({ phase: "offer", message: "发现新版本", version: update.version, offerId, notes: update.notes || "暂无发布说明", canDownload });
-      const decision = await new Promise((resolve) => {
-        offerWaiters.set(offerId, resolve);
-        setTimeout(() => { if (offerWaiters.has(offerId)) { offerWaiters.delete(offerId); resolve("later"); } }, 120000).unref();
+      const timer = setTimeout(() => {
+        if (offerWaiters.has(offerId)) void settleOffer(offerId, "later");
+      }, 120000);
+      if (typeof timer.unref === "function") timer.unref();
+      offerWaiters.set(offerId, { update, canDownload, timer });
+      publish({
+        phase: "offer",
+        message: "发现新版本",
+        version: update.version,
+        offerId,
+        notes: update.notes || "暂无发布说明",
+        canDownload,
       });
-      if (decision === "later" || !decision) {
-        save({ later: Date.now() + 86400000 });
-        publish({ phase: "idle", message: "已推迟一天" });
-        return "已推迟一天";
-      }
-      if (decision === "skip") {
-        save({ skip: update.version });
-        publish({ phase: "idle", message: "已跳过 " + update.version });
-        return "已跳过 " + update.version;
-      }
-      if (!canDownload) {
-        await shell.openExternal(repo + "/tag/" + update.tag);
-        publish({ phase: "idle", message: "已打开 GitHub 发布页" });
-        return "已打开 GitHub 发布页";
-      }
-      void run(update);
-      return "正在准备更新";
+      return "发现新版本 v" + update.version;
     } catch (e) {
       return e instanceof UpdateCheckError
         ? e.message
@@ -616,9 +644,8 @@ function register({
       return {enabled:prefs().enabled!==false,message:"已打开 GitHub 发布页"};
     }
     if (action && typeof action === "object" && action.decision && action.offerId) {
-      const resolve = offerWaiters.get(action.offerId);
-      if (resolve) { offerWaiters.delete(action.offerId); resolve(action.decision); }
-      return { enabled: prefs().enabled !== false, last: prefs().last, message: "", state };
+      const decisionMsg = await settleOffer(action.offerId, action.decision);
+      return { enabled: prefs().enabled !== false, last: prefs().last, message: decisionMsg || state.message, state };
     }
     if (typeof action === "boolean") save({ enabled: action });
     if (action === "install-offline" && state.phase === "waiting" && controller) {

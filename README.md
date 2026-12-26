@@ -18,7 +18,11 @@
 
 ---
 
-## Highlights (v0.8.4)
+## Highlights (v0.8.5)
+
+- **In-App Updater Retry Unblocking & Window-Control Accessibility Hotfix (`v0.8.5`)**:
+  - Decouples `kivo:updates` `"check"` IPC return from pending user offer confirmation so clicking "Retry" inside a failed update modal never deadlocks the three offer buttons (`Skip` / `Remind Later` / `Update & Restart`).
+  - Adds an explicit `×` close button, `Escape` shortcut, and backdrop-click dismiss on the in-app update modal, and elevates the custom window controls (`- / □ / ×`) above all modal backdrops so Kivo can always be minimized or closed normally.
 
 - **Async Zero-Residue Coding Agent Probe (Dubias 89-Model Bank), Full Thinking-Token Ledger, Expanded MCP Sync & Unified `v2` GPU-Composited Robot Suite (`v0.8.4`)**:
   - **Async Multi-Agent Capability & Model-Fingerprint Probe**: Non-blocking background probe jobs (`HTTP 202` + 2s live progress sync, immune to cross-device proxy timeouts) combining 3 deterministic anti-degradation coding challenges with the official MIT **`lmfpd-sdk`** 89-model Dubias numerical-preference detector; persists standalone redacted `schema: 3` detail records (`~/.kivo/probes/<probeId>.json`) **before** automatically cleaning temporary CLI probe sessions with crash-safe recovery.

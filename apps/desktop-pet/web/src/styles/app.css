@@ -625,6 +625,19 @@ select {
   align-items: center;
   margin-left: 6px;
 }
+.win-controls-slot {
+  width: 126px;
+  height: 32px;
+  flex-shrink: 0;
+}
+.win-controls-floating {
+  position: fixed;
+  top: 10px;
+  right: 10px;
+  z-index: 1200;
+  margin-left: 0;
+  -webkit-app-region: no-drag;
+}
 .win-btn {
   width: 40px;
   height: 32px;

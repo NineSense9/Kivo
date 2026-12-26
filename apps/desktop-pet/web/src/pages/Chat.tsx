@@ -3,8 +3,9 @@ import {extractMemoryCandidates,mergeMemoryDocument,sanitizeDocument,type Memory
 import { localAction, currentProjects, validProject } from "../lib/localActions";
 import { getDraft,clearDraft,transfer } from "../lib/studio";
 import { agentMeta } from "../lib/agents";
-import { Head } from "../components/Desk";
-import { ArrowUpRight, FolderOpen, Keyboard, Monitor, Square, Brain } from "lucide-react";
+import { Head, MoreMenu } from "../components/Desk";
+import { Memory } from "./Memory";
+import { ArrowUpRight, FolderOpen, Keyboard, Monitor, Plus, Square, Brain } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ArrowUp, CheckCircle2, Cpu, Phone, RotateCcw, ShieldAlert, Sparkles, XCircle } from "lucide-react";
 import { KivoAvatar } from "../components/ui";
@@ -26,6 +27,7 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
   const ctx = useKivo();
   const { chatStream, resetChat, llmProfile, link, cloudMemory, cloudCompanion } = ctx;
   const [memoryDoc, setMemoryDoc] = useState<MemoryDocument>({version:0,updatedAt:0,entries:[]});
+  const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [storage] = useState(() => restoreHistory(scope));
   const [threads, save] = useState<Thread[]>(storage.threads);
   const current = threads[0];
@@ -239,22 +241,50 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
   return (
     <div className="page-inner workdesk chat-studio">
       <Head title="对话与呼叫">
-        <button className="btn" disabled={busy} onClick={()=>switchThread()}>＋ 新建会话</button>
-        {msgs.length > 1 && (
-          <button className="btn ghost" onClick={() => void clear()} title="清空上下文">
-            <RotateCcw />
-            清空对话
-          </button>
-        )}
-        <button className="btn" onClick={() => navigate("/models")}>
-          <Cpu />
-          {modelName}
+        <button
+          type="button"
+          className={`btn sm${memoryDrawerOpen ? " on" : ""}`}
+          aria-pressed={memoryDrawerOpen}
+          onClick={() => setMemoryDrawerOpen((v) => !v)}
+          title="在侧边抽屉查看或编辑跨设备用户备忘录"
+        >
+          <Brain size={14} />
+          用户备忘录{enabledMemoryCount > 0 ? ` · ${enabledMemoryCount}` : ""}
         </button>
-        <button className="btn" onClick={() => navigate("/memory")}><Brain />用户备忘录{enabledMemoryCount > 0 ? ` · ${enabledMemoryCount}` : ""}</button>
         <button className="btn primary" onClick={onCall}>
           <Phone />
           语音呼叫
         </button>
+        <MoreMenu
+          items={[
+            {
+              label: "新建会话线程",
+              icon: <Plus size={14} />,
+              disabled: busy,
+              onClick: () => switchThread(),
+            },
+            {
+              label: `模型与语音接入（${modelName}）`,
+              icon: <Cpu size={14} />,
+              onClick: () => navigate("/models"),
+            },
+            ...(msgs.length > 1
+              ? [
+                  {
+                    label: "清空当前对话上下文",
+                    icon: <RotateCcw size={14} />,
+                    danger: true,
+                    onClick: () => void clear(),
+                  },
+                ]
+              : []),
+            {
+              label: "独立打开用户备忘录页",
+              icon: <Brain size={14} />,
+              onClick: () => navigate("/memory"),
+            },
+          ]}
+        />
       </Head>
       <div className="chat-layout">
         <div className="chat-pane desk-pane">
@@ -483,6 +513,13 @@ function Conversation({ onCall, navigate,scope }: { scope:string;onCall: () => v
           </section>
         </aside>
       </div>
+      {memoryDrawerOpen && (
+        <div className="chat-drawer-backdrop" onClick={() => setMemoryDrawerOpen(false)}>
+          <aside className="chat-memory-drawer" onClick={(e) => e.stopPropagation()} aria-label="用户备忘录抽屉">
+            <Memory embedded navigate={navigate} onClose={() => setMemoryDrawerOpen(false)} />
+          </aside>
+        </div>
+      )}
     </div>
   );
 }

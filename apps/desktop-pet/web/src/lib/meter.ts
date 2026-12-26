@@ -105,9 +105,10 @@ export function resolveEffectivePrices(
 }
 const count=(n?:number):n is number=>Number.isSafeInteger(n) && n!>=0;
 export function aggregateUsage(rows:Sample[],prices:Prices) {
-  let complete=0,input=0,cache=0,output=0,cost=0,priced=0,speed=0,measured=0;
+  let complete=0,input=0,cache=0,output=0,thinking=0,thinkingRows=0,cost=0,priced=0,speed=0,measured=0;
   for(const r of rows) {
     if(Number.isFinite(r.speed) && r.speed!>0){speed+=r.speed!;measured++;}
+    if(count(r.thinking)){thinking+=r.thinking;thinkingRows++;}
     if(!count(r.input)||!count(r.cache)||!count(r.output))continue;
     complete++;input+=r.input;cache+=r.cache;output+=r.output;
     const rates=prices[priceKey(r)];
@@ -116,7 +117,9 @@ export function aggregateUsage(rows:Sample[],prices:Prices) {
       cost+=(r.input*rates[0]+r.cache*rates[1]+r.output*rates[2])/1e6;
     }
   }
-  return {complete,input,cache,output,priced,count:rows.length,
+  return {complete,input,cache,output,thinking:thinkingRows?thinking:undefined,thinkingRows,
+    thinkingShare:thinkingRows&&output>0?thinking/output:undefined,
+    priced,count:rows.length,
     tokens:complete?input+cache+output:undefined,
     speed:measured?speed/measured:undefined,
     cost:priced?cost:undefined,cacheRate:input+cache ? cache/(input+cache) : undefined};
@@ -156,8 +159,10 @@ export function mergeUsage(history:Reading[],live:Reading[],turns:Turn[]=[]){
     if(intervals.get(readingKey(e))?.some(t=>e.at>=t.start&&(e.at<t.stop||(!t.keepStop&&e.at===t.stop))))continue;
     const key=JSON.stringify([e.nodeId,e.agent,e.sessionId,e.at,e.input,e.cache,e.output]);
     const prev=result.get(key);
+    const nextThinking=count(e.thinking)?e.thinking:prev?.thinking;
     result.set(key,{at:e.at,nodeId:e.nodeId,agent:e.agent,sessionId:e.sessionId,
       input:e.input??undefined,cache:e.cache??undefined,output:e.output??undefined,
+      ...(nextThinking!==undefined?{thinking:nextThinking}:{}),
       ...(e.linked||prev?.linked?{linked:true}:{}),
       speed:e.speed??prev?.speed,model:typeof e.model==="string"&&e.model?e.model.slice(0,96):prev?.model??"未上报"});
   }
@@ -170,9 +175,9 @@ export function usageCsv(selected:(Reading&Sample)[],prices:Prices){
   const lines=selected.map(e=>{
     if(!devices.has(e.nodeId))devices.set(e.nodeId,devices.size+1);
     return [new Date(e.at).toISOString(),"node-"+devices.get(e.nodeId),safe(e.agent),
-      e.model==="未上报"?"unreported":safe(e.model),e.input,e.cache,e.output,aggregateUsage([e],prices).cost].join(",");
+      e.model==="未上报"?"unreported":safe(e.model),e.input,e.cache,e.output,aggregateUsage([e],prices).cost,e.thinking??""].join(",");
   });
-  return ["time_utc,node,agent,model,new_input,cached,output,estimate_usd",...lines].join("\r\n");
+  return ["time_utc,node,agent,model,new_input,cached,output,estimate_usd,thinking",...lines].join("\r\n");
 }
 
 // Old Codex summaries have no usageThread. Reconcile a complete snapshot only,

@@ -7,6 +7,7 @@ import { fmtTps, relTime } from "../lib/format";
 import { AgentIcon, OsIcon, useToast } from "./ui";
 import { useFirstQuota } from "./QuotaStrip";
 import { DevicePortrait } from "./DevicePortrait";
+import { Dialog, MoreMenu } from "./Desk";
 import { unavailableLabel } from "../lib/dispatchHosts";
 
 import {stored} from "../lib/studio";
@@ -62,6 +63,7 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
   const [renamingId,setRenamingId]=useState<string | null>(null);
   const [renameDraft,setRenameDraft]=useState("");
   const [renameBusy,setRenameBusy]=useState(false);
+  const [confirmAccess,setConfirmAccess]=useState<{id:string;name:string;action:"revoke"|"allow"|"remove"}|null>(null);
   const [toast,showToast]=useToast();
   const origin=JSON.stringify([isDemo?"demo":"live",settings.cloudUrl,settings.localUrl]);
   const aliases=stored<Alias>("aliases").filter(a=>a?.origin===origin&&typeof a.name==="string");
@@ -123,20 +125,29 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
       setRenameBusy(false);
     }
   };
-  const access=async(action:"revoke"|"allow"|"remove")=>{
+  const requestAccess=(action:"revoke"|"allow"|"remove")=>{
     if(!active||busy||isDemo)return;
+    setConfirmAccess({id:active.id,name:active.name,action});
+  };
+  const executeAccess=async()=>{
+    if(!confirmAccess||busy||isDemo)return;
+    const {id,action}=confirmAccess;
     const label={allow:"恢复关联",remove:"解除关联并移除",revoke:"暂停关联访问"}[action];
-    if (!window.confirm("确认对 "+active.name+" 执行「"+label+"」？"))return;
+    setConfirmAccess(null);
     setBusy(true);
-    try { showToast(await setDeviceAccess(active.id,action)?label+"成功":"操作失败，请刷新设备状态"); }
+    try { showToast(await setDeviceAccess(id,action)?label+"成功":"操作失败，请刷新设备状态"); }
     finally { setBusy(false); }
   };
   return <div className="page-inner studio fleet">
     <header className="studio-heading">
       <h1>设备中心</h1><span className="fleet-count">{onlineCount} / {devices.length} 在线</span>
-      <button className="btn" style={{marginLeft:"auto"}} onClick={()=>navigate("/deliveries")}>派发记录与后台</button>
-      <button className="btn" onClick={manage}><SlidersHorizontal/>管理 Agent</button>
-      <button className="btn primary" onClick={pair}><Plus/>关联设备</button>
+      <button className="btn primary" style={{marginLeft:"auto"}} onClick={pair}><Plus/>关联设备</button>
+      <MoreMenu
+        items={[
+          { label: "管理 Agent 显示", icon: <SlidersHorizontal size={14} />, onClick: manage },
+          { label: "派发记录与后台服务", icon: <Clock3 size={14} />, onClick: () => navigate("/deliveries") },
+        ]}
+      />
     </header>
     <div className="fleet-layout">
       <aside className="host-directory">
@@ -233,13 +244,43 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
         <footer className="host-foot">
           <span className="truncate" title={active.id}>设备 ID · {active.id}</span>
           {!active.local&&!isDemo&&link.cloud==="online"&&<>
-            <button disabled={busy} onClick={()=>void access(active.revoked?"allow":"revoke")}>
+            <button disabled={busy} onClick={()=>requestAccess(active.revoked?"allow":"revoke")}>
               {active.revoked?<Check/>:<Ban/>}{active.revoked?"恢复关联":"暂停关联"}</button>
-            {(!active.online||active.revoked)&&<button disabled={busy} onClick={()=>void access("remove")}><Trash2/>解除关联</button>}
+            {(!active.online||active.revoked)&&<button disabled={busy} onClick={()=>requestAccess("remove")}><Trash2/>解除关联</button>}
           </>}
         </footer>
       </section>}
     </div>
+    {confirmAccess && (
+      <Dialog
+        title={({allow:"恢复设备关联",revoke:"暂停关联访问",remove:"解除关联并移除"} as const)[confirmAccess.action]}
+        onClose={() => setConfirmAccess(null)}
+        actions={
+          <>
+            <button type="button" className="btn ghost" onClick={() => setConfirmAccess(null)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className={confirmAccess.action === "allow" ? "btn primary" : "btn danger"}
+              onClick={() => void executeAccess()}
+            >
+              {({allow:"确认恢复",revoke:"暂停关联",remove:"解除关联"} as const)[confirmAccess.action]}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.65, color: "var(--text-1)" }}>
+          确认对设备 <b>{confirmAccess.name}</b> 执行「
+          {({allow:"恢复关联",revoke:"暂停关联访问",remove:"解除关联并移除"} as const)[confirmAccess.action]}」吗？
+          {confirmAccess.action === "remove"
+            ? "解除后如需重新跨机协同，可在任意一端重新生成 6 位关联码连接。"
+            : confirmAccess.action === "revoke"
+              ? "暂停期间该设备不会再接收派发或同步指令，随时可一键恢复。"
+              : ""}
+        </p>
+      </Dialog>
+    )}
     {toast}
   </div>;
 }

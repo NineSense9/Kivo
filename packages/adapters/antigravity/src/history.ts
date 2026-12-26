@@ -1,11 +1,82 @@
 import fs from "node:fs/promises";
+import {existsSync} from "node:fs";
+import {createRequire} from "node:module";
 import path from "node:path";
 import type {UsageReading} from "@kivo/protocol";
 import {transcriptUsage} from "./transcript.js";
 
 type Cursor={key:string; offset:number; size:number; mtime:number; skip:boolean; waiting?:boolean};
+type DbCursor={mtime:number; walMtime:number; lastIdx:number};
 const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const block=512*1024, maxLine=16*1024*1024;
+
+// Parse Protobuf step metadata (step_type=15 PLANNER_RESPONSE) from conversations/<uuid>.db:
+// field 1.1 = created_at unix seconds (matches transcript.jsonl RFC3339 whole-second created_at),
+// field 9.2 = input_tokens, field 9.5 = cache_read_tokens, field 9.3 = output_tokens, field 9.9 = thinking_tokens.
+export function parseDbStepMetadataUsage(buf:Uint8Array):{at:number;input:number;cache:number;output:number;thinking?:number}|undefined{
+  let i=0, sec=0;
+  let hasUsage=false, input=0, cache=0, output=0, thinking:number|undefined;
+  while(i<buf.length){
+    let tag=0, shift=0;
+    while(i<buf.length){const b=buf[i++];tag|=(b&0x7f)<<shift;if(!(b&0x80))break;shift+=7;}
+    const field=tag>>>3, wire=tag&7;
+    if(!field)return;
+    if(wire===0){
+      while(i<buf.length&&(buf[i++]&0x80)!==0){}
+    }else if(wire===2){
+      let len=0, s=0;
+      while(i<buf.length){const b=buf[i++];len|=(b&0x7f)<<s;if(!(b&0x80))break;s+=7;}
+      if(len<0||i+len>buf.length)return;
+      const sub=buf.subarray(i,i+len);
+      i+=len;
+      if(field===1){
+        let j=0;
+        while(j<sub.length){
+          let t2=0,sh2=0;
+          while(j<sub.length){const b=sub[j++];t2|=(b&0x7f)<<sh2;if(!(b&0x80))break;sh2+=7;}
+          const f2=t2>>>3,w2=t2&7;
+          if(w2===0){
+            let v=0n,s2=0n;
+            while(j<sub.length){const b=BigInt(sub[j++]);v|=(b&0x7fn)<<s2;if(!(b&0x80n))break;s2+=7n;}
+            if(f2===1)sec=Number(v);
+          }else if(w2===2){
+            let l2=0,s2=0;
+            while(j<sub.length){const b=sub[j++];l2|=(b&0x7f)<<s2;if(!(b&0x80))break;s2+=7;}
+            j+=l2;
+          }else break;
+        }
+      }else if(field===9){
+        let j=0;
+        while(j<sub.length){
+          let t2=0,sh2=0;
+          while(j<sub.length){const b=sub[j++];t2|=(b&0x7f)<<sh2;if(!(b&0x80))break;sh2+=7;}
+          const f2=t2>>>3,w2=t2&7;
+          if(w2===0){
+            let v=0n,s2=0n;
+            while(j<sub.length){const b=BigInt(sub[j++]);v|=(b&0x7fn)<<s2;if(!(b&0x80n))break;s2+=7n;}
+            const num=Number(v);
+            if(Number.isSafeInteger(num)&&num>=0&&num<=1e12){
+              if(f2===2){input=num;hasUsage=true;}
+              else if(f2===3){output=num;hasUsage=true;}
+              else if(f2===5){cache=num;}
+              else if(f2===9){thinking=num;}
+            }
+          }else if(w2===2){
+            let l2=0,s2=0;
+            while(j<sub.length){const b=sub[j++];l2|=(b&0x7f)<<s2;if(!(b&0x80))break;s2+=7;}
+            j+=l2;
+          }else break;
+        }
+      }
+    }else if(wire===5){
+      i+=4;
+    }else if(wire===1){
+      i+=8;
+    }else return;
+  }
+  if(!hasUsage||sec<=1e8)return;
+  return {at:sec*1000,input,cache,output,...(thinking!==undefined?{thinking}:{})};
+}
 
 async function regularLog(brain:string,id:string){
   let dir=path.join(brain,id);
@@ -21,31 +92,60 @@ async function regularLog(brain:string,id:string){
 // Each subscriber owns offsets. Restarting replays counts, never the message text.
 // A stale Windows mtime is not sufficient reason to exclude a growing transcript.
 export function antigravityUsageReader(home:string){
-  const brain=path.join(home,"brain"),cursors=new Map<string,Cursor>();
-  let ids:string[]=[],next=0,refresh=0;
+  const brain=path.join(home,"brain"),convDir=path.join(home,"conversations");
+  const cursors=new Map<string,Cursor>(),dbCursors=new Map<string,DbCursor>();
+  let ids:string[]=[],next=0,dbIds:string[]=[],dbNext=0,refresh=0;
+  let sqliteMod:typeof import("node:sqlite")|null|undefined;
+  const getSqlite=()=>{
+    if(sqliteMod!==undefined)return sqliteMod;
+    try{sqliteMod=createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");}
+    catch{sqliteMod=null;}
+    return sqliteMod;
+  };
   return async function read():Promise<UsageReading[]>{
     const now=Date.now(),from=now-30*86400000,rows:UsageReading[]=[];
     if(now>=refresh){
       refresh=now+15000;
       try{
-        if(!(await fs.lstat(brain)).isDirectory()){ids=[];return [];}
-        const names=(await fs.readdir(brain,{withFileTypes:true})).filter(e=>e.isDirectory()&&uuid.test(e.name)).map(e=>e.name);
-        const found=(await Promise.all(names.map(async id=>{
-          let mtimeMs=0;
-          try{
-            mtimeMs=(await fs.lstat(path.join(brain,id,".system_generated","logs","transcript.jsonl"))).mtimeMs;
-          }catch{
-            try{mtimeMs=(await fs.lstat(path.join(brain,id))).mtimeMs;}catch{}
-          }
-          return {id,mtimeMs};
-        }))).sort((a,b)=>b.mtimeMs-a.mtimeMs||a.id.localeCompare(b.id)).map(e=>e.id);
-        const keep=new Set(found);
-        for(const id of cursors.keys())if(!keep.has(id))cursors.delete(id);
-        const resume=ids[next];ids=found;next=Math.max(0,ids.indexOf(resume));
-      }catch{ids=[];return [];}
+        if((await fs.lstat(brain)).isDirectory()){
+          const names=(await fs.readdir(brain,{withFileTypes:true})).filter(e=>e.isDirectory()&&uuid.test(e.name)).map(e=>e.name);
+          const found=(await Promise.all(names.map(async id=>{
+            let mtimeMs=0;
+            try{
+              mtimeMs=(await fs.lstat(path.join(brain,id,".system_generated","logs","transcript.jsonl"))).mtimeMs;
+            }catch{
+              try{mtimeMs=(await fs.lstat(path.join(brain,id))).mtimeMs;}catch{}
+            }
+            return {id,mtimeMs};
+          }))).sort((a,b)=>b.mtimeMs-a.mtimeMs||a.id.localeCompare(b.id)).map(e=>e.id);
+          const keep=new Set(found);
+          for(const id of cursors.keys())if(!keep.has(id))cursors.delete(id);
+          const resume=ids[next];ids=found;next=Math.max(0,ids.indexOf(resume));
+        }else{ids=[];}
+      }catch{ids=[];}
+
+      try{
+        if((await fs.lstat(convDir)).isDirectory()){
+          const files=(await fs.readdir(convDir,{withFileTypes:true}))
+            .filter(e=>e.isFile()&&e.name.endsWith(".db")&&uuid.test(e.name.slice(0,-3)));
+          const foundDb=(await Promise.all(files.map(async e=>{
+            const id=e.name.slice(0,-3);
+            let mtimeMs=0;
+            try{mtimeMs=(await fs.lstat(path.join(convDir,e.name))).mtimeMs;}catch{}
+            try{
+              const wm=(await fs.lstat(path.join(convDir,e.name+"-wal"))).mtimeMs;
+              if(wm>mtimeMs)mtimeMs=wm;
+            }catch{}
+            return {id,mtimeMs};
+          }))).filter(x=>x.mtimeMs>=from).sort((a,b)=>b.mtimeMs-a.mtimeMs||a.id.localeCompare(b.id)).map(x=>x.id);
+          const keepDb=new Set(foundDb);
+          for(const id of dbCursors.keys())if(!keepDb.has(id))dbCursors.delete(id);
+          const resumeDb=dbIds[dbNext];dbIds=foundDb;dbNext=Math.max(0,dbIds.indexOf(resumeDb));
+        }else{dbIds=[];}
+      }catch{dbIds=[];}
     }
     let idle=0,bytes=0;
-    for(let n=0;n<24&&idle<ids.length&&bytes<4*block&&rows.length<256;n++){
+    for(let n=0;ids.length>0&&n<24&&idle<ids.length&&bytes<4*block&&rows.length<256;n++){
       const id=ids[next];next=(next+1)%ids.length;idle++;
       let handle;
       try{
@@ -100,6 +200,48 @@ export function antigravityUsageReader(home:string){
         }
       }catch{/* An unavailable file cannot stop other sessions. */}
       finally{await handle?.close().catch(()=>{});}
+    }
+
+    // Incrementally reconcile conversations/*.db (+ WAL) in read-only mode to extract thinking_tokens
+    // and capture any DB/WAL-only steps not yet flushed to transcript.jsonl.
+    const sq=dbIds.length>0&&rows.length<256?getSqlite():null;
+    if(sq){
+      let dbIdle=0;
+      for(let k=0;k<8&&dbIdle<dbIds.length&&rows.length<256;k++){
+        const id=dbIds[dbNext];dbNext=(dbNext+1)%dbIds.length;dbIdle++;
+        const dbFile=path.join(convDir,`${id}.db`);
+        let db:import("node:sqlite").DatabaseSync|undefined;
+        try{
+          const st=await fs.lstat(dbFile);
+          if(!st.isFile()||st.isSymbolicLink())continue;
+          let walMtime=0;
+          if(existsSync(dbFile+"-wal")){
+            try{walMtime=(await fs.lstat(dbFile+"-wal")).mtimeMs;}catch{}
+          }
+          let dc=dbCursors.get(id);
+          if(!dc){dc={mtime:0,walMtime:0,lastIdx:-1};dbCursors.set(id,dc);}
+          if(dc.mtime===st.mtimeMs&&dc.walMtime===walMtime)continue;
+          db=new sq.DatabaseSync(dbFile,{readOnly:true});
+          db.exec("PRAGMA busy_timeout=120;");
+          const stepRows=db.prepare(
+            "SELECT idx, metadata FROM steps WHERE step_type=15 AND idx>? AND length(metadata)>0 ORDER BY idx ASC LIMIT 128"
+          ).all(dc.lastIdx) as Array<{idx:number;metadata:Uint8Array}>;
+          for(const sr of stepRows){
+            if(rows.length>=256)break;
+            dc.lastIdx=sr.idx;
+            const parsed=parseDbStepMetadataUsage(sr.metadata);
+            if(parsed&&parsed.at>=from&&parsed.at<=now+300000){
+              rows.push({sessionId:id,...parsed});
+              dbIdle=0;
+            }
+          }
+          if(stepRows.length<128){
+            dc.mtime=st.mtimeMs;
+            dc.walMtime=walMtime;
+          }
+        }catch{/* locked or partial WAL; retry on later pass */}
+        finally{try{db?.close();}catch{}}
+      }
     }
     return rows;
   };

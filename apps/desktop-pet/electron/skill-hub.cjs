@@ -763,25 +763,41 @@ async function diffSkillFiles(payload = {}) {
   };
 }
 
-// --- Cross-Agent MCP Server Discovery & Atomic Sync ---
-const MCP_JSON_AGENTS = {
+// --- Cross-Agent MCP Server Discovery & Atomic Sync (JSON + Codex TOML + DSH YAML) ---
+const MCP_TARGETS = {
+  codex: {
+    label: "Codex",
+    format: "toml",
+    file: (home) => path.join(home, ".codex", "config.toml"),
+    display: "~/.codex/config.toml",
+  },
   "claude-code": {
     label: "Claude Code",
+    format: "json",
     file: (home) => path.join(home, ".claude.json"),
     display: "~/.claude.json",
   },
   antigravity: {
     label: "Antigravity",
+    format: "json",
     file: (home) => path.join(home, ".gemini", "antigravity", "mcp_config.json"),
     display: "~/.gemini/antigravity/mcp_config.json",
   },
+  dsh: {
+    label: "DeepSeek Harness",
+    format: "dsh-yaml",
+    file: (home) => path.join(home, ".dsh", "profiles", "desktop", "cordis.patch.yml"),
+    display: "~/.dsh/profiles/desktop/cordis.patch.yml",
+  },
   cursor: {
     label: "Cursor",
+    format: "json",
     file: (home) => path.join(home, ".cursor", "mcp.json"),
     display: "~/.cursor/mcp.json",
   },
   workbuddy: {
     label: "WorkBuddy",
+    format: "json",
     file: (home) => path.join(home, ".workbuddy", "mcp.json"),
     display: "~/.workbuddy/mcp.json",
   },
@@ -792,7 +808,7 @@ function redactEnvPreview(envObj) {
   const out = {};
   for (const [k, v] of Object.entries(envObj)) {
     const s = String(v ?? "");
-    const sensitive = /key|token|secret|password|auth|credential/i.test(k) || /^sk-[a-z0-9_-]{10,}/i.test(s);
+    const sensitive = /key|token|secret|password|auth|credential/i.test(k) || /^sk-[a-z0-9_-]{10,}/i.test(s) || /^!!js\b/i.test(s);
     out[k] = sensitive ? (s.length > 6 ? `${s.slice(0, 3)}•••${s.slice(-2)}` : "•••") : s;
   }
   return out;
@@ -818,17 +834,431 @@ function normalizeMcpSpec(spec) {
 }
 
 function mcpSpecFingerprint(spec) {
-  return crypto.createHash("sha256").update(JSON.stringify(spec)).digest("hex").slice(0, 12);
+  const canonicalUrl = spec.url || spec.serverUrl || "";
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify({ command: spec.command || "", args: spec.args || [], url: canonicalUrl, env: spec.env || {} }))
+    .digest("hex")
+    .slice(0, 12);
+}
+
+// --- Surgical TOML [mcp_servers.*] helpers for Codex config.toml ---
+function unquoteTomlScalar(raw) {
+  const s = raw.trim();
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) return s.slice(1, -1);
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return s.slice(1, -1);
+    }
+  }
+  return s;
+}
+
+function stripTomlInlineComment(line) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inDouble && ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (!inDouble && ch === "'") inSingle = !inSingle;
+    else if (!inSingle && ch === '"') inDouble = !inDouble;
+    else if (!inSingle && !inDouble && ch === "#") return line.slice(0, i);
+  }
+  return line;
+}
+
+function parseTomlKeyPath(headerBody) {
+  const parts = [];
+  let i = 0;
+  const s = headerBody.trim();
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length) break;
+    if (s[i] === '"' || s[i] === "'") {
+      const q = s[i];
+      let j = i + 1;
+      let esc = false;
+      while (j < s.length) {
+        if (esc) {
+          esc = false;
+          j++;
+          continue;
+        }
+        if (q === '"' && s[j] === "\\") {
+          esc = true;
+          j++;
+          continue;
+        }
+        if (s[j] === q) break;
+        j++;
+      }
+      parts.push(unquoteTomlScalar(s.slice(i, j + 1)));
+      i = j + 1;
+    } else {
+      let j = i;
+      while (j < s.length && s[j] !== ".") j++;
+      parts.push(s.slice(i, j).trim());
+      i = j;
+    }
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (s[i] === ".") i++;
+  }
+  return parts.filter(Boolean);
+}
+
+function parseTomlStringArray(text) {
+  const inner = text.trim().replace(/^\[/, "").replace(/\]$/, "");
+  const out = [];
+  let i = 0;
+  while (i < inner.length) {
+    while (i < inner.length && /[\s,]/.test(inner[i])) i++;
+    if (i >= inner.length) break;
+    if (inner[i] === '"' || inner[i] === "'") {
+      const q = inner[i];
+      let j = i + 1;
+      let esc = false;
+      while (j < inner.length) {
+        if (esc) {
+          esc = false;
+          j++;
+          continue;
+        }
+        if (q === '"' && inner[j] === "\\") {
+          esc = true;
+          j++;
+          continue;
+        }
+        if (inner[j] === q) break;
+        j++;
+      }
+      out.push(unquoteTomlScalar(inner.slice(i, j + 1)));
+      i = j + 1;
+    } else {
+      let j = i;
+      while (j < inner.length && inner[j] !== ",") j++;
+      const token = inner.slice(i, j).trim();
+      if (token) out.push(token);
+      i = j + 1;
+    }
+  }
+  return out;
+}
+
+function parseCodexTomlMcp(raw) {
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const lines = raw.split(/\r?\n/);
+  const sections = [];
+  let current = { path: [], start: 0, end: lines.length };
+  for (let i = 0; i < lines.length; i++) {
+    const clean = stripTomlInlineComment(lines[i]).trim();
+    const m = clean.match(/^\[([^\[\]]+)\]$/);
+    if (m) {
+      current.end = i;
+      sections.push(current);
+      current = { path: parseTomlKeyPath(m[1]), start: i, end: lines.length };
+    }
+  }
+  current.end = lines.length;
+  sections.push(current);
+
+  const rawByServer = new Map();
+  const spansByServer = new Map();
+  for (const sec of sections) {
+    if (sec.path[0] !== "mcp_servers" || sec.path.length < 2) continue;
+    const serverName = sec.path[1];
+    const sub = sec.path[2] || "";
+    if (!spansByServer.has(serverName)) spansByServer.set(serverName, []);
+    spansByServer.get(serverName).push([sec.start, sec.end]);
+    if (!rawByServer.has(serverName)) rawByServer.set(serverName, { env: {} });
+    const target = rawByServer.get(serverName);
+
+    for (let i = sec.start + 1; i < sec.end; i++) {
+      const clean = stripTomlInlineComment(lines[i]).trim();
+      if (!clean) continue;
+      const eq = clean.indexOf("=");
+      if (eq <= 0) continue;
+      const k = unquoteTomlScalar(clean.slice(0, eq));
+      let val = clean.slice(eq + 1).trim();
+      if (val.startsWith("[") && !val.endsWith("]")) {
+        const buf = [val];
+        while (i + 1 < sec.end) {
+          i++;
+          const nxt = stripTomlInlineComment(lines[i]).trim();
+          buf.push(nxt);
+          if (nxt.endsWith("]")) break;
+        }
+        val = buf.join(" ");
+      }
+      if (sub === "env") {
+        target.env[k] = unquoteTomlScalar(val);
+      } else if (!sub) {
+        if (k === "command") target.command = unquoteTomlScalar(val);
+        else if (k === "url") target.url = unquoteTomlScalar(val);
+        else if (k === "args" && val.startsWith("[")) target.args = parseTomlStringArray(val);
+        else if (k === "enabled") target.enabled = val !== "false";
+        else if (k === "env" && val.startsWith("{") && val.endsWith("}")) {
+          const inner = val.slice(1, -1);
+          for (const pair of inner.split(",")) {
+            const peq = pair.indexOf("=");
+            if (peq > 0) {
+              target.env[unquoteTomlScalar(pair.slice(0, peq))] = unquoteTomlScalar(pair.slice(peq + 1));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const servers = {};
+  for (const [name, entry] of rawByServer.entries()) {
+    if (entry.enabled === false) continue;
+    const norm = normalizeMcpSpec(entry);
+    if (norm) servers[name] = norm;
+  }
+  return { eol, lines, sections, spansByServer, servers };
+}
+
+function formatTomlKey(k) {
+  return /^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k);
+}
+
+function formatCodexTomlBlock(name, spec, eol) {
+  const key = formatTomlKey(name);
+  const out = [`[mcp_servers.${key}]`];
+  if (spec.command) {
+    out.push(`command = ${JSON.stringify(spec.command)}`);
+    out.push(`args = [${(spec.args || []).map((a) => JSON.stringify(String(a))).join(", ")}]`);
+  } else if (spec.url || spec.serverUrl) {
+    out.push(`url = ${JSON.stringify(spec.url || spec.serverUrl)}`);
+  }
+  if (spec.env && Object.keys(spec.env).length > 0) {
+    out.push("");
+    out.push(`[mcp_servers.${key}.env]`);
+    for (const [ek, ev] of Object.entries(spec.env)) {
+      out.push(`${formatTomlKey(ek)} = ${JSON.stringify(String(ev))}`);
+    }
+  }
+  return out.join(eol);
+}
+
+function patchCodexTomlMcp(raw, parsed, toRemoveSet, toAddEntries) {
+  const eol = parsed.eol || "\n";
+  const removeLineSet = new Set();
+  for (const name of toRemoveSet) {
+    const spans = parsed.spansByServer.get(name) || [];
+    for (const [s, e] of spans) {
+      for (let idx = s; idx < e; idx++) removeLineSet.add(idx);
+    }
+  }
+
+  // Find insertion line right after the last remaining mcp_servers section (if any)
+  let insertBeforeOrigIdx = -1;
+  for (const sec of parsed.sections) {
+    if (sec.path[0] === "mcp_servers") {
+      const serverName = sec.path[1];
+      if (!serverName || !toRemoveSet.has(serverName)) {
+        insertBeforeOrigIdx = sec.end;
+      }
+    }
+  }
+
+  const addBlocks = toAddEntries.map(([name, spec]) => formatCodexTomlBlock(name, spec, eol));
+  const outLines = [];
+  let inserted = false;
+
+  for (let i = 0; i < parsed.lines.length; i++) {
+    if (i === insertBeforeOrigIdx && addBlocks.length > 0 && !inserted) {
+      if (outLines.length > 0 && outLines[outLines.length - 1].trim() !== "") outLines.push("");
+      outLines.push(...addBlocks.join(eol + eol).split(eol));
+      outLines.push("");
+      inserted = true;
+    }
+    if (!removeLineSet.has(i)) outLines.push(parsed.lines[i]);
+  }
+  if (!inserted && addBlocks.length > 0) {
+    while (outLines.length > 0 && outLines[outLines.length - 1].trim() === "") outLines.pop();
+    if (outLines.length > 0) outLines.push("");
+    outLines.push(...addBlocks.join(eol + eol).split(eol));
+  }
+  let joined = outLines.join(eol).replace(/(?:\r?\n){3,}/g, eol + eol);
+  if (!joined.endsWith(eol)) joined += eol;
+  return Buffer.from(joined, "utf8");
+}
+
+// --- Surgical YAML patcher for DeepSeek Harness cordis.patch.yml ---
+function unquoteYamlScalar(raw) {
+  const s = raw.trim();
+  if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
+    if (s.startsWith('"')) {
+      try {
+        return JSON.parse(s);
+      } catch {
+        return s.slice(1, -1);
+      }
+    }
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  return s;
+}
+
+function parseDshCordisMcp(raw) {
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const lines = raw.split(/\r?\n/);
+  const itemStarts = [];
+  let emptyArrayLine = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (trimmed === "[]") emptyArrayLine = i;
+    if (/^-\s+id:\s*/.test(lines[i])) itemStarts.push(i);
+  }
+  const items = itemStarts.map((start, idx) => ({
+    start,
+    end: idx + 1 < itemStarts.length ? itemStarts[idx + 1] : lines.length,
+  }));
+
+  const servers = {};
+  const spansByServer = new Map();
+  for (const item of items) {
+    const slice = lines.slice(item.start, item.end);
+    const nameLine = slice.find((l) => /^\s{2}name:\s*/.test(l));
+    if (!nameLine) continue;
+    const pkg = unquoteYamlScalar(nameLine.replace(/^\s{2}name:\s*/, ""));
+    if (pkg !== "@deepseek-ai/dsh-mcp-client") continue;
+
+    let serverName = "";
+    let command = "";
+    let url = "";
+    const args = [];
+    const env = {};
+    let mode = "";
+    for (const l of slice) {
+      if (/^\s{4}serverName:\s*/.test(l)) {
+        serverName = unquoteYamlScalar(l.replace(/^\s{4}serverName:\s*/, ""));
+        mode = "";
+      } else if (/^\s{4}command:\s*/.test(l)) {
+        command = unquoteYamlScalar(l.replace(/^\s{4}command:\s*/, ""));
+        mode = "";
+      } else if (/^\s{4}url:\s*/.test(l)) {
+        url = unquoteYamlScalar(l.replace(/^\s{4}url:\s*/, ""));
+        mode = "";
+      } else if (/^\s{4}args:\s*/.test(l)) {
+        const rest = l.replace(/^\s{4}args:\s*/, "").trim();
+        if (rest.startsWith("[") && rest.endsWith("]")) {
+          args.push(...parseTomlStringArray(rest));
+          mode = "";
+        } else {
+          mode = "args";
+        }
+      } else if (/^\s{4}env:\s*$/.test(l)) {
+        mode = "env";
+      } else if (/^\s{4}[A-Za-z0-9_-]+:/.test(l)) {
+        mode = "";
+      } else if (mode === "args" && /^\s{6}-\s+/.test(l)) {
+        args.push(unquoteYamlScalar(l.replace(/^\s{6}-\s+/, "")));
+      } else if (mode === "env" && /^\s{6}[A-Za-z0-9_.-]+:\s*/.test(l)) {
+        const m = l.match(/^\s{6}([A-Za-z0-9_.-]+):\s*(.*)$/);
+        if (m) env[m[1]] = unquoteYamlScalar(m[2]);
+      }
+    }
+    if (!serverName) continue;
+    const norm = normalizeMcpSpec({ command, args, url, env });
+    if (norm) {
+      servers[serverName] = norm;
+      spansByServer.set(serverName, [item.start, item.end]);
+    }
+  }
+  return { eol, lines, items, emptyArrayLine, spansByServer, servers };
+}
+
+function safeDshServerName(name) {
+  const cleaned = String(name || "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 32);
+  return cleaned || "mcp_server";
+}
+
+function formatDshYamlEntry(name, spec, eol) {
+  const sName = safeDshServerName(name);
+  const transport = spec.url || spec.serverUrl ? "streamable-http" : "stdio";
+  const out = [
+    `- id: mcp-${sName}`,
+    `  name: "@deepseek-ai/dsh-mcp-client"`,
+    `  config:`,
+    `    serverName: ${JSON.stringify(sName)}`,
+    `    transport: ${JSON.stringify(transport)}`,
+  ];
+  if (transport === "stdio") {
+    out.push(`    command: ${JSON.stringify(spec.command)}`);
+    out.push(`    args: [${(spec.args || []).map((a) => JSON.stringify(String(a))).join(", ")}]`);
+  } else {
+    out.push(`    url: ${JSON.stringify(spec.url || spec.serverUrl)}`);
+  }
+  if (spec.env && Object.keys(spec.env).length > 0) {
+    out.push(`    env:`);
+    for (const [ek, ev] of Object.entries(spec.env)) {
+      const sVal = String(ev);
+      out.push(`      ${ek}: ${sVal.startsWith("!!js ") ? sVal : JSON.stringify(sVal)}`);
+    }
+  }
+  return out.join(eol);
+}
+
+function patchDshCordisMcp(parsed, toRemoveSet, toAddEntries) {
+  const eol = parsed.eol || "\n";
+  const removeLineSet = new Set();
+  for (const name of toRemoveSet) {
+    const span = parsed.spansByServer.get(name);
+    if (span) {
+      for (let i = span[0]; i < span[1]; i++) removeLineSet.add(i);
+    }
+  }
+  if (toAddEntries.length > 0 && parsed.emptyArrayLine >= 0) {
+    removeLineSet.add(parsed.emptyArrayLine);
+  }
+
+  const outLines = [];
+  for (let i = 0; i < parsed.lines.length; i++) {
+    if (!removeLineSet.has(i)) outLines.push(parsed.lines[i]);
+  }
+  while (outLines.length > 0 && outLines[outLines.length - 1].trim() === "") outLines.pop();
+
+  if (toAddEntries.length > 0) {
+    for (const [name, spec] of toAddEntries) {
+      outLines.push(...formatDshYamlEntry(name, spec, eol).split(eol));
+    }
+  } else {
+    const hasRemainingItem = outLines.some((l) => /^-\s+id:\s*/.test(l));
+    const hasEmptyBracket = outLines.some((l) => l.trim() === "[]");
+    if (!hasRemainingItem && !hasEmptyBracket) outLines.push("[]");
+  }
+  return Buffer.from(outLines.join(eol) + eol, "utf8");
 }
 
 async function readAgentMcpMap(agent, home = os.homedir()) {
-  const def = MCP_JSON_AGENTS[agent];
-  if (!def) return { filePath: "", exists: false, doc: {}, servers: {} };
+  const def = MCP_TARGETS[agent];
+  if (!def) return { filePath: "", format: "json", exists: false, doc: {}, servers: {} };
   const filePath = def.file(home);
   try {
     const st = await fs.lstat(filePath);
-    if (st.isSymbolicLink() || !st.isFile()) return { filePath, exists: false, doc: {}, servers: {} };
-    const raw = await fs.readFile(filePath, "utf8");
+    if (st.isSymbolicLink() || !st.isFile()) return { filePath, format: def.format, exists: false, doc: {}, servers: {} };
+    const rawBytes = await fs.readFile(filePath);
+    const raw = rawBytes.toString("utf8");
+    if (def.format === "toml") {
+      const parsed = parseCodexTomlMcp(raw);
+      return { filePath, format: def.format, exists: true, rawBytes, raw, parsed, servers: parsed.servers };
+    }
+    if (def.format === "dsh-yaml") {
+      const parsed = parseDshCordisMcp(raw);
+      return { filePath, format: def.format, exists: true, rawBytes, raw, parsed, servers: parsed.servers };
+    }
     const doc = JSON.parse(raw);
     const rawServers = doc && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers) ? doc.mcpServers : {};
     const servers = {};
@@ -836,14 +1266,14 @@ async function readAgentMcpMap(agent, home = os.homedir()) {
       const norm = normalizeMcpSpec(val);
       if (norm) servers[name] = norm;
     }
-    return { filePath, exists: true, rawBytes: Buffer.from(raw, "utf8"), doc, servers };
+    return { filePath, format: def.format, exists: true, rawBytes, raw, doc, servers };
   } catch {
-    return { filePath, exists: false, doc: {}, servers: {} };
+    return { filePath, format: def.format, exists: false, doc: {}, servers: {} };
   }
 }
 
 async function mcpScan(home = os.homedir()) {
-  const agents = Object.keys(MCP_JSON_AGENTS);
+  const agents = Object.keys(MCP_TARGETS);
   const perAgent = {};
   for (const a of agents) {
     perAgent[a] = await readAgentMcpMap(a, home);
@@ -879,8 +1309,8 @@ async function mcpScan(home = os.homedir()) {
   return {
     agents: agents.map((a) => ({
       agent: a,
-      label: MCP_JSON_AGENTS[a].label,
-      display: MCP_JSON_AGENTS[a].display,
+      label: MCP_TARGETS[a].label,
+      display: MCP_TARGETS[a].display,
       exists: perAgent[a].exists,
       count: Object.keys(perAgent[a].servers).length,
     })),
@@ -891,11 +1321,10 @@ async function mcpScan(home = os.homedir()) {
 
 async function mcpPreview(payload = {}, home = os.homedir()) {
   const bindings = Array.isArray(payload.bindings) ? payload.bindings : [];
-  const agents = Object.keys(MCP_JSON_AGENTS);
+  const agents = Object.keys(MCP_TARGETS);
   const perAgent = {};
   for (const a of agents) perAgent[a] = await readAgentMcpMap(a, home);
 
-  // Authoritative spec per server name comes from an existing agent that defines it
   const canonicalSpec = new Map();
   for (const a of agents) {
     for (const [name, spec] of Object.entries(perAgent[a].servers)) {
@@ -915,24 +1344,23 @@ async function mcpPreview(payload = {}, home = os.homedir()) {
     const wanted = wantedByAgent.get(a);
     const cur = perAgent[a].servers;
     for (const name of wanted) {
-      const targetSpec = canonicalSpec.get(name).spec;
-      if (!cur[name]) {
+      const targetName = a === "dsh" ? safeDshServerName(name) : name;
+      if (!cur[name] && !cur[targetName]) {
         changes.push({
           agent: a,
-          agentLabel: MCP_JSON_AGENTS[a].label,
-          display: MCP_JSON_AGENTS[a].display,
+          agentLabel: MCP_TARGETS[a].label,
+          display: MCP_TARGETS[a].display,
           server: name,
           action: "add",
         });
       }
     }
-    // Only remove servers managed in the current matrix if unchecked
     for (const name of Object.keys(cur)) {
       if (canonicalSpec.has(name) && !wanted.has(name)) {
         changes.push({
           agent: a,
-          agentLabel: MCP_JSON_AGENTS[a].label,
-          display: MCP_JSON_AGENTS[a].display,
+          agentLabel: MCP_TARGETS[a].label,
+          display: MCP_TARGETS[a].display,
           server: name,
           action: "remove",
         });
@@ -950,7 +1378,7 @@ async function mcpPreview(payload = {}, home = os.homedir()) {
 
 async function mcpApply(payload = {}, home = os.homedir()) {
   const bindings = Array.isArray(payload.bindings) ? payload.bindings : [];
-  const agents = Object.keys(MCP_JSON_AGENTS);
+  const agents = Object.keys(MCP_TARGETS);
   const perAgent = {};
   for (const a of agents) perAgent[a] = await readAgentMcpMap(a, home);
 
@@ -976,32 +1404,63 @@ async function mcpApply(payload = {}, home = os.homedir()) {
   for (const a of agents) {
     const info = perAgent[a];
     const wanted = wantedByAgent.get(a);
-    const prevDoc = info.doc && typeof info.doc === "object" && !Array.isArray(info.doc) ? { ...info.doc } : {};
-    const prevServers = prevDoc.mcpServers && typeof prevDoc.mcpServers === "object" && !Array.isArray(prevDoc.mcpServers)
-      ? { ...prevDoc.mcpServers }
-      : {};
-    let touched = false;
+    const toAdd = [];
+    const toRemove = new Set();
+
     for (const name of wanted) {
-      if (!info.servers[name]) {
-        prevServers[name] = canonicalSpec.get(name);
-        touched = true;
-        appliedChanges++;
+      const targetName = a === "dsh" ? safeDshServerName(name) : name;
+      if (!info.servers[name] && !info.servers[targetName]) {
+        toAdd.push([name, canonicalSpec.get(name)]);
       }
     }
     for (const name of Object.keys(info.servers)) {
       if (canonicalSpec.has(name) && !wanted.has(name)) {
-        delete prevServers[name];
-        touched = true;
-        appliedChanges++;
+        toRemove.add(name);
       }
     }
-    if (!touched) continue;
-    const bakName = `${a}.json.bak`;
+    if (!toAdd.length && !toRemove.size) continue;
+    appliedChanges += toAdd.length + toRemove.size;
+
+    const ext = info.format === "toml" ? "toml" : info.format === "dsh-yaml" ? "yml" : "json";
+    const bakName = `${a}.${ext}.bak`;
     if (info.exists && info.rawBytes) {
       await fs.writeFile(path.join(backupBase, bakName), info.rawBytes);
     }
-    prevDoc.mcpServers = prevServers;
-    const nextBytes = Buffer.from(JSON.stringify(prevDoc, null, 2) + "\n", "utf8");
+
+    let nextBytes;
+    if (info.format === "toml") {
+      const baseRaw = info.exists && typeof info.raw === "string" ? info.raw : "";
+      const parsed = info.parsed || parseCodexTomlMcp(baseRaw);
+      nextBytes = patchCodexTomlMcp(baseRaw, parsed, toRemove, toAdd);
+    } else if (info.format === "dsh-yaml") {
+      const baseRaw =
+        info.exists && typeof info.raw === "string"
+          ? info.raw
+          : "# Your patch layer for this dsh profile, applied after every bundle layer:\n[]\n";
+      const parsed = info.parsed || parseDshCordisMcp(baseRaw);
+      nextBytes = patchDshCordisMcp(parsed, toRemove, toAdd);
+    } else {
+      const prevDoc = info.doc && typeof info.doc === "object" && !Array.isArray(info.doc) ? { ...info.doc } : {};
+      const prevServers =
+        prevDoc.mcpServers && typeof prevDoc.mcpServers === "object" && !Array.isArray(prevDoc.mcpServers)
+          ? { ...prevDoc.mcpServers }
+          : {};
+      for (const [name, spec] of toAdd) {
+        const jsonSpec = { ...spec };
+        if (a === "antigravity" && jsonSpec.url && !jsonSpec.serverUrl) {
+          jsonSpec.serverUrl = jsonSpec.url;
+          delete jsonSpec.url;
+        } else if (a !== "antigravity" && jsonSpec.serverUrl && !jsonSpec.url) {
+          jsonSpec.url = jsonSpec.serverUrl;
+          delete jsonSpec.serverUrl;
+        }
+        prevServers[name] = jsonSpec;
+      }
+      for (const name of toRemove) delete prevServers[name];
+      prevDoc.mcpServers = prevServers;
+      nextBytes = Buffer.from(JSON.stringify(prevDoc, null, 2) + "\n", "utf8");
+    }
+
     await fs.mkdir(path.dirname(info.filePath), { recursive: true });
     const tmp = `${info.filePath}.kivo-tmp-${process.pid}-${Date.now()}`;
     await fs.writeFile(tmp, nextBytes);

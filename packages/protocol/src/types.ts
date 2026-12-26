@@ -63,6 +63,7 @@ export interface UsageEvent {
   input?:number;
   cache?:number;
   output?:number;
+  thinking?:number;
   speed?:number;
 }
 
@@ -720,7 +721,10 @@ export type WireMessage =
         | "cua_runs"
         | "cua_revoke"
         | "sync_policy_mode"
-        | "rename_node";
+        | "rename_node"
+        | "agent_probe"
+        | "agent_probe_history"
+        | "agent_probe_import";
       params: {
         packet?: string;
         adapterType?: AgentAdapterType;
@@ -730,6 +734,7 @@ export type WireMessage =
         attemptId?: string;
         renewal?: { receiver: string; workspacePath: string; rule: ArtifactRule };
         cua?: Record<string, unknown>;
+        probe?: Record<string, unknown>;
         policyMode?: PolicyConfig["mode"];
         confirmTurbo?: boolean;
         displayName?: string;

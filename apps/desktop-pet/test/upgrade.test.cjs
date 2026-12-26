@@ -183,7 +183,7 @@ test("verified installer cache avoids re-downloading after cancel/restart and re
     request: reqCounting,
     probe: async () => {
       c1.abort();
-      return "主控连接中断，等待恢复";
+      return "关联控制面连接中断，等待恢复";
     },
   });
   await assert.rejects(async () => await h1.run(), { name: "AbortError" });
@@ -222,7 +222,7 @@ test("disconnected cloud wait exposes canBypassOffline and forwards allowOffline
     probe: async (opts) => {
       if (opts?.allowOfflineCloud) return null;
       allowOffline = true;
-      return "主控连接中断，等待恢复";
+      return "关联控制面连接中断，等待恢复";
     },
     install: async (file, _u, opts) => {
       installOptsSeen.push(opts);

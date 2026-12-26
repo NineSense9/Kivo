@@ -80,6 +80,62 @@ function isConsole(e) {
     e.senderFrame === e.sender.mainFrame && e.sender.getURL().split("#")[0] === pathToFileURL(UI_FILE).href;
 }
 
+let rendererConfirmReady = false;
+const pendingConfirms = new Map();
+
+function confirmInConsole(opts = {}) {
+  const title = opts.title || "Kivo";
+  const message = opts.message || "";
+  const detail = opts.detail || "";
+  const confirmLabel = opts.confirmLabel || "确认";
+  const cancelLabel = opts.cancelLabel || "取消";
+  const alertOnly = Boolean(opts.alertOnly);
+  const tone = opts.tone || "info";
+
+  if (
+    rendererConfirmReady &&
+    consoleWin &&
+    !consoleWin.isDestroyed() &&
+    !consoleWin.webContents.isDestroyed() &&
+    !consoleWin.webContents.isLoading()
+  ) {
+    if (!consoleWin.isVisible()) consoleWin.show();
+    const id = require("node:crypto").randomUUID();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (pendingConfirms.delete(id)) resolve(false);
+      }, 120000);
+      pendingConfirms.set(id, (ok) => {
+        clearTimeout(timer);
+        resolve(Boolean(ok));
+      });
+      consoleWin.webContents.send("kivo:confirm-request", {
+        id,
+        title,
+        message,
+        detail,
+        confirmLabel,
+        cancelLabel,
+        tone,
+        alertOnly,
+      });
+    });
+  }
+
+  // Headless / destroyed-window emergency fallback only
+  return dialog
+    .showMessageBox(consoleWin, {
+      title: "Kivo",
+      type: tone === "warn" || tone === "danger" ? "warning" : "question",
+      buttons: alertOnly ? [confirmLabel] : [cancelLabel, confirmLabel],
+      defaultId: 0,
+      cancelId: 0,
+      message,
+      detail,
+    })
+    .then(({ response }) => (alertOnly ? true : response === 1));
+}
+
 async function serviceControl(e, action, keep) {
   if (!isConsole(e)) throw Error("仅本机控制台可管理后台");
   if (!services) return { supported: false };
@@ -92,13 +148,16 @@ async function serviceControl(e, action, keep) {
       if (action === "stop" || action === "restart" || (action === "keep" && keep === true)) {
         const enable = action === "keep";
         const verb = enable ? "允许常驻" : action === "restart" ? "重启后台" : "停止后台";
-        const {response} = await dialog.showMessageBox(consoleWin,{
-          title:"Kivo", type:"question", buttons:["取消",verb], defaultId:0,cancelId:0,
-          message: enable ? "允许退出 Kivo 后继续接收任务？" : verb + "将断开本机的托管服务。",
-          detail: enable ? "仅在本次登录期间运行。后续退出也沿用此选项，审批和设备权限继续生效。" :
-            "已启动的 Agent 可能继续工作，未确认的派发请先核实。其他程序启动的服务不受影响。",
+        allow = await confirmInConsole({
+          title: "Kivo · 后台服务",
+          message: enable ? "允许退出 Kivo 后继续接收任务？" : `${verb}将断开本机的托管服务。`,
+          detail: enable
+            ? "仅在本次登录期间运行。后续退出也沿用此选项，审批和设备权限继续生效。"
+            : "已启动的 Agent 可能继续工作，未确认的派发请先核实。其他程序启动的服务不受影响。",
+          confirmLabel: verb,
+          cancelLabel: "取消",
+          tone: enable ? "info" : "warn",
         });
-        allow = response === 1;
       }
       if (allow) {
         if (action === "keep") {
@@ -395,14 +454,33 @@ if (!app.requestSingleInstanceLock()) {
           if (job.claimed) return;
           const result = await receipt;
           const local = Number.isSafeInteger(result?.stopped) ? "本机已停止 " + result.stopped + " 项" : "本机撤权未确认";
-          feedback(local + "，主控未响应，远端急停未确认");
+          feedback(local + "，关联控制面未响应，远端急停未确认");
         }, 4500);
       });
     } catch { shortcut=false; }
     if (!shortcut) console.warn("Ctrl+Alt+S 未注册，请使用 Kivo 顶栏急停");
     if (app.isPackaged || process.argv.includes("--console") || process.env.KIVO_OPEN_CONSOLE === "1") openConsole("/");
 
-    require("./history.cjs").registerHistory({app,dialog,ipcMain,window:()=>consoleWin,ui:path.resolve(UI_FILE)});
+    ipcMain.on("kivo:confirm-ready", (e, ready) => {
+      if (consoleWin && !consoleWin.isDestroyed() && e.sender === consoleWin.webContents) {
+        rendererConfirmReady = Boolean(ready);
+        if (!rendererConfirmReady) {
+          for (const [, res] of pendingConfirms) res(false);
+          pendingConfirms.clear();
+        }
+      }
+    });
+    ipcMain.handle("kivo:confirm-reply", (e, payload) => {
+      if (!isConsole(e)) return false;
+      const fn = pendingConfirms.get(payload?.id);
+      if (fn) {
+        pendingConfirms.delete(payload.id);
+        fn(Boolean(payload?.confirmed));
+      }
+      return true;
+    });
+
+    require("./history.cjs").registerHistory({app,confirm:confirmInConsole,ipcMain,window:()=>consoleWin,ui:path.resolve(UI_FILE)});
     require("./updates.cjs").register({app,dialog,ipcMain,shell,probe:probeUpdate,install:installUpdate,readState,writeState,window:()=>consoleWin,ui:path.resolve(UI_FILE)});
     ipcMain.handle("kivo:services", serviceControl);
     ipcMain.on("kivo:pet-click", () => togglePopover(false));
@@ -523,11 +601,17 @@ if (!app.requestSingleInstanceLock()) {
         const picked=await dialog.showOpenDialog(consoleWin,{title:"选择允许关联设备只读取回的文件夹",properties:["openDirectory"]});
         if(!picked.canceled){
           const dir=picked.filePaths[0];
-          const decision=await dialog.showMessageBox(consoleWin,{title:"Kivo",type:"warning",buttons:["取消","允许读取"],defaultId:0,cancelId:0,
-            message:"允许已配对主控搜索和取回此目录及子目录的文件？",detail:dir+"\n请仅选择需要共享的资料目录，切勿选择含凭据的文件夹。"});
-          if(decision.response===1&&isConsole(event)){
+          const allowed = await confirmInConsole({
+            title: "Kivo · 授权共享目录",
+            message: "允许已关联设备搜索和只读取回此目录及子目录的文件？",
+            detail: dir + "\n请仅选择需要共享的资料目录，切勿选择含凭据或私钥的文件夹。",
+            confirmLabel: "允许读取",
+            cancelLabel: "取消",
+            tone: "warn",
+          });
+          if(allowed&&isConsole(event)){
             try{await roots.add(dir,roots.localKey()||require("node:crypto").randomBytes(32).toString("base64url"))}
-            catch{throw Error("请先配对主控，并选择未授权的本地普通目录")}
+            catch{throw Error("请选择尚未授权的本地普通目录")}
           }
         }
       }
@@ -631,7 +715,14 @@ if (!app.requestSingleInstanceLock()) {
       }).catch(() => {
         pendingQuit = false;
         forceStop = false;
-        dialog.showErrorBox("未能确认后台停止", "请在派发记录页核实后台状态。");
+        openConsole("/deliveries");
+        void confirmInConsole({
+          title: "未能确认后台停止",
+          message: "后台服务未能确认停止，请在派发记录页核实当前任务状态。",
+          confirmLabel: "我知道了",
+          tone: "warn",
+          alertOnly: true,
+        });
       });
       return;
     }

@@ -3,7 +3,7 @@ const { pathToFileURL } = require("node:url");
 const path = require("node:path");
 const os = require("node:os");
 const fs = require("node:fs");
-function registerHistory({ app, ipcMain, window, ui, dialog }) {
+function registerHistory({ app, ipcMain, window, ui, confirm }) {
   let current = null,
     tail = Promise.resolve();
   const opts = {
@@ -48,18 +48,19 @@ function registerHistory({ app, ipcMain, window, ui, dialog }) {
       if (!active(e)) throw Error("控制台已关闭");
       if (mutate && !(args && typeof args === "object" && args.confirmed === true)) {
         const scan = action === "scan";
-        const ans = await dialog.showMessageBox(window(), {
-          type: "question",
-          title: "Kivo · 本机历史",
-          message: scan ? "更新本机对话索引？" : "清除本机对话索引和收藏？",
-          detail: scan
-            ? "仅从本机 Agent 记录只读提取用户及助手文本，明文存入 Kivo 本机数据库。原文件只读，不会同步到其他设备。"
-            : "不删除原始会话和已保存的提示词。清除后需重新建立索引。",
-          buttons: [scan ? "开始索引" : "清除索引", "取消"],
-          defaultId: 1,
-          cancelId: 1,
-        });
-        if (ans.response !== 0 || !active(e) || Atomics.load(new Int32Array(signal), 0)) return null;
+        const ok = typeof confirm === "function"
+          ? await confirm({
+              title: "Kivo · 本机历史",
+              message: scan ? "更新本机对话索引？" : "清除本机对话索引和收藏？",
+              detail: scan
+                ? "仅从本机 Agent 记录只读提取用户及助手文本，明文存入 Kivo 本机数据库。原文件只读，不会同步到其他设备。"
+                : "不删除原始会话和已保存的提示词。清除后需重新建立索引。",
+              confirmLabel: scan ? "开始索引" : "清除索引",
+              cancelLabel: "取消",
+              tone: scan ? "info" : "danger",
+            })
+          : false;
+        if (!ok || !active(e) || Atomics.load(new Int32Array(signal), 0)) return null;
       }
       return run(action, args, signal);
     });

@@ -59,7 +59,7 @@ test("agent processes, approval and in-flight sends block local update, idle obs
   assert.ok(d.updateBlocker());
   d.polledSessions = [];
   d.cloudUrl = "ws://127.0.0.1:1";
-  assert.equal(d.updateBlocker(), "主控连接中断，等待恢复");
+  assert.equal(d.updateBlocker(), "关联控制面连接中断，等待恢复");
   // Explicit user offline bypass clears ONLY the disconnected cloud check when local is completely idle
   assert.equal(d.updateBlocker(false, true), null);
   // Real local active work MUST still block even when allowOfflineCloud=true!

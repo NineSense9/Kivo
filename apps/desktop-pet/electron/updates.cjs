@@ -386,7 +386,7 @@ async function upgrade(
       if (reason) {
         const canBypassOffline =
           typeof reason === "string" &&
-          (reason.includes("主控连接中断") ||
+          (reason.includes("关联控制面连接中断") ||
             reason.includes("等待执行设备重新连接") ||
             reason.includes("执行设备已离线"));
         send("waiting", reason, { canBypassOffline });
@@ -425,7 +425,7 @@ async function upgrade(
         }
         const canBypassOffline =
           typeof busy === "string" &&
-          (busy.includes("主控连接中断") ||
+          (busy.includes("关联控制面连接中断") ||
             busy.includes("等待执行设备重新连接") ||
             busy.includes("执行设备已离线"));
         send("waiting", busy, { canBypassOffline });

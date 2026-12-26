@@ -1,9 +1,12 @@
 import { RefreshCw, SlidersHorizontal, Check } from "lucide-react";
 import { UsageMeter } from "../components/UsageMeter";
+import { AgentProbePanel } from "../components/AgentProbePanel";
+import { AccountsSection } from "./Accounts";
+import { hashQuery } from "../lib/router";
 import "../styles/meter.css";
 import { useEffect, useState } from "react";
 import { ArrowDownUp, ArrowDownToLine, ChevronRight } from "lucide-react";
-import { Find, Filter, Head } from "../components/Desk";
+import { Find, Filter, Head, MoreMenu } from "../components/Desk";
 import { AgentIcon } from "../components/ui";
 import { useKivo } from "../lib/store";
 import { fmtNum, fmtTps, relTime } from "../lib/format";
@@ -90,13 +93,28 @@ function RatePlot({
     </div>
   );
 }
-export function Usage({ groups, navigate }: StudioProps) {
+export function Usage({
+  groups,
+  navigate,
+  initialTab = "usage",
+}: StudioProps & { initialTab?: "usage" | "accounts" | "probe" | "live" }) {
   const { tick, nodes, settings, isDemo, source, refresh } = useKivo();
-  const [live,showLive]=useState(false), [prices,showPrices]=useState(false),[busy,setBusy]=useState(false);
+  const [tab, setTab] = useState<"usage" | "accounts" | "probe" | "live">(() => {
+    const qTab = hashQuery().get("tab");
+    if (qTab === "accounts" || qTab === "probe" || qTab === "live" || qTab === "usage") return qTab;
+    return initialTab;
+  });
+  const live = tab === "live";
+  const [prices,showPrices]=useState(false),[busy,setBusy]=useState(false);
+  const [quotaRefresh, setQuotaRefresh] = useState(0);
   const [sync,showSync]=useState("");
   async function reload() {
     setBusy(true);
-    try { await refresh(); showSync(clock(Date.now())); }
+    try {
+      await refresh();
+      setQuotaRefresh((n) => n + 1);
+      showSync(clock(Date.now()));
+    }
     catch { showSync("刷新失败"); }
     finally { setBusy(false); }
   }
@@ -227,27 +245,46 @@ export function Usage({ groups, navigate }: StudioProps) {
     });
   return (
     <div className="page-inner workdesk usage">
-      <Head title="用量分析">
+      <Head title="用量与额度">
         <div className="fleet-filter meter-mode">
-          <button aria-pressed={!live} onClick={()=>showLive(false)}>用量统计</button>
-          <button aria-pressed={live} onClick={()=>showLive(true)}>实时速度</button>
+          <button aria-pressed={tab === "usage"} onClick={() => setTab("usage")}>用量统计</button>
+          <button aria-pressed={tab === "accounts"} onClick={() => setTab("accounts")}>账号额度</button>
+          <button aria-pressed={tab === "probe"} onClick={() => setTab("probe")}>账号测智</button>
+          <button aria-pressed={tab === "live"} onClick={() => setTab("live")}>实时速度</button>
         </div>
         {sync && <small aria-live="polite">{sync}</small>}
-        {!live && <button className="btn sm" onClick={()=>showPrices(!prices)} aria-pressed={prices}>
-          {prices ? <Check/> : <SlidersHorizontal/>} {prices?"收起单价":"模型单价"}
-        </button>}
-        <button className="btn sm" onClick={()=>void reload()} disabled={busy}><RefreshCw/>{busy?"刷新中":"刷新"}</button>
-        {live && <>
-        <button
-          className="btn sm"
-          disabled={!rows.length}
-          onClick={exportRows}
-          title="导出当前筛选的快照，省略名称、目录、ID 与对话正文"
-        >
-          <ArrowDownToLine />
-          导出 CSV
+        <button className="btn sm" onClick={() => void reload()} disabled={busy}>
+          <RefreshCw className={busy ? "spin" : ""} />
+          {busy ? "刷新中" : "刷新"}
         </button>
-        </>}
+        <MoreMenu
+          items={[
+            ...(tab === "usage"
+              ? [
+                  {
+                    label: prices ? "收起模型参考单价" : "配置模型参考单价",
+                    icon: prices ? <Check size={14} /> : <SlidersHorizontal size={14} />,
+                    onClick: () => showPrices(!prices),
+                  },
+                ]
+              : []),
+            ...(tab === "live"
+              ? [
+                  {
+                    label: "导出当前快照 CSV",
+                    icon: <ArrowDownToLine size={14} />,
+                    disabled: !rows.length,
+                    onClick: exportRows,
+                  },
+                ]
+              : []),
+            {
+              label: "管理 Agent 与额度显示",
+              icon: <SlidersHorizontal size={14} />,
+              onClick: () => navigate("/settings/agents"),
+            },
+          ]}
+        />
       </Head>
       <div className="desk-tools usage-tools">
         <Filter
@@ -257,20 +294,30 @@ export function Usage({ groups, navigate }: StudioProps) {
           value={node}
           set={setNode}
         />
-        <div className="meter-agents" aria-label="筛选 Agent">
-          <button aria-pressed={!agent} onClick={()=>setAgent("")}>全部</button>
-          {groups.filter(g=>g.installed||g.sessions.length).map(g=>
-            <button key={g.type} aria-label={"筛选 "+g.meta.name} title={g.meta.name} aria-pressed={agent===g.type}
-              onClick={()=>setAgent(agent===g.type?"":g.type)}><AgentIcon type={g.type} size={17}/></button>)}
-        </div>
-        <Find label="用量搜索" set={search} value={q} />
+        {tab !== "accounts" && tab !== "probe" && (
+          <>
+            <div className="meter-agents" aria-label="筛选 Agent">
+              <button aria-pressed={!agent} onClick={()=>setAgent("")}>全部</button>
+              {groups.filter(g=>g.installed||g.sessions.length).map(g=>
+                <button key={g.type} aria-label={"筛选 "+g.meta.name} title={g.meta.name} aria-pressed={agent===g.type}
+                  onClick={()=>setAgent(agent===g.type?"":g.type)}><AgentIcon type={g.type} size={17}/></button>)}
+            </div>
+            <Find label="用量搜索" set={search} value={q} />
+          </>
+        )}
         {(q || agent || node) && (
           <button className="text-link" onClick={reset}>
             清除筛选
           </button>
         )}
       </div>
-      {!live ? <UsageMeter rows={allRows} navigate={navigate} edit={prices} filters={{node,agent,q}} refresh={sync} /> : <>
+      {tab === "probe" ? (
+        <AgentProbePanel groups={groups} deviceFilter={node} />
+      ) : tab === "accounts" ? (
+        <AccountsSection groups={groups} navigate={navigate} deviceFilter={node} refreshSeed={quotaRefresh} />
+      ) : !live ? (
+        <UsageMeter rows={allRows} navigate={navigate} edit={prices} filters={{node,agent,q}} refresh={sync} />
+      ) : <>
       <div className="usage-metrics desk-pane">
         {[
           ["已上报输出", reported.length ? fmtNum(total) : "—", "tokens"],

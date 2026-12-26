@@ -47,6 +47,7 @@ export interface UsageEvent {
   input?:number;
   cache?:number;
   output?:number;
+  thinking?:number;
   speed?:number;
 }
 

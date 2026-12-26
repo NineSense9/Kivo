@@ -3003,7 +3003,7 @@ export class KivoCloudServer {
         ["nodeId","requestId","workspacePath","title","sessionId","model","source","nodeTag"].some(key=>{
           const v=request[key as keyof DispatchTaskRequest];
           return v!==undefined && (typeof v!=="string" || (["nodeId","requestId","workspacePath"].includes(key)&&!v.trim()));
-        }) || (request.requestId?.length??0)>256) return refuse("请求无效或主控正在停止");
+        }) || (request.requestId?.length??0)>256) return refuse("请求无效或本地控制面正在停止");
     try{validateSandbox(request)}catch{return refuse("请检查工作区、文件核验规则和执行权限")}
     if(allowOfflineQueue && request.requestId){
       const prior=this.deliveries.find(request.requestId);
@@ -3062,7 +3062,7 @@ export class KivoCloudServer {
       entry=this.deliveries.add(bound,deviceKey(target,paired?.tokenHash),online);
     }catch{
       this.broadcastCluster();
-      return refuse("未能保存派发记录，任务未发送。请检查主控存储或队列容量。");
+      return refuse("未能保存派发记录，任务未发送。请检查本机存储或队列容量。");
     }
     this.broadcastCluster();
     if(!online)return reply(entry);
@@ -3350,7 +3350,7 @@ export class KivoCloudServer {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(requestId);
         resolve({ error: "Timed out waiting for node response" });
-      }, method==="existing_files"?60000:method==="collect_file"||method==="cua_start"||method==="cua_approve"||method==="cua_inspect"||method==="cua_capture"||method==="cua_step"||method==="cua_batch"||method==="cua_begin_auto"?25000:8000);
+      }, method==="agent_probe"?240000:method==="existing_files"?60000:method==="collect_file"||method==="cua_start"||method==="cua_approve"||method==="cua_inspect"||method==="cua_capture"||method==="cua_step"||method==="cua_batch"||method==="cua_begin_auto"?25000:8000);
       this.pendingRpc.set(requestId, { socket: sock, resolve: (msg) => {
         clearTimeout(timer);
         resolve(msg);
@@ -3396,7 +3396,7 @@ export class KivoCloudServer {
     if(this.saving||this.fetchingFile||this.requesting.size)return "等待取回文件或申请授权结束";
     if(this.renewalIds.size && this.deliveries.list().some(row=>this.access(row).renewalId))return "等待文件取回审批";
     if (this.mutations) return "等待正在处理的请求结束";
-    if (this.deliveries.fault) return "主控派发记录不可用";
+    if (this.deliveries.fault) return "本机派发记录不可用";
     if (this.pendingDispatchResolvers.size || this.reconciling.size) return "等待派发回执";
     if (this.hiveManager.updateBusy) return "等待蜂巢任务结束或核实状态";
     const records = this.deliveries.list();
@@ -3567,7 +3567,7 @@ export class KivoCloudServer {
           const rec = this.pairingCodes.get(normalized);
           if (!rec || rec.used || rec.expiresAtMs <= Date.now()) {
             this.pairingCodes.delete(normalized);
-            sendJson(res, 403, { ok: false, error: "配对码无效或已过期，请在主控端重新生成" });
+            sendJson(res, 403, { ok: false, error: "关联码无效或已过期，请在目标设备重新生成" });
             return;
           }
           rec.used = true;
@@ -4169,7 +4169,7 @@ export class KivoCloudServer {
         if (req.method==="POST" && file) {
           const origin=req.headers.origin;
           if (!localOperator()) {
-            sendJson(res,403,{error:"请在主控电脑解锁 Kivo 后取回文件"});return;
+            sendJson(res,403,{error:"请在本机解锁 Kivo 后取回文件"});return;
           }
           if(file[2]==="renew"){
             const approvalId=await this.renewFile(file[1]);
@@ -4199,7 +4199,7 @@ export class KivoCloudServer {
         }
         if (req.method === "POST" && url.pathname === "/api/dispatch") {
           const body = (await readJsonBody(req)) as DispatchTaskRequest;
-          if(body?.autoCollect && !localOperator()){sendJson(res,403,{error:"请在主控电脑解锁后使用自动保存"});return;}
+          if(body?.autoCollect && !localOperator()){sendJson(res,403,{error:"请在本机解锁后使用自动保存"});return;}
           const result = await this.dispatchTask(body);
           sendJson(
             res,
@@ -4322,7 +4322,7 @@ export class KivoCloudServer {
         if (req.method === "POST" && aprMatch) {
           const nodeId = decodeURIComponent(aprMatch[1]);
           const approvalId = decodeURIComponent(aprMatch[2]);
-          if(approvalId.startsWith("renew-")&&!localOperator()){sendJson(res,403,{error:"请在主控本机确认取回授权"});return;}
+          if(approvalId.startsWith("renew-")&&!localOperator()){sendJson(res,403,{error:"请在本机确认取回授权"});return;}
           const body = (await readJsonBody(req)) as {
             allow: boolean;
             resolvedBy?: string;
@@ -4352,6 +4352,32 @@ export class KivoCloudServer {
           });
           if (out.error) sendJson(res, 502, { error: out.error });
           else if (!out.result) sendJson(res, 404, { error: "Quota not supported" });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const nodeProbeHistoryMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/probe\/history$/);
+        if (req.method === "GET" && nodeProbeHistoryMatch) {
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeProbeHistoryMatch[1]), "agent_probe_history", {});
+          if (out.error) sendJson(res, 502, { error: out.error });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const nodeProbeImportMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/probe\/reference-bank$/);
+        if (req.method === "POST" && nodeProbeImportMatch) {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeProbeImportMatch[1]), "agent_probe_import", { probe: body });
+          if (out.error) sendJson(res, 502, { error: out.error });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const nodeProbeRunMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/probe$/);
+        if (req.method === "POST" && nodeProbeRunMatch) {
+          const body = (await readJsonBody(req)) as Record<string, unknown>;
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeProbeRunMatch[1]), "agent_probe", { probe: body });
+          if (out.error) sendJson(res, 502, { error: out.error });
           else sendJson(res, 200, out.result);
           return;
         }

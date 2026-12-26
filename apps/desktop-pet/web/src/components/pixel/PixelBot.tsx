@@ -30,6 +30,8 @@ interface PixelBotProps {
   seed?: string;
   title?: string;
   className?: string;
+  variant?: "v1" | "v2";
+  agentType?: string;
 }
 
 /** Snap to whole-pixel scales so the art stays crisp. */
@@ -37,10 +39,24 @@ export function snapPixelSize(size: number): number {
   return Math.max(32, Math.round(size / 32) * 32);
 }
 
-export function PixelBot({ activity, size = 64, accent = "#67e8f9", body = "pearl", look, seed = "", title, className }: PixelBotProps) {
+export function PixelBot({
+  activity,
+  size = 64,
+  accent = "#67e8f9",
+  body = "pearl",
+  look,
+  seed = "",
+  title,
+  className,
+  variant = "v1",
+  agentType = "",
+}: PixelBotProps) {
   const lx = look ? (look.x > 0.35 ? 1 : look.x < -0.35 ? -1 : 0) : 0;
   const ly = look ? (look.y > 0.45 ? 1 : look.y < -0.45 ? -1 : 0) : 0;
-  const set = useMemo(() => pixelFrames(activity, body, accent, [lx, ly]), [activity, body, accent, lx, ly]);
+  const set = useMemo(
+    () => pixelFrames(activity, body, accent, [lx, ly], variant, agentType),
+    [activity, body, accent, lx, ly, variant, agentType],
+  );
   const n = set.frames.length;
   const dur = Math.round((n * 1000) / set.fps);
   ensureKeyframes(n);

@@ -56,7 +56,7 @@ function previewStateFromHash(isDemo: boolean): UpdateState | undefined {
     return {
       phase: "waiting",
       version: "0.8.1",
-      message: "主控连接中断，等待恢复",
+      message: "关联控制面连接中断，等待恢复",
       canBypassOffline: true,
     };
   }
@@ -123,7 +123,7 @@ export function UpdateStrip() {
   const offlineWait =
     waiting &&
     (Boolean(current.canBypassOffline) ||
-      message.includes("主控连接中断") ||
+      message.includes("关联控制面连接中断") ||
       message.includes("等待执行设备重新连接") ||
       message.includes("执行设备已离线"));
   const installing = phase === "installing";
@@ -188,7 +188,7 @@ export function UpdateStrip() {
             <>
               <h2 id="update-title">发现 Kivo 新版本</h2>
               <p className="update-modal-sub">
-                保持主控与执行节点的安全协议同步。更新包会在后台下载并完成数字签名与 SHA-256 核验，运行中任务不受打断。
+                保持本机与各关联设备的安全协议同步。更新包会在后台下载并完成数字签名与 SHA-256 核验，运行中任务不受打断。
               </p>
               <div className="update-highlights">
                 <div>

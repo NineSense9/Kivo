@@ -10,8 +10,9 @@ import {
   Save,
   ShieldCheck,
   Trash2,
+  X,
 } from "lucide-react";
-import { Head } from "../components/Desk";
+import { Head, MoreMenu } from "../components/Desk";
 import { desktop } from "../lib/desktop";
 import { relTime } from "../lib/format";
 import { useKivo } from "../lib/store";
@@ -96,7 +97,15 @@ function createEntry(category: string): MemoryEntry {
   };
 }
 
-export function Memory({ navigate }: { navigate?: (path: string) => void }) {
+export function Memory({
+  navigate,
+  embedded = false,
+  onClose,
+}: {
+  navigate?: (path: string) => void;
+  embedded?: boolean;
+  onClose?: () => void;
+}) {
   const { settings, link, isDemo, cloudMemory } = useKivo();
   const [doc, setDoc] = useState<MemoryDocument>(() => (isDemo ? DEMO_MEMORY : loadBrowserMemory()));
   const [filter, setFilter] = useState<string>("全部");
@@ -356,30 +365,57 @@ export function Memory({ navigate }: { navigate?: (path: string) => void }) {
   }
 
   return (
-    <div className="page-inner workdesk memory-page">
+    <div className={embedded ? "workdesk memory-page memory-embedded" : "page-inner workdesk memory-page"}>
       <Head title="用户备忘录">
         <span className={`pill sm ${syncState === "已同步" ? "ok" : syncState === "离线" ? "warn" : "run"}`}>
           <Cloud size={13} />
           {syncState}
         </span>
-        {navigate && (
-          <button className="btn sm" onClick={() => navigate("/chat")}>
-            <MessageSquareText size={14} />
-            返回主对话
-          </button>
-        )}
-        <button className="btn sm" disabled={busy} onClick={() => void pullAndMerge(true)}>
-          <RefreshCw size={13} />
-          立即同步
-        </button>
-        <button className="btn sm" onClick={addBlankEntry}>
-          <Plus size={14} />
-          添加条目
-        </button>
         <button className="btn primary sm" disabled={busy} onClick={() => void saveAll()}>
           <Save size={14} />
           {dirty ? "保存并同步 *" : "保存并同步"}
         </button>
+        <MoreMenu
+          items={[
+            {
+              label: "添加新记忆条目",
+              icon: <Plus size={14} />,
+              onClick: addBlankEntry,
+            },
+            {
+              label: "立即与关联设备同步",
+              icon: <RefreshCw size={14} />,
+              disabled: busy,
+              onClick: () => void pullAndMerge(true),
+            },
+            ...(!embedded && navigate
+              ? [
+                  {
+                    label: "返回主对话",
+                    icon: <MessageSquareText size={14} />,
+                    onClick: () => navigate("/chat"),
+                  },
+                ]
+              : []),
+            ...(embedded && navigate
+              ? [
+                  {
+                    label: "全屏管理备忘录",
+                    icon: <Brain size={14} />,
+                    onClick: () => {
+                      onClose?.();
+                      navigate("/memory");
+                    },
+                  },
+                ]
+              : []),
+          ]}
+        />
+        {embedded && onClose && (
+          <button type="button" className="btn sm ghost" aria-label="收起备忘录抽屉" onClick={onClose}>
+            <X size={15} />
+          </button>
+        )}
       </Head>
 
       <div className="desk-meta">

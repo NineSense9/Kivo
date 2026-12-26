@@ -55,28 +55,32 @@ interface SidebarProps {
 }
 
 export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onManageAgents }: SidebarProps) {
-  const { settings, updateSettings, nodes, peerLinks, hives, deliveries, source, link } = useKivo();
+  const { settings, updateSettings, nodes, peerLinks, deliveries, policy, controllerPolicy, source, link } = useKivo();
   const [agentsCollapsed, setAgentsCollapsed] = useState(() => localStorage.getItem("kivo.agents.collapsed") === "1");
   const [resourcesCollapsed, setResourcesCollapsed] = useState(() => localStorage.getItem("kivo.resources.collapsed") === "1");
   const page = route[0] ?? "";
   const activeAgent = page === "agent" ? route[1] : undefined;
   const working = groups.filter((g) => g.active.length > 0).length;
   const online = nodes.filter((n) => n.online).length;
-  const buzzingWorkers = hives.reduce((sum, h) => sum + h.workers.filter((w) => w.status === "running").length, 0);
+  const effectiveMode = (controllerPolicy ?? policy)?.mode ?? "autopilot";
+  const showApprovalsEntry = approvals > 0 || page === "approvals" || effectiveMode !== "turbo";
 
   const needsCheck = deliveries.filter(t=>t.status==="unknown").length;
-  const item = (path: string, label: string, icon: ReactNode, badge?: ReactNode) => (
-    <button
-      title={label}
-      aria-label={label}
-      className={`nav-item${page === path ? " active" : ""}`}
-      onClick={() => navigate(`/${path}`)}
-    >
-      {icon}
-      <span className="grow">{label}</span>
-      {badge}
-    </button>
-  );
+  const item = (path: string, label: string, icon: ReactNode, badge?: ReactNode, matchPages?: string[]) => {
+    const isActive = matchPages ? matchPages.includes(page) : page === path;
+    return (
+      <button
+        title={label}
+        aria-label={label}
+        className={`nav-item${isActive ? " active" : ""}`}
+        onClick={() => navigate(`/${path}`)}
+      >
+        {icon}
+        <span className="grow">{label}</span>
+        {badge}
+      </button>
+    );
+  };
 
   const hasOnlinePeers = peerLinks.some((p) => p.online) || online > 1;
   const linkLabel =
@@ -145,8 +149,13 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
             {working > 0 && <span className="nav-badge soft">{working}</span>}
           </button>
 
-          {item("tasks","任务中心",<PanelsTopLeft />,needsCheck>0?<span className="nav-badge">{needsCheck}</span>:undefined)}
-          {item("files","文件中心",<Folders/>)}
+          {item(
+            "tasks",
+            "任务中心",
+            <PanelsTopLeft />,
+            needsCheck > 0 ? <span className="nav-badge">{needsCheck}</span> : undefined,
+            ["tasks", "files", "deliveries", "hive", "pilot"],
+          )}
           {item(
             "devices",
             "设备中心",
@@ -230,13 +239,14 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
           <div className="sb-section">
             <span>工作台</span>
           </div>
-          {item(
-            "approvals",
-            "审批中心",
-            <ShieldCheck />,
-            approvals > 0 ? <span className="nav-badge">{approvals}</span> : undefined,
-          )}
-          {item("chat", "对话与呼叫", <MessageSquareText />)}
+          {showApprovalsEntry &&
+            item(
+              "approvals",
+              "审批中心",
+              <ShieldCheck />,
+              approvals > 0 ? <span className="nav-badge">{approvals}</span> : undefined,
+            )}
+          {item("chat", "对话与呼叫", <MessageSquareText />, undefined, ["chat", "memory"])}
 
           <div className="sb-section">
             <button
@@ -257,10 +267,8 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
             <>
               {item("sessions", "会话库", <History />)}
               {item("prompts", "提示词库", <BookOpen />)}
-              {item("memory", "用户备忘录", <Brain />)}
               {item("extensions", "Skill Hub", <Puzzle />)}
-              {item("accounts", "账号与额度", <KeyRound />)}
-              {item("usage", "用量分析", <ChartNoAxesCombined />)}
+              {item("usage", "用量与额度", <ChartNoAxesCombined />, undefined, ["usage", "accounts"])}
             </>
           )}
         </div>

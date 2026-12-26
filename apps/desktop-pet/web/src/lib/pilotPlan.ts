@@ -191,8 +191,8 @@ export function deliveryBlock(delivery: DeliverySuggestion | undefined, state: R
   if (state.codex && !state.writing) return "请手动选择「工作区写入」，再核对交付文件。";
   if (!state.canCheck) return "当前连接或设备不支持交付核验。";
   if (state.check === "off") return "请选择文件核验方式。";
-  if (delivery.wantsCollect && !state.canCollect) return "当前无法取回，请检查主控解锁、设备配对和取回能力。";
-  if (delivery.wantsCollect && !state.collect) return "请勾选「允许主控取回文件」，再选择手动或自动取回。";
+  if (delivery.wantsCollect && !state.canCollect) return "当前无法取回，请检查本机解锁、设备关联和取回能力。";
+  if (delivery.wantsCollect && !state.collect) return "请勾选「允许取回文件到本机」，再选择手动或自动取回。";
   return "";
 }
 

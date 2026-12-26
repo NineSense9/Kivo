@@ -25,6 +25,7 @@ const execFileAsync = promisify(execFile);
 const BRAIN_SESSION_UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 export { parseAntigravityTranscript, toolLabel, extractUserText } from "./transcript.js";
+export { antigravityUsageReader, parseDbStepMetadataUsage } from "./history.js";
 
 export interface AntigravityAdapterOptions {
   appDataDir?: string;

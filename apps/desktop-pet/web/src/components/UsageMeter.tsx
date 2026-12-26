@@ -58,10 +58,20 @@ const dollars=(v?:number)=>v===undefined?"—":v>0&&v<0.0001?"<$0.0001":"$"+v.to
 const clock=(at:number)=>new Date(at).toLocaleTimeString("zh-CN",{hour12:false});
 const dateLabel=(at:number)=>new Date(at).toLocaleDateString("zh-CN",{month:"numeric",day:"numeric"});
 const dimensions=["用量日志","Agent","模型","设备"] as const;
-const metricNames=["估算费用","用量记录","Tokens","缓存命中率"];
+const metricNames=["估算费用","用量记录","Tokens","缓存命中率","新增输入","思考推理","总输出","缓存读取"];
 type Stats=ReturnType<typeof aggregateUsage>;
-const metric=(s:Stats,index:number)=>[s.cost,s.count,s.tokens,s.cacheRate][index];
-const renderValue=(n:number|undefined,i:number)=>i===0?dollars(n):i===3?percent(n):i===1&&n!==undefined?n.toLocaleString("en-US"):i===2&&n!==undefined&&n>=1e6?(n/1e6).toFixed(2)+"M":fmtNum(n);
+const metric=(s:Stats,index:number)=>[
+  s.cost,
+  s.count,
+  s.tokens,
+  s.cacheRate,
+  s.complete?s.input:undefined,
+  s.thinking,
+  s.complete?s.output:undefined,
+  s.complete?s.cache:undefined,
+][index];
+const renderValue=(n:number|undefined,i:number)=>
+  i===0?dollars(n):i===3?percent(n):i===1&&n!==undefined?n.toLocaleString("en-US"):n!==undefined&&n>=1e6?(n/1e6).toFixed(2)+"M":fmtNum(n);
 
 function Pricing({events,prices,save,autoRef,setAutoRef}:{events:Entry[];prices:Prices;save:(p:Prices)=>void;autoRef:boolean;setAutoRef:(v:boolean)=>void}) {
   const options=new Map(events.filter(e=>e.model!=="未上报").map(e=>[priceKey(e),agentMeta(e.agent).name+" · "+e.model]));
@@ -225,8 +235,9 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
     </div>}
     <section className="desk-pane meter-chart">
       <div className="meter-source" data-frozen={!!frozen}>
-        <span>{frozen?"已固定 "+clock(now):"实时"} · {history.mode==="sqlite"?(source==="local"?"本机账本 + 会话":"跨设备账本 + 会话"):"仅会话快照"}</span>
+        <span>{frozen?"已固定 "+clock(now):"实时"} · {history.mode==="sqlite"?(source==="local"?"本机 SQLite + DB 思考对账":"跨设备 SQLite + DB 思考对账"):"仅会话快照"}</span>
         <span>{covered} 台设备有记录</span>
+        {summary.thinkingRows>0&&<span title="来自本地 conversations/*.db 与推理日志的精确思考 Token 覆盖记录数">思考覆盖 {summary.thinkingRows} 条{summary.thinkingShare!==undefined?`（占输出 ${(summary.thinkingShare*100).toFixed(1)}%）`:""}</span>}
         {coverage&&<span title="当前筛选内最早与最新记录，期间可能有缺口">记录时段 {coverage}</span>}
         {missing>0&&<button className="meter-missing" aria-pressed={chosen==="未上报"}
           title="查看缺少模型名的记录，完整用量仍计入 Tokens"
@@ -234,12 +245,18 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
           {missing} 条模型未上报 · {chosen==="未上报"?"显示全部":"查看"}</button>}
         {history.truncated&&<b>历史仅显示最新 50,000 条，请缩小日期范围</b>}
       </div>
-      <div className="meter-summary">{metricNames.map((label,i)=><button key={label} aria-pressed={series===i} onClick={()=>select(i)}>
+      <div className="meter-summary">{metricNames.slice(0,4).map((label,i)=><button key={label} aria-pressed={series===i} onClick={()=>select(i)}>
         <span>{label}</span><strong>{i===0&&!summary.priced ? "未配置" : renderValue(metric(summary,i),i)}</strong>
-        <small>{[autoModels>0&&summary.priced?`官方参考估算 · ${summary.priced} 条已计价`:summary.priced+" 条已计价","含托管轮次与日志事件",summary.tokens!==undefined?summary.tokens.toLocaleString("en-US")+" · "+summary.complete+" 条完整":"缺少完整记录","按输入量加权"][i]}</small>
+        <small>{[autoModels>0&&summary.priced?`官方参考估算 · ${summary.priced} 条已计价`:summary.priced+" 条已计价","含托管轮次与 DB 对账",summary.tokens!==undefined?summary.tokens.toLocaleString("en-US")+(summary.thinking?` · 含思考 ${renderValue(summary.thinking,5)}`:""):"缺少完整记录","按输入量加权"][i]}</small>
       </button>)}</div>
-      <div className="meter-caption"><b>{metricNames[series]} · {days===1?"按小时":"按天"}</b>
-        {hover!==undefined && labels[hover] && <span>{labels[hover]}　{renderValue(points[hover],series)}　{buckets[hover].length} 条</span>}
+      <div className="meter-caption" style={{flexWrap:"wrap",gap:8}}>
+        <b>{metricNames[series]} · {days===1?"按小时":"按天"}</b>
+        <div className="fleet-filter" role="group" aria-label="图表分项切换" style={{marginLeft:6}}>
+          {([[2,"总计"],[4,"输入"],[5,"思考"],[6,"输出"],[7,"缓存"],[1,"轮次"],[0,"费用"]] as const).map(([idx,lbl])=>(
+            <button key={idx} type="button" aria-pressed={series===idx} onClick={()=>select(idx)}>{lbl}</button>
+          ))}
+        </div>
+        {hover!==undefined && labels[hover] && <span style={{marginLeft:"auto"}}>{labels[hover]}　{renderValue(points[hover],series)}　{buckets[hover].length} 条</span>}
       </div>
       <div className="meter-plot">
         <div className="meter-axis">{[1,.5,0].map(k=><span key={k}>{max?renderValue(max*k,series):"—"}</span>)}</div>
@@ -259,7 +276,7 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
       {!count ? <div className="desk-empty">当前筛选下没有记录。可扩大日期范围，或在「实时速度」查看会话快照。</div> :
         <div className="meter-scroll"><table>
           <thead><tr>{(tab?[dimensions[tab],"记录数"]:["时间","Agent","设备","模型"]).map(d=><th key={d}>{d}</th>)}
-            <th>估算费用</th><th>新增输入</th><th>输出</th><th>缓存读取</th>
+            <th>估算费用</th><th>新增输入</th><th>思考</th><th>总输出</th><th>缓存读取</th>
             <th><button onClick={()=>order(sort==="down"?"up":"down")}>Tokens <ArrowDownUp size={12}/>{sort==="time"?"":sort==="up"?"↑":"↓"}</button></th>
             <th>命中率</th><th>估算速度</th></tr></thead>
           <tbody>{sorted.slice(0,limit).map(({key,first:e,counts:a})=><tr key={key}>
@@ -268,6 +285,7 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
               <td title={agentMeta(e.agent).name}><AgentIcon type={e.agent} size={16}/> {agentMeta(e.agent).name}</td><td title={e.host}>{e.host}</td><td title={e.reconciliation==="merged"?"按回执推断模型 · 原始用量未改写":e.model}>{e.model}
               {e.reconciliation&&<small className="meter-match">{e.reconciliation==="merged"?"合并":"待核对"}</small>}</td></>}
             <td>{dollars(a.cost)}</td><td>{fmtNum(tab?a.complete?a.input:undefined:e.input)}</td>
+            <td title="含在总输出内的推理/思考 Tokens">{fmtNum(tab?a.thinking:e.thinking)}</td>
             <td>{fmtNum(tab?a.complete?a.output:undefined:e.output)}</td><td>{fmtNum(tab?a.complete?a.cache:undefined:e.cache)}</td>
             <td title={String(a.tokens??"未上报")}>{fmtNum(a.tokens)}</td><td>{percent(a.cacheRate)}</td>
             <td>{a.speed?"≈ "+fmtTps(a.speed)+" tok/s":"—"}</td>

@@ -531,8 +531,105 @@ const LAMP: Partial<Record<PixelActivity, string>> = {
 
 const cache = new Map<string, PixelFrameSet>();
 
-export function pixelFrames(activity: PixelActivity, body: PixelBody, accent: string, look: [number, number] = [0, 0]): PixelFrameSet {
-  const key = `${activity}|${body}|${accent}|${look[0]},${look[1]}`;
+function drawAgentAccessoryV2(cv: Canvas, p: Palette, agentType: string, pose: BotPose, activity: PixelActivity, frame: number) {
+  const dx = pose.dx ?? 0;
+  const dy = pose.dy ?? 0;
+  cv.dx = dx;
+  cv.dy = dy;
+
+  // Multi-tone bevel rim & OLED visor depth pass (12-color selective outline upgrade)
+  const rimTop = "#3e4f73";
+  const midShade = "#d5dfef";
+  const deepCrease = "#94a3b8";
+  cv.rect(10, 5, 12, 1, rimTop);
+  cv.pts([[9, 6], [22, 6]], rimTop);
+  cv.rect(10, 15, 12, 1, midShade);
+  cv.rect(12, 23, 8, 1, midShade);
+  cv.pts([[11, 14], [20, 14]], "#1a2942"); // OLED visor inner glass bevel
+  if (activity === "typing" || activity === "terminal" || activity === "operating") {
+    // Screen bounce-light reflecting onto chin & lower visor
+    const glow = activity === "terminal" ? "#4ade80" : p.A;
+    cv.rect(12, 15, 8, 1, glow);
+    cv.pts([[13, 20], [18, 20]], glow);
+  }
+
+  switch (agentType) {
+    case "codex": {
+      // Studio Pro Over-Ear Headphones + Emerald Ear-Rings
+      cv.rect(10, 4, 12, 1, "#1e293b");
+      cv.pts([[8, 5], [9, 4], [22, 4], [23, 5]], "#334155");
+      cv.round(5, 9, 3, 6, 1, "#0f172a");
+      cv.rect(6, 10, 1, 4, "#10b981");
+      cv.set(6, 11, "#a7f3d0");
+      cv.round(24, 9, 3, 6, 1, "#0f172a");
+      cv.rect(25, 10, 1, 4, "#10b981");
+      cv.set(25, 11, "#a7f3d0");
+      break;
+    }
+    case "antigravity": {
+      // Astronaut Visor Crest + Twin Micro-Thruster Shoulder Fins + Orbiting Star
+      cv.rect(12, 4, 8, 2, "#1e3a8a");
+      cv.rect(13, 4, 6, 1, "#60a5fa");
+      cv.set(15, 4, "#ffffff");
+      // Shoulder fins
+      cv.pts([[9, 19], [10, 18], [10, 19]], "#3b82f6");
+      cv.pts([[22, 19], [21, 18], [21, 19]], "#3b82f6");
+      // Zero-G orbiting star pixel
+      const starPos: Array<[number, number]> = [[4, 7], [5, 5], [26, 5], [27, 7]];
+      const [sx, sy] = starPos[frame % starPos.length];
+      cv.set(sx, sy, "#fde047");
+      break;
+    }
+    case "claude-code": {
+      // Cozy Warm Terracotta Knit Scarf + Fringe around collar
+      cv.rect(10, 18, 12, 2, "#c2410c");
+      cv.rect(11, 18, 10, 1, "#fb923c");
+      cv.pts([[13, 18], [16, 18], [19, 18]], "#fed7aa");
+      // Hanging scarf tail on left chest
+      cv.rect(18, 20, 2, 3, "#ea580c");
+      cv.set(18, 23, "#fdba74");
+      cv.set(19, 23, "#9a3412");
+      break;
+    }
+    case "dsh": {
+      // Deep-Ocean Hydro-Fin Ear Wings + Diving Goggles Brow Band
+      cv.rect(9, 7, 14, 1, "#0284c7");
+      cv.pts([[11, 7], [12, 7], [19, 7], [20, 7]], "#7dd3fc");
+      // Side hydro-fins
+      cv.pts([[5, 10], [6, 9], [6, 11], [5, 12]], "#0ea5e9");
+      cv.pts([[26, 10], [25, 9], [25, 11], [26, 12]], "#0ea5e9");
+      cv.pts([[5, 10], [26, 10]], "#bae6fd");
+      break;
+    }
+    case "workbuddy": {
+      // Cheerful Mint 2-Leaf Sprout Antenna + Rosy Cheeks
+      cv.rect(15, 2, 2, 3, "#15803d");
+      cv.pts([[12, 1], [13, 1], [14, 2], [13, 2]], "#4ade80");
+      cv.set(12, 1, "#bbf7d0");
+      cv.pts([[18, 2], [19, 1], [20, 1], [19, 2]], "#22c55e");
+      cv.set(20, 1, "#bbf7d0");
+      cv.pts([[10, 14], [21, 14]], "#f472b6");
+      break;
+    }
+    default: {
+      // Geometric Cyan Prism Crest (Cursor / custom)
+      cv.pts([[15, 4], [16, 4], [14, 5], [17, 5]], deepCrease);
+      break;
+    }
+  }
+  cv.dx = 0;
+  cv.dy = 0;
+}
+
+export function pixelFrames(
+  activity: PixelActivity,
+  body: PixelBody,
+  accent: string,
+  look: [number, number] = [0, 0],
+  variant: "v1" | "v2" = "v1",
+  agentType = "",
+): PixelFrameSet {
+  const key = `${variant}|${agentType}|${activity}|${body}|${accent}|${look[0]},${look[1]}`;
   const hit = cache.get(key);
   if (hit) return hit;
 
@@ -635,6 +732,7 @@ export function pixelFrames(activity: PixelActivity, body: PixelBody, accent: st
     const side = activity === "terminal" || activity === "operating";
     if (side) extras.forEach((fn) => fn(cv, i));
     drawBot(cv, p, pose);
+    if (variant === "v2") drawAgentAccessoryV2(cv, p, agentType, pose, activity, i);
     if (!side) extras.forEach((fn) => fn(cv, i));
     return cv.paths();
   });

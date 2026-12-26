@@ -41,4 +41,13 @@ contextBridge.exposeInMainWorld("kivoDesktop", {
   onCursor: (cb) => subscribe("kivo:cursor", cb),
   onNavigate: (cb) => subscribe("kivo:navigate", cb),
   onStartCall: (cb) => subscribe("kivo:start-call", cb),
+  onConfirmRequest: (cb) => {
+    const off = subscribe("kivo:confirm-request", cb);
+    ipcRenderer.send("kivo:confirm-ready", true);
+    return () => {
+      off();
+      ipcRenderer.send("kivo:confirm-ready", false);
+    };
+  },
+  replyConfirm: (id, confirmed) => ipcRenderer.invoke("kivo:confirm-reply", { id, confirmed: Boolean(confirmed) }),
 });

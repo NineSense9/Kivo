@@ -10,10 +10,16 @@ import { unifyAgentQuotas } from "../lib/quotaUnify";
 import type { AgentQuota } from "../lib/types";
 import type { StudioProps } from "../lib/studio";
 
-export function Accounts({ groups, navigate }: StudioProps) {
+export function AccountsSection({
+  groups,
+  navigate,
+  deviceFilter,
+  refreshSeed = 0,
+}: StudioProps & { deviceFilter?: string; refreshSeed?: number }) {
   const { nodes, pairedDevices, settings, fetchQuota } = useKivo();
-  const [id, choose] = useState("");
-  const [refresh, all] = useState(0);
+  const [internalId, choose] = useState("");
+  const id = deviceFilter !== undefined ? deviceFilter : internalId;
+  const refresh = refreshSeed;
 
   const rows = groups.flatMap((g) =>
     g.hosts
@@ -70,22 +76,20 @@ export function Accounts({ groups, navigate }: StudioProps) {
   );
 
   return (
-    <div className="page-inner workdesk">
-      <Head title="账号与额度">
-        <Filter
-          value={id}
-          set={choose}
-          label="额度设备"
-          all="全部设备"
-          options={nodes.map((n) => [n.nodeId, n.displayName])}
-        />
-        <button className="btn sm" onClick={() => all((n) => n + 1)}>
-          <RefreshCw />
-          刷新全部额度
-        </button>
-      </Head>
-      <div className="desk-meta">
-        同一账号、同一重置周期在多台设备上报时自动合并，并以最新时间戳作为主进度条真相，滞后设备的旧读数折叠收进缓存备注。
+    <div className="accounts-embedded">
+      <div className="desk-meta" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <span>同一账号、同一重置周期在多台设备上报时自动合并，并以最新时间戳作为主进度条真相，滞后设备的旧读数折叠收进缓存备注。</span>
+        {deviceFilter === undefined && (
+          <div style={{ marginLeft: "auto" }}>
+            <Filter
+              value={id}
+              set={choose}
+              label="额度设备"
+              all="全部设备"
+              options={nodes.map((n) => [n.nodeId, n.displayName])}
+            />
+          </div>
+        )}
       </div>
       <div className="balance-overview">
         {[
@@ -230,6 +234,21 @@ export function Accounts({ groups, navigate }: StudioProps) {
           设备访问管理
         </button>
       </div>
+    </div>
+  );
+}
+
+export function Accounts({ groups, navigate }: StudioProps) {
+  const [refresh, all] = useState(0);
+  return (
+    <div className="page-inner workdesk">
+      <Head title="账号与额度">
+        <button className="btn sm" onClick={() => all((n) => n + 1)}>
+          <RefreshCw />
+          刷新全部额度
+        </button>
+      </Head>
+      <AccountsSection groups={groups} navigate={navigate} refreshSeed={refresh} />
     </div>
   );
 }

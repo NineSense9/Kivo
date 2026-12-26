@@ -127,7 +127,7 @@ interface McpScanState {
 }
 
 const MATRIX_AGENTS: string[] = ["codex", "antigravity", "claude-code", "dsh", "cursor", "workbuddy"];
-const MCP_AGENTS: string[] = ["claude-code", "antigravity", "cursor", "workbuddy"];
+const MCP_AGENTS: string[] = ["codex", "claude-code", "antigravity", "dsh", "cursor", "workbuddy"];
 
 const DEMO_DISCOVERED: SkillRow[] = [
   {
@@ -249,8 +249,10 @@ const DEMO_MATRIX: Record<string, boolean> = {
 
 const DEMO_MCP: McpScanState = {
   agents: [
+    { agent: "codex", label: "Codex", display: "~/.codex/config.toml", exists: true, count: 1 },
     { agent: "claude-code", label: "Claude Code", display: "~/.claude.json", exists: true, count: 2 },
     { agent: "antigravity", label: "Antigravity", display: "~/.gemini/antigravity/mcp_config.json", exists: true, count: 2 },
+    { agent: "dsh", label: "DeepSeek Harness", display: "~/.dsh/profiles/desktop/cordis.patch.yml", exists: true, count: 0 },
     { agent: "cursor", label: "Cursor", display: "~/.cursor/mcp.json", exists: false, count: 0 },
     { agent: "workbuddy", label: "WorkBuddy", display: "~/.workbuddy/mcp.json", exists: false, count: 0 },
   ],
@@ -261,7 +263,7 @@ const DEMO_MCP: McpScanState = {
       commandOrUrl: "npx -y chrome-devtools-mcp@latest",
       primaryAgent: "antigravity",
       fingerprint: "a1b2c3d4e5f6",
-      installedIn: ["antigravity", "claude-code"],
+      installedIn: ["codex", "antigravity", "claude-code"],
       conflict: false,
     },
     {

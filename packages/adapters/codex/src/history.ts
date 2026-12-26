@@ -13,8 +13,9 @@ export function countUsage(state:State,at:number,info:any):UsageEvent|undefined 
   const cache=valid(last.cached_input_tokens)?last.cached_input_tokens:undefined;
   const input=valid(last.input_tokens)&&cache!==undefined&&last.input_tokens>=cache?last.input_tokens-cache:undefined;
   const output=valid(last.output_tokens)?last.output_tokens:undefined;
+  const thinking=valid(last.reasoning_output_tokens)?last.reasoning_output_tokens:undefined;
   if(input===undefined&&output===undefined)return;
-  return {at,input,cache,output,model:state.model};
+  return {at,input,cache,output,...(thinking!==undefined?{thinking}:{}),model:state.model};
 }
 
 type Cursor=State & {key:string;offset:number;skip:boolean;mtime:number;size:number};

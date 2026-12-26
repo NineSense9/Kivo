@@ -74,7 +74,7 @@ test("delivery stays blocked until explicit write, file check and requested coll
   assert.match(deliveryBlock(delivery, { ...state, supportsAccess: false }), /不支持/);
   const ready = { ...state, writing: true, canCheck: true, check: "file" };
   assert.match(deliveryBlock(delivery, { ...ready, check: "off" }), /核验/);
-  assert.match(deliveryBlock(delivery, ready), /允许主控取回文件/);
+  assert.match(deliveryBlock(delivery, ready), /允许取回文件到本机/);
   assert.match(deliveryBlock(delivery, { ...ready, canCollect: false }), /无法取回/);
   assert.equal(deliveryBlock(delivery, { ...ready, collect: true }), "");
   assert.equal(deliveryBlock(undefined, state), "");

@@ -9,7 +9,7 @@ import {
 import { TemplateBody, recipes } from "../components/Template";
 import { fields } from "../lib/intents";
 import { BookOpen, Braces, Check, Cloud, CopyPlus, FileCode2, HardDrive, Pencil, Plus, RefreshCw, RotateCcw, Star, Trash2 } from "lucide-react";
-import { Dialog, Find, Head } from "../components/Desk";
+import { Dialog, Find, Head, MoreMenu } from "../components/Desk";
 import { desktop } from "../lib/desktop";
 import { relTime } from "../lib/format";
 import { useKivo } from "../lib/store";
@@ -465,25 +465,29 @@ export function Prompts({ navigate }: StudioProps) {
                 : "本机离线暂存"}
           </span>
         )}
-        {!builtIn && !isDemo && (
-          <button
-            type="button"
-            className="btn sm"
-            disabled={syncing}
-            onClick={() => void pushToCloud(doc, true)}
-            title="立即与所有在线关联设备双向合并同步提示词库"
-          >
-            <RefreshCw size={13} className={syncing ? "spin" : ""} />
-            立即同步
-          </button>
-        )}
-        <button className="btn sm" onClick={() => navigate("/sessions")}>
-          从会话中选取
-        </button>
         <button className="btn primary" onClick={() => setEditing(blank())}>
           <Plus />
           新建提示词
         </button>
+        <MoreMenu
+          items={[
+            ...(!builtIn && !isDemo
+              ? [
+                  {
+                    label: syncing ? "同步中…" : "立即与关联设备双向同步",
+                    icon: <RefreshCw size={14} />,
+                    disabled: syncing,
+                    onClick: () => void pushToCloud(doc, true),
+                  },
+                ]
+              : []),
+            {
+              label: "从会话中选取提示词",
+              icon: <BookOpen size={14} />,
+              onClick: () => navigate("/sessions"),
+            },
+          ]}
+        />
       </Head>
       <div className="desk-tools" style={{ flexWrap: "wrap", gap: 8 }}>
         <div className="fleet-filter">

@@ -21,7 +21,7 @@ import {
   FileWarning,
 } from "lucide-react";
 import {saveFile} from "../lib/studio";
-import { Head, Find, Filter, Dialog } from "../components/Desk";
+import { Head, Find, Filter, Dialog, MoreMenu } from "../components/Desk";
 import { AgentIcon, useToast } from "../components/ui";
 import { useKivo } from "../lib/store";
 import { agentMeta } from "../lib/agents";
@@ -389,58 +389,83 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
   return (
     <div className="page-inner workdesk tasks">
       <Head title={standalone?"文件中心":"任务中心"}>
-        {!isDemo && !authLocked && settings.cloudToken && link.cloud==="online" &&
-          /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(settings.cloudUrl) &&
-          <button className="btn sm" title="近 24 小时的传输与任务耗时、校验摘要，不含正文和路径"
-            onClick={async()=>{
-              try{
-                const res=await fetch(settings.cloudUrl.replace(/\/+$/,"")+"/api/v1/diagnostics",{
-                  headers:{Authorization:"Bearer "+settings.cloudToken},cache:"no-store",redirect:"error"});
-                if(!res.ok)throw Error();
-                const data=await res.json();
-                if(data.schema!==1 || !Array.isArray(data.transfers)||!Array.isArray(data.tasks))throw Error();
-                saveFile("Kivo-diagnostics-"+Date.now()+".json",JSON.stringify(data,null,2));
-                say("已发起导出 · 近 24 小时脱敏摘要");
-              }catch{say("导出失败，请检查本机控制面连接状态。")}
-            }}><Download size={14}/>导出脱敏摘要</button>}
-        <button
-          className={"btn sm ghost " + (busy ? "tk-spin" : "")}
-          title="刷新任务"
-          aria-label="刷新任务"
-          disabled={busy}
-          onClick={async () => {
-            lock(true);
-            try {
-              await refresh();
-              say("已刷新");
-            } catch {
-              say("刷新失败");
-            } finally {
-              lock(false);
-            }
-          }}
-        >
-          <RefreshCw />
-        </button>
-        {!standalone && (
-          <button className="btn sm" onClick={() => navigate("/pilot")} title="按项目别名与空闲设备智能推荐派发目标">
-            <Sparkles size={14} />
-            智能调度
-          </button>
-        )}
-        {!standalone && (
-          <button className="btn sm" onClick={() => navigate("/hive")}>
-            <Hexagon size={14} />
-            蜂巢协同
-          </button>
-        )}
-        <button className="btn sm" onClick={() => navigate("/deliveries")}>
-          派发记录与后台
-        </button>
         <button className="btn primary sm" onClick={() => navigate("/dispatch")}>
           <Plus />
           新建任务
         </button>
+        <MoreMenu
+          items={[
+            {
+              label: busy ? "正在刷新…" : "刷新任务状态",
+              icon: <RefreshCw size={14} />,
+              disabled: busy,
+              onClick: () => {
+                void (async () => {
+                  lock(true);
+                  try {
+                    await refresh();
+                    say("已刷新");
+                  } catch {
+                    say("刷新失败");
+                  } finally {
+                    lock(false);
+                  }
+                })();
+              },
+            },
+            ...(!standalone
+              ? [
+                  {
+                    label: "智能调度（项目别名）",
+                    icon: <Sparkles size={14} />,
+                    onClick: () => navigate("/pilot"),
+                  },
+                  {
+                    label: "蜂巢多 Agent 协同",
+                    icon: <Hexagon size={14} />,
+                    onClick: () => navigate("/hive"),
+                  },
+                ]
+              : []),
+            {
+              label: "派发记录与后台服务",
+              icon: <Clock3 size={14} />,
+              onClick: () => navigate("/deliveries"),
+            },
+            ...(!isDemo &&
+            !authLocked &&
+            settings.cloudToken &&
+            link.cloud === "online" &&
+            /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(settings.cloudUrl)
+              ? [
+                  {
+                    label: "导出近 24h 脱敏摘要",
+                    icon: <Download size={14} />,
+                    title: "近 24 小时的传输与任务耗时、校验摘要，不含正文和路径",
+                    onClick: () => {
+                      void (async () => {
+                        try {
+                          const res = await fetch(settings.cloudUrl.replace(/\/+$/, "") + "/api/v1/diagnostics", {
+                            headers: { Authorization: "Bearer " + settings.cloudToken },
+                            cache: "no-store",
+                            redirect: "error",
+                          });
+                          if (!res.ok) throw Error();
+                          const data = await res.json();
+                          if (data.schema !== 1 || !Array.isArray(data.transfers) || !Array.isArray(data.tasks))
+                            throw Error();
+                          saveFile("Kivo-diagnostics-" + Date.now() + ".json", JSON.stringify(data, null, 2));
+                          say("已发起导出 · 近 24 小时脱敏摘要");
+                        } catch {
+                          say("导出失败，请检查本机控制面连接状态。");
+                        }
+                      })();
+                    },
+                  },
+                ]
+              : []),
+          ]}
+        />
       </Head>
       {!standalone&&<nav className="tk-nav" aria-label="任务视图">
         {([["", "任务列表"], ["caps", "执行能力"], ["files", "文件中心"]] as const).map(([mode, label]) => (

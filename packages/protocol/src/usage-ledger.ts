@@ -14,6 +14,7 @@ const schema=`
  CREATE TABLE IF NOT EXISTS events(
    nodeId TEXT NOT NULL,agent TEXT NOT NULL,sessionId TEXT NOT NULL,at INTEGER NOT NULL,
    input INTEGER NOT NULL,cache INTEGER NOT NULL,output INTEGER NOT NULL,model TEXT,speed REAL,
+   thinking INTEGER NOT NULL DEFAULT -1,
    PRIMARY KEY(nodeId,agent,sessionId,at,input,cache,output)
  ) WITHOUT ROWID;
  CREATE INDEX IF NOT EXISTS recent ON events(at);
@@ -42,6 +43,11 @@ export class UsageLedger {
       const {DatabaseSync}=createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
       this.db=new DatabaseSync(this.config+".usage.sqlite");
       this.db.exec(schema);
+      try {
+        this.db.exec("ALTER TABLE events ADD COLUMN thinking INTEGER NOT NULL DEFAULT -1");
+      } catch {
+        /* column already exists */
+      }
       this.db.exec(`INSERT OR IGNORE INTO managed_usage
         SELECT t.nodeId,t.agent,min(e.sessionId),t.stop,t.sessionId,t.start FROM turns t
         JOIN events e ON e.at=t.stop AND e.nodeId=t.nodeId AND e.agent=t.agent
@@ -86,9 +92,10 @@ export class UsageLedger {
         if(!Array.isArray(s?.usage)||!label(s.adapterType,64)||!label(s.sessionId,256))continue;
         for(const e of s.usage.slice(-256)){
           if(!e||!Number.isSafeInteger(e.at)||e.at<cutoff||e.at>now+300000||
-             !count(e.input)||!count(e.cache)||!count(e.output)||(e.input===undefined&&e.output===undefined))continue;
+             !count(e.input)||!count(e.cache)||!count(e.output)||!count(e.thinking)||(e.input===undefined&&e.output===undefined))continue;
           rows.push([nodeId,s.adapterType,s.sessionId,e.at,e.input??-1,e.cache??-1,e.output??-1,
-            label(e.model,96)?e.model:null,Number.isFinite(e.speed)&&e.speed!>0?e.speed!:null]);
+            label(e.model,96)?e.model:null,Number.isFinite(e.speed)&&e.speed!>0?e.speed!:null,
+            e.thinking??-1]);
           if(!history&&s.adapterType==="antigravity"&&s.metadata?.source==="agy-cli"&&
              Number.isSafeInteger(e.turnStart)&&e.turnStart!<e.at&&e.turnStart!>=e.at-day)
             turns.push([nodeId,s.adapterType,s.sessionId,e.turnStart!,e.at,s.sessionId]);
@@ -100,11 +107,13 @@ export class UsageLedger {
       const signature=JSON.stringify([rows,turns]);
       if(!history&&this.last.get(nodeId)===signature&&now<this.sweep)return true;
       db.exec("BEGIN IMMEDIATE");
-      const insert=db.prepare(`INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?)
+      const insert=db.prepare(`INSERT INTO events (nodeId,agent,sessionId,at,input,cache,output,model,speed,thinking) VALUES (?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT DO UPDATE SET model=coalesce(excluded.model,events.model),
-        speed=coalesce(excluded.speed,events.speed)
+        speed=coalesce(excluded.speed,events.speed),
+        thinking=CASE WHEN excluded.thinking>=0 THEN excluded.thinking ELSE events.thinking END
         WHERE (excluded.model IS NOT NULL AND excluded.model IS NOT events.model)
-           OR (excluded.speed IS NOT NULL AND excluded.speed IS NOT events.speed)`);
+           OR (excluded.speed IS NOT NULL AND excluded.speed IS NOT events.speed)
+           OR (excluded.thinking>=0 AND excluded.thinking IS NOT events.thinking)`);
       const affected=new Set<string>();
       for(const row of rows){
         const {changes}=insert.run(...row);
@@ -161,7 +170,7 @@ export class UsageLedger {
       const from=Math.max(since,Date.now()-30*day);
       // Only infer a model from the same thread when every component of the turn agrees.
       const rows=db.prepare(`SELECT e.nodeId,e.agent,e.sessionId,e.at,nullif(input,-1) input,
-        nullif(cache,-1) cache,nullif(output,-1) output,
+        nullif(cache,-1) cache,nullif(output,-1) output,nullif(thinking,-1) thinking,
         coalesce(e.model, (SELECT min(x.model)
           FROM managed_usage m JOIN events x ON x.nodeId=m.nodeId AND x.agent=m.agent
             AND x.sessionId=m.thread AND x.at BETWEEN m.start AND m.at

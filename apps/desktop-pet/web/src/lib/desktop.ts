@@ -52,6 +52,19 @@ export interface KivoDesktopBridge {
   onCursor(cb: (v: { x: number; y: number }) => void): () => void;
   onNavigate(cb: (route: string) => void): () => void;
   onStartCall(cb: () => void): () => void;
+  onConfirmRequest?(
+    cb: (req: {
+      id: string;
+      title: string;
+      message: string;
+      detail?: string;
+      confirmLabel?: string;
+      cancelLabel?: string;
+      tone?: "info" | "warn" | "danger";
+      alertOnly?: boolean;
+    }) => void,
+  ): () => void;
+  replyConfirm?(id: string, confirmed: boolean): Promise<boolean>;
 }
 
 export const desktop: KivoDesktopBridge | undefined = (

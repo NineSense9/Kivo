@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { DeviceFleet } from "../components/DeviceFleet";
+import { Dialog } from "../components/Desk";
 import { Switch, useToast } from "../components/ui";
 import { fmtClock } from "../lib/format";
 import { hashQuery } from "../lib/router";
@@ -71,6 +72,7 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
   const [genBusy, setGenBusy] = useState(false);
   const [localCode, setLocalCode] = useState<{ code: string; expiresAt: string } | null>(null);
   const [pwdModalOpen, setPwdModalOpen] = useState(false);
+  const [confirmUnpair, setConfirmUnpair] = useState<{ peerId: string; displayName: string } | null>(null);
   const [pickedEndpointUrl, setPickedEndpointUrl] = useState("");
   const [showQr, setShowQr] = useState(true);
 
@@ -505,11 +507,7 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
                 <button
                   type="button"
                   className="btn sm ghost"
-                  onClick={async () => {
-                    if (!window.confirm(`确认解除与「${p.displayName}」的对等关联？`)) return;
-                    const ok = await unpairPeer(p.peerId);
-                    showToast(ok ? `已解除与 ${p.displayName} 的关联` : "解除关联失败");
-                  }}
+                  onClick={() => setConfirmUnpair({ peerId: p.peerId, displayName: p.displayName })}
                 >
                   解除关联
                 </button>
@@ -532,6 +530,35 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
             return res;
           }}
         />
+      )}
+      {confirmUnpair && (
+        <Dialog
+          title="解除对等设备关联"
+          onClose={() => setConfirmUnpair(null)}
+          actions={
+            <>
+              <button type="button" className="btn ghost" onClick={() => setConfirmUnpair(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn danger"
+                onClick={async () => {
+                  const target = confirmUnpair;
+                  setConfirmUnpair(null);
+                  const ok = await unpairPeer(target.peerId);
+                  showToast(ok ? `已解除与 ${target.displayName} 的关联` : "解除关联失败");
+                }}
+              >
+                解除关联
+              </button>
+            </>
+          }
+        >
+          <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.65, color: "var(--text-1)" }}>
+            确认解除与设备 <b>{confirmUnpair.displayName}</b> 的对等关联吗？解除后两端将停止跨机状态、提示词与备忘录同步。
+          </p>
+        </Dialog>
       )}
       {toast}
     </div>

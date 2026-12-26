@@ -42,6 +42,6 @@ export function targetStatus(node: MachineNode | undefined, disk: boolean, selec
   if (!node) return "等待选择支持派发的设备";
   if (node.online) return node.displayName + " 在线 · 本地拒绝优先";
   return disk
-    ? "设备离线 · 排队正文将明文保存在主控"
-    : "设备离线 · 暂存于主控端内存";
+    ? "设备离线 · 排队正文将明文保存在本机"
+    : "设备离线 · 暂存于本机内存";
 }

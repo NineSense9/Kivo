@@ -37,6 +37,7 @@ import {
 import { DispatchJournal, fingerprint, unknownDispatch } from "./receipts.js";
 import { extractAgentIcons, ICON_DIR } from "./icons.js";
 import { LocalCuaController, type CuaBridgeExecutor, type StartCuaRunInput } from "./cua.js";
+import { AgentProbeService, type ProbeAgentType, type ProbeMode, type ProbeTurnRunner } from "./agent-probe.js";
 
 export interface PeerUplinkConfig {
   peerId: string;
@@ -60,6 +61,7 @@ export interface KivoDaemonOptions {
   cloudToken?: string;
   peers?: PeerUplinkConfig[];
   cuaExecutor?: CuaBridgeExecutor;
+  probeRunner?: ProbeTurnRunner;
 }
 
 interface PersistedNodeConfig {
@@ -196,7 +198,7 @@ export class KivoLocalDaemon {
     this.pendingApprovals.set(approvalId,{
       approvalId,nodeId:this.nodeId,adapterType:adapter,actionClass:"dispatch_task",status:"pending",
       title:"重新授权取回 · "+rule.output,targetPath:cwd,
-      detail:`仅允许当前主控在 30 分钟内取回 ${rule.output}（${proof.bytes} 字节）。不会重新运行 Agent，也不会改写文件。\nSHA-256 ${proof.sha256}`,
+      detail:`仅允许发起设备在 30 分钟内取回 ${rule.output}（${proof.bytes} 字节）。不会重新运行 Agent，也不会改写文件。\nSHA-256 ${proof.sha256}`,
       createdAt:new Date(now).toISOString(),expiresAt:new Date(now+this.policy.approvalTimeoutSec*1000).toISOString()
     });
     this.broadcastSnapshot();
@@ -245,6 +247,7 @@ export class KivoLocalDaemon {
   private readonly peerRuntimes = new Map<string, PeerUplinkRuntime>();
   private stopped = false;
   readonly cua: LocalCuaController;
+  readonly probe: AgentProbeService;
 
   constructor(options: KivoDaemonOptions = {}) {
     this.host = options.host ?? "127.0.0.1";
@@ -256,6 +259,10 @@ export class KivoLocalDaemon {
     this.policyFilePath = options.policyFilePath;
     this.nodeConfigFilePath = options.nodeConfigFilePath;
     this.usage=new UsageLedger(this.nodeConfigFilePath);
+    this.probe = new AgentProbeService({
+      storePath: this.nodeConfigFilePath ? path.join(path.dirname(this.nodeConfigFilePath), "agent-probes-v1.json") : undefined,
+      runner: options.probeRunner,
+    });
     if (this.nodeConfigFilePath) {
       this.fileSource=new FileSource(this.nodeConfigFilePath,()=>({cloudUrl:this.cloudUrl,cloudToken:this.cloudToken}));
       this.journal = new DispatchJournal(path.join(path.dirname(this.nodeConfigFilePath), "receipts-v1"),this.nodeId);
@@ -685,8 +692,8 @@ export class KivoLocalDaemon {
         actionClass,
         title: request.title ?? `Dispatch to ${request.adapterType}`,
         detail: (request.lean ? "轻量执行模式 · 仅本次 Codex 禁用已配置 MCP、应用与插件，保留工作区命令与文件能力。\n" : "") +
-          (request.autoCollect ? "核验后自动保存到主控的 下载/Kivo 文件夹\n" : "") +
-          (request.artifact?.collect ? "允许主控取回 " + request.artifact.output + " · 完成后 30 分钟内 · ≤ 4 MiB\n" : "") +
+          (request.autoCollect ? "核验后自动保存到发起设备的 下载/Kivo 文件夹\n" : "") +
+          (request.artifact?.collect ? "允许取回文件 " + request.artifact.output + " · 完成后 30 分钟内 · ≤ 4 MiB\n" : "") +
           (request.artifact ? "核验文件 " + request.artifact.output +
           (request.artifact.source ? " · 与 " + request.artifact.source + " 原文比对" : " · 新增或内容变化") + "\n" : "") +
           (request.codexSandbox==="workspace-write" ? "授权本次 Codex 工作区写入 · " + request.prompt :
@@ -1414,7 +1421,7 @@ export class KivoLocalDaemon {
 
   async pairWithCode(params: { cloudUrl: string; code: string; displayName?: string }) {
     let raw = params.cloudUrl.trim();
-    if (!raw) throw new Error("请输入主控端地址");
+    if (!raw) throw new Error("请输入目标设备地址");
     if (!/^(https?|wss?):\/\//i.test(raw)) raw = `http://${raw}`;
     const httpBase = raw
       .replace(/^ws(s?):\/\//i, "http$1://")
@@ -1870,7 +1877,20 @@ export class KivoLocalDaemon {
                                                           })()
                                                         : msg.method === "list_dirs"
                                                           ? await this.listDirectories(msg.params.dirPath)
-                                                          : msg.method === "quota"
+                                                          : msg.method === "agent_probe_history"
+                                                            ? this.probe.getHistory(this.nodeId, this.displayName)
+                                                            : msg.method === "agent_probe_import"
+                                                              ? this.probe.importReferenceBank(msg.params.probe?.profiles)
+                                                              : msg.method === "agent_probe"
+                                                                ? await this.probe.runProbe({
+                                                                    nodeId: this.nodeId,
+                                                                    nodeName: this.displayName,
+                                                                    adapterType: String(msg.params.probe?.adapterType ?? "codex") as ProbeAgentType,
+                                                                    mode: msg.params.probe?.mode as ProbeMode | undefined,
+                                                                    model: typeof msg.params.probe?.model === "string" ? msg.params.probe.model : undefined,
+                                                                    rounds: typeof msg.params.probe?.rounds === "number" ? msg.params.probe.rounds : undefined,
+                                                                  })
+                                                                : msg.method === "quota"
                                                             ? await this.getQuota(msg.params.adapterType ?? "")
                                                             : await this.getSessionDetail(
                                                                 msg.params.adapterType ?? "",
@@ -1998,7 +2018,7 @@ export class KivoLocalDaemon {
     const reason = sessionBlocker(this.getNodeSnapshot());
     if (reason) return reason;
     if (!allowOfflineCloud && this.cloudUrl && (!this.cloudConnected || this.cloudWs?.readyState !== WebSocket.OPEN))
-      return "主控连接中断，等待恢复";
+      return "关联控制面连接中断，等待恢复";
     if (hold) this.updateHeld = true;
     return null;
   }
@@ -2051,6 +2071,32 @@ export class KivoLocalDaemon {
           }
           const since=Number(url.searchParams.get("since"));
           sendJson(res,200,this.usage.read(Number.isSafeInteger(since)?since:0));
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/probe/history") {
+          sendJson(res, 200, this.probe.getHistory(this.nodeId, this.displayName));
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/probe/reference-bank") {
+          const body = (await readJsonBody(req)) as { profiles?: unknown };
+          const out = this.probe.importReferenceBank(body?.profiles);
+          sendJson(res, 200, { ok: true, ...out });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/probe/run") {
+          const body = (await readJsonBody(req)) as { adapterType?: string; mode?: ProbeMode; model?: string; rounds?: number };
+          const out = await this.probe.runProbe({
+            nodeId: this.nodeId,
+            nodeName: this.displayName,
+            adapterType: String(body?.adapterType ?? "codex") as ProbeAgentType,
+            mode: body?.mode,
+            model: body?.model,
+            rounds: body?.rounds,
+          });
+          sendJson(res, 200, out);
           return;
         }
 
@@ -2149,7 +2195,7 @@ export class KivoLocalDaemon {
         if (req.method === "POST" && url.pathname === "/api/pair") {
           const body = (await readJsonBody(req)) as { cloudUrl?: string; code?: string; displayName?: string };
           if (!body.cloudUrl?.trim() || !body.code?.trim()) {
-            sendJson(res, 400, { ok: false, error: "需要主控地址和 6 位配对码" });
+            sendJson(res, 400, { ok: false, error: "需要目标设备地址和 6 位关联码" });
             return;
           }
           try {

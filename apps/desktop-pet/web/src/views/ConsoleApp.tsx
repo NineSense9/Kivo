@@ -1,4 +1,5 @@
 import {useToast} from "../components/ui";
+import { Dialog } from "../components/Desk";
 import { UpdateStrip } from "../components/UpdateStrip";
 import { Tasks } from "../pages/Tasks";
 import { Deliveries } from "../pages/Deliveries";
@@ -41,10 +42,10 @@ const TITLES: Record<string, string> = {
   pilot: "Kivo 调度",
   sessions: "会话库",
   prompts: "提示词库",
-  accounts: "账号与额度",
+  accounts: "用量与额度",
   extensions: "Skill Hub",
   memory: "用户备忘录",
-  usage: "用量分析",
+  usage: "用量与额度",
 
   hive: "蜂巢模式",
   files:"文件中心",tasks: "任务中心",
@@ -66,6 +67,16 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
   const [calling, setCalling] = useState(false);
   const [managingAgents, setManagingAgents] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [confirmReq, setConfirmReq] = useState<{
+    id: string;
+    title: string;
+    message: string;
+    detail?: string;
+    confirmLabel?: string;
+    cancelLabel?: string;
+    tone?: "info" | "warn" | "danger";
+    alertOnly?: boolean;
+  } | null>(null);
 
   const allGroups = useMemo(() => groupAgents(nodes), [nodes]);
   const groups = useMemo(
@@ -83,11 +94,20 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
   useEffect(() => {
     const off1 = desktop?.onNavigate((r) => navigate(r));
     const off2 = desktop?.onStartCall(() => setCalling(true));
+    const off3 = desktop?.onConfirmRequest?.((req) => setConfirmReq(req));
     return () => {
       off1?.();
       off2?.();
+      off3?.();
     };
   }, [navigate]);
+
+  const finishConfirm = (confirmed: boolean) => {
+    if (!confirmReq) return;
+    const id = confirmReq.id;
+    setConfirmReq(null);
+    void desktop?.replyConfirm?.(id, confirmed);
+  };
 
   useEffect(()=>desktop?.onCuaHotkey?.((id)=>{
     void cuaEmergencyStop("全局热键 Ctrl+Alt+S", id).then(result=>{
@@ -157,7 +177,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
       content = <Prompts groups={groups} navigate={navigate} />;
       break;
     case "accounts":
-      content = <Accounts groups={groups} navigate={navigate} />;
+      content = <Usage key="accounts" initialTab="accounts" groups={groups} navigate={navigate} />;
       break;
     case "extensions":
       content = <Extensions groups={groups} navigate={navigate} />;
@@ -166,7 +186,7 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
       content = <Memory navigate={navigate} />;
       break;
     case "usage":
-      content = <Usage groups={groups} navigate={navigate} />;
+      content = <Usage key="usage" groups={groups} navigate={navigate} />;
       break;
     case "hive":
       content = <HivePage groups={groups} navigate={navigate} />;
@@ -296,6 +316,35 @@ export function ConsoleApp({ route, navigate }: { route: string[]; navigate: (p:
           onOpenAgentManager={() => setManagingAgents(true)}
           onClose={() => setCmdOpen(false)}
         />
+      )}
+      {confirmReq && (
+        <Dialog
+          title={confirmReq.title || "Kivo"}
+          onClose={() => finishConfirm(Boolean(confirmReq.alertOnly))}
+          actions={
+            <>
+              {!confirmReq.alertOnly && (
+                <button type="button" className="btn" onClick={() => finishConfirm(false)}>
+                  {confirmReq.cancelLabel || "取消"}
+                </button>
+              )}
+              <button
+                type="button"
+                className={`btn ${confirmReq.tone === "danger" ? "danger" : "primary"}`}
+                onClick={() => finishConfirm(true)}
+              >
+                {confirmReq.confirmLabel || "确认"}
+              </button>
+            </>
+          }
+        >
+          <p style={{ margin: "0 0 8px", fontWeight: 600, color: "var(--text-0)" }}>{confirmReq.message}</p>
+          {confirmReq.detail && (
+            <p style={{ margin: 0, whiteSpace: "pre-wrap", color: "var(--text-2)", fontSize: 12.5, lineHeight: 1.65 }}>
+              {confirmReq.detail}
+            </p>
+          )}
+        </Dialog>
       )}
       {stopToast}
       {authLocked && <LockScreen />}

@@ -57,7 +57,7 @@ export function collectionState(d: Delivery, access: Access, now = Date.now()): 
   if (now >= expires) return {status:"expired", expires, reason:"取回授权已过期，文件仍在原设备"};
   const issue = fileIssue(d);
   const paired = access.pairedDevices.find(p => p.nodeId === d.targetNodeId);
-  const reason = issue || (!access.controllerCollect || access.authLocked ? "请在主控电脑解锁并启用配对保护" :
+  const reason = issue || (!access.controllerCollect || access.authLocked ? "请在本机解锁并启用访问保护" :
     paired?.status !== "allowed" ? "设备授权不可用" :
     !access.nodes.some(n => n.nodeId === d.targetNodeId && n.online) ? "等待设备上线" : "");
   return {status: reason ? "blocked" : "ready", expires, reason};
@@ -88,7 +88,7 @@ async function readVerified(url: string, token: string, d: Delivery, options: Op
   const issue = fileIssue(d);
   if (issue) throw new CollectionError(issue);
   if (!token.trim() || !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(url))
-    throw new CollectionError("请在主控电脑解锁 Kivo 后重试");
+    throw new CollectionError("请在本机解锁 Kivo 后重试");
   if (options.preview && !canPreview(d)) throw new CollectionError("仅支持预览 64 KiB 以内的 UTF-8 文本");
 
   const timeout = AbortSignal.timeout(25000);
@@ -103,7 +103,7 @@ async function readVerified(url: string, token: string, d: Delivery, options: Op
   });
   check();
   if (!response.ok) throw new CollectionError(response.status === 403 || response.status === 401 ?
-    "请在主控电脑解锁 Kivo 后重试" : "未取回。请检查设备是否在线、文件是否已修改或授权是否已失效");
+    "请在本机解锁 Kivo 后重试" : "未取回。请检查设备是否在线、文件是否已修改或授权是否已失效");
   const file = d.execution!.artifact!;
   const size = file.bytes!;
   const sizeError = new CollectionError("文件大小与回执不符，已停止取回");

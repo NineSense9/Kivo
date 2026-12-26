@@ -68,10 +68,10 @@ export class UsageLedger {
       db?.prepare("DELETE FROM turns WHERE nodeId=?").run(nodeId);
     }catch{this.failed();}
   }
-  captureHistory(nodeId:string,items:UsageReading[],adapter:"codex"|"antigravity"="codex"){
-    if(adapter!=="codex"&&adapter!=="antigravity")return false;
+  captureHistory(nodeId:string,items:UsageReading[],adapter:"codex"|"antigravity"|"claude-code"="codex"){
+    if(adapter!=="codex"&&adapter!=="antigravity"&&adapter!=="claude-code")return false;
     if(!Array.isArray(items)||!items.length||items.length>256||items.some(e=>
-      typeof e?.sessionId!=="string"||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(e.sessionId)))return false;
+      typeof e?.sessionId!=="string"||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(e.sessionId)))return false;
     return !!this.capture(nodeId,items.map(e=>({adapterType:adapter,sessionId:e.sessionId,usage:[e]})),true);
   }
   capture(nodeId:string,sessions:Pick<AgentSessionSnapshot,"adapterType"|"usage"|"sessionId"|"metadata"|"startedAt">[],history=false){

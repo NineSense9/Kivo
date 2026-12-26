@@ -1233,8 +1233,12 @@ export class KivoLocalDaemon {
     return { ok: true, httpBase, ...uplink };
   }
 
-  private openHistory(includeAntigravity:boolean){
-    const supported=includeAntigravity?["codex","antigravity"] as const:["codex"] as const;
+  private openHistory(includeAntigravity:boolean, includeClaude=includeAntigravity){
+    const supported=[
+      "codex",
+      ...(includeAntigravity?["antigravity"] as const:[]),
+      ...(includeClaude?["claude-code"] as const:[]),
+    ] as const;
     const readers=supported.flatMap(adapter=>{
       const read=this.adapters.get(adapter)?.openUsageReader?.();
       return read?[{adapter,read}]:[];
@@ -1280,9 +1284,9 @@ export class KivoLocalDaemon {
     let awaitingPong = false;
     // History is independent of task polling. Only a negotiated, current connection can receive it.
     const trustedHistory=!!this.cloudToken?.trim()||["localhost","127.0.0.1","[::1]"].includes(new URL(this.cloudUrl).hostname);
-    const supportsUsage=trustedHistory&&!!(this.adapters.get("codex")?.openUsageReader||this.adapters.get("antigravity")?.openUsageReader);
+    const supportsUsage=trustedHistory&&!!(this.adapters.get("codex")?.openUsageReader||this.adapters.get("antigravity")?.openUsageReader||this.adapters.get("claude-code")?.openUsageReader);
     let readUsage:ReturnType<KivoLocalDaemon["openHistory"]>;
-    let seq=0,busy=false,retryAt=0,unconfirmed:{adapter:"codex"|"antigravity";rows:UsageReading[]}|undefined;
+    let seq=0,busy=false,retryAt=0,unconfirmed:{adapter:"codex"|"antigravity"|"claude-code";rows:UsageReading[]}|undefined;
     let meter:ReturnType<typeof setInterval>|undefined;
     const pump=async()=>{
       if(!readUsage||busy||Date.now()<retryAt||ws.bufferedAmount>128*1024||ws!==this.cloudWs||ws.readyState!==WebSocket.OPEN)return;
@@ -1341,7 +1345,7 @@ export class KivoLocalDaemon {
         const msg = JSON.parse(raw.toString("utf8")) as WireMessage;
         if (this.cloudWs!==ws) return;
         if(msg.type==="usage_ready"&&!readUsage&&supportsUsage){
-          readUsage=this.openHistory(msg.antigravity===true);
+          readUsage=this.openHistory(msg.antigravity===true, msg.claude===true);
           if(!readUsage)return;
           meter=setInterval(()=>void pump(),1000);
           void pump();

@@ -14,7 +14,7 @@ import {
   type VoiceServerMessage,
 } from "@kivo/protocol";
 import { KivoLocalDaemon, LocalCuaController, type CuaActionExecResult, type CuaBridgeExecutor } from "@kivo/daemon";
-import { KivoCloudServer } from "../src/index.js";
+import { KivoCloudServer, classifyNetworkEndpoint } from "../src/index.js";
 import { runAutonomousCuaLoop } from "../src/cua-planner.js";
 
 async function waitFor(fn: () => boolean, timeoutMs = 4000): Promise<void> {
@@ -631,5 +631,135 @@ test("v0.8.1 E2E: cross-device permission mode auto-syncs across all paired node
     await daemonB.stop();
     await daemonA.stop();
     await cloud.stop();
+  }
+});
+
+test("v0.8.1 E2E: Prompt Library cross-device sync, secret scrubbing, tombstone anti-resurrection, and LAN/Tailscale classifier", async () => {
+  assert.deepEqual(classifyNetworkEndpoint("WLAN", "192.168.31.18", 4730), {
+    url: "http://192.168.31.18:4730",
+    kind: "lan",
+    label: "局域网直连",
+  });
+  assert.deepEqual(classifyNetworkEndpoint("utun4", "100.89.14.22", 4730), {
+    url: "http://100.89.14.22:4730",
+    kind: "tailscale",
+    label: "Tailscale 异网直连",
+  });
+  assert.deepEqual(classifyNetworkEndpoint("ZeroTier One [8056c2e21c]", "10.147.17.9", 4730), {
+    url: "http://10.147.17.9:4730",
+    kind: "zerotier",
+    label: "ZeroTier 异网直连",
+  });
+  assert.equal(classifyNetworkEndpoint("vEthernet (WSL)", "172.26.16.1", 4730), null);
+  assert.equal(classifyNetworkEndpoint("VMware Network Adapter VMnet8", "192.168.233.1", 4730), null);
+  assert.equal(classifyNetworkEndpoint("Mihomo TUN", "100.64.0.1", 4730), null);
+  assert.equal(classifyNetworkEndpoint("Ethernet", "169.254.10.2", 4730), null);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kivo-prompts-sync-"));
+  const cfgPath = path.join(tmpDir, "cloud-config.json");
+  const cloud = new KivoCloudServer({ port: 0, configFilePath: cfgPath });
+  const addr = await cloud.start();
+  const baseUrl = `http://${addr.host}:${addr.port}`;
+
+  try {
+    const resA = await fetch(`${baseUrl}/api/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompts: {
+          version: 1,
+          updatedAt: 1000,
+          items: [
+            {
+              id: "p-doc-spec",
+              title: "毕设文档规范",
+              category: "文档规范",
+              star: true,
+              body: "第一段：请撰写 {{章节}}\n第二段：切勿泄漏 sk-proj-supersecretkey1234567890",
+              version: 1,
+              updatedAt: 1000,
+            },
+            {
+              id: "p-old",
+              title: "临时旧指令",
+              body: "检查日志",
+              version: 1,
+              updatedAt: 900,
+            },
+          ],
+        },
+      }),
+    });
+    assert.equal(resA.status, 200);
+    const bodyA = (await resA.json()) as { prompts: { items: Array<{ id: string; body: string; deleted?: boolean }> } };
+    const specNote = bodyA.prompts.items.find((x) => x.id === "p-doc-spec")!;
+    assert.ok(specNote.body.includes("第一段：请撰写 {{章节}}\n第二段："));
+    assert.ok(!specNote.body.includes("sk-proj-supersecretkey1234567890"));
+
+    await fetch(`${baseUrl}/api/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompts: {
+          version: 1,
+          updatedAt: 1100,
+          items: [
+            {
+              id: "p-from-b",
+              title: "副机调试模板",
+              category: "工程调试",
+              body: "复现 {{模块}} 异常",
+              version: 1,
+              updatedAt: 1100,
+            },
+          ],
+        },
+      }),
+    });
+
+    await fetch(`${baseUrl}/api/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompts: {
+          version: 2,
+          updatedAt: 1200,
+          items: [{ id: "p-old", title: "", body: "", version: 2, updatedAt: 1200, deleted: true, deletedAt: 1200 }],
+        },
+      }),
+    });
+
+    const staleRes = await fetch(`${baseUrl}/api/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompts: {
+          version: 1,
+          updatedAt: 950,
+          items: [{ id: "p-old", title: "临时旧指令", body: "检查日志", version: 1, updatedAt: 900 }],
+        },
+      }),
+    });
+    const finalPrompts = ((await staleRes.json()) as { prompts: { items: Array<{ id: string; deleted?: boolean }> } }).prompts;
+    const activeIds = finalPrompts.items.filter((x) => !x.deleted).map((x) => x.id).sort();
+    assert.deepEqual(activeIds, ["p-doc-spec", "p-from-b"]);
+  } finally {
+    await cloud.stop();
+  }
+
+  const diskRaw = fs.readFileSync(cfgPath, "utf8");
+  assert.ok(!diskRaw.includes("sk-proj-supersecretkey1234567890"));
+  const cloudReloaded = new KivoCloudServer({ port: 0, configFilePath: cfgPath });
+  await cloudReloaded.start();
+  try {
+    const reloaded = cloudReloaded.getClusterSnapshot().preferences.prompts;
+    assert.ok(reloaded);
+    assert.deepEqual(
+      reloaded.items.filter((x) => !x.deleted).map((x) => x.id).sort(),
+      ["p-doc-spec", "p-from-b"],
+    );
+  } finally {
+    await cloudReloaded.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

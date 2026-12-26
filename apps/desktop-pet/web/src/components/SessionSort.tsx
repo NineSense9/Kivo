@@ -1,10 +1,15 @@
 import type { AgentSessionSnapshot } from "../lib/types";
-import {aggregateUsage, type Prices} from "../lib/meter";
+import {aggregateUsage, resolveEffectivePrices, type Prices} from "../lib/meter";
 export function localPrices():Prices {
   try{return JSON.parse(localStorage.getItem("kivo.meter.prices.v1")||"{}")||{}}catch{return {}}
 }
+export function autoReferenceEnabled():boolean {
+  try{return localStorage.getItem("kivo.meter.autoref.v1")!=="0"}catch{return true}
+}
 export function usageStats(s:AgentSessionSnapshot,prices:Prices) {
-  const stats=aggregateUsage((s.usage??[]).map(x=>({...x,model:x.model||"",agent:s.adapterType})),prices);
+  const samples=(s.usage??[]).map(x=>({...x,model:x.model||"",agent:s.adapterType}));
+  const effective=autoReferenceEnabled()?resolveEffectivePrices(samples,prices,true).effective:prices;
+  const stats=aggregateUsage(samples,effective);
   return {updated:Date.parse(s.updatedAt),tokens:stats.complete===stats.count?stats.tokens:undefined,
     cost:stats.priced===stats.count?stats.cost:undefined};
 }

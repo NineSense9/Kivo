@@ -2,7 +2,7 @@ import {useState,useEffect,useMemo} from "react";
 import {Pause,Play,ArrowDownToLine, ArrowDownUp, ChevronRight} from "lucide-react";
 import {agentMeta} from "../lib/agents";
 import {useKivo} from "../lib/store";
-import {byUsageTime,mergeUsage,reconcileUsage,usageCsv,readingKey,type Reading,type Turn,aggregateUsage, bucketUsage, priceKey, officialReferencePriceInfo, fillOfficialReferencePrices, type Prices, type Sample} from "../lib/meter";
+import {byUsageTime,mergeUsage,reconcileUsage,usageCsv,readingKey,type Reading,type Turn,aggregateUsage, bucketUsage, priceKey, officialReferencePriceInfo, fillOfficialReferencePrices, resolveEffectivePrices, type Prices, type Sample} from "../lib/meter";
 import type {AgentSessionSnapshot} from "../lib/types";
 import type {AgentGroup} from "../lib/aggregate";
 import {fmtNum, fmtTps} from "../lib/format";
@@ -43,11 +43,15 @@ function useHistory(scope:string,days:number,refresh:string,frozen:boolean){
   return data?.scope===scope?data.history:fallback;
 }
 const storeKey="kivo.meter.prices.v1";
+const autoRefKey="kivo.meter.autoref.v1";
 function readPrices():Prices {
   try {
     const map=JSON.parse(localStorage.getItem(storeKey)||"{}");
     return map && typeof map==="object" && !Array.isArray(map) ? map : {};
   } catch {return {};}
+}
+function readAutoRef():boolean {
+  try { return localStorage.getItem(autoRefKey) !== "0"; } catch { return true; }
 }
 const percent=(v?:number)=>v===undefined?"—":(100*v).toFixed(1)+"%";
 const dollars=(v?:number)=>v===undefined?"—":v>0&&v<0.0001?"<$0.0001":"$"+v.toFixed(v<1?4:2);
@@ -59,7 +63,7 @@ type Stats=ReturnType<typeof aggregateUsage>;
 const metric=(s:Stats,index:number)=>[s.cost,s.count,s.tokens,s.cacheRate][index];
 const renderValue=(n:number|undefined,i:number)=>i===0?dollars(n):i===3?percent(n):i===1&&n!==undefined?n.toLocaleString("en-US"):i===2&&n!==undefined&&n>=1e6?(n/1e6).toFixed(2)+"M":fmtNum(n);
 
-function Pricing({events,prices,save}:{events:Entry[];prices:Prices;save:(p:Prices)=>void}) {
+function Pricing({events,prices,save,autoRef,setAutoRef}:{events:Entry[];prices:Prices;save:(p:Prices)=>void;autoRef:boolean;setAutoRef:(v:boolean)=>void}) {
   const options=new Map(events.filter(e=>e.model!=="未上报").map(e=>[priceKey(e),agentMeta(e.agent).name+" · "+e.model]));
   const [selected,select]=useState(""),[message,notify]=useState("");
   const key=options.has(selected)?selected:[...options.keys()][0];
@@ -69,6 +73,10 @@ function Pricing({events,prices,save}:{events:Entry[];prices:Prices;save:(p:Pric
     try {localStorage.setItem(storeKey,JSON.stringify(p));save(p);notify("已保存到本机");}
     catch {notify("保存失败，请检查本机存储空间");}
   }
+  const toggleAuto=(next:boolean)=>{
+    try{localStorage.setItem(autoRefKey,next?"1":"0");}catch{}
+    setAutoRef(next);
+  };
   if(!key)return <div className="desk-pane meter-notice">暂无可配置的模型，请选择已有模型记录的 Agent。</div>;
   return <form className="desk-pane meter-editor" key={JSON.stringify([key,prices[key]])} onSubmit={e=>{
     e.preventDefault();
@@ -76,6 +84,10 @@ function Pricing({events,prices,save}:{events:Entry[];prices:Prices;save:(p:Pric
     update({...prices,[key]:[Number(form.get("0")),Number(form.get("1")),Number(form.get("2"))]});
   }}>
     <div className="desk-tools"><Filter value={key} set={v=>{select(v);notify("");}} options={[...options]} all="选择模型" label="设置单价的模型"/>
+      <label className="hstack" style={{gap:6,fontSize:12,cursor:"pointer"}}>
+        <input type="checkbox" checked={autoRef} onChange={e=>toggleAuto(e.target.checked)}/>
+        未设单价模型自动套用官方参考价
+      </label>
       <small>美元 / 百万 tokens · 仅作参考估算，不代表实际账单。</small></div>
     <div>{["新增输入","缓存读取","输出"].map((s,i)=><label key={s}>{s}
       <input aria-label={s+"单价"} className="input" type="number" min="0" max="1000000" step="any" name={String(i)} required placeholder="未配置" defaultValue={prices[key]?.[i]}/></label>)}
@@ -125,7 +137,7 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
   rows:Row[];navigate:StudioProps["navigate"];edit:boolean;
 }) {
   const [days,setDays]=useState(1),[series,select]=useState(2),[tab,view]=useState(0),
-    [prices,save]=useState(readPrices),[model,filter]=useState(""),[sort,order]=useState("time"),
+    [prices,save]=useState(readPrices),[autoRef,setAutoRef]=useState(readAutoRef),[model,filter]=useState(""),[sort,order]=useState("time"),
     [limit,more]=useState(60),[hover,hint]=useState<number>();
   const {source,settings,nodes,authLocked,deliveries}=useKivo();
   const scope=JSON.stringify([source,authLocked,settings.cloudUrl,settings.localUrl,settings.cloudToken,settings.hiddenAgents,days]);
@@ -160,8 +172,9 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
   const selected=buckets.flat().sort(byUsageTime);
   const span=(e:Entry)=>(days===1?"":dateLabel(e.at)+" ")+clock(e.at);
   const coverage=selected.length?span(selected[selected.length-1])+" – "+span(selected[0]):"";
-  const summary=aggregateUsage(selected,prices);
-  const points=buckets.map(b=>metric(aggregateUsage(b,prices),series));
+  const {effective:effectivePrices,autoModels}=useMemo(()=>resolveEffectivePrices(events,prices,autoRef),[events,prices,autoRef]);
+  const summary=aggregateUsage(selected,effectivePrices);
+  const points=buckets.map(b=>metric(aggregateUsage(b,effectivePrices),series));
   const max=Math.max(series===3?1:0,...points.map(n=>n||0));
   const labels=buckets.map((_,i)=>{
     if(days===1)return String(i).padStart(2,"0")+":00";
@@ -173,7 +186,7 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
       const k=kind===1?e.agent:kind===2?e.model:e.nodeId;
       const part=map.get(k)??[];part.push(e);map.set(k,part);
     }
-    return [...map].map(([key,entries])=>({key,first:entries[0],counts:aggregateUsage(entries,prices)}));
+    return [...map].map(([key,entries])=>({key,first:entries[0],counts:aggregateUsage(entries,effectivePrices)}));
   };
   const groups=[[],groupBy(1),groupBy(2),groupBy(3)];
   const direction=sort==="up"?1:-1;
@@ -185,12 +198,12 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
   const count=tab?groups[tab].length:selected.length;
   const sorted=tab?groups[tab].sort((a,b)=>sort==="time"?b.counts.count-a.counts.count:
     direction*((a.counts.tokens??0)-(b.counts.tokens??0))):
-    selected.slice(0,limit).map((e,i)=>({key:String(i),first:e,counts:aggregateUsage([e],prices)}));
-  const exportData=()=>saveFile(raw&&snapshot.merged?"Kivo-usage-original.csv":"Kivo-usage.csv",usageCsv(selected,prices),"text/csv");
+    selected.slice(0,limit).map((e,i)=>({key:String(i),first:e,counts:aggregateUsage([e],effectivePrices)}));
+  const exportData=()=>saveFile(raw&&snapshot.merged?"Kivo-usage-original.csv":"Kivo-usage.csv",usageCsv(selected,effectivePrices),"text/csv");
   const covered=groups[3].length;
   const missing=groups[2].find(e=>e.key==="未上报")?.counts.count??0;
   return <div className="meter">
-    {edit && <Pricing events={events} prices={prices} save={save}/>}
+    {edit && <Pricing events={events} prices={prices} save={save} autoRef={autoRef} setAutoRef={setAutoRef}/>}
     <div className="meter-line">
       <div className="fleet-filter">{[1,7,30].map(d=><button key={d} aria-pressed={days===d} disabled={!!frozen&&days!==d} title={frozen?"恢复实时后可切换日期":undefined} onClick={()=>{setDays(d);more(60);hint(undefined);}}>{d===1?"今天":"近 "+d+" 天"}</button>)}</div>
       <div className="desk-tools"><Filter value={chosen} set={filter} options={models.map(n=>[n,n])} label="筛选模型" all="全部模型"/></div>
@@ -223,7 +236,7 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
       </div>
       <div className="meter-summary">{metricNames.map((label,i)=><button key={label} aria-pressed={series===i} onClick={()=>select(i)}>
         <span>{label}</span><strong>{i===0&&!summary.priced ? "未配置" : renderValue(metric(summary,i),i)}</strong>
-        <small>{[summary.priced+" 条已计价","含托管轮次与日志事件",summary.tokens!==undefined?summary.tokens.toLocaleString("en-US")+" · "+summary.complete+" 条完整":"缺少完整记录","按输入量加权"][i]}</small>
+        <small>{[autoModels>0&&summary.priced?`官方参考估算 · ${summary.priced} 条已计价`:summary.priced+" 条已计价","含托管轮次与日志事件",summary.tokens!==undefined?summary.tokens.toLocaleString("en-US")+" · "+summary.complete+" 条完整":"缺少完整记录","按输入量加权"][i]}</small>
       </button>)}</div>
       <div className="meter-caption"><b>{metricNames[series]} · {days===1?"按小时":"按天"}</b>
         {hover!==undefined && labels[hover] && <span>{labels[hover]}　{renderValue(points[hover],series)}　{buckets[hover].length} 条</span>}
@@ -262,6 +275,6 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
         </table></div>}
       {count>limit && <button className="btn sm" onClick={()=>more(limit+60)}>显示更多</button>}
     </section>
-    <small className="meter-foot">本机与主控各保留近 30 天用量。Codex 和 Antigravity 分批补录本地日志。离线、压缩或未上报的记录可能缺失。固定快照后可按当前筛选导出。汇总只计输入、缓存和输出齐全的记录，速度按相邻日志时间估算。费用按本机单价估算，未接入账单或首字延迟。</small>
+    <small className="meter-foot">本机与主控各保留近 30 天用量。Codex、Antigravity 与 Claude Code 分批补录本地日志。未手动设置单价的主流模型默认按官方参考价估算（可在右上角「模型单价」修改或关闭），仅作参考不代表实际账单。</small>
   </div>;
 }

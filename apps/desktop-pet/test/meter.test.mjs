@@ -107,3 +107,25 @@ test("Antigravity Gemini 4 and Codex 6.1 presets match real local model ids and 
  assert.deepEqual(res.next[priceKey({agent:"antigravity",model:"gemini-4-carbon-high"})],[3,0.3,15]);
  assert.deepEqual(res.next[priceKey({agent:"codex",model:"gpt-6.3-astra"})],[8,0.4,40]);
 });
+
+test("resolveEffectivePrices prices known models out-of-the-box while preserving user overrides and opt-out",async()=>{
+ const {resolveEffectivePrices,aggregateUsage,priceKey,officialReferencePrice}=await import("../web/src/lib/meter.ts");
+ assert.deepEqual(officialReferencePrice("claude-opus-4-6"),[5,0.5,25]);
+ assert.deepEqual(officialReferencePrice("deepseek-reasoner"),[1.32,0.044,3.96]);
+ assert.deepEqual(officialReferencePrice("model-m535"),[2,0.2,12]);
+ const rows=[
+   {at,agent:"antigravity",model:"gemini-4-neon-xhigh",input:1000,cache:10000,output:500},
+   {at,agent:"claude-code",model:"claude-opus-4-6",input:1000,cache:0,output:200},
+ ];
+ const auto=resolveEffectivePrices(rows,{},true);
+ assert.equal(auto.autoModels,2);
+ const summary=aggregateUsage(rows,auto.effective);
+ assert.equal(summary.priced,2);
+ assert.ok((summary.cost??0)>0);
+ const customKey=priceKey(rows[0]);
+ const overridden=resolveEffectivePrices(rows,{[customKey]:[10,1,50]},true);
+ assert.deepEqual(overridden.effective[customKey],[10,1,50]);
+ const disabled=resolveEffectivePrices(rows,{},false);
+ assert.equal(disabled.autoModels,0);
+ assert.equal(aggregateUsage(rows,disabled.effective).cost,undefined);
+});

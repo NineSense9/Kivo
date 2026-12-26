@@ -77,10 +77,23 @@ interface CloudSnapshot {
   policy?: PolicyConfig;
   llmProfile?: { protocol: LlmApiProtocol; baseUrl: string; model: string; hasKey: boolean; keyHint?: string };
   voiceProfile?: VoiceEngineProfile;
-  serverInfo?: { localOnly?:boolean; requiresNodeToken: boolean; requiresConsoleToken: boolean; uiHosted: boolean; lanUrls?: string[] };
+  serverInfo?: {
+    localOnly?: boolean;
+    requiresNodeToken: boolean;
+    requiresConsoleToken: boolean;
+    uiHosted: boolean;
+    lanUrls?: string[];
+    lanEndpoints?: Array<{ url: string; kind: "lan" | "tailscale" | "zerotier"; label: string }>;
+  };
   authInfo?: CloudAuthInfo;
   pairedDevices?: PairedDeviceInfo[];
-  preferences?: { hiddenAgents?: string[]; sessionMeta?: Record<string, SessionCustomMeta>; memory?: import("@kivo/protocol").MemoryDocument; companion?: { version:number; updatedAt:number; anchor?:string; recent: import("@kivo/protocol").Dialogue[] } };
+  preferences?: {
+    hiddenAgents?: string[];
+    sessionMeta?: Record<string, SessionCustomMeta>;
+    memory?: import("@kivo/protocol").MemoryDocument;
+    companion?: { version: number; updatedAt: number; anchor?: string; recent: import("@kivo/protocol").Dialogue[] };
+    prompts?: import("@kivo/protocol").PromptLibraryDocument;
+  };
   hives?: HiveSession[];
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
@@ -125,6 +138,7 @@ export interface KivoContextValue {
   hives: HiveSession[];
   cloudMemory?: import("@kivo/protocol").MemoryDocument;
   cloudCompanion?: import("@kivo/protocol").CompanionContext;
+  cloudPrompts?: import("@kivo/protocol").PromptLibraryDocument;
   authLocked: boolean;
   alertsConfigured?: CloudSnapshot["alertsConfigured"];
   link: { local: LinkState; cloud: LinkState };
@@ -1453,6 +1467,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     hives: cloud?.hives ?? [],
     cloudMemory: cloud?.preferences?.memory,
     cloudCompanion: cloud?.preferences?.companion,
+    cloudPrompts: cloud?.preferences?.prompts,
     authLocked,
     alertsConfigured: cloud?.alertsConfigured,
     link: { local: localLink, cloud: cloudLink },

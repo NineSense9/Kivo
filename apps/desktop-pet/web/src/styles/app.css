@@ -3645,7 +3645,7 @@ svg.spin {
   font-size: 30px;
   font-weight: 800;
   letter-spacing: 0.14em;
-  color: #f8fafc;
+  color: var(--text-0);
   line-height: 1.15;
 }
 .lock-overlay {

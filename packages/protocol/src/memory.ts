@@ -389,3 +389,129 @@ export function extractMemoryCandidates(
   }
   return out;
 }
+
+// --- Cross-Device Synced Prompt Library (CRDT Version + Tombstone + Secret Scrubbing) ---
+
+export interface PromptNoteItem {
+  id: string;
+  title: string;
+  body: string;
+  category?: string;
+  star?: boolean;
+  version: number;
+  updatedAt: number;
+  deleted?: boolean;
+  deletedAt?: number;
+}
+
+export interface PromptLibraryDocument {
+  version: number;
+  updatedAt: number;
+  items: PromptNoteItem[];
+}
+
+export function sanitizePromptText(input: string): string {
+  let out = String(input ?? "").replace(/\r\n/g, "\n");
+  let changed = false;
+  for (const pattern of SECRET_PATTERNS) {
+    out = out.replace(pattern, () => {
+      changed = true;
+      return "[已过滤密钥]";
+    });
+  }
+  return changed ? out.trim() : out.trim();
+}
+
+export function sanitizePromptNote(raw: Partial<PromptNoteItem> | undefined): PromptNoteItem | null {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id ?? "").trim().slice(0, 120);
+  if (!id) return null;
+  const version = Number.isSafeInteger(raw.version) && Number(raw.version) >= 0 ? Number(raw.version) : 1;
+  const updatedAt = Number.isFinite(raw.updatedAt) ? Number(raw.updatedAt) : 0;
+  const category = typeof raw.category === "string" ? raw.category.trim().slice(0, 24) : "";
+  if (raw.deleted === true) {
+    const deletedAt = Number.isFinite(raw.deletedAt) ? Number(raw.deletedAt) : updatedAt;
+    return {
+      id,
+      title: "",
+      body: "",
+      ...(category ? { category } : {}),
+      version: Math.max(1, version),
+      updatedAt: Math.max(updatedAt, deletedAt),
+      deleted: true,
+      deletedAt,
+    };
+  }
+  const title = sanitizePromptText(String(raw.title ?? "")).replace(/\n+/g, " ").slice(0, 80);
+  const body = sanitizePromptText(String(raw.body ?? "")).slice(0, 64000);
+  if (!title || !body) return null;
+  return {
+    id,
+    title,
+    body,
+    ...(category ? { category } : {}),
+    ...(raw.star ? { star: true } : {}),
+    version: Math.max(1, version),
+    updatedAt,
+  };
+}
+
+export function sanitizePromptLibrary(input?: Partial<PromptLibraryDocument> | null): PromptLibraryDocument {
+  if (!input || typeof input !== "object") {
+    return { version: 0, updatedAt: 0, items: [] };
+  }
+  const byId = new Map<string, PromptNoteItem>();
+  for (const raw of Array.isArray(input.items) ? input.items : []) {
+    const item = sanitizePromptNote(raw);
+    if (!item) continue;
+    const prev = byId.get(item.id);
+    if (!prev || item.version > prev.version || (item.version === prev.version && item.updatedAt >= prev.updatedAt)) {
+      byId.set(item.id, item);
+    }
+  }
+  const all = [...byId.values()];
+  const active = all
+    .filter((x) => !x.deleted)
+    .sort((a, b) => Number(!!b.star) - Number(!!a.star) || b.updatedAt - a.updatedAt)
+    .slice(0, 256);
+  const tombstones = all
+    .filter((x) => x.deleted)
+    .sort((a, b) => (b.deletedAt ?? b.updatedAt) - (a.deletedAt ?? a.updatedAt))
+    .slice(0, 256);
+  const version = Number.isSafeInteger(input.version) && Number(input.version) >= 0 ? Number(input.version) : 0;
+  const updatedAt = Number.isFinite(input.updatedAt) ? Number(input.updatedAt) : 0;
+  return { version, updatedAt, items: [...active, ...tombstones] };
+}
+
+export function mergePromptLibrary(
+  baseInput?: Partial<PromptLibraryDocument> | null,
+  incomingInput?: Partial<PromptLibraryDocument> | null,
+): PromptLibraryDocument {
+  const base = sanitizePromptLibrary(baseInput);
+  const incoming = sanitizePromptLibrary(incomingInput);
+  const merged = new Map<string, PromptNoteItem>();
+  for (const item of base.items) merged.set(item.id, item);
+  for (const item of incoming.items) {
+    const prev = merged.get(item.id);
+    if (!prev) {
+      merged.set(item.id, item);
+      continue;
+    }
+    if (item.version > prev.version) {
+      merged.set(item.id, item);
+    } else if (item.version === prev.version) {
+      if (item.deleted && !prev.deleted && (item.deletedAt ?? item.updatedAt) >= prev.updatedAt) {
+        merged.set(item.id, item);
+      } else if (item.updatedAt > prev.updatedAt) {
+        merged.set(item.id, item);
+      }
+    }
+  }
+  const items = [...merged.values()];
+  const maxItemTs = items.reduce((m, x) => Math.max(m, x.updatedAt, x.deletedAt ?? 0), 0);
+  return sanitizePromptLibrary({
+    version: Math.max(base.version, incoming.version) + (incoming.items.length > 0 ? 1 : 0),
+    updatedAt: Math.max(base.updatedAt, incoming.updatedAt, maxItemTs),
+    items,
+  });
+}

@@ -1,6 +1,6 @@
 import {SessionSort,localPrices,usageStats} from "../components/SessionSort";
 import { useEffect, useState } from "react";
-import { Activity, ArrowUpRight, ChevronRight, Gauge, LayoutGrid, List, MonitorSmartphone,
+import { Activity, ArrowUpRight, ChevronRight, Gauge, LayoutGrid, List, MessageSquareText, MonitorSmartphone,
   Plus, Radio, Search, ShieldCheck, SlidersHorizontal, X } from "lucide-react";
 import { AgentBot, AgentIcon, OsIcon, TpsChip } from "../components/ui";
 import { QuotaStrip } from "../components/QuotaStrip";
@@ -81,15 +81,17 @@ export function Overview({ groups, hiddenCount = 0, navigate, onManageAgents }: 
       <header className="studio-heading">
         <h1>工作室总览</h1>
         {source === "demo" && <span className="sample-badge" title="当前使用模拟数据">演示数据</span>}
-        <button className="btn sm" style={{marginLeft:"auto"}} onClick={()=>navigate("/pilot")}><MonitorSmartphone/>按项目派发</button>
-        <div className="view-switch" style={{marginLeft:0}}>
+        <div className="view-switch" style={{ marginLeft: "auto" }}>
           <button aria-label="会话列表" title="会话列表" aria-pressed={view === "list"} onClick={() => switchView("list")}><List /></button>
           <button aria-label="像素工位" title="像素工位" aria-pressed={view === "office"} onClick={() => switchView("office")}><LayoutGrid /></button>
         </div>
-        <button className="btn primary" disabled={view === "list" && !!nodeId && !target}
-          title={view === "list" && nodeId ? target ? "派发到 " + selected?.displayName : "当前设备没有可派发的 Agent" : "新建任务"}
+        <button className="btn sm" onClick={() => navigate("/chat")} title="用自然语言或语音让 Kivo 调度跨机任务">
+          <MessageSquareText />对话调度
+        </button>
+        <button className="btn sm" disabled={view === "list" && !!nodeId && !target}
+          title={view === "list" && nodeId ? target ? "派发到 " + selected?.displayName : "当前设备没有可派发的 Agent" : "手动新建任务"}
           onClick={() => navigate(view === "list" && selected && target ?
-            "/dispatch?" + new URLSearchParams({ agent: target.type, node: selected.nodeId }) : "/dispatch")}><Plus />派发任务</button>
+            "/dispatch?" + new URLSearchParams({ agent: target.type, node: selected.nodeId }) : "/dispatch")}><Plus />新建任务</button>
       </header>
       <section className="pulse-strip" aria-label="全部设备概况">
         <button onClick={() => navigate("/devices")} title="管理设备">

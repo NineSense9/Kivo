@@ -57,6 +57,7 @@ interface SidebarProps {
 export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onManageAgents }: SidebarProps) {
   const { settings, updateSettings, nodes, hives, deliveries, source, link } = useKivo();
   const [agentsCollapsed, setAgentsCollapsed] = useState(() => localStorage.getItem("kivo.agents.collapsed") === "1");
+  const [resourcesCollapsed, setResourcesCollapsed] = useState(() => localStorage.getItem("kivo.resources.collapsed") === "1");
   const page = route[0] ?? "";
   const activeAgent = page === "agent" ? route[1] : undefined;
   const working = groups.filter((g) => g.active.length > 0).length;
@@ -141,7 +142,6 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
             {working > 0 && <span className="nav-badge soft">{working}</span>}
           </button>
 
-          {item("pilot", "Kivo 调度", <Sparkles />)}
           {item("tasks","任务中心",<PanelsTopLeft />,needsCheck>0?<span className="nav-badge">{needsCheck}</span>:undefined)}
           {item("files","文件中心",<Folders/>)}
           {item(
@@ -236,14 +236,30 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
           {item("chat", "对话与呼叫", <MessageSquareText />)}
 
           <div className="sb-section">
-            <span>资源</span>
+            <button
+              className="sb-section-toggle"
+              type="button"
+              onClick={() => {
+                const next = !resourcesCollapsed;
+                setResourcesCollapsed(next);
+                localStorage.setItem("kivo.resources.collapsed", next ? "1" : "0");
+              }}
+              aria-label={resourcesCollapsed ? "展开资源" : "折叠资源"}
+            >
+              {resourcesCollapsed ? <ChevronRight /> : <ChevronDown />}
+              <span>资源</span>
+            </button>
           </div>
-          {item("sessions", "会话库", <History />)}
-          {item("prompts", "提示词库", <BookOpen />)}
-          {item("memory", "用户备忘录", <Brain />)}
-          {item("extensions", "Skill Hub", <Puzzle />)}
-          {item("accounts", "账号与额度", <KeyRound />)}
-          {item("usage", "用量分析", <ChartNoAxesCombined />)}
+          {!resourcesCollapsed && (
+            <>
+              {item("sessions", "会话库", <History />)}
+              {item("prompts", "提示词库", <BookOpen />)}
+              {item("memory", "用户备忘录", <Brain />)}
+              {item("extensions", "Skill Hub", <Puzzle />)}
+              {item("accounts", "账号与额度", <KeyRound />)}
+              {item("usage", "用量分析", <ChartNoAxesCombined />)}
+            </>
+          )}
         </div>
       )}
 

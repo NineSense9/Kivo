@@ -64,6 +64,56 @@ test("ClaudeCodeAdapter parses JSONL transcript, tool calls, tokens and Task sub
     assert.ok(detail);
     assert.equal(detail.metrics.toolCalls, 2);
     assert.equal(detail.subagents?.length, 1);
+
+    // Verify incremental openUsageReader scans UUID session files by mtime desc and strips prompt text
+    const uuidId = "8f4b2a10-3c91-4d8e-9a12-77b10c5e9123";
+    const uuidFile = path.join(projDir, `${uuidId}.jsonl`);
+    const t3 = new Date(now - 2_000).toISOString();
+    const t4 = new Date(now - 1_000).toISOString();
+    await fs.writeFile(
+      uuidFile,
+      JSON.stringify({
+        type: "assistant",
+        timestamp: t3,
+        message: {
+          role: "assistant",
+          model: "claude-opus-4-6",
+          content: "SECRET_PROMPT_BODY_NEVER_LEAK",
+          usage: { input_tokens: 300, cache_creation_input_tokens: 50, cache_read_input_tokens: 900, output_tokens: 120 },
+        },
+      }) + "\n",
+      "utf8",
+    );
+    const readUsage = adapter.openUsageReader();
+    const batch1 = await readUsage();
+    assert.equal(batch1.length, 1);
+    assert.equal(batch1[0].sessionId, uuidId);
+    assert.equal(batch1[0].input, 350);
+    assert.equal(batch1[0].cache, 900);
+    assert.equal(batch1[0].output, 120);
+    assert.equal(batch1[0].model, "claude-opus-4-6");
+    assert.ok(!JSON.stringify(batch1).includes("SECRET_PROMPT_BODY_NEVER_LEAK"));
+    assert.equal((await readUsage()).length, 0);
+
+    // Appending a second turn resumes from exact byte offset without duplicating turn 1
+    await fs.appendFile(
+      uuidFile,
+      JSON.stringify({
+        type: "assistant",
+        timestamp: t4,
+        message: {
+          role: "assistant",
+          usage: { input_tokens: 40, cache_read_input_tokens: 1250, output_tokens: 60 },
+        },
+      }) + "\n",
+      "utf8",
+    );
+    const batch2 = await readUsage();
+    assert.equal(batch2.length, 1);
+    assert.equal(batch2[0].input, 40);
+    assert.equal(batch2[0].cache, 1250);
+    assert.equal(batch2[0].output, 60);
+    assert.equal(batch2[0].model, "claude-opus-4-6");
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }

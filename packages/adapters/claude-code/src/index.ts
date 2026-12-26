@@ -1,4 +1,5 @@
 import {claudeEvent} from "./events.js";
+import {claudeUsage, claudeUsageReader} from "./history.js";
 import { randomUUID } from "node:crypto";
 import { dispatchCwd, ManagedRuns } from "@kivo/protocol";
 import { execFile } from "node:child_process";
@@ -18,6 +19,7 @@ import type {
   SessionDetail,
   SubagentSnapshot,
   TimelineStep,
+  UsageEvent,
 } from "@kivo/protocol";
 
 const execFileAsync = promisify(execFile);
@@ -49,6 +51,7 @@ interface ClaudeJsonlEntry {
     }>;
     usage?: {
       input_tokens?: number;
+      cache_creation_input_tokens?: number;
       output_tokens?: number;
       cache_read_input_tokens?: number;
     };
@@ -73,6 +76,7 @@ interface ParsedClaudeSession {
   tokPerSecHistory: number[];
   steps: TimelineStep[];
   subagents: SubagentSnapshot[];
+  usage: UsageEvent[];
 }
 
 async function resolveClaudeBinary(explicit?: string): Promise<string | undefined> {
@@ -136,6 +140,7 @@ export async function parseClaudeSessionFile(filePath: string, st?: fs.Stats): P
     let cacheReadTokens = 0;
     const tokHistory: number[] = [];
     const steps: TimelineStep[] = [];
+    const usage: UsageEvent[] = [];
     const subagents = new Map<string, SubagentSnapshot>();
     const openTools = new Map<string, { name: string; stepIdx: number }>();
 
@@ -164,17 +169,23 @@ export async function parseClaudeSessionFile(filePath: string, st?: fs.Stats): P
       if (msg.usage) {
         const outTok = msg.usage.output_tokens ?? 0;
         outputTokens += outTok;
-        inputTokens += msg.usage.input_tokens ?? 0;
+        inputTokens += (msg.usage.input_tokens ?? 0) + (msg.usage.cache_creation_input_tokens ?? 0);
         cacheReadTokens += msg.usage.cache_read_input_tokens ?? 0;
         const tsMs = Date.parse(ts);
+        let speed: number | undefined;
         if (outTok > 10 && prevAssistantTs > 0 && tsMs > prevAssistantTs) {
           const dtSec = (tsMs - prevAssistantTs) / 1000;
           if (dtSec >= 0.25 && dtSec <= 120) {
             const tps = Math.round((outTok / dtSec) * 10) / 10;
-            if (tps > 0 && tps < 600) tokHistory.push(tps);
+            if (tps > 0 && tps < 600) {
+              tokHistory.push(tps);
+              speed = tps;
+            }
           }
         }
         prevAssistantTs = tsMs;
+        const ev = claudeUsage(entry, model, speed);
+        if (ev) usage.push(ev);
       }
 
       if (entry.type === "user" || msg.role === "user") {
@@ -321,6 +332,7 @@ export async function parseClaudeSessionFile(filePath: string, st?: fs.Stats): P
       tokPerSecHistory: tokHistory.slice(-24),
       steps: steps.slice(-160),
       subagents: [...subagents.values()],
+      usage,
     };
   } catch {
     return null;
@@ -336,6 +348,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
   private readonly maxSessions: number;
   private readonly managedRuns = new ManagedRuns(this.type);
   hasActiveWork() { return this.managedRuns.active; }
+  openUsageReader() { return claudeUsageReader(this.claudeHome); }
   private readonly sessionFiles = new Map<string, string>();
   private cachedBin?: string | null;
 
@@ -445,6 +458,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         activeSubagents: activeSubagents > 0 ? activeSubagents : undefined,
         startedAt: parsed.startedAt,
         updatedAt: parsed.updatedAt,
+        usage: parsed.usage.slice(-64),
       });
     }
     return this.managedRuns.snapshots(nodeId).concat(snaps.filter(s=>!this.managedRuns.has(s.sessionId)));

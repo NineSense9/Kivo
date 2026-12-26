@@ -24,6 +24,9 @@ const officialReferencePrices: OfficialReferencePriceRow[] = [
   {model:/^gemini-4-neon(?:-(?:xlow|low|medium|high|xhigh))?$/i,info:ref([2,0.2,12],SOURCES.google,"参考上下文档位（按 Gemini Pro 档位估算）；该预览/内部型号的实际价格以服务端账单为准。")},
   {model:/^gemini-4-carbon(?:-(?:xlow|low|medium|high|xhigh))?$/i,info:ref([3,0.3,15],SOURCES.google,"参考上下文档位；该预览/内部型号的实际价格以服务端账单为准。")},
   {model:/^gemini-4-(?:hydrogen|helium)(?:-tiered)?(?:-(?:xlow|low|medium|high|xhigh))?$/i,info:ref([0.5,0.05,3],SOURCES.google,"参考上下文档位；该预览/内部型号的实际价格以服务端账单为准。")},
+  {model:/^(?:model-)?m535$/i,info:ref([2,0.2,12],SOURCES.google,"参考上下文档位；内部代号型号的实际价格以服务端账单为准。")},
+  {model:/^gemini-2\.5-pro(?:-preview[\w-]*)?$/i,info:ref([1.25,0.125,10],SOURCES.google,"≤200K tokens 标准参考价；长上下文与地区规则可能不同。")},
+  {model:/^gemini-2\.5-flash(?:-preview(?:-[\d-]+)?)?$/i,info:ref([0.3,0.03,2.5],SOURCES.google,"文本/图像/视频标准参考价；上下文与地区规则可能不同。")},
   {model:/^gemini-2\.5-flash-lite(?:-preview)?$/i,info:ref([0.1,0.01,0.4],SOURCES.google,"参考价为美元/百万 tokens；按文本/图像/视频标准档位，不含音频、批处理、缓存存储及 grounding 费用。")},
   {model:/^gemini-3\.1-pro-preview(?:-customtools)?$/i,info:ref([2,0.2,12],SOURCES.google,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
   {model:/^gemini-3\.1-flash-lite(?:-preview)?$/i,info:ref([0.25,0.025,1.5],SOURCES.google,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
@@ -34,19 +37,24 @@ const officialReferencePrices: OfficialReferencePriceRow[] = [
   {model:/^gpt-6\.1-sol(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([1.5,0.075,7.5],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
   {model:/^gpt-6\.1-terra(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([1,0.05,5],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
   {model:/^gpt-6-luna(?:-(?:low|medium|high|xhigh|xlow))?$/i,info:ref([0.1,0.01,0.5],SOURCES.openai,"参考上下文档位；该内部/未来型号的实际价格以服务端账单为准。")},
-  {model:/^gpt-5$/i,info:ref([1.25,0.125,10],SOURCES.openai,"标准输入/缓存读取/输出参考价；长上下文及批处理价格可能不同。")},
-  {model:/^(?:deepseek-flash|deepseek-v4-flash|deepseek-v4\.1-flash|deepseek-v4-flash-vision-exp)$/i,info:ref([0.3,0.006,1.2],SOURCES.deepseek,"参考价为美元/百万 tokens；按峰时价，官方列出的非高峰价为一半，旧版模型名可能已映射到 Flash，地区与上下文规则仍以官方页面为准。")},
-  {model:/^deepseek-v4-pro$/i,info:ref([1.32,0.044,3.96],SOURCES.deepseek,"美元/百万 tokens；按峰时价，官方列出的非高峰价为一半。")},
-  {model:/^claude-sonnet-4-5$/i,info:ref([3,0.3,15],SOURCES.anthropic,"≤100K tokens 参考价；超过上下文阈值、缓存和地区规则可能不同。")},
+  {model:/^gpt-5(?:\.\d+)?(?:-codex)?(?:-(?:low|medium|high|xhigh))?$/i,info:ref([1.25,0.125,10],SOURCES.openai,"标准输入/缓存读取/输出参考价；长上下文及批处理价格可能不同。")},
+  {model:/^gpt-5-mini$/i,info:ref([0.25,0.025,2],SOURCES.openai,"标准输入/缓存读取/输出参考价；长上下文及批处理价格可能不同。")},
+  {model:/^o3(?:-20\d{2}-\d{2}-\d{2})?$/i,info:ref([2,0.5,8],SOURCES.openai,"标准推理输入/缓存读取/输出参考价；长上下文规则可能不同。")},
+  {model:/^o4-mini(?:-20\d{2}-\d{2}-\d{2})?$/i,info:ref([1.1,0.275,4.4],SOURCES.openai,"标准推理输入/缓存读取/输出参考价；长上下文规则可能不同。")},
+  {model:/^(?:deepseek-flash|deepseek-chat|deepseek-v3(?:\.\d+)?|deepseek-v4|deepseek-v4-flash|deepseek-v4\.1-flash|deepseek-v4-flash-vision-exp)$/i,info:ref([0.3,0.006,1.2],SOURCES.deepseek,"参考价为美元/百万 tokens；按峰时价，官方列出的非高峰价为一半，旧版模型名可能已映射到 Flash，地区与上下文规则仍以官方页面为准。")},
+  {model:/^(?:deepseek-v4-pro|deepseek-reasoner|deepseek-r1)$/i,info:ref([1.32,0.044,3.96],SOURCES.deepseek,"美元/百万 tokens；按峰时价，官方列出的非高峰价为一半。")},
+  {model:/^claude-sonnet-4-5(?:-20\d{6})?$/i,info:ref([3,0.3,15],SOURCES.anthropic,"≤100K tokens 参考价；超过上下文阈值、缓存和地区规则可能不同。")},
+  {model:/^claude-opus-4(?:[.-]\d+)?(?:-20\d{6})?(?:-(?:low|medium|high))?$/i,info:ref([5,0.5,25],SOURCES.anthropic,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
+  {model:/^claude-haiku-4(?:[.-]\d+)?(?:-20\d{6})?(?:-(?:low|medium|high))?$/i,info:ref([1,0.1,5],SOURCES.anthropic,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
   {model:/^claude-sonnet-5(?:\.5|-5)?(?:-(?:low|medium|high))?$/i,info:ref([2,0.1,10],SOURCES.anthropic,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
   {model:/^claude-opus-5(?:\.5|-5)(?:-(?:low|medium|high))?$/i,info:ref([4,0.2,20],SOURCES.anthropic,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
   {model:/^claude-opus-5(?:-(?:low|medium|high))?$/i,info:ref([5,0.5,25],SOURCES.anthropic,"标准 Opus 5 参考价；缓存和地区规则可能不同。")},
   {model:/^claude-haiku-5\.5(?:-(?:low|medium|high))?$/i,info:ref([0.1,0.01,0.5],SOURCES.anthropic,"≤100K tokens 参考价；超过上下文阈值输入/输出价格会变化。")},
-  {model:/^claude-sonnet-4\.6(?:-(?:low|medium|high))?$/i,info:ref([3,0.3,15],SOURCES.anthropic,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
+  {model:/^claude-sonnet-4\.6(?:-20\d{6})?(?:-(?:low|medium|high))?$/i,info:ref([3,0.3,15],SOURCES.anthropic,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
   {model:/^qwen-plus(?:-latest|-2025-12-01)?$/i,info:ref([0.4,0,1.2],SOURCES.qwen,"国际区 256K 以内普通模式参考价；缓存未计入此档，thinking 输出为 $4/百万 tokens，256K 以上另有阶梯价。")},
   {model:/^qwen3\.8-27b$/i,info:ref([0.424,0.085,1.696],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和 thinking 输出规则可能不同。")},
   {model:/^qwen3\.8-flash$/i,info:ref([0.113,0.113,0.382],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和缓存规则可能不同。")},
-  {model:/^qwen3\.8-omni-flash$/i,info:ref([0.113,0.014,0.382],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和音频计费规则可能不同。")},
+  {model:/^qwen3\.8-omni-flash(?:-realtime)?$/i,info:ref([0.113,0.014,0.382],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和音频计费规则可能不同。")},
   {model:/^qwen3\.8-max$/i,info:ref([1.65,1.65,4.951],SOURCES.qwen,"中国/北京页面参考价；不是全球统一价，地区、上下文和 thinking 规则可能不同。")},
   {model:/^qwen-max$/i,info:ref([0.345,0.345,1.377],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和缓存规则可能不同。")},
 ];
@@ -79,6 +87,21 @@ export function fillOfficialReferencePrices(
     added++;
   }
   return {next,added,skippedExisting,unmatched};
+}
+export function resolveEffectivePrices(
+  models:Array<Pick<Sample,"agent"|"model">>,
+  saved:Prices,
+  autoReference=true,
+):{effective:Prices; autoModels:number; customModels:number} {
+  if(!autoReference){
+    return {effective:saved,autoModels:0,customModels:Object.keys(saved).length};
+  }
+  const filled=fillOfficialReferencePrices(models,saved,false);
+  return {
+    effective:filled.next,
+    autoModels:filled.added,
+    customModels:Object.keys(saved).length,
+  };
 }
 const count=(n?:number):n is number=>Number.isSafeInteger(n) && n!>=0;
 export function aggregateUsage(rows:Sample[],prices:Prices) {

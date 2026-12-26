@@ -621,8 +621,8 @@ export interface HiveSession {
 // --- Cloud <-> Daemon Wire Protocol ---
 
 export type WireMessage =
-  | { type:"usage_ready"; antigravity?:boolean }
-  | { type:"usage_history"; adapter?:"codex"|"antigravity"; seq:number; rows:UsageReading[] }
+  | { type:"usage_ready"; antigravity?:boolean; claude?:boolean }
+  | { type:"usage_history"; adapter?:"codex"|"antigravity"|"claude-code"; seq:number; rows:UsageReading[] }
   | { type:"usage_ack"; seq:number }
   | {
       type: "hello";

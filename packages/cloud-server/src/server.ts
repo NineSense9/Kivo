@@ -9,16 +9,19 @@ import {
   formatMemoryForPrompt,
   mergeCompanionContext,
   mergeMemoryDocument,
+  mergePromptLibrary,
   predictSpeculativePrefetches,
   sanitizeCompanionContext,
   sanitizeCompiledSkillsForDisk,
   sanitizeDocument,
+  sanitizePromptLibrary,
   SpeculativePrefetchCache,
   type CompanionContext,
   type CompiledCuaSkill,
   type Dialogue,
   type MemoryDocument,
   type PrefixCompactionState,
+  type PromptLibraryDocument,
   sessionBlocker,
 } from "@kivo/protocol";
 import {UsageLedger} from "./usage.js";
@@ -140,6 +143,7 @@ interface PersistedCloudConfig {
     sessionMeta?: Record<string, SessionCustomMeta>;
     memory?: MemoryDocument;
     companion?: CompanionContext;
+    prompts?: PromptLibraryDocument;
   };
   auth?: PersistedAuthConfig;
 }
@@ -250,22 +254,64 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
   res.end(JSON.stringify(payload));
 }
 
-function discoverLanUrls(port: number): string[] {
+export interface LanEndpoint {
+  url: string;
+  kind: "lan" | "tailscale" | "zerotier";
+  label: string;
+}
+
+export function classifyNetworkEndpoint(ifaceName: string, ipv4: string, port: number): LanEndpoint | null {
+  const parts = ipv4.split(".").map((x) => Number(x));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  const [a, b, c, d] = parts;
+  if (a === 0 || a === 127 || a >= 224) return null;
+  if (a === 169 && b === 254) return null;
+  if (a === 198 && (b === 18 || b === 19)) return null;
+  // VirtualBox default Host-Only adapter on Windows often appears under localized "以太网 N"
+  if (a === 192 && b === 168 && c === 56 && d === 1) return null;
+  if (/kumiryo|clash|mihomo|sing-box/i.test(ifaceName)) return null;
+
+  const url = `http://${ipv4}:${port}`;
+  if (/tailscale/i.test(ifaceName) || (a === 100 && b >= 64 && b <= 127)) {
+    return { url, kind: "tailscale", label: "Tailscale 异网直连" };
+  }
+  if (/zerotier|\bzt[a-z0-9]{4,}/i.test(ifaceName)) {
+    return { url, kind: "zerotier", label: "ZeroTier 异网直连" };
+  }
+  if (/vethernet|wsl|docker|vmware|virtualbox|hyper-v|vboxnet|virbr|wintun|npcap|loopback/i.test(ifaceName)) {
+    return null;
+  }
+  return { url, kind: "lan", label: "局域网直连" };
+}
+
+function discoverLanEndpoints(port: number): LanEndpoint[] {
   const ifaces = os.networkInterfaces();
-  const preferred: string[] = [];
-  const secondary: string[] = [];
+  const lanPrimary: LanEndpoint[] = [];
+  const lanGatewayLike: LanEndpoint[] = [];
+  const overlay: LanEndpoint[] = [];
+  const seen = new Set<string>();
   for (const [name, entries] of Object.entries(ifaces)) {
     if (!entries) continue;
-    const isVirtual = /vethernet|wsl|docker|vmware|virtualbox|hyper-v|tun|tap|kumiryo|clash|mihomo|sing-box|tailscale/i.test(name);
     for (const info of entries) {
       if (info.family !== "IPv4" || info.internal) continue;
-      if (info.address.startsWith("169.254.") || info.address.startsWith("198.18.")) continue;
-      const url = `http://${info.address}:${port}`;
-      if (isVirtual) secondary.push(url);
-      else preferred.push(url);
+      const ep = classifyNetworkEndpoint(name, info.address, port);
+      if (!ep || seen.has(ep.url)) continue;
+      seen.add(ep.url);
+      if (ep.kind !== "lan") {
+        overlay.push(ep);
+      } else if (info.address.endsWith(".1")) {
+        // Host-only VMware/Hyper-V virtual switches commonly bind .1 on the host
+        lanGatewayLike.push(ep);
+      } else {
+        lanPrimary.push(ep);
+      }
     }
   }
-  return [...preferred, ...secondary].slice(0, 4);
+  return [...lanPrimary, ...overlay, ...lanGatewayLike].slice(0, 6);
+}
+
+function discoverLanUrls(port: number): string[] {
+  return discoverLanEndpoints(port).map((e) => e.url);
 }
 
 export class KivoCloudServer {
@@ -342,6 +388,7 @@ export class KivoCloudServer {
   private sessionMeta: Record<string, SessionCustomMeta> = {};
   private memory?: MemoryDocument;
   private companion?: CompanionContext;
+  private prompts?: PromptLibraryDocument;
   private adminPasswordHash?: string;
   private sessionSecret: string;
   private requirePairing = false;
@@ -419,6 +466,7 @@ export class KivoCloudServer {
         : {};
     this.memory = sanitizeDocument(saved.preferences?.memory);
     this.companion = saved.preferences?.companion ? sanitizeCompanionContext(saved.preferences.companion) : undefined;
+    this.prompts = saved.preferences?.prompts ? sanitizePromptLibrary(saved.preferences.prompts) : undefined;
     this.sessionSecret = saved.auth?.sessionSecret || crypto.randomBytes(32).toString("hex");
     const envAdminPwd = options.adminPassword ?? process.env.KIVO_ADMIN_PASSWORD;
     this.adminPasswordHash = saved.auth?.adminPasswordHash ?? (envAdminPwd ? hashPassword(envAdminPwd) : undefined);
@@ -529,6 +577,7 @@ export class KivoCloudServer {
           sessionMeta: this.sessionMeta,
           ...(this.memory ? { memory: this.memory } : {}),
           ...(this.companion ? { companion: this.companion } : {}),
+          ...(this.prompts ? { prompts: this.prompts } : {}),
         },
         auth: {
           adminPasswordHash: this.adminPasswordHash,
@@ -557,7 +606,7 @@ export class KivoCloudServer {
     return { host: this.host, port: this.port };
   }
 
-  private lanHints?: { port: number; at: number; urls: string[] };
+  private lanHints?: { port: number; at: number; endpoints: LanEndpoint[] };
 
   // Interface discovery is synchronous and can dominate bursts of status updates.
   // Never cache task, connection, approval or pairing state with the addresses.
@@ -565,22 +614,26 @@ export class KivoCloudServer {
     return !!(this.adminPasswordHash || this.consoleToken) && !!(this.authToken || this.requirePairing);
   }
 
-  private getLanUrls(refresh = false): string[] {
+  private getLanEndpoints(refresh = false): LanEndpoint[] {
     if (this.managed && (this.host === "127.0.0.1" || !this.lanProtected())) return [];
     const { port } = this.getAddress();
     const now = Date.now();
     const cached = this.lanHints;
     if (!refresh && cached?.port === port && now >= cached.at && now - cached.at < 2000) {
-      return [...cached.urls];
+      return [...cached.endpoints];
     }
-    let urls: string[];
+    let endpoints: LanEndpoint[];
     try {
-      urls = discoverLanUrls(port);
+      endpoints = discoverLanEndpoints(port);
     } catch {
-      urls = [];
+      endpoints = [];
     }
-    this.lanHints = { port, at: now, urls };
-    return [...urls];
+    this.lanHints = { port, at: now, endpoints };
+    return [...endpoints];
+  }
+
+  private getLanUrls(refresh = false): string[] {
+    return this.getLanEndpoints(refresh).map((e) => e.url);
   }
 
   getClusterSnapshot() {
@@ -638,6 +691,7 @@ export class KivoCloudServer {
         requiresConsoleToken: Boolean(this.consoleToken),
         uiHosted: Boolean(this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)),
         lanUrls: this.getLanUrls(),
+        lanEndpoints: this.getLanEndpoints(),
         localOnly: this.managed && (this.host === '127.0.0.1' || !this.lanProtected()),
       },
       authInfo: {
@@ -658,6 +712,7 @@ export class KivoCloudServer {
         sessionMeta: this.sessionMeta,
         ...(this.memory ? { memory: this.memory } : {}),
         ...(this.companion ? { companion: this.companion } : {}),
+        ...(this.prompts ? { prompts: this.prompts } : {}),
       },
       hives: this.hiveManager.listHives(),
       alertsConfigured: {
@@ -2491,6 +2546,7 @@ export class KivoCloudServer {
             sessionMeta?: Record<string, SessionCustomMeta>;
             memory?: unknown;
             companion?: unknown;
+            prompts?: unknown;
           };
           if (Array.isArray(body.hiddenAgents)) {
             this.hiddenAgents = [
@@ -2502,6 +2558,9 @@ export class KivoCloudServer {
           }
           if (body.companion && typeof body.companion === "object" && !Array.isArray(body.companion)) {
             this.companion = mergeCompanionContext(this.companion, body.companion as Partial<CompanionContext>);
+          }
+          if (body.prompts && typeof body.prompts === "object" && !Array.isArray(body.prompts)) {
+            this.prompts = mergePromptLibrary(this.prompts, sanitizePromptLibrary(body.prompts as Partial<PromptLibraryDocument>));
           }
           if (body.sessionMeta && typeof body.sessionMeta === "object" && !Array.isArray(body.sessionMeta)) {
             const clean: Record<string, SessionCustomMeta> = {};
@@ -2517,7 +2576,14 @@ export class KivoCloudServer {
           }
           await this.persistConfig();
           this.broadcastCluster();
-          sendJson(res, 200, { ok: true, hiddenAgents: this.hiddenAgents, sessionMeta: this.sessionMeta, memory: this.memory, companion: this.companion });
+          sendJson(res, 200, {
+            ok: true,
+            hiddenAgents: this.hiddenAgents,
+            sessionMeta: this.sessionMeta,
+            memory: this.memory,
+            companion: this.companion,
+            prompts: this.prompts,
+          });
           return;
         }
 
@@ -2526,7 +2592,8 @@ export class KivoCloudServer {
           const expiresAtMs = Date.now() + 5 * 60 * 1000;
           this.pairingCodes.clear();
           this.pairingCodes.set(code, { code, expiresAtMs, used: false });
-          const lanUrls = this.getLanUrls(true);
+          const lanEndpoints = this.getLanEndpoints(true);
+          const lanUrls = lanEndpoints.map((e) => e.url);
           this.broadcastCluster();
           sendJson(res, 200, {
             ok: true,
@@ -2534,6 +2601,7 @@ export class KivoCloudServer {
             expiresAt: new Date(expiresAtMs).toISOString(),
             ttlSec: 300,
             lanUrls,
+            lanEndpoints,
           });
           return;
         }
@@ -3461,7 +3529,7 @@ export class KivoCloudServer {
             this.nodes.set(boundNodeId, { ...msg.node, online: true });
             this.usage.capture(boundNodeId,msg.node.sessions);
             usageEnabled=!!(this.configFilePath&&msg.usageProtocol===1&&(isLoopbackAddress(remoteAddr)||tokenMatchesDevice||tokenMatchesShared));
-            if(usageEnabled)ws.send(JSON.stringify({type:"usage_ready",antigravity:true} satisfies WireMessage));
+            if(usageEnabled)ws.send(JSON.stringify({type:"usage_ready",antigravity:true,claude:true} satisfies WireMessage));
             this.observeApprovals(boundNodeId);
             if (
               this.policy.mode &&

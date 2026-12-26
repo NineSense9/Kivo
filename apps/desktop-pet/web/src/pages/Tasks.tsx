@@ -10,6 +10,7 @@ import {
   Monitor,
   Plus,
   RefreshCw,
+  Sparkles,
   Square,
   WifiOff,
   ShieldCheck,
@@ -421,6 +422,12 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
         >
           <RefreshCw />
         </button>
+        {!standalone && (
+          <button className="btn sm" onClick={() => navigate("/pilot")} title="按项目别名与空闲设备智能推荐派发目标">
+            <Sparkles size={14} />
+            智能调度
+          </button>
+        )}
         {!standalone && (
           <button className="btn sm" onClick={() => navigate("/hive")}>
             <Hexagon size={14} />

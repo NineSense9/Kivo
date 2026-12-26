@@ -7,6 +7,8 @@ import {
   Link2,
   Lock,
   LockOpen,
+  Globe2,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Wifi,
@@ -15,11 +17,30 @@ import {
 import { DeviceFleet } from "../components/DeviceFleet";
 import { Switch, useToast } from "../components/ui";
 import { fmtClock } from "../lib/format";
+import { hashQuery } from "../lib/router";
+import { encodeQrMatrix, encodeQrSvgPath } from "../lib/qrcode";
 import { useKivo } from "../lib/store";
 
 function formatCode(code: string): string {
   const digits = code.replace(/\D/g, "");
   return digits.length === 6 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : code;
+}
+
+export function parseCombinedPairingText(text: string): { url?: string; code?: string } {
+  const raw = String(text ?? "").trim();
+  if (!raw) return {};
+  const urlMatch = raw.match(/https?:\/\/[^\s"'<>]+/i);
+  let url = urlMatch ? urlMatch[0].replace(/\/+$/, "") : undefined;
+  let codeFromUrl: string | undefined;
+  if (url) {
+    const qMatch = url.match(/[?&]pair=(\d{6})\b/);
+    if (qMatch) codeFromUrl = qMatch[1];
+    url = url.replace(/\/?#\/\?pair=\d{6}.*$/i, "").replace(/\?pair=\d{6}.*$/i, "").replace(/\/+$/, "");
+  }
+  const withoutUrl = urlMatch ? raw.replace(urlMatch[0], " ") : raw;
+  const codeMatch = withoutUrl.match(/(?:配对码[^\d]*)?(\d{3}[\s-]?\d{3})\b/);
+  const code = codeFromUrl ?? (codeMatch ? codeMatch[1].replace(/\D/g, "") : undefined);
+  return { ...(url ? { url } : {}), ...(code && code.length === 6 ? { code } : {}) };
 }
 
 export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:()=>void}) {
@@ -48,8 +69,22 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
   const [genBusy, setGenBusy] = useState(false);
   const [localCode, setLocalCode] = useState<{ code: string; expiresAt: string } | null>(null);
   const [pwdModalOpen, setPwdModalOpen] = useState(false);
+  const [pickedEndpointUrl, setPickedEndpointUrl] = useState("");
+  const [showQr, setShowQr] = useState(true);
 
   void tick;
+
+  useEffect(() => {
+    const qrPair = hashQuery().get("pair");
+    if (qrPair && /^\d{6}$/.test(qrPair)) {
+      setPairingPage(true);
+      setTab("code");
+      setPairCodeInput(qrPair);
+      if (/^https?:\/\//i.test(window.location.origin)) {
+        setTargetCloud((prev) => prev || window.location.origin);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     void getLocalUplink().then((u) => {
@@ -67,7 +102,24 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
     return remainSec > 0 ? { ...c, remainSec } : null;
   }, [authInfo?.activePairingCode, localCode, tick]);
 
-  const primaryLanUrl = serverInfo?.lanUrls?.[0] ?? settings.cloudUrl;
+  const endpoints = useMemo(() => {
+    if (serverInfo?.lanEndpoints?.length) return serverInfo.lanEndpoints;
+    if (serverInfo?.lanUrls?.length) {
+      return serverInfo.lanUrls.map((url) => ({
+        url,
+        kind: /:\/\/100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(url) ? ("tailscale" as const) : ("lan" as const),
+        label: /:\/\/100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(url) ? "Tailscale 异网直连" : "局域网直连",
+      }));
+    }
+    return [{ url: settings.cloudUrl, kind: "lan" as const, label: "当前主控地址" }];
+  }, [serverInfo?.lanEndpoints, serverInfo?.lanUrls, settings.cloudUrl]);
+
+  const activeEndpoint = endpoints.find((e) => e.url === pickedEndpointUrl) ?? endpoints[0];
+  const primaryLanUrl = activeEndpoint?.url ?? settings.cloudUrl;
+  const qrMatrix = useMemo(() => {
+    if (!activeCode || !showQr) return null;
+    return encodeQrMatrix(`${primaryLanUrl.replace(/\/+$/, "")}/#/?pair=${activeCode.code}`);
+  }, [activeCode, primaryLanUrl, showQr]);
   const wsEndpoint = `${primaryLanUrl.replace(/^http/, "ws").replace(/\/+$/, "")}/ws/node`;
   const tokenLineWin = pairToken.trim() ? `\n$env:KIVO_CLOUD_TOKEN="${pairToken.trim()}"` : "";
   const tokenLineUnix = pairToken.trim() ? ` \\\n  KIVO_CLOUD_TOKEN="${pairToken.trim()}"` : "";
@@ -186,12 +238,60 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
               hasPairing?<button className="btn sm primary" onClick={()=>navigate("/deliveries")}>前往后台管理</button>:
               <small>打开下方「仅允许已配对设备接入」开关。</small>}
           </section>}
+          {!serverInfo?.localOnly && endpoints.length > 1 && (
+            <div className="stack" style={{ gap: 6 }}>
+              <div className="dim" style={{ fontSize: 11.5 }}>选择连接通道（同一 Wi-Fi 选局域网，跨网/寝室外选 Tailscale 或 ZeroTier）</div>
+              <div className="hstack" style={{ gap: 6, flexWrap: "wrap" }}>
+                {endpoints.map((ep) => (
+                  <button
+                    key={ep.url}
+                    type="button"
+                    className={`btn sm${ep.url === primaryLanUrl ? " primary" : ""}`}
+                    onClick={() => setPickedEndpointUrl(ep.url)}
+                    title={ep.label}
+                  >
+                    {ep.kind === "lan" ? <Wifi style={{ width: 13, height: 13 }} /> : <Globe2 style={{ width: 13, height: 13 }} />}
+                    <span>{ep.kind === "tailscale" ? "Tailscale" : ep.kind === "zerotier" ? "ZeroTier" : "局域网"}</span>
+                    <span className="mono" style={{ opacity: 0.85, fontSize: 11.5 }}>{ep.url.replace(/^https?:\/\//, "")}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {!serverInfo?.localOnly && activeCode ? (
-            <div className="pair-code-box">
-              <div>
-                <div className="dim" style={{ fontSize: 11, marginBottom: 2 }}>6 位一次性配对码 · {fmtClock(activeCode.remainSec)} 后失效</div>
+            <div className="pair-code-box" style={{ alignItems: "center", gap: 14 }}>
+              {qrMatrix && (
+                <div
+                  style={{
+                    padding: 8,
+                    borderRadius: 10,
+                    background: "#ffffff",
+                    border: "1px solid rgba(148,163,184,0.28)",
+                    flexShrink: 0,
+                    lineHeight: 0,
+                  }}
+                  title="手机或副机扫码打开配对入口"
+                >
+                  <svg
+                    width={92}
+                    height={92}
+                    viewBox={`-2 -2 ${qrMatrix.length + 4} ${qrMatrix.length + 4}`}
+                    role="img"
+                    aria-label="设备配对二维码"
+                  >
+                    <rect x={-2} y={-2} width={qrMatrix.length + 4} height={qrMatrix.length + 4} fill="#ffffff" />
+                    <path d={encodeQrSvgPath(qrMatrix)} fill="#0f172a" />
+                  </svg>
+                </div>
+              )}
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div className="dim" style={{ fontSize: 11, marginBottom: 2 }}>
+                  6 位一次性配对码 · {fmtClock(activeCode.remainSec)} 后失效 · {activeEndpoint?.label ?? "直连"}
+                </div>
                 <div className="pair-code-digits mono">{formatCode(activeCode.code)}</div>
-                <div className="dim mono" style={{ fontSize: 11.5, marginTop: 4 }}>主控地址：{primaryLanUrl}</div>
+                <div className="dim mono truncate" style={{ fontSize: 11.5, marginTop: 4 }} title={primaryLanUrl}>
+                  主控地址：{primaryLanUrl}
+                </div>
               </div>
               <div className="stack" style={{ gap: 6 }}>
                 <button
@@ -199,16 +299,26 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
                   onClick={() => {
                     const txt = `主控地址：${primaryLanUrl}\n配对码：${activeCode.code}`;
                     void navigator.clipboard?.writeText(txt);
-                    showToast("已复制地址与配对码");
+                    showToast("已复制地址与配对码（在副机任意输入框直接粘贴即可自动拆分）");
                   }}
                 >
                   <Copy />
                   复制
                 </button>
-                <button className="btn sm ghost" disabled={genBusy} onClick={() => void onGenerateCode()}>
-                  <RefreshCw />
-                  换一个
-                </button>
+                <div className="hstack" style={{ gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn sm ghost"
+                    title={showQr ? "收起二维码" : "显示扫码二维码"}
+                    onClick={() => setShowQr((v) => !v)}
+                  >
+                    <QrCode />
+                  </button>
+                  <button className="btn sm ghost" disabled={genBusy} onClick={() => void onGenerateCode()}>
+                    <RefreshCw />
+                    换码
+                  </button>
+                </div>
               </div>
             </div>
           ) : (
@@ -261,9 +371,29 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
               <div className="grid g-2" style={{ gap: 8 }}>
                 <input
                   className="input mono"
-                  placeholder="主控地址与端口"
+                  placeholder="主控地址（支持直接粘贴整段配对文本）"
                   value={targetCloud}
-                  onChange={(e) => setTargetCloud(e.target.value)}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v.includes("\n") || v.includes("配对码") || v.includes("?pair=")) {
+                      const parsed = parseCombinedPairingText(v);
+                      if (parsed.url) setTargetCloud(parsed.url);
+                      else setTargetCloud(v);
+                      if (parsed.code) setPairCodeInput(parsed.code);
+                      return;
+                    }
+                    setTargetCloud(v);
+                  }}
+                  onPaste={(e) => {
+                    const text = e.clipboardData?.getData("text") ?? "";
+                    const parsed = parseCombinedPairingText(text);
+                    if (parsed.url && parsed.code) {
+                      e.preventDefault();
+                      setTargetCloud(parsed.url);
+                      setPairCodeInput(parsed.code);
+                      showToast("已自动拆分填入主控地址与 6 位配对码 ✓");
+                    }
+                  }}
                 />
                 <input
                   className="input mono"
@@ -272,6 +402,16 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
                   maxLength={8}
                   value={pairCodeInput}
                   onChange={(e) => setPairCodeInput(e.target.value)}
+                  onPaste={(e) => {
+                    const text = e.clipboardData?.getData("text") ?? "";
+                    const parsed = parseCombinedPairingText(text);
+                    if (parsed.url && parsed.code) {
+                      e.preventDefault();
+                      setTargetCloud(parsed.url);
+                      setPairCodeInput(parsed.code);
+                      showToast("已自动拆分填入主控地址与 6 位配对码 ✓");
+                    }
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void doPairByCode();
                   }}

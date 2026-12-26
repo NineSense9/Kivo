@@ -1,5 +1,6 @@
 import { useId, useMemo } from "react";
 import type { BotBody } from "../KivoBot";
+import { LIVE_BOT_VARIANT } from "./PixelBot";
 import type { PixelActivity } from "./sprites";
 
 interface Props {
@@ -10,8 +11,8 @@ interface Props {
   width?: number;
   seed?: string;
   variant?: "v1" | "v2";
-  agentType?: string;
   light?: boolean;
+  reduced?: boolean;
 }
 
 interface Px {
@@ -23,19 +24,19 @@ interface Px {
   o?: number;
 }
 
-const SHELL: Record<BotBody, { hi: string; mid: string; shade: string; dark: string; visor: string }> = {
-  pearl: { hi: "#f8fafc", mid: "#dbe4f0", shade: "#9fb0c7", dark: "#5c6c84", visor: "#0d1322" },
-  obsidian: { hi: "#64748b", mid: "#3b4559", shade: "#252d3d", dark: "#141926", visor: "#070a12" },
-  mint: { hi: "#e6fff7", mid: "#b8ebdc", shade: "#73bfa9", dark: "#3f7d6c", visor: "#0b1a17" },
-  sakura: { hi: "#fff0f5", mid: "#f5c8d7", shade: "#cf8da4", dark: "#8c5167", visor: "#1e0f17" },
+const SHELL: Record<BotBody, { hi: string; mid: string; shade: string; dark: string; rim: string; visor: string }> = {
+  pearl: { hi: "#ffffff", mid: "#e6edf7", shade: "#bac7dc", dark: "#7a8ca8", rim: "#2a3752", visor: "#0d1422" },
+  obsidian: { hi: "#7889ad", mid: "#45516d", shade: "#2c3449", dark: "#191f2e", rim: "#080c14", visor: "#060911" },
+  mint: { hi: "#ffffff", mid: "#dcf6ee", shade: "#a3dac9", dark: "#5f9e8c", rim: "#153b31", visor: "#0a1c17" },
+  sakura: { hi: "#ffffff", mid: "#fbe5ed", shade: "#e6b2c2", dark: "#a86d80", rim: "#381a27", visor: "#1d0e15" },
 };
 
 const W = 48;
 const H = 42;
 
-type DeskMode = "typing" | "terminal" | "operating" | "searching" | "thinking" | "done" | "error" | "idle";
+export type DeskMode = "typing" | "terminal" | "operating" | "searching" | "thinking" | "done" | "error" | "idle";
 
-function mapMode(a: PixelActivity): DeskMode {
+export function mapSeatedMode(a: PixelActivity): DeskMode {
   switch (a) {
     case "terminal":
       return "terminal";
@@ -61,87 +62,43 @@ function mapMode(a: PixelActivity): DeskMode {
   }
 }
 
-function frameDurationMs(mode: DeskMode): number {
+function frameDurationMs(mode: DeskMode, isV2: boolean): number {
+  if (!isV2) {
+    return { typing: 190, terminal: 210, operating: 230, searching: 260, thinking: 340, done: 280, error: 240, idle: 520 }[mode];
+  }
   switch (mode) {
     case "typing":
-      return 190;
+      return 145;
     case "terminal":
-      return 210;
+      return 175;
     case "operating":
-      return 230;
+      return 185;
     case "searching":
-      return 260;
+      return 200;
     case "thinking":
-      return 340;
+      return 260;
     case "done":
-      return 280;
+      return 190;
     case "error":
-      return 240;
+      return 165;
     case "idle":
-      return 520;
+      return 360;
   }
 }
 
-function drawSeatedEyes(
-  p: (x: number, y: number, w: number, h: number, c: string, o?: number) => void,
-  mode: DeskMode,
-  f: number,
-  rx: number,
-  ry: number,
-  eyeColor: string,
-  leftOffset = 5,
-  rightOffset = 9,
-  topOffset = 4,
-) {
-  const eyeShiftY = mode === "thinking" ? -1 : mode === "terminal" && f >= 2 ? 1 : 0;
-  const eyeShiftX = mode === "searching" && f % 2 === 1 ? -1 : 0;
-  if (mode === "done") {
-    p(rx + leftOffset, ry + topOffset, 1, 1, eyeColor);
-    p(rx + leftOffset + 1, ry + topOffset - 1, 1, 1, eyeColor);
-    p(rx + leftOffset + 2, ry + topOffset, 1, 1, eyeColor);
-    p(rx + rightOffset, ry + topOffset, 1, 1, eyeColor);
-    p(rx + rightOffset + 1, ry + topOffset - 1, 1, 1, eyeColor);
-    p(rx + rightOffset + 2, ry + topOffset, 1, 1, eyeColor);
-  } else if (mode === "error") {
-    p(rx + leftOffset, ry + topOffset - 1, 1, 1, eyeColor);
-    p(rx + leftOffset + 2, ry + topOffset - 1, 1, 1, eyeColor);
-    p(rx + leftOffset + 1, ry + topOffset, 1, 1, eyeColor);
-    p(rx + leftOffset, ry + topOffset + 1, 1, 1, eyeColor);
-    p(rx + leftOffset + 2, ry + topOffset + 1, 1, 1, eyeColor);
-    p(rx + rightOffset, ry + topOffset - 1, 1, 1, eyeColor);
-    p(rx + rightOffset + 2, ry + topOffset - 1, 1, 1, eyeColor);
-    p(rx + rightOffset + 1, ry + topOffset, 1, 1, eyeColor);
-    p(rx + rightOffset, ry + topOffset + 1, 1, 1, eyeColor);
-    p(rx + rightOffset + 2, ry + topOffset + 1, 1, 1, eyeColor);
-    p(rx + 1, ry + 2 + (f % 3), 1, 2, "#38bdf8");
-  } else if (mode === "idle") {
-    p(rx + leftOffset, ry + topOffset + 1, 2, 1, "#94a3b8");
-    p(rx + rightOffset, ry + topOffset + 1, 2, 1, "#94a3b8");
-    if (f % 2 === 0) p(rx + 12, ry - 3, 2, 1, "#94a3b8", 0.7);
-    if (f % 2 === 1) p(rx + 14, ry - 5, 2, 1, "#94a3b8", 0.5);
-  } else {
-    const blink = mode === "thinking" && f === 3;
-    if (blink) {
-      p(rx + leftOffset, ry + topOffset + 1, 2, 1, eyeColor);
-      p(rx + rightOffset, ry + topOffset + 1, 2, 1, eyeColor);
-    } else {
-      p(rx + leftOffset + eyeShiftX, ry + topOffset + eyeShiftY, 2, 2, eyeColor);
-      p(rx + rightOffset + eyeShiftX, ry + topOffset + eyeShiftY, 2, 2, eyeColor);
-      p(rx + leftOffset + 1 + eyeShiftX, ry + topOffset + eyeShiftY, 1, 1, "#ffffff", 0.8);
-      p(rx + rightOffset + 1 + eyeShiftX, ry + topOffset + eyeShiftY, 1, 1, "#ffffff", 0.8);
-    }
-  }
-}
-
-/** Build one 48x42 pixel-art frame of a subagent robot seated at its workstation. */
-function buildFrame(
+/**
+ * Build one 48x42 pixel-art frame of a unified subagent robot seated at its workstation.
+ * v1: 4 frames per mode.
+ * v2: 8 distinct frames per mode (S3: idle coffee-sip & chair swivel, done 360° chair spin cheer,
+ *     error hands-on-head panic, unified 3-tier shading + diagonal visor reflection + worker ID badge).
+ */
+export function buildSeatedFrame(
   mode: DeskMode,
   f: number,
   body: BotBody,
   accent: string,
   seatIndex: number,
   variant: "v1" | "v2" = "v1",
-  agentType = "",
   light = false,
 ): Px[] {
   const s = SHELL[body];
@@ -150,7 +107,7 @@ function buildFrame(
     r.push(o !== undefined ? { x, y, w, h, c, o } : { x, y, w, h, c });
   };
 
-  const isV2 = variant === "v2" && ["codex", "antigravity", "claude-code", "dsh", "workbuddy"].includes(agentType);
+  const isV2 = variant === "v2";
   const active = mode !== "idle";
   const screenGlow =
     mode === "error"
@@ -165,7 +122,6 @@ function buildFrame(
               ? "#38bdf8"
               : accent;
 
-  // Theme-adaptive furniture palette (crisp birch/slate studio in light mode, deep obsidian studio in dark mode)
   const furn = light
     ? {
         shadowOp: 0.14,
@@ -209,273 +165,229 @@ function buildFrame(
       };
 
   // Floor contact shadow
-  p(3, 39, 15, 2, "#000000", furn.shadowOp);
+  p(4, 39, 14, 2, "#000000", furn.shadowOp);
   p(19, 39, 27, 2, "#000000", furn.shadowOp);
 
-  const leanBack = mode === "thinking" ? -1 : mode === "error" && f % 2 === 1 ? -1 : 0;
+  // Chair swivel & posture state for 8-frame v2 animations!
+  // In v2 done: frames 2..5 perform a full joyful swivel in the chair (facing viewer at f=3,4)!
+  // In v2 idle: frames 4..6 swivel slightly & take a sip of coffee!
+  const chairSpinFront = isV2 && mode === "done" && (f === 3 || f === 4);
+  const chairSpinSide = isV2 && ((mode === "done" && (f === 2 || f === 5)) || (mode === "idle" && (f === 2 || f === 3)));
+  const sippingCoffee = isV2 && mode === "idle" && (f === 5 || f === 6);
+
+  const leanBack =
+    mode === "thinking"
+      ? f >= 2 && f <= 5
+        ? -1
+        : 0
+      : mode === "error"
+        ? f === 0
+          ? -1
+          : f % 2 === 1
+            ? -1
+            : 0
+        : sippingCoffee
+          ? -1
+          : 0;
   const chairX = 5 + leanBack;
-  const bob = mode === "done" && f % 2 === 1 ? -1 : mode === "typing" && f === 2 ? 1 : 0;
+
+  // ---- 1. Ergonomic Swivel Chair ----
+  if (chairSpinFront) {
+    // Chair backrest visible directly behind centered spinning robot!
+    p(chairX + 1, 15, 10, 13, furn.chairBack);
+    p(chairX + 2, 16, 8, 11, furn.chairHi);
+  } else {
+    const backW = chairSpinSide ? 4 : 3;
+    p(chairX, isV2 ? 15 : 17, backW, isV2 ? 14 : 12, furn.chairBack);
+    p(chairX + 1, isV2 ? 16 : 18, backW - 1, isV2 ? 12 : 10, furn.chairHi);
+  }
+  p(chairX + 1, 28, 11, 3, furn.chairSeat);
+  p(chairX + 2, 28, 9, 1, furn.chairHi);
+  p(chairX + 5, 31, 2, 6, furn.stem);
+  p(chairX + 2, 37, 8, 1, furn.chairHi);
+  const wheelShift = isV2 && (mode === "done" || chairSpinSide) ? f % 2 : 0;
+  p(chairX + 2 + wheelShift, 38, 2, 2, furn.wheel);
+  p(chairX + 8 - wheelShift, 38, 2, 2, furn.wheel);
+
+  // ---- 2. Seated Robot Torso & Legs ----
+  const bob =
+    mode === "done"
+      ? [0, 1, -1, -2, -2, -1, 0, 0][f % 8]
+      : mode === "error" && isV2
+        ? [-2, -1, 0, 0, 0, 0, 1, 0][f % 8]
+        : mode === "typing"
+          ? f === 2 || f === 6
+            ? 1
+            : 0
+          : mode === "idle" && isV2
+            ? f === 1 || f === 7
+              ? 1
+              : 0
+            : 0;
   const rx = 9 + leanBack;
   const ry = 10 + bob;
 
-  // ---- 1. Seat / Hover Pad ----
-  if (isV2 && agentType === "antigravity") {
-    // Zero-G magnetic levitation pad instead of office chair!
-    p(6, 37, 11, 2, furn.chairSeat);
-    p(7, 36, 9, 1, "#38bdf8", active ? 0.9 : 0.45);
-    p(8, 34 - (f % 2), 7, 1, "#7dd3fc", 0.45);
+  // Seated legs
+  p(rx + 3, 27, 8, 3, s.shade);
+  p(rx + 8, 29, 3, 6, s.dark);
+  p(rx + 8, 35, 4, 2, "#334155");
+
+  // Torso (3-tier shading + waist seam + worker ID badge in v2)
+  p(rx + 1, ry + 11, 9, 7, s.mid);
+  p(rx + 1, ry + 11, 2, 7, s.shade);
+  p(rx + 8, ry + 11, 2, 7, s.hi);
+  if (isV2) {
+    p(rx + 1, ry + 10, 8, 1, s.rim);
+    p(rx + 2, ry + 16, 7, 1, s.dark); // waist seam
+    // Chest worker ID badge + theme-accent chest lamp
+    p(rx + 7, ry + 12, 3, 4, "#ffffff");
+    p(rx + 7, ry + 12, 3, 1, accent);
+    p(rx + 4, ry + 13, 2, 1, active ? accent : s.dark);
   } else {
-    // High-back ergonomic studio chair
-    p(chairX, isV2 ? 14 : 17, 3, isV2 ? 15 : 12, furn.chairBack);
-    p(chairX + 1, isV2 ? 15 : 18, 2, isV2 ? 13 : 10, furn.chairHi);
-    p(chairX + 1, 28, 11, 3, furn.chairSeat);
-    p(chairX + 2, 28, 9, 1, furn.chairHi);
-    p(chairX + 5, 31, 2, 6, furn.stem);
-    p(chairX + 2, 37, 8, 1, furn.chairHi);
-    p(chairX + 2, 38, 2, 2, furn.wheel);
-    p(chairX + 8, 38, 2, 2, furn.wheel);
-  }
-
-  // ---- 2 & 3. Seated Robot (v1 Classic vs v2 Agent-Specific Silhouettes!) ----
-  let armColorHi = s.hi;
-  let armColorMid = s.mid;
-
-  if (!isV2) {
-    // Classic v1 seated robot
-    p(rx + 3, 27, 8, 3, s.shade);
-    p(rx + 8, 29, 3, 6, s.dark);
-    p(rx + 8, 35, 4, 2, "#334155");
-
-    p(rx + 1, ry + 11, 9, 7, s.mid);
-    p(rx + 1, ry + 11, 2, 7, s.shade);
-    p(rx + 9, ry + 11, 1, 7, s.hi);
     p(rx + 6, ry + 13, 2, 2, screenGlow, active ? 0.95 : 0.35);
-
-    const antX = rx + 4 + (active && f % 2 === 1 ? 1 : 0);
-    p(rx + 5, ry - 2, 1, 2, s.dark);
-    p(antX, ry - 4, 2, 2, active ? screenGlow : "#64748b");
-    if (active && f % 2 === 0) p(antX, ry - 4, 1, 1, "#ffffff", 0.7);
-
-    p(rx, ry, 12, 10, s.mid);
-    p(rx + 1, ry - 1, 10, 1, s.hi);
-    p(rx + 1, ry + 10, 10, 1, s.shade);
-    p(rx, ry + 1, 2, 8, s.shade);
-    p(rx + 2, ry, 8, 1, s.hi);
-    p(rx - 1, ry + 3, 2, 4, s.dark);
-    p(rx - 1, ry + 4, 1, 2, screenGlow, active ? 0.7 : 0.25);
-
-    p(rx + 3, ry + 2, 9, 6, s.visor);
-    if (active) p(rx + 10, ry + 2, 2, 6, screenGlow, 0.14);
-
-    const eyeColor = mode === "error" ? "#f87171" : mode === "done" ? "#34d399" : screenGlow;
-    drawSeatedEyes(p, mode, f, rx, ry, eyeColor);
-  } else if (agentType === "codex") {
-    // Codex v2: Boxy Graphite CRT Monitor Head + Wide Studio Over-Ear Headphones + Scrolling CRT Face
-    armColorHi = "#64748b";
-    armColorMid = "#334155";
-    p(rx + 3, 27, 8, 3, "#1f293a");
-    p(rx + 8, 29, 3, 6, "#0f172a");
-    p(rx + 8, 35, 5, 2, "#0f172a");
-
-    // Workstation chassis torso + worker ID badge
-    p(rx, ry + 11, 10, 7, "#323e52");
-    p(rx, ry + 11, 2, 7, "#1e293b");
-    p(rx + 7, ry + 12, 3, 4, "#f8fafc"); // Worker ID badge!
-    p(rx + 7, ry + 12, 3, 1, "#10b981");
-
-    // Studio headphone headband arch + massive side ear-cup facing viewer
-    p(rx + 1, ry - 3, 11, 2, "#0f172a");
-    p(rx + 3, ry - 3, 7, 1, "#64748b");
-    // Square sharp-edged CRT monitor head (14x12)
-    p(rx - 1, ry - 1, 14, 12, "#0f172a");
-    p(rx, ry, 12, 10, "#334155");
-    p(rx + 1, ry, 10, 1, "#64748b");
-    // Viewer-side chunky 3px studio headphone cup with emerald ring
-    p(rx - 3, ry + 2, 4, 7, "#0f172a");
-    p(rx - 2, ry + 3, 2, 5, "#10b981");
-    p(rx - 2, ry + 4, 1, 2, "#a7f3d0");
-
-    // Full-face phosphor CRT screen
-    p(rx + 3, ry + 1, 9, 8, "#04140f");
-    if (active) p(rx + 10, ry + 1, 2, 8, "#10b981", 0.25); // strong monitor bounce-light!
-    if (mode === "typing" || mode === "terminal") {
-      p(rx + 4, ry + 2, 5, 1, "#6ee7b7");
-      p(rx + 4, ry + 4, 4 + (f % 3), 1, "#10b981");
-      p(rx + 4, ry + 6, 6 - (f % 2), 1, "#a7f3d0");
-      if (f % 2 === 0) p(rx + 9, ry + 7, 2, 1, "#ffffff");
-    } else {
-      const eyeColor = mode === "error" ? "#f87171" : mode === "done" ? "#34d399" : "#6ee7b7";
-      drawSeatedEyes(p, mode, f, rx, ry, eyeColor, 5, 9, 4);
-    }
-  } else if (agentType === "antigravity") {
-    // Antigravity v2: Spherical Glass Fishbowl Space Helmet + Swept Shoulder Wing + Legless Plasma Hover!
-    const floatY = ry - 2 + (f % 2 === 0 ? 0 : -1);
-    armColorHi = "#f8fafc";
-    armColorMid = "#bfdbfe";
-
-    // Tapered legless hover-pod + plasma thruster jet above mag-lev pad!
-    p(rx + 1, floatY + 11, 9, 5, "#f8fafc");
-    p(rx + 2, floatY + 16, 7, 2, "#1e293b");
-    p(rx + 4, floatY + 18, 3, 3 + (f % 2), "#38bdf8");
-    p(rx + 5, floatY + 18, 1, 2, "#ffffff");
-    // Swept aero wing on viewer side + chest worker ID badge
-    p(rx - 3, floatY + 12, 5, 3, "#1e3a8a");
-    p(rx - 2, floatY + 13, 4, 2, "#38bdf8");
-    p(rx + 7, floatY + 12, 3, 3, "#eff6ff");
-    p(rx + 7, floatY + 12, 3, 1, "#2563eb");
-
-    // Spherical glass dome helmet (rounded 13x12 fishbowl + gold seal collar)
-    p(rx + 2, floatY - 2, 9, 1, "#1e3a8a");
-    p(rx, floatY - 1, 13, 2, "#bfdbfe");
-    p(rx - 1, floatY + 1, 15, 8, "#93c5fd");
-    p(rx, floatY + 9, 13, 1, "#60a5fa");
-    p(rx + 1, floatY + 10, 11, 2, "#fbbf24"); // gold collar ring
-    // Glass crescent highlight + inner space visor
-    p(rx + 1, floatY, 4, 2, "#ffffff");
-    p(rx, floatY + 2, 2, 3, "#ffffff");
-    p(rx + 3, floatY + 1, 10, 7, "#071226");
-    if (active) p(rx + 11, floatY + 1, 2, 7, screenGlow, 0.28);
-    // Orbiting star mote
-    p(rx - 2 + (f % 2), floatY - 3, 2, 2, "#fde047");
-
-    const eyeColor = mode === "error" ? "#f87171" : mode === "done" ? "#34d399" : "#7dd3fc";
-    drawSeatedEyes(p, mode, f, rx, floatY, eyeColor, 5, 9, 4);
-  } else if (agentType === "claude-code") {
-    // Claude Code v2: Low Wide Plump Cream Mochi Head + Swaying Terracotta Knit Scarf Tail Behind Chair!
-    const mochiY = ry + 2;
-    armColorHi = "#fff7ed";
-    armColorMid = "#fed7aa";
-
-    p(rx + 3, 28, 8, 3, "#fed7aa");
-    p(rx + 8, 30, 3, 5, "#431407");
-    p(rx + 8, 35, 4, 2, "#431407");
-
-    // Cozy cream sweater + worker ID badge
-    p(rx, mochiY + 10, 11, 6, "#fed7aa");
-    p(rx + 2, mochiY + 11, 8, 4, "#fff7ed");
-    p(rx + 8, mochiY + 12, 3, 3, "#ffffff");
-    p(rx + 8, mochiY + 12, 3, 1, "#ea580c");
-
-    // Flowing terracotta knit scarf tail streaming left over chair backrest!
-    const wave = f % 2 === 0 ? 0 : -1;
-    p(rx - 6, mochiY + 8 + wave, 6, 3, "#ea580c");
-    p(rx - 7, mochiY + 9 + wave, 2, 3, "#fb923c");
-    p(rx - 8, mochiY + 10 + wave, 1, 2, "#fed7aa"); // fringe
-
-    // Thick wrap-around terracotta knit scarf collar
-    p(rx - 1, mochiY + 8, 13, 3, "#9a3412");
-    p(rx, mochiY + 8, 12, 2, "#ea580c");
-    p(rx + 2, mochiY + 8, 1, 2, "#fed7aa");
-    p(rx + 5, mochiY + 8, 1, 2, "#fed7aa");
-    p(rx + 8, mochiY + 8, 1, 2, "#fed7aa");
-
-    // Extra-wide plump soft cream mochi head (no antenna!)
-    p(rx - 2, mochiY - 1, 15, 10, "#431407");
-    p(rx - 3, mochiY + 2, 17, 5, "#431407");
-    p(rx - 1, mochiY, 13, 8, "#fff7ed");
-    p(rx - 2, mochiY + 3, 15, 3, "#fff7ed");
-    p(rx + 2, mochiY, 6, 1, "#ffffff");
-    p(rx + 3, mochiY + 2, 10, 5, "#23120b");
-    p(rx + 1, mochiY + 5, 2, 2, "#fb923c", 0.6); // peach cheek
-    if (active) p(rx + 11, mochiY + 2, 2, 5, "#fb923c", 0.25);
-
-    const eyeColor = mode === "error" ? "#f87171" : mode === "done" ? "#34d399" : "#fb923c";
-    drawSeatedEyes(p, mode, f, rx, mochiY, eyeColor, 5, 9, 3);
-  } else if (agentType === "dsh") {
-    // DeepSeek Harness v2: Dorsal-Finned Bathysphere Diving Helmet + Circular Brass-Riveted Porthole + Bubbles
-    armColorHi = "#38bdf8";
-    armColorMid = "#123b61";
-    p(rx + 3, 27, 8, 3, "#0b2540");
-    p(rx + 8, 29, 3, 6, "#061526");
-    p(rx + 8, 35, 5, 2, "#fbbf24"); // brass diving boot toe
-
-    p(rx, ry + 11, 10, 7, "#123b61");
-    p(rx + 7, ry + 12, 3, 4, "#e0f2fe");
-    p(rx + 7, ry + 12, 3, 1, "#0284c7");
-
-    // Dorsal hydro-fin on top of helmet + side ballast tank
-    p(rx + 3, ry - 4, 4, 3, "#061526");
-    p(rx + 4, ry - 3, 3, 2, "#38bdf8");
-    p(rx - 1, ry - 1, 13, 12, "#061526");
-    p(rx, ry, 11, 10, "#123b61");
-    p(rx - 3, ry + 3, 4, 6, "#061526");
-    p(rx - 2, ry + 4, 2, 4, "#38bdf8");
-
-    // Circular brass-riveted porthole facing monitor
-    p(rx + 4, ry + 1, 8, 8, "#0284c7");
-    p(rx + 5, ry + 2, 6, 6, "#03101f");
-    p(rx + 4, ry + 1, 1, 1, "#fbbf24");
-    p(rx + 11, ry + 1, 1, 1, "#fbbf24");
-    p(rx + 4, ry + 8, 1, 1, "#fbbf24");
-    p(rx + 11, ry + 8, 1, 1, "#fbbf24");
-    if (active) p(rx + 10, ry + 2, 2, 6, "#38bdf8", 0.25);
-
-    // Rising deep-sea bubbles
-    p(rx - 2, ry - 2 - (f % 3), 1, 1, "#bae6fd");
-    p(rx - 4, ry - 5 - (f % 2), 2, 2, "#38bdf8", 0.75);
-
-    const eyeColor = mode === "error" ? "#f87171" : mode === "done" ? "#34d399" : "#7dd3fc";
-    drawSeatedEyes(p, mode, f, rx, ry, eyeColor, 6, 9, 4);
-  } else {
-    // WorkBuddy v2: Tall Swaying Twin-Leaf Sprout Crown + Chibi Big Head on Booster Cushion!
-    const chibiY = ry + 1;
-    armColorHi = "#ecfdf5";
-    armColorMid = "#86efac";
-
-    // Booster cushion on chair seat + tiny dangling chibi feet!
-    p(chairX + 2, 26, 8, 2, "#16a34a");
-    p(rx + 5, 25, 4, 3, "#064e3b");
-
-    // Compact chibi seed-pod torso + badge
-    p(rx + 2, chibiY + 10, 7, 5, "#a7f3d0");
-    p(rx + 6, chibiY + 11, 3, 3, "#ffffff");
-    p(rx + 6, chibiY + 11, 3, 1, "#22c55e");
-
-    // Tall swaying twin-leaf sprout crown above head!
-    const sway = f % 2 === 0 ? 0 : 1;
-    p(rx + 5, chibiY - 4, 2, 4, "#064e3b");
-    p(rx - 1 + sway, chibiY - 7, 6, 3, "#22c55e");
-    p(rx + sway, chibiY - 7, 3, 1, "#bbf7d0");
-    p(rx + 7 + sway, chibiY - 6, 6, 3, "#16a34a");
-    p(rx + 9 + sway, chibiY - 6, 3, 1, "#bbf7d0");
-
-    // Oversized chibi mint head
-    p(rx - 1, chibiY - 1, 14, 11, "#064e3b");
-    p(rx, chibiY, 12, 9, "#ecfdf5");
-    p(rx + 3, chibiY + 2, 9, 6, "#07261a");
-    p(rx + 1, chibiY + 6, 2, 1, "#f472b6"); // rosy cheek
-    if (active) p(rx + 10, chibiY + 2, 2, 6, "#4ade80", 0.25);
-
-    const eyeColor = mode === "error" ? "#f87171" : mode === "done" ? "#34d399" : "#4ade80";
-    drawSeatedEyes(p, mode, f, rx, chibiY, eyeColor, 5, 9, 4);
   }
 
   // Back arm
   if (mode === "done") {
     const up = f % 2 === 0 ? 0 : -1;
-    p(rx + 9, ry + 7 + up, 2, 5, armColorHi);
-    p(rx + 10, ry + 6 + up, 2, 2, armColorMid);
+    p(rx + 9, ry + 6 + up, 2, 6, s.hi);
+    p(rx + 10, ry + 5 + up, 2, 2, accent);
   } else if (mode === "error") {
-    p(rx + 9, ry + 6, 2, 5, armColorMid);
+    // Hands-on-head panic (抱头)!
+    p(rx + 10, ry + 3, 2, 8, s.mid);
+    p(rx + 9, ry + 1, 2, 3, s.hi);
   } else if (mode !== "thinking" && mode !== "idle") {
-    const tapL = mode === "typing" && (f === 0 || f === 2) ? 1 : mode === "terminal" && f === 0 ? 1 : 0;
-    p(rx + 9, ry + 12, 5, 2, armColorMid);
-    p(rx + 13, ry + 13 + tapL, 4, 2, armColorHi);
+    const tapL = mode === "typing" && f % 2 === 0 ? 1 : mode === "terminal" && f % 3 === 0 ? 1 : 0;
+    p(rx + 9, ry + 12, 5, 2, s.shade);
+    p(rx + 13, ry + 13 + tapL, 4, 2, s.mid);
   }
 
-  // Floating mood particles above head
+  // ---- 3. Unified Sleek Head & Visor ----
+  const headShakeX = isV2 && mode === "error" && f >= 2 ? (f % 2 === 0 ? -1 : 1) : isV2 && mode === "thinking" && f >= 3 && f <= 6 ? 1 : 0;
+  const headNodY = isV2 && mode === "terminal" && (f === 5 || f === 7) ? 1 : 0;
+  const hx = rx + headShakeX;
+  const hy = ry + headNodY;
+
+  // Ringed antenna + pulsing outer halo in v2
+  const antX = hx + 4 + (active && f % 2 === 1 ? 1 : 0);
+  if (isV2) {
+    p(hx + 4, hy - 1, 3, 1, s.dark); // base ring collar
+    p(hx + 5, hy - 3, 1, 2, s.dark);
+    if (active) p(antX - 1, hy - 6, 4, 4, screenGlow, f % 2 === 0 ? 0.34 : 0.18);
+    p(antX, hy - 5, 2, 2, active ? screenGlow : "#64748b");
+    if (active) p(antX, hy - 5, 1, 1, "#ffffff", 0.9);
+  } else {
+    p(hx + 5, hy - 2, 1, 2, s.dark);
+    p(antX, hy - 4, 2, 2, active ? screenGlow : "#64748b");
+    if (active && f % 2 === 0) p(antX, hy - 4, 1, 1, "#ffffff", 0.7);
+  }
+
+  // Head shell (3-tier shading + selective outline)
+  p(hx, hy, 12, 10, s.mid);
+  p(hx + 1, hy - 1, 10, 1, isV2 ? s.hi : s.hi);
+  p(hx + 1, hy + 10, 10, 1, s.shade);
+  p(hx, hy + 1, 2, 8, s.shade);
+  p(hx + 2, hy, 7, 1, s.hi);
+  if (isV2) {
+    p(hx + 2, hy + 1, 3, 2, s.hi);
+    p(hx + 1, hy + 9, 10, 1, s.shade);
+  }
+
+  // Theme-accent ear pod
+  if (!chairSpinFront) {
+    p(hx - 1, hy + 3, 2, 4, isV2 ? accent : s.dark);
+    p(hx - 1, hy + 3, 1, 1, "#ffffff", 0.65);
+  } else {
+    // Facing viewer during chair spin: symmetrical accent ears on both sides!
+    p(hx - 1, hy + 3, 2, 4, accent);
+    p(hx + 11, hy + 3, 2, 4, accent);
+  }
+
+  // Visor (centered when spinning toward viewer in done frames 3..4, 3/4 right-facing otherwise!)
+  const vx = chairSpinFront ? hx + 2 : chairSpinSide ? hx + 2 : hx + 3;
+  const vw = chairSpinFront ? 8 : 9;
+  p(vx, hy + 2, vw, 6, s.visor);
+  if (isV2) {
+    // Diagonal visor reflection streak + dynamic monitor bounce-light on face!
+    p(vx + 1, hy + 2, 2, 1, "#3b4f73");
+    p(vx + 1, hy + 3, 1, 1, "#3b4f73");
+    if (active && !chairSpinFront) {
+      p(vx + vw - 2, hy + 2, 2, 6, screenGlow, f % 2 === 0 ? 0.24 : 0.14);
+    }
+  } else if (active) {
+    p(hx + 10, hy + 2, 2, 6, screenGlow, 0.14);
+  }
+
+  // Eyes inside visor
+  const eyeColor = mode === "error" ? "#f87171" : mode === "done" ? "#34d399" : accent;
+  const eyeL = chairSpinFront ? hx + 3 : hx + 5;
+  const eyeR = chairSpinFront ? hx + 7 : hx + 9;
+  const eyeShiftY = mode === "thinking" ? -1 : mode === "terminal" && f % 4 >= 2 ? 1 : 0;
+  const eyeShiftX = mode === "searching" ? [-1, 0, 1, 0, -1, 0, 1, 0][f % 8] : 0;
+
+  if (mode === "done") {
+    p(eyeL, hy + 4, 1, 1, eyeColor);
+    p(eyeL + 1, hy + 3, 1, 1, eyeColor);
+    p(eyeL + 2, hy + 4, 1, 1, eyeColor);
+    p(eyeR, hy + 4, 1, 1, eyeColor);
+    p(eyeR + 1, hy + 3, 1, 1, eyeColor);
+    p(eyeR + 2, hy + 4, 1, 1, eyeColor);
+  } else if (mode === "error") {
+    p(eyeL, hy + 3, 1, 1, eyeColor);
+    p(eyeL + 2, hy + 3, 1, 1, eyeColor);
+    p(eyeL + 1, hy + 4, 1, 1, eyeColor);
+    p(eyeL, hy + 5, 1, 1, eyeColor);
+    p(eyeL + 2, hy + 5, 1, 1, eyeColor);
+    p(eyeR, hy + 3, 1, 1, eyeColor);
+    p(eyeR + 2, hy + 3, 1, 1, eyeColor);
+    p(eyeR + 1, hy + 4, 1, 1, eyeColor);
+    p(eyeR, hy + 5, 1, 1, eyeColor);
+    p(eyeR + 2, hy + 5, 1, 1, eyeColor);
+    p(hx + 1, hy + 2 + (f % 4), 1, 2, "#38bdf8");
+  } else if (mode === "idle") {
+    if (isV2 && f === 4) {
+      // Gentle blink before coffee sip
+      p(eyeL, hy + 5, 2, 1, accent);
+      p(eyeR, hy + 5, 2, 1, accent);
+    } else if (sippingCoffee) {
+      // Happy contented ^ ^ eyes while sipping coffee!
+      p(eyeL, hy + 5, 1, 1, accent);
+      p(eyeL + 1, hy + 4, 1, 1, accent);
+      p(eyeR, hy + 5, 1, 1, accent);
+      p(eyeR + 1, hy + 4, 1, 1, accent);
+    } else {
+      p(eyeL, hy + 4, 2, 2, isV2 ? accent : "#94a3b8", isV2 ? 0.85 : 1);
+      p(eyeR, hy + 4, 2, 2, isV2 ? accent : "#94a3b8", isV2 ? 0.85 : 1);
+      if (f % 2 === 0) p(hx + 12, hy - 3 - (f % 3), 2, 1, "#94a3b8", 0.65);
+    }
+  } else {
+    const blink = (mode === "thinking" && f === 6) || (mode === "typing" && f === 7);
+    if (blink) {
+      p(eyeL, hy + 5, 2, 1, eyeColor);
+      p(eyeR, hy + 5, 2, 1, eyeColor);
+    } else {
+      p(eyeL + eyeShiftX, hy + 4 + eyeShiftY, 2, 2, eyeColor);
+      p(eyeR + eyeShiftX, hy + 4 + eyeShiftY, 2, 2, eyeColor);
+      p(eyeL + 1 + eyeShiftX, hy + 4 + eyeShiftY, 1, 1, "#ffffff", 0.82);
+      p(eyeR + 1 + eyeShiftX, hy + 4 + eyeShiftY, 1, 1, "#ffffff", 0.82);
+    }
+  }
+
+  // Sequential 3-dot thought bubble / celebratory sparks
   if (mode === "thinking") {
-    p(rx + 12, ry - 2, 1, 1, "#c4b5fd", f === 0 ? 1 : 0.35);
-    p(rx + 14, ry - 4, 1, 1, "#c4b5fd", f === 1 ? 1 : 0.35);
-    p(rx + 16, ry - 6, 2, 2, "#c4b5fd", f >= 2 ? 0.95 : 0.3);
+    p(hx + 12, hy - 2, 1, 1, "#c4b5fd", f >= 1 ? 0.95 : 0.3);
+    p(hx + 14, hy - 4, 2, 2, "#c4b5fd", f >= 3 ? 0.95 : 0.3);
+    p(hx + 17, hy - 7, 3, 3, "#c4b5fd", f >= 5 ? 0.95 : 0.25);
+    if (f >= 5) p(hx + 18, hy - 6, 1, 1, "#ffffff");
   } else if (mode === "done") {
     const sp = f % 2 === 0 ? 0 : -1;
-    p(rx + 1, ry - 5 + sp, 1, 3, "#fde047");
-    p(rx, ry - 4 + sp, 3, 1, "#fde047");
-    p(rx + 13, ry - 3 - sp, 1, 2, "#34d399");
+    p(hx + 1, hy - 5 + sp, 1, 3, "#fde047");
+    p(hx, hy - 4 + sp, 3, 1, "#fde047");
+    p(hx + 13, hy - 3 - sp, 1, 2, "#34d399");
+    if (isV2) p(hx - 3, hy - 2 + (f % 3), 2, 1, "#60a5fa");
   }
 
-  // ---- 4. Pixel Computer Desk ----
+  // ---- 4. Workstation Desk & Under-Desk PC Tower ----
   p(37, 30, 6, 9, furn.tower);
   p(37, 30, 1, 9, furn.towerEdge);
   p(38, 31, 4, 1, furn.towerSlot);
@@ -488,12 +400,11 @@ function buildFrame(
   p(18, 27, 29, 2, furn.deskTop);
   p(18, 27, 29, 1, furn.deskEdge);
   p(18, 29, 29, 2, furn.deskApron);
-  if (active) p(20, 27, 20, 1, screenGlow, light ? 0.42 : 0.34);
+  if (active) p(20, 27, 20, 1, screenGlow, light ? 0.42 : 0.32);
 
-  // ---- 5. Glowing Pixel Monitor + Directional Light Cone onto Robot Face ----
+  // ---- 5. Glowing Monitor ----
   if (isV2 && active) {
-    // Soft ambient monitor light cone projecting toward the seated robot's face
-    p(22, 11, 5, 10, screenGlow, light ? 0.1 : 0.07);
+    p(22, 11, 5, 10, screenGlow, f % 2 === 0 ? 0.09 : 0.06);
   }
   p(34, 23, 4, 3, furn.monBase);
   p(31, 26, 10, 1, furn.monTop);
@@ -502,7 +413,7 @@ function buildFrame(
   p(27, 22, 17, 1, "#0f172a");
   p(44, 10, 1, 12, "#0f172a");
   p(28, 10, 15, 11, "#090e1a");
-  if (active) p(28, 10, 15, 11, screenGlow, 0.1);
+  if (active) p(28, 10, 15, 11, screenGlow, 0.09);
 
   if (mode === "typing") {
     const scroll = f % 2;
@@ -511,15 +422,15 @@ function buildFrame(
     p(30, 13 - scroll, 8, 1, "#93c5fd");
     p(30, 15 - scroll, 6, 1, "#c4b5fd");
     p(30, 17 - scroll, 9, 1, "#5eead4", 0.85);
-    const lineLen = 3 + ((f * 2) % 7);
+    const lineLen = 2 + ((f * 2) % 9);
     p(29, 19, lineLen, 1, "#e2e8f0");
     p(29 + lineLen, 19, 1, 1, f % 2 === 0 ? "#ffffff" : screenGlow);
   } else if (mode === "terminal") {
     p(29, 11, 2, 1, "#4ade80");
     p(32, 11, 7, 1, "#cbd5e1");
-    p(29, 13, 10, 1, "#4ade80", f >= 1 ? 0.8 : 0.4);
+    p(29, 13, 6 + (f % 5), 1, "#4ade80", 0.85);
     p(29, 15, 8, 1, "#94a3b8", f >= 2 ? 0.9 : 0.45);
-    p(29, 17, 11, 1, "#4ade80", f === 3 ? 0.95 : 0.35);
+    p(29, 17, 5 + ((f * 2) % 7), 1, "#4ade80", 0.9);
     p(29, 19, 2, 1, "#4ade80");
     if (f % 2 === 0) p(32, 19, 2, 1, "#4ade80");
   } else if (mode === "operating") {
@@ -530,31 +441,31 @@ function buildFrame(
     p(29, 13, 6, 6, screenGlow, 0.45);
     p(36, 13, 6, 2, "#94a3b8", 0.7);
     p(36, 16, 5, 2, "#64748b", 0.7);
-    const cx = 31 + (f % 3) * 3;
+    const cx = 30 + (f % 4) * 3;
     const cy = 14 + (f % 2) * 3;
     p(cx, cy, 2, 2, "#ffffff");
   } else if (mode === "searching") {
     p(29, 11, 13, 2, "#1e293b");
     p(30, 11, 6, 1, "#38bdf8");
-    const scanY = 14 + (f % 4) * 2;
+    const scanY = 13 + (f % 7);
     p(29, Math.min(19, scanY), 13, 1, "#38bdf8", 0.9);
     p(29, 15, 8, 1, "#475569");
     p(29, 17, 10, 1, "#475569");
   } else if (mode === "thinking") {
-    p(31, 15, 2, 2, "#c4b5fd", f === 0 ? 1 : 0.3);
-    p(35, 15, 2, 2, "#c4b5fd", f === 1 ? 1 : 0.3);
-    p(39, 15, 2, 2, "#c4b5fd", f >= 2 ? 1 : 0.3);
+    p(31, 15, 2, 2, "#c4b5fd", f % 4 >= 1 ? 1 : 0.3);
+    p(35, 15, 2, 2, "#c4b5fd", f % 4 >= 2 ? 1 : 0.3);
+    p(39, 15, 2, 2, "#c4b5fd", f % 4 >= 3 ? 1 : 0.3);
   } else if (mode === "done") {
     p(32, 16, 2, 2, "#34d399");
     p(34, 17, 2, 2, "#34d399");
     p(36, 15, 2, 2, "#34d399");
     p(38, 13, 2, 2, "#34d399");
   } else if (mode === "error") {
-    p(28, 10, 15, 11, "#f87171", f % 2 === 0 ? 0.22 : 0.1);
+    p(28, 10, 15, 11, "#f87171", f % 2 === 0 ? 0.24 : 0.1);
     p(35, 12, 2, 5, "#f87171");
     p(35, 18, 2, 2, "#f87171");
   } else {
-    p(30 + f * 3, 15, 2, 1, "#475569", 0.7);
+    p(29 + ((f * 2) % 11), 15, 2, 1, "#475569", 0.75);
   }
   p(42, 21, 1, 1, active ? screenGlow : "#64748b");
 
@@ -562,39 +473,49 @@ function buildFrame(
   p(19, 26, 8, 1, furn.kbBase);
   p(20, 25, 6, 1, furn.kbKeys);
   if (mode === "typing" || mode === "terminal") {
-    p(20 + ((f * 2) % 5), 25, 2, 1, screenGlow, 0.9);
+    p(20 + (f % 5), 25, 2, 1, screenGlow, 0.9);
   }
-  const mouseShift = mode === "operating" || mode === "searching" ? (f % 2 === 0 ? 0 : 1) : 0;
+  const mouseShift = mode === "operating" || mode === "searching" ? f % 2 : 0;
   p(27 + mouseShift, 26, 2, 1, "#94a3b8");
 
   if (mode === "done") {
     const up = f % 2 === 0 ? -1 : 0;
-    p(rx + 2, ry + 7 + up, 2, 5, armColorHi);
-    p(rx + 1, ry + 5 + up, 2, 2, armColorMid);
+    p(rx + 1, ry + 6 + up, 2, 6, s.hi);
+    p(rx, ry + 4 + up, 2, 2, accent);
   } else if (mode === "error") {
-    p(rx + 2, ry + 5, 2, 6, armColorHi);
+    // Viewer-side arm gripping head in panic (抱头)!
+    p(rx, ry + 3, 2, 9, s.hi);
+    p(rx + 1, ry + 1, 2, 3, s.mid);
   } else if (mode === "thinking") {
-    p(rx + 4, ry + 11, 2, 3, armColorHi);
-    p(rx + 6, ry + 9, 2, 3, armColorHi);
+    p(rx + 4, ry + 11, 2, 3, s.hi);
+    p(rx + 6, ry + 9, 2, 3, s.hi);
+  } else if (sippingCoffee) {
+    // Holding steaming coffee mug right up to visor for a sip!
+    p(rx + 5, ry + 10, 5, 2, s.hi);
+    p(rx + 10, ry + 6, 3, 3, "#e2e8f0");
+    p(rx + 13, ry + 7, 1, 1, "#cbd5e1");
+    p(rx + 11, ry + 4 - (f % 2), 1, 2, "#94a3b8", 0.75);
   } else if (mode === "idle") {
-    p(rx + 4, ry + 13, 3, 4, armColorHi);
+    p(rx + 4, ry + 13, 3 + (f % 2), 4, s.hi);
   } else if (mode === "operating" || mode === "searching") {
-    p(rx + 5, ry + 13, 6, 2, armColorHi);
-    p(rx + 10, ry + 14, 7 + mouseShift, 2, armColorHi);
-    p(rx + 16 + mouseShift, ry + 15, 2, 1, armColorMid);
+    p(rx + 5, ry + 13, 6, 2, s.hi);
+    p(rx + 10, ry + 14, 7 + mouseShift, 2, s.hi);
+    p(rx + 16 + mouseShift, ry + 15, 2, 1, s.mid);
   } else {
-    const tapR = f === 1 || f === 3 ? 1 : 0;
-    p(rx + 5, ry + 13, 6, 2, armColorHi);
-    p(rx + 10, ry + 14 + tapR, 5, 2, armColorHi);
-    if (f === 1 || f === 2) p(22 + (f % 3), 23, 1, 1, "#ffffff", 0.7);
+    const tapR = f % 2 === 1 ? 1 : 0;
+    p(rx + 5, ry + 13, 6, 2, s.hi);
+    p(rx + 10, ry + 14 + tapR, 5, 2, s.hi);
+    if (f % 3 === 1) p(22 + (f % 3), 23, 1, 1, "#ffffff", 0.75);
   }
 
-  // ---- 7. Desk personality accessory ----
+  // ---- 7. Desk personality accessory (mug moves to hand when sippingCoffee!) ----
   const prop = seatIndex % 5;
   if (prop === 0) {
-    p(42, 24, 3, 3, "#e2e8f0");
-    p(45, 25, 1, 1, "#cbd5e1");
-    if (active) p(43, 21 + (f % 2), 1, 2, "#94a3b8", 0.65);
+    if (!sippingCoffee) {
+      p(42, 24, 3, 3, "#e2e8f0");
+      p(45, 25, 1, 1, "#cbd5e1");
+      p(43, 21 + (f % 2), 1, 2, "#94a3b8", 0.65);
+    }
   } else if (prop === 1) {
     p(42, 25, 4, 2, "#c2410c");
     p(43, 23, 2, 2, "#34d399");
@@ -617,23 +538,6 @@ function buildFrame(
   return r;
 }
 
-/** Sample seated subagent character silhouette mask (x in [0..21], y in [0..38]) for automated distinctness tests. */
-export function sampleSeatedSilhouette(variant: "v1" | "v2", agentType: string): Set<number> {
-  const rects = buildFrame("typing", 0, "pearl", "#60a5fa", 0, variant, agentType, false);
-  const mask = new Set<number>();
-  for (const r of rects) {
-    if (r.o !== undefined && r.o < 0.35) continue;
-    for (let dy = 0; dy < r.h; dy++) {
-      for (let dx = 0; dx < r.w; dx++) {
-        const x = r.x + dx;
-        const y = r.y + dy;
-        if (x >= 0 && x <= 21 && y >= 0 && y < 39) mask.add(y * W + x);
-      }
-    }
-  }
-  return mask;
-}
-
 export function SeatedDeskBot({
   activity,
   accent = "#60a5fa",
@@ -641,26 +545,32 @@ export function SeatedDeskBot({
   seatIndex = 0,
   width = 144,
   seed = "",
-  variant = "v1",
-  agentType = "",
+  variant = LIVE_BOT_VARIANT,
   light = false,
+  reduced,
 }: Props) {
   const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
-  const mode = mapMode(activity);
-  const frameMs = frameDurationMs(mode);
-  const frameCount = 4;
+  const isV2 = variant === "v2";
+  const isReduced =
+    reduced ??
+    ((typeof document !== "undefined" && document.documentElement.dataset.reduced === "true") ||
+      (typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches)));
+
+  const mode = mapSeatedMode(activity);
+  const frameMs = frameDurationMs(mode, isV2);
+  const frameCount = isReduced ? 1 : isV2 ? 8 : 4;
   const totalMs = frameMs * frameCount;
 
   const frames = useMemo(
-    () => Array.from({ length: frameCount }, (_, i) => buildFrame(mode, i, body, accent, seatIndex, variant, agentType, light)),
-    [mode, body, accent, seatIndex, variant, agentType, light],
+    () => Array.from({ length: frameCount }, (_, i) => buildSeatedFrame(mode, i, body, accent, seatIndex, variant, light)),
+    [mode, frameCount, body, accent, seatIndex, variant, light],
   );
 
   let hash = 0;
   for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) | 0;
-  const delayMs = -totalMs - Math.abs(hash % totalMs);
-
+  const delayMs = -totalMs - Math.abs(hash % Math.max(1, totalMs));
   const height = Math.round((width * H) / W);
+  const pct = (100 / frameCount).toFixed(3);
 
   return (
     <svg
@@ -670,21 +580,25 @@ export function SeatedDeskBot({
       viewBox={`0 0 ${W} ${H}`}
       shapeRendering="crispEdges"
       role="img"
-      aria-label={`Seated subagent ${agentType || mode}`}
+      aria-label={`Seated subagent ${mode}`}
     >
-      <style>{`
-        @keyframes sdb-${uid} {
-          0%, 24.99% { visibility: visible; }
-          25%, 100% { visibility: hidden; }
-        }
-      `}</style>
+      {frameCount > 1 && (
+        <style>{`
+          @keyframes sdb-${uid} {
+            0%, ${Number(pct) - 0.01}% { visibility: visible; }
+            ${pct}%, 100% { visibility: hidden; }
+          }
+        `}</style>
+      )}
       {frames.map((rects, i) => (
         <g
           key={i}
           className="pxf"
-          style={{
-            animation: `sdb-${uid} ${totalMs}ms step-end ${delayMs + i * frameMs}ms infinite`,
-          }}
+          style={
+            frameCount > 1
+              ? { animation: `sdb-${uid} ${totalMs}ms step-end ${delayMs + i * frameMs}ms infinite` }
+              : { visibility: "visible" }
+          }
         >
           {rects.map((px, j) => (
             <rect key={j} x={px.x} y={px.y} width={px.w} height={px.h} fill={px.c} fillOpacity={px.o} />

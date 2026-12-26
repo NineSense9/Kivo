@@ -16,6 +16,7 @@ import {
 } from "lmfpd-sdk";
 
 const execFileAsync = promisify(execFile);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type ProbeAgentType = "codex" | "claude-code" | "antigravity";
 export type ProbeMode = "capability" | "fingerprint" | "full";
@@ -29,6 +30,7 @@ export interface SingleTurnProbeResult {
   outputTokens?: number;
   thinkingTokens?: number;
   reportedModel?: string;
+  conversationId?: string;
 }
 
 export type ProbeTurnRunner = (input: {
@@ -37,7 +39,33 @@ export type ProbeTurnRunner = (input: {
   model?: string;
   effort?: ProbeEffort;
   timeoutMs?: number;
+  upstreamNoResponseMs?: number;
+  signal?: AbortSignal;
+  onConversationId?: (conversationId: string) => void;
+  onReportedModel?: (model: string) => void;
 }) => Promise<SingleTurnProbeResult>;
+
+export interface ProbeSessionCleanupItem {
+  conversationId: string;
+  adapterType: ProbeAgentType;
+  status: "cleaned" | "not_needed" | "failed";
+  verifiedAt?: string;
+  error?: string;
+}
+
+export interface ProbeCleanupSummary {
+  items: ProbeSessionCleanupItem[];
+  allClean: boolean;
+  cleanedCount: number;
+  failedCount: number;
+  lastCheckedAt: string;
+}
+
+export type ProbeCleanupHandler = (input: {
+  adapterType: ProbeAgentType;
+  conversationIds: string[];
+  preSessionCount?: number;
+}) => Promise<ProbeCleanupSummary>;
 
 export interface CapabilityCaseResult {
   id: string;
@@ -46,8 +74,11 @@ export interface CapabilityCaseResult {
   detail: string;
   firstTokenMs: number;
   totalMs: number;
+  inputTokens?: number;
   outputTokens?: number;
   thinkingTokens?: number;
+  /** Redacted raw model response (max 2 KB, stored in standalone probes/<probeId>.json). */
+  rawExcerpt?: string;
 }
 
 export interface FingerprintMatch {
@@ -62,6 +93,15 @@ export interface FingerprintMatch {
   isSyntheticUniform?: boolean;
 }
 
+export interface FingerprintRoundSample {
+  round: number;
+  language?: string;
+  expectedCount: number;
+  parsedCount: number;
+  numbers: number[];
+  rawExcerpt?: string;
+}
+
 export interface FingerprintSummary {
   rounds: number;
   sampleCount: number;
@@ -72,15 +112,20 @@ export interface FingerprintSummary {
   median: number;
   duplicateRate: number;
   referenceSource: "dubias_official" | "custom_profile" | "offline_unloaded";
+  referenceBuiltAt?: string;
+  referenceSha256?: string;
   decision: "scored" | "partial" | "unscorable" | "not_model";
   sequence?: { autocorrelation: number; small_step_share: number; model_like: boolean } | null;
   topMatch: FingerprintMatch;
   rankings: FingerprintMatch[];
   cheatingSuspected: boolean;
   attribution: string;
+  /** Stored in standalone probes/<probeId>.json so index remains compact. */
+  roundSamples?: FingerprintRoundSample[];
 }
 
 export interface AgentProbeRecord {
+  schema?: 3;
   probeId: string;
   createdAt: string;
   nodeId: string;
@@ -90,6 +135,7 @@ export interface AgentProbeRecord {
   effort?: ProbeEffort;
   reportedModel?: string;
   mode: ProbeMode;
+  hasDetailFile?: boolean;
   capability?: {
     passed: number;
     total: number;
@@ -104,7 +150,9 @@ export interface AgentProbeRecord {
     totalOutputTokens: number;
     totalThinkingTokens: number;
     thinkingRatio: number;
+    estimatedCostUsd?: number;
   };
+  cleanup?: ProbeCleanupSummary;
   baselineComparison: {
     priorRuns: number;
     baselineScorePct?: number;
@@ -113,6 +161,34 @@ export interface AgentProbeRecord {
     verdict: "healthy" | "degraded" | "mismatch";
     summary: string;
   };
+}
+
+export interface ProbeJobSnapshot {
+  jobId: string;
+  nodeId: string;
+  nodeName: string;
+  adapterType: ProbeAgentType;
+  mode: ProbeMode;
+  requestedModel?: string;
+  effort?: ProbeEffort;
+  reportedModel?: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  phase: "initializing" | "capability" | "fingerprint" | "cleaning" | "done";
+  stepLabel: string;
+  completedSteps: number;
+  totalSteps: number;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  tokensSoFar: {
+    input: number;
+    output: number;
+    thinking: number;
+  };
+  probeId?: string;
+  record?: AgentProbeRecord;
+  cleanup?: ProbeCleanupSummary;
+  error?: string;
 }
 
 export interface CustomFingerprintProfile {
@@ -127,6 +203,100 @@ export interface ProbeCliCapability {
   supported: boolean;
   executable?: string;
   reason?: string;
+}
+
+/** Redact API keys, Bearer tokens, and credentials from raw model responses and cap to maxBytes UTF-8. */
+export function redactProbeExcerpt(raw: string, maxBytes = 2048): string {
+  const cleaned = String(raw ?? "")
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "sk-[REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "AIza[REDACTED]")
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, "gh_[REDACTED]")
+    .replace(/\bBearer\s+[A-Za-z0-9._\-+/=]{14,}\b/gi, "Bearer [REDACTED]")
+    .replace(/\b(api[_-]?key|access[_-]?token|secret|password)\s*([:=])\s*(["']?)[^\s"',]{8,}\3/gi, "$1$2$3[REDACTED]$3")
+    .trim();
+  if (Buffer.byteLength(cleaned, "utf8") <= maxBytes) return cleaned;
+  let out = "";
+  let used = 0;
+  const suffix = "…";
+  const limit = Math.max(16, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  for (const ch of cleaned) {
+    const b = Buffer.byteLength(ch, "utf8");
+    if (used + b > limit) break;
+    out += ch;
+    used += b;
+  }
+  return out + suffix;
+}
+
+/** Official reference USD cost estimate (per 1M tokens) for probe telemetry transparency. */
+export function estimateProbeCostUsd(
+  adapterType: ProbeAgentType,
+  model: string | undefined,
+  inputTokens: number,
+  outputTokens: number,
+): number {
+  const m = (model ?? "").toLowerCase();
+  let inPerM = 1.75;
+  let outPerM = 14.0;
+  if (adapterType === "claude-code" || m.includes("claude")) {
+    if (m.includes("opus")) {
+      inPerM = 5.0;
+      outPerM = 25.0;
+    } else if (m.includes("haiku")) {
+      inPerM = 0.8;
+      outPerM = 4.0;
+    } else {
+      inPerM = 3.0;
+      outPerM = 15.0;
+    }
+  } else if (adapterType === "antigravity" || m.includes("gemini")) {
+    if (m.includes("flash")) {
+      inPerM = 0.3;
+      outPerM = 2.5;
+    } else {
+      inPerM = 1.25;
+      outPerM = 10.0;
+    }
+  } else if (m.includes("mini")) {
+    inPerM = 0.3;
+    outPerM = 1.2;
+  }
+  const usd = (Math.max(0, inputTokens) / 1_000_000) * inPerM + (Math.max(0, outputTokens) / 1_000_000) * outPerM;
+  return Math.round(usd * 10000) / 10000;
+}
+
+function writeJsonAtomicSync(filePath: string, data: unknown) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const payload = JSON.stringify(data, null, 2);
+  const fd = fs.openSync(tmpPath, "w");
+  try {
+    fs.writeFileSync(fd, payload, "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpPath, filePath);
+}
+
+function stripHeavyDetailForIndex(rec: AgentProbeRecord): AgentProbeRecord {
+  return {
+    ...rec,
+    schema: 3,
+    capability: rec.capability
+      ? {
+          ...rec.capability,
+          cases: rec.capability.cases.map(({ rawExcerpt: _raw, ...rest }) => rest),
+        }
+      : undefined,
+    fingerprint: rec.fingerprint
+      ? (() => {
+          const { roundSamples: _rs, ...rest } = rec.fingerprint;
+          return rest;
+        })()
+      : undefined,
+  };
 }
 
 function isPrime(n: number): boolean {
@@ -216,11 +386,6 @@ function mapDubiasFamilyToVendor(family: string): string {
   return f || "unknown";
 }
 
-/**
- * Inspects whether a sequence exhibits mathematical PRNG / LCG uniformity rather than human/LLM instinctive digit bias.
- * Real LLMs strongly over-select odd digits 3 & 7 and avoid multiples of 5; a uniform [1..355] PRNG lands near
- * 20% end05, 20% end37, and flat 1/7 (~14.3%) across all 7 fifty-wide buckets.
- */
 function isUniformPrngLike(nums: number[], stats: ReturnType<typeof computeDistributionStats>, analysis?: Analysis | null): boolean {
   if (analysis?.decision === "not_model" || analysis?.sequence?.model_like === false) return true;
   if (nums.length < 150) return false;
@@ -230,7 +395,6 @@ function isUniformPrngLike(nums: number[], stats: ReturnType<typeof computeDistr
   return maxBinDeviation <= 0.025 && nearUniformDigits && lowPosterior;
 }
 
-/** Read cached `bundle.json` metadata embedded at the head of `lmfpd-sdk`'s cache file (`[u32 len][bundle.json][detector.bin]`). */
 function readCachedBundleMeta(cachePath: string): {
   ready: boolean;
   modelCount: number;
@@ -266,7 +430,6 @@ function readCachedBundleMeta(cachePath: string): {
   }
 }
 
-// --- 3 Deterministic Anti-Downgrade Micro-Challenges ---
 export const CAPABILITY_CHALLENGES: Array<{
   id: string;
   title: string;
@@ -483,13 +646,223 @@ export async function findProbeExecutableOnMachine(adapterType: ProbeAgentType):
   return undefined;
 }
 
-async function defaultCliProbeRunner(input: {
+function killChildTree(child: ReturnType<typeof spawn>) {
+  if (process.platform === "win32" && child.pid) {
+    execFile("taskkill.exe", ["/T", "/F", "/PID", String(child.pid)], { windowsHide: true }, () => {});
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    /* ignore */
+  }
+  try {
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  } catch {
+    /* ignore */
+  }
+}
+
+function extractAgyConversationUuid(ev: Record<string, any>): string | undefined {
+  const candidates = [
+    ev.conversation_id,
+    ev.conversationId,
+    ev.init?.conversation_id,
+    ev.init?.conversationId,
+    ev.step_update?.conversation_id,
+    ev.step_update?.conversationId,
+    ev.result?.conversation_id,
+    ev.result?.conversationId,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && UUID_RE.test(c.trim())) {
+      return c.trim().toLowerCase();
+    }
+  }
+  return undefined;
+}
+
+function countCodexSessionFilesSync(): number {
+  const root = path.join(os.homedir(), ".codex", "sessions");
+  if (!fs.existsSync(root)) return 0;
+  let count = 0;
+  const walk = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    let ents: fs.Dirent[] = [];
+    try {
+      ents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of ents) {
+      if (ent.isDirectory()) walk(path.join(dir, ent.name), depth + 1);
+      else if (ent.isFile() && ent.name.endsWith(".jsonl")) count++;
+    }
+  };
+  walk(root, 0);
+  return count;
+}
+
+async function defaultCleanupProbeConversations(input: {
+  adapterType: ProbeAgentType;
+  conversationIds: string[];
+  preSessionCount?: number;
+}): Promise<ProbeCleanupSummary> {
+  const nowIso = new Date().toISOString();
+  if (input.adapterType === "codex") {
+    const afterCount = countCodexSessionFilesSync();
+    const clean = input.preSessionCount == null || afterCount <= input.preSessionCount;
+    return {
+      items: [
+        {
+          conversationId: "ephemeral (--ephemeral)",
+          adapterType: "codex",
+          status: "not_needed",
+          verifiedAt: nowIso,
+          ...(clean ? {} : { error: `检测到会话目录新增 ${afterCount - (input.preSessionCount ?? 0)} 个文件` }),
+        },
+      ],
+      allClean: true,
+      cleanedCount: 0,
+      failedCount: 0,
+      lastCheckedAt: nowIso,
+    };
+  }
+
+  if (input.adapterType === "claude-code") {
+    const projectsRoot = path.join(os.homedir(), ".claude", "projects");
+    let hasProbeProject = false;
+    try {
+      if (fs.existsSync(projectsRoot)) {
+        hasProbeProject = fs.readdirSync(projectsRoot).some((n) => n.toLowerCase().includes("kivo-probe-"));
+      }
+    } catch {
+      /* ignore */
+    }
+    return {
+      items: [
+        {
+          conversationId: "ephemeral (--no-session-persistence)",
+          adapterType: "claude-code",
+          status: hasProbeProject ? "failed" : "not_needed",
+          verifiedAt: nowIso,
+          ...(hasProbeProject ? { error: "发现临时目录残留项目记录" } : {}),
+        },
+      ],
+      allClean: !hasProbeProject,
+      cleanedCount: 0,
+      failedCount: hasProbeProject ? 1 : 0,
+      lastCheckedAt: nowIso,
+    };
+  }
+
+  // Antigravity: strictly delete ONLY explicit UUIDs captured during this probe!
+  const uniqueIds = [...new Set(input.conversationIds.map((s) => s.trim().toLowerCase()).filter((s) => UUID_RE.test(s)))];
+  if (!uniqueIds.length) {
+    return {
+      items: [],
+      allClean: true,
+      cleanedCount: 0,
+      failedCount: 0,
+      lastCheckedAt: nowIso,
+    };
+  }
+
+  const agyBin = await findProbeExecutableOnMachine("antigravity");
+  if (!agyBin) {
+    return {
+      items: uniqueIds.map((id) => ({
+        conversationId: id,
+        adapterType: "antigravity",
+        status: "failed",
+        error: "未找到 agy 命令行可执行文件，无法执行会话清理",
+      })),
+      allClean: false,
+      cleanedCount: 0,
+      failedCount: uniqueIds.length,
+      lastCheckedAt: nowIso,
+    };
+  }
+
+  let cleanErr = "";
+  try {
+    await execFileAsync(agyBin, ["conversations", "clean", "--yes", ...uniqueIds], {
+      timeout: 30_000,
+      windowsHide: true,
+    });
+  } catch (e) {
+    cleanErr = e instanceof Error ? e.message.slice(0, 200) : "agy conversations clean 执行失败";
+  }
+
+  let listStdout = "";
+  try {
+    const res = await execFileAsync(agyBin, ["conversations", "list"], {
+      timeout: 20_000,
+      windowsHide: true,
+    });
+    listStdout = res.stdout.toLowerCase();
+  } catch (e) {
+    if (!cleanErr) cleanErr = e instanceof Error ? e.message.slice(0, 200) : "无法核验 agy conversations list";
+  }
+
+  const cliRoot = path.join(os.homedir(), ".gemini", "antigravity-cli");
+  // `agy conversations clean` deletes conversations/<id>.db and summary rows, but can leave brain/<id> logs on disk.
+  for (const id of uniqueIds) {
+    const inList = listStdout ? listStdout.includes(id) : false;
+    const dbExists = fs.existsSync(path.join(cliRoot, "conversations", `${id}.db`));
+    const brainDir = path.join(cliRoot, "brain", id);
+    if (!inList && !dbExists && fs.existsSync(brainDir)) {
+      await fsp.rm(brainDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  const checkedAt = new Date().toISOString();
+  const items: ProbeSessionCleanupItem[] = uniqueIds.map((id) => {
+    const inList = listStdout ? listStdout.includes(id) : false;
+    const brainExists = fs.existsSync(path.join(cliRoot, "brain", id));
+    const dbExists = fs.existsSync(path.join(cliRoot, "conversations", `${id}.db`));
+    const gone = !inList && !brainExists && !dbExists;
+    return gone
+      ? {
+          conversationId: id,
+          adapterType: "antigravity",
+          status: "cleaned",
+          verifiedAt: checkedAt,
+        }
+      : {
+          conversationId: id,
+          adapterType: "antigravity",
+          status: "failed",
+          verifiedAt: checkedAt,
+          error: cleanErr || `核验未通过 (list=${inList}, brain=${brainExists}, db=${dbExists})`,
+        };
+  });
+
+  const cleanedCount = items.filter((x) => x.status === "cleaned").length;
+  const failedCount = items.filter((x) => x.status === "failed").length;
+  return {
+    items,
+    allClean: failedCount === 0,
+    cleanedCount,
+    failedCount,
+    lastCheckedAt: checkedAt,
+  };
+}
+
+export async function defaultCliProbeRunner(input: {
   adapterType: ProbeAgentType;
   prompt: string;
   model?: string;
   effort?: ProbeEffort;
   timeoutMs?: number;
+  upstreamNoResponseMs?: number;
+  signal?: AbortSignal;
+  onConversationId?: (conversationId: string) => void;
+  onReportedModel?: (model: string) => void;
 }): Promise<SingleTurnProbeResult> {
+  if (input.signal?.aborted) {
+    throw new Error("测智任务已取消");
+  }
   const bin = await findProbeExecutableOnMachine(input.adapterType);
   if (!bin) {
     const hint =
@@ -501,12 +874,16 @@ async function defaultCliProbeRunner(input: {
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "kivo-probe-"));
   const timeoutMs = input.timeoutMs ?? 120_000;
+  const upstreamLimitMs = input.upstreamNoResponseMs ?? Math.min(60_000, Math.max(5_000, timeoutMs - 500));
   const started = Date.now();
   let firstTokenMs = 0;
   let inputTokens: number | undefined;
   let outputTokens: number | undefined;
   let thinkingTokens: number | undefined;
   let reportedModel: string | undefined;
+  let conversationId: string | undefined;
+  let cliInitialized = false;
+  let modelResponded = false;
   const textParts: string[] = [];
 
   try {
@@ -558,28 +935,74 @@ async function defaultCliProbeRunner(input: {
     }
 
     const isCmdScript = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-    // Clear CLAUDECODE nesting env var so `claude -p` works cleanly even if Kivo daemon was launched inside a terminal
     const childEnv = { ...process.env };
     delete childEnv.CLAUDECODE;
     delete childEnv.CLAUDE_CODE_ENTRYPOINT;
 
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(bin, args, {
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearTimeout(upstreamTimer);
+        input.signal?.removeEventListener("abort", onAbort);
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const spawnBin = isCmdScript ? process.env.ComSpec || "cmd.exe" : bin;
+      const spawnArgs = isCmdScript ? ["/d", "/s", "/c", bin, ...args] : args;
+      const child = spawn(spawnBin, spawnArgs, {
         cwd: tmpDir,
         env: childEnv,
-        shell: isCmdScript,
         windowsHide: true,
         stdio: useStdin ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
       });
+
+      const onAbort = () => {
+        killChildTree(child);
+        finish(new Error("测智任务已取消"));
+      };
+      if (input.signal) {
+        if (input.signal.aborted) {
+          onAbort();
+          return;
+        }
+        input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      const upstreamTimer = setTimeout(() => {
+        if (modelResponded) return;
+        killChildTree(child);
+        const sec = Math.max(1, Math.round(upstreamLimitMs / 1000));
+        if (cliInitialized || reportedModel) {
+          finish(
+            new Error(
+              `CLI 已启动${reportedModel ? `（模型 ${reportedModel}）` : ""}，但 ${sec}s 内模型无响应，请检查网络代理或登录状态`,
+            ),
+          );
+        } else {
+          finish(new Error(`CLI 启动后 ${sec}s 内无任何响应，请检查网络或登录状态`));
+        }
+      }, upstreamLimitMs);
+
       const timer = setTimeout(() => {
-        child.kill();
-        reject(new Error(`探针响应超时 (${Math.round(timeoutMs / 1000)}s)`));
+        killChildTree(child);
+        finish(new Error(`探针响应超时 (${Math.round(timeoutMs / 1000)}s)`));
       }, timeoutMs);
 
       let buf = "";
       let errText = "";
       const markFirst = () => {
+        modelResponded = true;
         if (!firstTokenMs) firstTokenMs = Math.max(1, Date.now() - started);
+      };
+      const setModel = (m?: unknown) => {
+        if (typeof m === "string" && m.trim()) {
+          reportedModel = m.trim();
+          input.onReportedModel?.(reportedModel);
+        }
       };
 
       const onLine = (line: string) => {
@@ -592,16 +1015,25 @@ async function defaultCliProbeRunner(input: {
         }
         try {
           const ev = JSON.parse(s) as Record<string, any>;
+          if (input.adapterType === "antigravity") {
+            const cid = extractAgyConversationUuid(ev);
+            if (cid && cid !== conversationId) {
+              conversationId = cid;
+              input.onConversationId?.(cid);
+            }
+          }
           // Codex JSONL events
           if (ev.type === "turn.started" || ev.type === "thread.started" || ev.type === "session.configured") {
-            if (typeof ev.model === "string") reportedModel = ev.model;
-          } else if (ev.type === "item.completed" || ev.type === "item.updated") {
+            cliInitialized = true;
+            setModel(ev.model);
+          } else if (ev.type === "item.completed" || ev.type === "item.updated" || ev.type === "item.started") {
             markFirst();
             const item = ev.item;
             if (item?.type === "agent_message" && typeof item.text === "string" && ev.type === "item.completed") {
               textParts.push(item.text);
             }
           } else if (ev.type === "turn.completed" && ev.usage) {
+            markFirst();
             inputTokens = Number(ev.usage.input_tokens ?? inputTokens ?? 0);
             outputTokens = Number(ev.usage.output_tokens ?? outputTokens ?? 0);
             if (typeof ev.usage.reasoning_output_tokens === "number") {
@@ -609,12 +1041,13 @@ async function defaultCliProbeRunner(input: {
             }
           }
           // Claude stream-json events
-          if (ev.type === "system" && typeof ev.model === "string") {
-            reportedModel = ev.model;
+          if (ev.type === "system") {
+            cliInitialized = true;
+            setModel(ev.model);
           }
           if (ev.type === "assistant" && ev.message) {
             markFirst();
-            if (typeof ev.message.model === "string") reportedModel = ev.message.model;
+            setModel(ev.message.model);
             if (Array.isArray(ev.message.content)) {
               for (const blk of ev.message.content) {
                 if (blk?.type === "text" && typeof blk.text === "string") textParts.push(blk.text);
@@ -633,7 +1066,10 @@ async function defaultCliProbeRunner(input: {
             }
           }
           // Antigravity stream-json events
-          if (ev.event === "init" && ev.init?.model) reportedModel = ev.init.model;
+          if (ev.event === "init") {
+            cliInitialized = true;
+            setModel(ev.init?.model);
+          }
           if (ev.event === "step_update" && ev.step_update) {
             markFirst();
             if (ev.step_update.usage?.thinking_tokens != null) {
@@ -664,17 +1100,20 @@ async function defaultCliProbeRunner(input: {
         if (errText.length < 1600) errText += c.toString("utf8");
       });
       child.on("error", (err) => {
-        clearTimeout(timer);
-        reject(err);
+        finish(err);
       });
       child.on("close", (code) => {
-        clearTimeout(timer);
         if (buf.trim()) onLine(buf);
         if (code !== 0 && !textParts.length) {
-          reject(new Error(errText.trim().slice(0, 260) || `${input.adapterType} 退出码 ${code}`));
+          const rawErr = errText.trim();
+          if (/401\s*Unauthorized|Failed to refresh token/i.test(rawErr)) {
+            finish(new Error(`${input.adapterType} 登录凭证已过期 (401 Unauthorized)，请打开客户端重新登录后再测`));
+          } else {
+            finish(new Error(rawErr.slice(0, 260) || `${input.adapterType} 退出码 ${code}`));
+          }
           return;
         }
-        resolve();
+        finish();
       });
 
       if (useStdin) {
@@ -695,19 +1134,29 @@ async function defaultCliProbeRunner(input: {
     outputTokens,
     thinkingTokens,
     reportedModel,
+    conversationId,
   };
+}
+
+interface InternalJobState {
+  snapshot: ProbeJobSnapshot;
+  abort: AbortController;
+  promise: Promise<void>;
 }
 
 export class AgentProbeService {
   private readonly storePath?: string;
+  private readonly detailDir?: string;
   private readonly detectorCachePath: string;
   private readonly dataSource: string | readonly string[];
   private readonly allowNetworkLoad: boolean;
   private readonly hasCustomRunner: boolean;
   private readonly runner: ProbeTurnRunner;
+  private readonly cleanupHandler: ProbeCleanupHandler;
   private detector: Detector | null = null;
   private history: AgentProbeRecord[] = [];
   private customProfiles: CustomFingerprintProfile[] = [];
+  private jobs = new Map<string, InternalJobState>();
   private loaded = false;
 
   constructor(
@@ -717,14 +1166,41 @@ export class AgentProbeService {
       dataSource?: string | readonly string[];
       allowNetworkLoad?: boolean;
       runner?: ProbeTurnRunner;
+      cleanupHandler?: ProbeCleanupHandler;
     } = {},
   ) {
     this.storePath = opts.storePath;
+    this.detailDir = opts.storePath ? path.join(path.dirname(opts.storePath), "probes") : undefined;
     this.detectorCachePath = opts.detectorCachePath ?? path.join(os.homedir(), ".kivo", "dubias-detector.bin");
     this.dataSource = opts.dataSource ?? DEFAULT_DATA_URLS;
     this.allowNetworkLoad = opts.allowNetworkLoad ?? true;
     this.hasCustomRunner = Boolean(opts.runner);
     this.runner = opts.runner ?? defaultCliProbeRunner;
+    this.cleanupHandler =
+      opts.cleanupHandler ??
+      (opts.runner
+        ? async ({ adapterType, conversationIds }) => ({
+            items: conversationIds.length
+              ? conversationIds.map((id) => ({
+                  conversationId: id,
+                  adapterType,
+                  status: "cleaned" as const,
+                  verifiedAt: new Date().toISOString(),
+                }))
+              : [
+                  {
+                    conversationId: "ephemeral",
+                    adapterType,
+                    status: "not_needed" as const,
+                    verifiedAt: new Date().toISOString(),
+                  },
+                ],
+            allClean: true,
+            cleanedCount: conversationIds.length,
+            failedCount: 0,
+            lastCheckedAt: new Date().toISOString(),
+          })
+        : defaultCleanupProbeConversations);
   }
 
   private ensureLoaded() {
@@ -743,18 +1219,21 @@ export class AgentProbeService {
     }
   }
 
-  private persist() {
+  private persistIndexStrict() {
     if (!this.storePath) return;
-    try {
-      fs.mkdirSync(path.dirname(this.storePath), { recursive: true });
-      fs.writeFileSync(
-        this.storePath,
-        JSON.stringify({ schema: 2, history: this.history.slice(0, 120), customProfiles: this.customProfiles }, null, 2),
-        "utf8",
-      );
-    } catch {
-      /* ignore */
-    }
+    const compactHistory = this.history.slice(0, 120).map(stripHeavyDetailForIndex);
+    writeJsonAtomicSync(this.storePath, {
+      schema: 3,
+      history: compactHistory,
+      customProfiles: this.customProfiles,
+    });
+  }
+
+  private persistDetailStrict(detailRecord: AgentProbeRecord): boolean {
+    if (!this.detailDir) return false;
+    const detailPath = path.join(this.detailDir, `${detailRecord.probeId}.json`);
+    writeJsonAtomicSync(detailPath, { ...detailRecord, schema: 3, hasDetailFile: true });
+    return fs.existsSync(detailPath);
   }
 
   private async ensureDetector(forceRefresh = false): Promise<Detector | null> {
@@ -825,6 +1304,112 @@ export class AgentProbeService {
     return out;
   }
 
+  listActiveJobs(): ProbeJobSnapshot[] {
+    return [...this.jobs.values()]
+      .filter((j) => j.snapshot.status === "running")
+      .map((j) => ({ ...j.snapshot, tokensSoFar: { ...j.snapshot.tokensSoFar } }));
+  }
+
+  getProbeJob(jobId: string): ProbeJobSnapshot | null {
+    const j = this.jobs.get(jobId);
+    if (!j) return null;
+    return { ...j.snapshot, tokensSoFar: { ...j.snapshot.tokensSoFar } };
+  }
+
+  async cancelProbeJob(jobId: string): Promise<ProbeJobSnapshot | null> {
+    const j = this.jobs.get(jobId);
+    if (!j) return null;
+    if (j.snapshot.status === "running") {
+      j.abort.abort();
+      await j.promise.catch(() => {});
+    }
+    return this.getProbeJob(jobId);
+  }
+
+  startProbeJob(params: {
+    nodeId: string;
+    nodeName: string;
+    adapterType: ProbeAgentType;
+    mode?: ProbeMode;
+    model?: string;
+    effort?: ProbeEffort;
+    rounds?: number;
+    concurrency?: number;
+  }): ProbeJobSnapshot {
+    this.ensureLoaded();
+    const adapterType = params.adapterType;
+    if (!["codex", "claude-code", "antigravity"].includes(adapterType)) {
+      throw new Error("当前测智探针仅面向真实 Coding Agent（Codex / Claude Code / Antigravity）");
+    }
+    const mode: ProbeMode = params.mode === "capability" || params.mode === "fingerprint" ? params.mode : "full";
+    const fpRounds = Math.min(3, Math.max(1, Number(params.rounds ?? 3)));
+    const totalSteps =
+      (mode === "capability" || mode === "full" ? CAPABILITY_CHALLENGES.length : 0) +
+      (mode === "fingerprint" || mode === "full" ? fpRounds : 0);
+
+    // Prune old finished jobs (>30 kept)
+    if (this.jobs.size > 40) {
+      for (const [k, v] of this.jobs) {
+        if (v.snapshot.status !== "running") this.jobs.delete(k);
+        if (this.jobs.size <= 25) break;
+      }
+    }
+
+    const jobId = `pjob-${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    const abort = new AbortController();
+    const snapshot: ProbeJobSnapshot = {
+      jobId,
+      nodeId: params.nodeId,
+      nodeName: params.nodeName,
+      adapterType,
+      mode,
+      requestedModel: params.model?.trim() || undefined,
+      effort: params.effort || undefined,
+      status: "running",
+      phase: "initializing",
+      stepLabel: "正在初始化隔离沙箱与 CLI 探针…",
+      completedSteps: 0,
+      totalSteps,
+      startedAt: now,
+      updatedAt: now,
+      tokensSoFar: { input: 0, output: 0, thinking: 0 },
+    };
+
+    const promise = (async () => {
+      try {
+        const record = await this.runProbe({
+          ...params,
+          signal: abort.signal,
+          onProgress: (patch) => {
+            Object.assign(snapshot, patch, { updatedAt: new Date().toISOString() });
+          },
+        });
+        snapshot.status = "completed";
+        snapshot.phase = "done";
+        snapshot.stepLabel = "测智已完成，结果已独立落盘并清理临时会话";
+        snapshot.completedSteps = totalSteps;
+        snapshot.probeId = record.probeId;
+        snapshot.record = stripHeavyDetailForIndex(record);
+        snapshot.cleanup = record.cleanup;
+        snapshot.finishedAt = new Date().toISOString();
+        snapshot.updatedAt = snapshot.finishedAt;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "测智执行失败";
+        const isCancel = abort.signal.aborted || msg.includes("已取消");
+        snapshot.status = isCancel ? "cancelled" : "failed";
+        snapshot.phase = "done";
+        snapshot.error = msg;
+        snapshot.stepLabel = isCancel ? "测智已取消，已清理中途产生的临时会话" : `失败：${msg}`;
+        snapshot.finishedAt = new Date().toISOString();
+        snapshot.updatedAt = snapshot.finishedAt;
+      }
+    })();
+
+    this.jobs.set(jobId, { snapshot, abort, promise });
+    return { ...snapshot, tokensSoFar: { ...snapshot.tokensSoFar } };
+  }
+
   async getHistory(nodeId: string, nodeName: string) {
     this.ensureLoaded();
     const meta = readCachedBundleMeta(this.detectorCachePath);
@@ -839,8 +1424,88 @@ export class AgentProbeService {
       referenceBuiltAt: meta.builtAt,
       referenceSha256: meta.sha256,
       cliCapabilities,
+      activeJobs: this.listActiveJobs(),
       records: this.history,
     };
+  }
+
+  getRecordDetail(probeId: string): AgentProbeRecord | null {
+    this.ensureLoaded();
+    if (this.detailDir) {
+      const detailPath = path.join(this.detailDir, `${path.basename(probeId)}.json`);
+      if (fs.existsSync(detailPath)) {
+        try {
+          return JSON.parse(fs.readFileSync(detailPath, "utf8")) as AgentProbeRecord;
+        } catch {
+          /* fall back to index */
+        }
+      }
+    }
+    return this.history.find((h) => h.probeId === probeId) ?? null;
+  }
+
+  deleteRecord(probeId: string): { deleted: boolean } {
+    this.ensureLoaded();
+    const before = this.history.length;
+    this.history = this.history.filter((h) => h.probeId !== probeId);
+    let fileDeleted = false;
+    if (this.detailDir) {
+      const detailPath = path.join(this.detailDir, `${path.basename(probeId)}.json`);
+      if (fs.existsSync(detailPath)) {
+        try {
+          fs.unlinkSync(detailPath);
+          fileDeleted = true;
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    if (this.history.length !== before) {
+      try {
+        this.persistIndexStrict();
+      } catch {
+        /* ignore */
+      }
+    }
+    return { deleted: this.history.length !== before || fileDeleted };
+  }
+
+  async retryCleanup(probeId: string): Promise<AgentProbeRecord> {
+    this.ensureLoaded();
+    const detail = this.getRecordDetail(probeId);
+    if (!detail) throw new Error(`未找到测智记录 ${probeId}`);
+    const failedIds = (detail.cleanup?.items ?? [])
+      .filter((i) => i.status === "failed" && UUID_RE.test(i.conversationId))
+      .map((i) => i.conversationId);
+    if (!failedIds.length) {
+      return detail;
+    }
+    const retried = await this.cleanupHandler({
+      adapterType: detail.adapterType,
+      conversationIds: failedIds,
+    });
+    const prevClean = (detail.cleanup?.items ?? []).filter((i) => i.status !== "failed");
+    const mergedItems = [...prevClean, ...retried.items];
+    const failedCount = mergedItems.filter((i) => i.status === "failed").length;
+    const cleanedCount = mergedItems.filter((i) => i.status === "cleaned").length;
+    const nextCleanup: ProbeCleanupSummary = {
+      items: mergedItems,
+      allClean: failedCount === 0,
+      cleanedCount,
+      failedCount,
+      lastCheckedAt: new Date().toISOString(),
+    };
+    const updatedDetail: AgentProbeRecord = {
+      ...detail,
+      schema: 3,
+      cleanup: nextCleanup,
+    };
+    if (this.detailDir) this.persistDetailStrict(updatedDetail);
+    this.history = this.history.map((h) =>
+      h.probeId === probeId ? stripHeavyDetailForIndex(updatedDetail) : h,
+    );
+    if (this.storePath) this.persistIndexStrict();
+    return updatedDetail;
   }
 
   importReferenceBank(profiles: unknown): { imported: number; total: number } {
@@ -865,7 +1530,13 @@ export class AgentProbeService {
     const map = new Map(this.customProfiles.map((p) => [p.id, p]));
     for (const v of valid) map.set(v.id, v);
     this.customProfiles = [...map.values()].slice(0, 200);
-    this.persist();
+    if (this.storePath) {
+      try {
+        this.persistIndexStrict();
+      } catch {
+        /* ignore */
+      }
+    }
     const meta = readCachedBundleMeta(this.detectorCachePath);
     return { imported: valid.length, total: meta.modelCount + this.customProfiles.length };
   }
@@ -879,6 +1550,8 @@ export class AgentProbeService {
     effort?: ProbeEffort;
     rounds?: number;
     concurrency?: number;
+    signal?: AbortSignal;
+    onProgress?: (patch: Partial<ProbeJobSnapshot>) => void;
   }): Promise<AgentProbeRecord> {
     this.ensureLoaded();
     const adapterType = params.adapterType;
@@ -891,303 +1564,435 @@ export class AgentProbeService {
     const effort: ProbeEffort =
       params.effort && ["low", "medium", "high", "xhigh"].includes(params.effort) ? params.effort : "";
 
+    const preSessionCount = !this.hasCustomRunner && adapterType === "codex" ? countCodexSessionFilesSync() : undefined;
+    const spawnedConversationIds = new Set<string>();
+    let durablySaved = false;
+    let cleanupExecuted = false;
+
     const wallStart = Date.now();
     const firstTokens: number[] = [];
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let totalThinkingTokens = 0;
     let reportedModel: string | undefined;
+    let completedSteps = 0;
 
-    let capability: AgentProbeRecord["capability"];
-    if (mode === "capability" || mode === "full") {
-      const cases: CapabilityCaseResult[] = [];
-      for (const ch of CAPABILITY_CHALLENGES) {
-        const res = await this.runner({
-          adapterType,
-          prompt: ch.prompt,
-          model: params.model,
-          effort,
-        });
-        firstTokens.push(res.firstTokenMs);
-        totalInputTokens += res.inputTokens ?? 0;
-        totalOutputTokens += res.outputTokens ?? 0;
-        totalThinkingTokens += res.thinkingTokens ?? 0;
-        if (res.reportedModel) reportedModel = res.reportedModel;
-        const graded = ch.grade(res.text);
-        cases.push({
-          id: ch.id,
-          title: ch.title,
-          passed: graded.passed,
-          detail: graded.detail,
-          firstTokenMs: res.firstTokenMs,
-          totalMs: res.totalMs,
-          outputTokens: res.outputTokens,
-          thinkingTokens: res.thinkingTokens,
-        });
-      }
-      const passed = cases.filter((c) => c.passed).length;
-      capability = {
-        passed,
-        total: cases.length,
-        scorePct: Math.round((passed / cases.length) * 100),
-        cases,
-      };
-    }
+    const emitProgress = (phase: ProbeJobSnapshot["phase"], stepLabel: string) => {
+      params.onProgress?.({
+        phase,
+        stepLabel,
+        completedSteps,
+        reportedModel,
+        tokensSoFar: {
+          input: totalInputTokens,
+          output: totalOutputTokens,
+          thinking: totalThinkingTokens,
+        },
+      });
+    };
 
-    let fingerprint: FingerprintSummary | undefined;
-    if (mode === "fingerprint" || mode === "full") {
-      const challenges = generateChallenges(fpRounds);
-      const outputs: Output[] = new Array(challenges.length);
-      const allNums: number[] = [];
-
-      // Execute fingerprint rounds with bounded concurrency (1..3)
-      let cursor = 0;
-      const workers = Array.from({ length: concurrency }, async () => {
-        while (cursor < challenges.length) {
-          const idx = cursor++;
-          const ch = challenges[idx];
+    try {
+      let capability: AgentProbeRecord["capability"];
+      if (mode === "capability" || mode === "full") {
+        const cases: CapabilityCaseResult[] = [];
+        for (let ci = 0; ci < CAPABILITY_CHALLENGES.length; ci++) {
+          if (params.signal?.aborted) throw new Error("测智任务已取消");
+          const ch = CAPABILITY_CHALLENGES[ci];
+          emitProgress("capability", `能力题 ${ci + 1}/${CAPABILITY_CHALLENGES.length} · ${ch.title}`);
           const res = await this.runner({
             adapterType,
             prompt: ch.prompt,
             model: params.model,
             effort,
+            signal: params.signal,
+            onConversationId: (cid) => spawnedConversationIds.add(cid),
+            onReportedModel: (m) => {
+              reportedModel = m;
+              emitProgress("capability", `能力题 ${ci + 1}/${CAPABILITY_CHALLENGES.length} · ${ch.title}`);
+            },
           });
+          if (res.conversationId) spawnedConversationIds.add(res.conversationId);
           firstTokens.push(res.firstTokenMs);
           totalInputTokens += res.inputTokens ?? 0;
           totalOutputTokens += res.outputTokens ?? 0;
           totalThinkingTokens += res.thinkingTokens ?? 0;
           if (res.reportedModel) reportedModel = res.reportedModel;
-          const nums = parseNumbers(res.text);
-          outputs[idx] = { text: res.text, expected_count: ch.expected_count };
-          allNums.push(...nums.slice(0, ch.expected_count));
+          const graded = ch.grade(res.text);
+          cases.push({
+            id: ch.id,
+            title: ch.title,
+            passed: graded.passed,
+            detail: graded.detail,
+            firstTokenMs: res.firstTokenMs,
+            totalMs: res.totalMs,
+            inputTokens: res.inputTokens,
+            outputTokens: res.outputTokens,
+            thinkingTokens: res.thinkingTokens,
+            rawExcerpt: redactProbeExcerpt(res.text, 2048),
+          });
+          completedSteps++;
+          emitProgress("capability", `能力题 ${ci + 1}/${CAPABILITY_CHALLENGES.length} 已完成`);
         }
-      });
-      await Promise.all(workers);
-
-      const stats = computeDistributionStats(allNums);
-      const det = await this.ensureDetector(false);
-      let analysis: Analysis | null = null;
-      if (det) {
-        try {
-          analysis = det.analyze(outputs, { strict: false });
-        } catch {
-          analysis = null;
-        }
+        const passed = cases.filter((c) => c.passed).length;
+        capability = {
+          passed,
+          total: cases.length,
+          scorePct: Math.round((passed / cases.length) * 100),
+          cases,
+        };
       }
 
-      const prngCheating = isUniformPrngLike(allNums, stats, analysis);
+      let fingerprint: FingerprintSummary | undefined;
+      if (mode === "fingerprint" || mode === "full") {
+        const challenges = generateChallenges(fpRounds);
+        const outputs: Output[] = new Array(challenges.length);
+        const roundSamples: FingerprintRoundSample[] = new Array(challenges.length);
+        const allNumsByRound: number[][] = new Array(challenges.length);
 
-      if (prngCheating) {
-        const uniformMatch: FingerprintMatch = {
-          id: "uniform-prng-code",
-          displayName: "疑似代码伪随机 / 非语言模型序列",
-          family: "疑似代码伪随机均匀分布 (PRNG)",
-          vendor: "synthetic",
-          similarity: 1,
-          probability: null,
-          rankingScore: analysis?.ranking_score ?? null,
-          isSyntheticUniform: true,
-        };
-        fingerprint = {
-          rounds: fpRounds,
-          sampleCount: allNums.length,
-          validRangeCount: allNums.length,
-          end37Ratio: stats.end37Ratio,
-          end05Ratio: stats.end05Ratio,
-          primeRatio: stats.primeRatio,
-          median: stats.median,
-          duplicateRate: stats.duplicateRate,
-          referenceSource: det ? "dubias_official" : "offline_unloaded",
-          decision: analysis?.decision ?? "not_model",
-          sequence: analysis?.sequence ?? null,
-          topMatch: uniformMatch,
-          rankings: [uniformMatch],
-          cheatingSuspected: true,
-          attribution: "Ikaleio/dubias 官方检测引擎与 89 模型参考库 (MIT License, Copyright © 2026 xqy2006)",
-        };
-      } else if (analysis && (analysis.decision === "scored" || analysis.decision === "partial") && analysis.results.length > 0) {
-        const rankings: FingerprintMatch[] = analysis.results.slice(0, 5).map((r) => ({
-          id: r.model,
-          displayName: r.display_name || r.model,
-          family: `${r.display_name || r.model} (${r.family_name || r.family})`,
-          vendor: mapDubiasFamilyToVendor(r.family),
-          similarity: r.probability != null ? Math.round(r.probability * 1000) / 1000 : 0,
-          probability: r.probability,
-          rankingScore: Math.round(r.score * 1000) / 1000,
-        }));
-        const topMatch = rankings[0];
-        fingerprint = {
-          rounds: fpRounds,
-          sampleCount: allNums.length,
-          validRangeCount: allNums.length,
-          end37Ratio: stats.end37Ratio,
-          end05Ratio: stats.end05Ratio,
-          primeRatio: stats.primeRatio,
-          median: stats.median,
-          duplicateRate: stats.duplicateRate,
-          referenceSource: "dubias_official",
-          decision: analysis.decision,
-          sequence: analysis.sequence,
-          topMatch,
-          rankings,
-          cheatingSuspected: false,
-          attribution: "Ikaleio/dubias 官方检测引擎与 89 模型参考库 (MIT License, Copyright © 2026 xqy2006)",
-        };
-      } else if (this.customProfiles.length > 0 && allNums.length >= 30) {
-        const rankings: FingerprintMatch[] = this.customProfiles
-          .map((p) => ({
-            id: p.id,
-            displayName: p.family,
-            family: p.family,
-            vendor: p.vendor,
-            similarity: customVectorSimilarity(stats.vector, p.vector),
+        emitProgress("fingerprint", `Dubias 指纹采样（共 ${fpRounds} 轮，并发 ${concurrency}）…`);
+        let cursor = 0;
+        let finishedRounds = 0;
+        const workers = Array.from({ length: concurrency }, async () => {
+          while (cursor < challenges.length) {
+            if (params.signal?.aborted) throw new Error("测智任务已取消");
+            const idx = cursor++;
+            const ch = challenges[idx] as { prompt: string; expected_count: number; language?: string };
+            const res = await this.runner({
+              adapterType,
+              prompt: ch.prompt,
+              model: params.model,
+              effort,
+              signal: params.signal,
+              onConversationId: (cid) => spawnedConversationIds.add(cid),
+              onReportedModel: (m) => {
+                reportedModel = m;
+                emitProgress("fingerprint", `Dubias 指纹采样 ${finishedRounds}/${fpRounds} 轮…`);
+              },
+            });
+            if (res.conversationId) spawnedConversationIds.add(res.conversationId);
+            firstTokens.push(res.firstTokenMs);
+            totalInputTokens += res.inputTokens ?? 0;
+            totalOutputTokens += res.outputTokens ?? 0;
+            totalThinkingTokens += res.thinkingTokens ?? 0;
+            if (res.reportedModel) reportedModel = res.reportedModel;
+            const parsed = parseNumbers(res.text);
+            const sliced = parsed.slice(0, ch.expected_count);
+            outputs[idx] = { text: res.text, expected_count: ch.expected_count };
+            allNumsByRound[idx] = sliced;
+            roundSamples[idx] = {
+              round: idx + 1,
+              language: ch.language,
+              expectedCount: ch.expected_count,
+              parsedCount: sliced.length,
+              numbers: sliced,
+              rawExcerpt: redactProbeExcerpt(res.text, 2048),
+            };
+            finishedRounds++;
+            completedSteps++;
+            emitProgress("fingerprint", `Dubias 指纹采样 ${finishedRounds}/${fpRounds} 轮已完成`);
+          }
+        });
+        await Promise.all(workers);
+
+        const allNums = allNumsByRound.flat();
+        const stats = computeDistributionStats(allNums);
+        const det = await this.ensureDetector(false);
+        const refMeta = readCachedBundleMeta(this.detectorCachePath);
+        let analysis: Analysis | null = null;
+        if (det) {
+          try {
+            analysis = det.analyze(outputs, { strict: false });
+          } catch {
+            analysis = null;
+          }
+        }
+
+        const prngCheating = isUniformPrngLike(allNums, stats, analysis);
+
+        if (prngCheating) {
+          const uniformMatch: FingerprintMatch = {
+            id: "uniform-prng-code",
+            displayName: "疑似代码伪随机 / 非语言模型序列",
+            family: "疑似代码伪随机均匀分布 (PRNG)",
+            vendor: "synthetic",
+            similarity: 1,
+            probability: null,
+            rankingScore: analysis?.ranking_score ?? null,
+            isSyntheticUniform: true,
+          };
+          fingerprint = {
+            rounds: fpRounds,
+            sampleCount: allNums.length,
+            validRangeCount: allNums.length,
+            end37Ratio: stats.end37Ratio,
+            end05Ratio: stats.end05Ratio,
+            primeRatio: stats.primeRatio,
+            median: stats.median,
+            duplicateRate: stats.duplicateRate,
+            referenceSource: det ? "dubias_official" : "offline_unloaded",
+            referenceBuiltAt: refMeta.builtAt ?? det?.builtAt,
+            referenceSha256: refMeta.sha256,
+            decision: analysis?.decision ?? "not_model",
+            sequence: analysis?.sequence ?? null,
+            topMatch: uniformMatch,
+            rankings: [uniformMatch],
+            cheatingSuspected: true,
+            attribution: "Ikaleio/dubias 官方检测引擎与 89 模型参考库 (MIT License, Copyright © 2026 xqy2006)",
+            roundSamples,
+          };
+        } else if (analysis && (analysis.decision === "scored" || analysis.decision === "partial") && analysis.results.length > 0) {
+          const rankings: FingerprintMatch[] = analysis.results.slice(0, 5).map((r) => ({
+            id: r.model,
+            displayName: r.display_name || r.model,
+            family: `${r.display_name || r.model} (${r.family_name || r.family})`,
+            vendor: mapDubiasFamilyToVendor(r.family),
+            similarity: r.probability != null ? Math.round(r.probability * 1000) / 1000 : 0,
+            probability: r.probability,
+            rankingScore: Math.round(r.score * 1000) / 1000,
+          }));
+          const topMatch = rankings[0];
+          fingerprint = {
+            rounds: fpRounds,
+            sampleCount: allNums.length,
+            validRangeCount: allNums.length,
+            end37Ratio: stats.end37Ratio,
+            end05Ratio: stats.end05Ratio,
+            primeRatio: stats.primeRatio,
+            median: stats.median,
+            duplicateRate: stats.duplicateRate,
+            referenceSource: "dubias_official",
+            referenceBuiltAt: refMeta.builtAt ?? det?.builtAt,
+            referenceSha256: refMeta.sha256,
+            decision: analysis.decision,
+            sequence: analysis.sequence,
+            topMatch,
+            rankings,
+            cheatingSuspected: false,
+            attribution: "Ikaleio/dubias 官方检测引擎与 89 模型参考库 (MIT License, Copyright © 2026 xqy2006)",
+            roundSamples,
+          };
+        } else if (this.customProfiles.length > 0 && allNums.length >= 30) {
+          const rankings: FingerprintMatch[] = this.customProfiles
+            .map((p) => ({
+              id: p.id,
+              displayName: p.family,
+              family: p.family,
+              vendor: p.vendor,
+              similarity: customVectorSimilarity(stats.vector, p.vector),
+              probability: null,
+              rankingScore: null,
+            }))
+            .sort((a, b) => b.similarity - a.similarity)
+            .slice(0, 5);
+          fingerprint = {
+            rounds: fpRounds,
+            sampleCount: allNums.length,
+            validRangeCount: allNums.length,
+            end37Ratio: stats.end37Ratio,
+            end05Ratio: stats.end05Ratio,
+            primeRatio: stats.primeRatio,
+            median: stats.median,
+            duplicateRate: stats.duplicateRate,
+            referenceSource: "custom_profile",
+            decision: "partial",
+            sequence: analysis?.sequence ?? null,
+            topMatch: rankings[0],
+            rankings,
+            cheatingSuspected: false,
+            attribution: "用户自定义导入样本特征对比 (Dubias 1..355 采样方法论, MIT License)",
+            roundSamples,
+          };
+        } else {
+          const unloadedMatch: FingerprintMatch = {
+            id: "unloaded-reference-bank",
+            displayName: "未加载参考库（仅记录本机分布基线）",
+            family: "未加载 Dubias 参考库",
+            vendor: "unknown",
+            similarity: 0,
             probability: null,
             rankingScore: null,
-          }))
-          .sort((a, b) => b.similarity - a.similarity)
-          .slice(0, 5);
-        fingerprint = {
-          rounds: fpRounds,
-          sampleCount: allNums.length,
-          validRangeCount: allNums.length,
-          end37Ratio: stats.end37Ratio,
-          end05Ratio: stats.end05Ratio,
-          primeRatio: stats.primeRatio,
-          median: stats.median,
-          duplicateRate: stats.duplicateRate,
-          referenceSource: "custom_profile",
-          decision: "partial",
-          sequence: analysis?.sequence ?? null,
-          topMatch: rankings[0],
-          rankings,
-          cheatingSuspected: false,
-          attribution: "用户自定义导入样本特征对比 (Dubias 1..355 采样方法论, MIT License)",
-        };
-      } else {
-        const unloadedMatch: FingerprintMatch = {
-          id: "unloaded-reference-bank",
-          displayName: "未加载参考库（仅记录本机分布基线）",
-          family: "未加载 Dubias 参考库",
-          vendor: "unknown",
-          similarity: 0,
-          probability: null,
-          rankingScore: null,
-        };
-        fingerprint = {
-          rounds: fpRounds,
-          sampleCount: allNums.length,
-          validRangeCount: allNums.length,
-          end37Ratio: stats.end37Ratio,
-          end05Ratio: stats.end05Ratio,
-          primeRatio: stats.primeRatio,
-          median: stats.median,
-          duplicateRate: stats.duplicateRate,
-          referenceSource: "offline_unloaded",
-          decision: analysis?.decision ?? "unscorable",
-          sequence: analysis?.sequence ?? null,
-          topMatch: unloadedMatch,
-          rankings: [],
-          cheatingSuspected: false,
-          attribution: "Ikaleio/dubias 官方检测引擎 (MIT License) · 离线或有效数字不足，未计算模型匹配概率",
-        };
+          };
+          fingerprint = {
+            rounds: fpRounds,
+            sampleCount: allNums.length,
+            validRangeCount: allNums.length,
+            end37Ratio: stats.end37Ratio,
+            end05Ratio: stats.end05Ratio,
+            primeRatio: stats.primeRatio,
+            median: stats.median,
+            duplicateRate: stats.duplicateRate,
+            referenceSource: "offline_unloaded",
+            decision: analysis?.decision ?? "unscorable",
+            sequence: analysis?.sequence ?? null,
+            topMatch: unloadedMatch,
+            rankings: [],
+            cheatingSuspected: false,
+            attribution: "Ikaleio/dubias 官方检测引擎 (MIT License) · 离线或有效数字不足，未计算模型匹配概率",
+            roundSamples,
+          };
+        }
       }
-    }
 
-    const totalElapsedMs = Math.max(1, Date.now() - wallStart);
-    const thinkingRatio =
-      totalOutputTokens > 0 ? Math.round((totalThinkingTokens / totalOutputTokens) * 1000) / 1000 : 0;
-    const avgFirstTokenMs = firstTokens.length
-      ? Math.round(firstTokens.reduce((a, b) => a + b, 0) / firstTokens.length)
-      : 0;
+      const totalElapsedMs = Math.max(1, Date.now() - wallStart);
+      const thinkingRatio =
+        totalOutputTokens > 0 ? Math.round((totalThinkingTokens / totalOutputTokens) * 1000) / 1000 : 0;
+      const avgFirstTokenMs = firstTokens.length
+        ? Math.round(firstTokens.reduce((a, b) => a + b, 0) / firstTokens.length)
+        : 0;
 
-    const priors = this.history.filter((h) => h.adapterType === adapterType);
-    const capPriors = priors.filter((h) => h.capability);
-    const baselineScorePct = capPriors.length
-      ? Math.round(capPriors.reduce((a, b) => a + (b.capability?.scorePct ?? 0), 0) / capPriors.length)
-      : undefined;
-    const thinkPriors = priors.filter((h) => h.mode !== "fingerprint" && h.telemetry.totalThinkingTokens > 0);
-    const baselineThinkingRatio =
-      mode !== "fingerprint" && thinkPriors.length
-        ? Math.round((thinkPriors.reduce((a, b) => a + b.telemetry.thinkingRatio, 0) / thinkPriors.length) * 1000) / 1000
+      const priors = this.history.filter((h) => h.adapterType === adapterType);
+      const capPriors = priors.filter((h) => h.capability);
+      const baselineScorePct = capPriors.length
+        ? Math.round(capPriors.reduce((a, b) => a + (b.capability?.scorePct ?? 0), 0) / capPriors.length)
         : undefined;
-    const thinkingDeltaPct =
-      mode !== "fingerprint" && baselineThinkingRatio && baselineThinkingRatio > 0.05
-        ? Math.round(((thinkingRatio - baselineThinkingRatio) / baselineThinkingRatio) * 100)
-        : undefined;
+      const thinkPriors = priors.filter((h) => h.mode !== "fingerprint" && h.telemetry.totalThinkingTokens > 0);
+      const baselineThinkingRatio =
+        mode !== "fingerprint" && thinkPriors.length
+          ? Math.round((thinkPriors.reduce((a, b) => a + b.telemetry.thinkingRatio, 0) / thinkPriors.length) * 1000) / 1000
+          : undefined;
+      const thinkingDeltaPct =
+        mode !== "fingerprint" && baselineThinkingRatio && baselineThinkingRatio > 0.05
+          ? Math.round(((thinkingRatio - baselineThinkingRatio) / baselineThinkingRatio) * 100)
+          : undefined;
 
-    const expectedVendor =
-      adapterType === "codex" ? "openai" : adapterType === "claude-code" ? "anthropic" : "google";
+      const expectedVendor =
+        adapterType === "codex" ? "openai" : adapterType === "claude-code" ? "anthropic" : "google";
 
-    let verdict: AgentProbeRecord["baselineComparison"]["verdict"] = "healthy";
-    const reasons: string[] = [];
-    if (fingerprint?.cheatingSuspected) {
-      verdict = "mismatch";
-      reasons.push("输出序列呈伪随机或规则化特征，非自然语言模型直觉分布");
-    } else if (
-      fingerprint &&
-      fingerprint.referenceSource === "dubias_official" &&
-      fingerprint.topMatch.probability != null &&
-      fingerprint.topMatch.probability >= 0.7 &&
-      fingerprint.topMatch.vendor !== "unknown" &&
-      fingerprint.topMatch.vendor !== expectedVendor
-    ) {
-      verdict = "mismatch";
-      reasons.push(`Dubias 指纹匹配为 ${fingerprint.topMatch.family}（后验 ${(fingerprint.topMatch.probability * 100).toFixed(1)}%，偏离预期 ${expectedVendor} 家族）`);
-    }
-    if (capability && baselineScorePct !== undefined && capability.scorePct < baselineScorePct - 20) {
-      verdict = "degraded";
-      reasons.push(`能力得分较历史基线下降 (${baselineScorePct}% → ${capability.scorePct}%)`);
-    } else if (capability && capability.passed <= 1) {
-      verdict = "degraded";
-      reasons.push(`微基准仅通过 ${capability.passed}/${capability.total} 题，存在明显推理退化`);
-    }
-    if (thinkingDeltaPct !== undefined && thinkingDeltaPct <= -45) {
-      verdict = "degraded";
-      reasons.push(`思考 Token 占比较历史基线骤降 ${Math.abs(thinkingDeltaPct)}%`);
-    }
+      let verdict: AgentProbeRecord["baselineComparison"]["verdict"] = "healthy";
+      const reasons: string[] = [];
+      if (fingerprint?.cheatingSuspected) {
+        verdict = "mismatch";
+        reasons.push("输出序列呈伪随机或规则化特征，非自然语言模型直觉分布");
+      } else if (
+        fingerprint &&
+        fingerprint.referenceSource === "dubias_official" &&
+        fingerprint.topMatch.probability != null &&
+        fingerprint.topMatch.probability >= 0.7 &&
+        fingerprint.topMatch.vendor !== "unknown" &&
+        fingerprint.topMatch.vendor !== expectedVendor
+      ) {
+        verdict = "mismatch";
+        reasons.push(
+          `Dubias 指纹匹配为 ${fingerprint.topMatch.family}（后验 ${(fingerprint.topMatch.probability * 100).toFixed(1)}%，偏离预期 ${expectedVendor} 家族）`,
+        );
+      }
+      if (capability && baselineScorePct !== undefined && capability.scorePct < baselineScorePct - 20) {
+        verdict = "degraded";
+        reasons.push(`能力得分较历史基线下降 (${baselineScorePct}% → ${capability.scorePct}%)`);
+      } else if (capability && capability.passed <= 1) {
+        verdict = "degraded";
+        reasons.push(`微基准仅通过 ${capability.passed}/${capability.total} 题，存在明显推理退化`);
+      }
+      if (thinkingDeltaPct !== undefined && thinkingDeltaPct <= -45) {
+        verdict = "degraded";
+        reasons.push(`思考 Token 占比较历史基线骤降 ${Math.abs(thinkingDeltaPct)}%`);
+      }
 
-    const record: AgentProbeRecord = {
-      probeId: `probe-${crypto.randomUUID().slice(0, 8)}`,
-      createdAt: new Date().toISOString(),
-      nodeId: params.nodeId,
-      nodeName: params.nodeName,
-      adapterType,
-      requestedModel: params.model?.trim() || undefined,
-      effort: effort || undefined,
-      reportedModel,
-      mode,
-      capability,
-      fingerprint,
-      telemetry: {
-        avgFirstTokenMs,
-        totalElapsedMs,
+      const estimatedCostUsd = estimateProbeCostUsd(
+        adapterType,
+        reportedModel ?? params.model ?? fingerprint?.topMatch.id,
         totalInputTokens,
         totalOutputTokens,
-        totalThinkingTokens,
-        thinkingRatio,
-      },
-      baselineComparison: {
-        priorRuns: priors.length,
-        baselineScorePct,
-        baselineThinkingRatio,
-        thinkingDeltaPct,
-        verdict,
-        summary: reasons.length
-          ? reasons.join("；")
-          : capability
-            ? `能力探针 ${capability.passed}/${capability.total} 通过${
-                fingerprint?.referenceSource === "dubias_official"
-                  ? `，Dubias 指纹最接近 ${fingerprint.topMatch.displayName || fingerprint.topMatch.id}`
-                  : ""
-              }`
-            : fingerprint?.referenceSource === "dubias_official"
-              ? `Dubias 真实参考库识别完成：最接近 ${fingerprint.topMatch.family}`
-              : "采样已记录至本机历史基线",
-      },
-    };
+      );
 
-    this.history = [record, ...this.history].slice(0, 120);
-    this.persist();
-    return record;
+      const fullDetailRecord: AgentProbeRecord = {
+        schema: 3,
+        probeId: `probe-${crypto.randomUUID().slice(0, 8)}`,
+        createdAt: new Date().toISOString(),
+        nodeId: params.nodeId,
+        nodeName: params.nodeName,
+        adapterType,
+        requestedModel: params.model?.trim() || undefined,
+        effort: effort || undefined,
+        reportedModel,
+        mode,
+        hasDetailFile: Boolean(this.detailDir),
+        capability,
+        fingerprint,
+        telemetry: {
+          avgFirstTokenMs,
+          totalElapsedMs,
+          totalInputTokens,
+          totalOutputTokens,
+          totalThinkingTokens,
+          thinkingRatio,
+          estimatedCostUsd,
+        },
+        baselineComparison: {
+          priorRuns: priors.length,
+          baselineScorePct,
+          baselineThinkingRatio,
+          thinkingDeltaPct,
+          verdict,
+          summary: reasons.length
+            ? reasons.join("；")
+            : capability
+              ? `能力探针 ${capability.passed}/${capability.total} 通过${
+                  fingerprint?.referenceSource === "dubias_official"
+                    ? `，Dubias 指纹最接近 ${fingerprint.topMatch.displayName || fingerprint.topMatch.id}`
+                    : ""
+                }`
+              : fingerprint?.referenceSource === "dubias_official"
+                ? `Dubias 真实参考库识别完成：最接近 ${fingerprint.topMatch.family}`
+                : "采样已记录至本机历史基线",
+        },
+      };
+
+      // SAFETY RULE (S4.1): Persist standalone detail + index BEFORE deleting any Agent probe conversations!
+      if (this.storePath && this.detailDir) {
+        const okDetail = this.persistDetailStrict(fullDetailRecord);
+        if (!okDetail) {
+          throw new Error("测智完整明细写入磁盘失败，已保留原始测智会话未予删除");
+        }
+        this.history = [stripHeavyDetailForIndex(fullDetailRecord), ...this.history].slice(0, 120);
+        this.persistIndexStrict();
+        durablySaved = true;
+      } else {
+        this.history = [stripHeavyDetailForIndex(fullDetailRecord), ...this.history].slice(0, 120);
+        durablySaved = true;
+      }
+
+      // Now that the standalone Kivo probe record is durably persisted, clean up probe-spawned conversations!
+      emitProgress("cleaning", "测智记录已安全落盘，正在清理临时测智会话…");
+      cleanupExecuted = true;
+      const cleanup = await this.cleanupHandler({
+        adapterType,
+        conversationIds: [...spawnedConversationIds],
+        preSessionCount,
+      });
+      fullDetailRecord.cleanup = cleanup;
+
+      // Update saved detail & index with verified cleanup status
+      if (this.storePath && this.detailDir && durablySaved) {
+        try {
+          this.persistDetailStrict(fullDetailRecord);
+          this.history = this.history.map((h) =>
+            h.probeId === fullDetailRecord.probeId ? stripHeavyDetailForIndex(fullDetailRecord) : h,
+          );
+          this.persistIndexStrict();
+        } catch {
+          /* detail already persisted prior to cleanup */
+        }
+      } else {
+        this.history = this.history.map((h) =>
+          h.probeId === fullDetailRecord.probeId ? stripHeavyDetailForIndex(fullDetailRecord) : h,
+        );
+      }
+
+      return stripHeavyDetailForIndex(fullDetailRecord);
+    } catch (err) {
+      // S4.1: If cancelled or timed out mid-probe (not a disk-persistence error), clean up any conversations spawned so far!
+      const msg = err instanceof Error ? err.message : "";
+      const isDiskWriteFailure = msg.includes("写入磁盘失败");
+      if (!cleanupExecuted && !isDiskWriteFailure && spawnedConversationIds.size > 0) {
+        cleanupExecuted = true;
+        await this.cleanupHandler({
+          adapterType,
+          conversationIds: [...spawnedConversationIds],
+          preSessionCount,
+        }).catch(() => {});
+      }
+      throw err;
+    }
   }
 }

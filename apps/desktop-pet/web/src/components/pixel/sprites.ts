@@ -1,9 +1,12 @@
 /**
- * Kivo pixel robot sprite engine.
- * Every frame is drawn procedurally on a 32x32 grid and converted into one SVG path per color.
- * v1: Classic rounded robot shared across agents.
- * v2: Silhouette-distinct Agent character models (Codex CRT, Antigravity Zero-G Dome,
- *     Claude Code Cream Mochi + Scarf, DeepSeek Harness Diving Porthole, WorkBuddy Chibi Sprout).
+ * Kivo unified pixel robot sprite engine.
+ * All Agents share one sleek, recognizable studio character differentiated by their theme accent
+ * (ears, eyes, chest indicator, and screen glow) — zero per-agent maintenance burden when adding new Agents.
+ *
+ * v1: Legacy flat 2-shade template (retained internally for #/sprites before/after review until user flips default).
+ * v2: Sleek 1.4:1 proportion, 3-tier shading + selective lit/shadow outline, diagonal visor reflection & eye glow,
+ *     ringed antenna halo, dedicated 16/24px simplified micro frames, >=6-12 distinct frames per state,
+ *     and 3-frame state-to-state transition sequences.
  */
 
 export type PixelActivity =
@@ -32,24 +35,28 @@ export interface PixelFrameSet {
 }
 
 interface Palette {
-  O: string; // outline
-  B: string; // body
-  S: string; // shade
-  H: string; // highlight
-  V: string; // visor
-  V2: string; // visor shine
-  M: string; // antenna metal
+  O: string; // deep shadow outline
+  OL: string; // selective lit-side outline
+  B: string; // mid body shell
+  S: string; // lower/side shade
+  D: string; // deep panel / waist crease
+  H: string; // top-left specular highlight
+  V: string; // visor glass
+  V2: string; // visor reflection streak
+  VG: string; // subtle eye ambient glow inside visor
+  M: string; // antenna metal collar
   E: string; // eyes
-  A: string; // accent (ears, belly)
-  L: string; // lamp
+  A: string; // theme accent (ears, chest lamp, eyes)
+  L: string; // antenna beacon core
+  LH: string; // antenna 1px outer halo
   SH: string; // ground shadow
 }
 
-const BODIES: Record<PixelBody, Pick<Palette, "O" | "B" | "S" | "H" | "M">> = {
-  pearl: { O: "#1a2030", B: "#eef1f7", S: "#c2cada", H: "#ffffff", M: "#8b96ab" },
-  obsidian: { O: "#07090f", B: "#4d5774", S: "#333b52", H: "#6e7aa0", M: "#5d6886" },
-  mint: { O: "#12302a", B: "#e2f8f1", S: "#a8dccc", H: "#ffffff", M: "#7fb9aa" },
-  sakura: { O: "#2e1820", B: "#fde9ee", S: "#e9b8c5", H: "#ffffff", M: "#cf9aaa" },
+const BODIES: Record<PixelBody, Pick<Palette, "O" | "OL" | "B" | "S" | "D" | "H" | "M">> = {
+  pearl: { O: "#182032", OL: "#3b4a68", B: "#e8eef7", S: "#c3cfe2", D: "#97a8c2", H: "#ffffff", M: "#7c8ba3" },
+  obsidian: { O: "#060911", OL: "#242e45", B: "#46526e", S: "#2e374d", D: "#1d2333", H: "#7585ab", M: "#596685" },
+  mint: { O: "#0e2b24", OL: "#28594d", B: "#dff7ef", S: "#a9dece", D: "#77bba8", H: "#ffffff", M: "#6ca999" },
+  sakura: { O: "#2c151f", OL: "#5c3244", B: "#fce7ee", S: "#eab6c6", D: "#c98b9f", H: "#ffffff", M: "#c58c9e" },
 };
 
 const C = {
@@ -84,28 +91,12 @@ class Canvas {
   rect(x: number, y: number, w: number, h: number, c: string) {
     for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) this.set(x + i, y + j, c);
   }
-  /** Rounded rectangle: r=1 removes corner pixels, r=2 removes a 2-step corner. */
   round(x: number, y: number, w: number, h: number, r: 0 | 1 | 2, c: string) {
     for (let j = 0; j < h; j++) {
       let inset = 0;
       if (r === 2) inset = j === 0 || j === h - 1 ? 2 : j === 1 || j === h - 2 ? 1 : 0;
       else if (r === 1) inset = j === 0 || j === h - 1 ? 1 : 0;
       for (let i = inset; i < w - inset; i++) this.set(x + i, y + j, c);
-    }
-  }
-  /** Filled pixel disk centered at (cx, cy) with radius r. */
-  disc(cx: number, cy: number, r: number, c: string) {
-    const r2 = r * r;
-    const minX = Math.floor(cx - r);
-    const maxX = Math.ceil(cx + r);
-    const minY = Math.floor(cy - r);
-    const maxY = Math.ceil(cy + r);
-    for (let y = minY; y <= maxY; y++) {
-      for (let x = minX; x <= maxX; x++) {
-        const dx = x - cx;
-        const dy = y - cy;
-        if (dx * dx + dy * dy <= r2) this.set(x, y, c);
-      }
     }
   }
   pts(points: Array<[number, number]>, c: string) {
@@ -134,233 +125,29 @@ class Canvas {
 }
 
 type Eyes = "open" | "blink" | "happy" | "x" | "wide" | "closed" | "down" | "up" | "flat";
-type Arms = "down" | "typeA" | "typeB" | "hold" | "point" | "chin" | "waveA" | "waveB" | "cheer" | "ears";
-type Legs = "stand" | "stepA" | "stepB";
+type Arms = "down" | "typeA" | "typeB" | "hold" | "point" | "chin" | "waveA" | "waveB" | "cheer" | "ears" | "stretch" | "ready";
+type Legs = "stand" | "stepA" | "stepB" | "crouch";
 
 interface BotPose {
   dx?: number;
   dy?: number;
+  headDx?: number;
+  headDy?: number;
+  squash?: boolean;
   eyes?: Eyes;
   look?: [number, number];
   arms?: Arms;
   legs?: Legs;
   lampOn?: boolean;
+  lampPulse?: boolean;
+  faceGlow?: number; // 0: off, 1: soft, 2: bright screen bounce
   shadowW?: number;
   eyeColor?: string;
   earGlow?: boolean;
 }
 
-function drawEyesOnVisor(
-  cv: Canvas,
-  eyes: Eyes,
-  look: [number, number],
-  color: string,
-  leftX = 12,
-  rightX = 18,
-  topY = 10,
-  highlight = true,
-) {
-  const [lx, ly] = look;
-  const L = leftX + lx;
-  const R = rightX + lx;
-  const T = topY + ly;
-  const flatY = topY + 2;
-  switch (eyes) {
-    case "open":
-      cv.rect(L, T, 2, 3, color);
-      cv.rect(R, T, 2, 3, color);
-      if (highlight) {
-        cv.set(L, T, "#ffffff");
-        cv.set(R, T, "#ffffff");
-      }
-      break;
-    case "blink":
-    case "flat":
-      cv.rect(L, flatY, 2, 1, color);
-      cv.rect(R, flatY, 2, 1, color);
-      break;
-    case "closed":
-      cv.pts(
-        [
-          [leftX - 1, topY + 1],
-          [leftX, topY + 2],
-          [leftX + 1, topY + 2],
-          [leftX + 2, topY + 1],
-          [rightX - 1, topY + 1],
-          [rightX, topY + 2],
-          [rightX + 1, topY + 2],
-          [rightX + 2, topY + 1],
-        ],
-        color,
-      );
-      break;
-    case "happy":
-      cv.pts(
-        [
-          [leftX - 1, topY + 2],
-          [leftX, topY + 1],
-          [leftX + 1, topY + 1],
-          [leftX + 2, topY + 2],
-          [rightX - 1, topY + 2],
-          [rightX, topY + 1],
-          [rightX + 1, topY + 1],
-          [rightX + 2, topY + 2],
-        ],
-        color,
-      );
-      break;
-    case "x":
-      cv.pts(
-        [
-          [leftX - 1, topY],
-          [leftX + 1, topY],
-          [leftX, topY + 1],
-          [leftX - 1, topY + 2],
-          [leftX + 1, topY + 2],
-          [rightX, topY],
-          [rightX + 2, topY],
-          [rightX + 1, topY + 1],
-          [rightX, topY + 2],
-          [rightX + 2, topY + 2],
-        ],
-        color,
-      );
-      break;
-    case "wide":
-      cv.rect(leftX - 1, topY, 3, 3, color);
-      cv.rect(rightX, topY, 3, 3, color);
-      if (highlight) {
-        cv.set(leftX - 1, topY, "#ffffff");
-        cv.set(rightX, topY, "#ffffff");
-      }
-      break;
-    case "down":
-      cv.rect(L, topY + 2, 2, 2, color);
-      cv.rect(R, topY + 2, 2, 2, color);
-      break;
-    case "up":
-      cv.rect(L + 1, topY - 1, 2, 2, color);
-      cv.rect(R + 1, topY - 1, 2, 2, color);
-      break;
-  }
-}
-
-function drawStandardArms(
-  cv: Canvas,
-  arms: Arms,
-  outline: string,
-  fill: string,
-  leftX = 9,
-  rightX = 21,
-  topY = 20,
-) {
-  const armL = () => {
-    cv.rect(leftX, topY, 2, 4, outline);
-    cv.rect(leftX + 1, topY + 1, 1, 2, fill);
-  };
-  const armR = () => {
-    cv.rect(rightX, topY, 2, 4, outline);
-    cv.rect(rightX, topY + 1, 1, 2, fill);
-  };
-  switch (arms) {
-    case "down":
-      armL();
-      armR();
-      break;
-    case "typeA":
-      cv.rect(leftX, topY, 2, 2, outline);
-      cv.rect(leftX + 1, topY + 1, 3, 2, outline);
-      cv.set(leftX + 2, topY + 1, fill);
-      cv.rect(rightX, topY, 2, 3, outline);
-      cv.rect(rightX - 2, topY + 2, 3, 2, outline);
-      cv.set(rightX - 1, topY + 2, fill);
-      break;
-    case "typeB":
-      cv.rect(leftX, topY, 2, 3, outline);
-      cv.rect(leftX + 1, topY + 2, 3, 2, outline);
-      cv.set(leftX + 2, topY + 2, fill);
-      cv.rect(rightX, topY, 2, 2, outline);
-      cv.rect(rightX - 2, topY + 1, 3, 2, outline);
-      cv.set(rightX - 1, topY + 1, fill);
-      break;
-    case "hold":
-      cv.rect(leftX, topY, 2, 3, outline);
-      cv.rect(leftX + 1, topY + 2, 3, 2, outline);
-      cv.rect(rightX, topY, 2, 3, outline);
-      cv.rect(rightX - 2, topY + 2, 3, 2, outline);
-      cv.set(leftX + 1, topY + 1, fill);
-      cv.set(rightX, topY + 1, fill);
-      break;
-    case "point":
-      armL();
-      cv.rect(rightX, topY, 5, 2, outline);
-      cv.rect(rightX + 1, topY, 3, 1, fill);
-      cv.rect(rightX + 5, topY - 1, 2, 3, outline);
-      cv.set(rightX + 5, topY, fill);
-      break;
-    case "chin":
-    case "waveA":
-    case "waveB":
-      armL();
-      break;
-    case "cheer":
-    case "ears":
-      break;
-  }
-}
-
-function drawRaisedForegroundArms(
-  cv: Canvas,
-  arms: Arms,
-  outline: string,
-  fill: string,
-  chinY = 16,
-) {
-  const raisedR = (outward: boolean) => {
-    const x = outward ? 26 : 25;
-    cv.rect(21, 19, x - 19, 2, outline);
-    cv.rect(22, 19, x - 21, 1, fill);
-    cv.rect(x, 10, 2, 10, outline);
-    cv.rect(x, 11, 1, 8, fill);
-    cv.round(x - 1, 7, 4, 4, 1, outline);
-    cv.rect(x, 8, 2, 2, fill);
-  };
-  const raisedL = () => {
-    cv.rect(5, 19, 6, 2, outline);
-    cv.rect(6, 19, 4, 1, fill);
-    cv.rect(5, 10, 2, 10, outline);
-    cv.rect(6, 11, 1, 8, fill);
-    cv.round(4, 7, 4, 4, 1, outline);
-    cv.rect(5, 8, 2, 2, fill);
-  };
-  switch (arms) {
-    case "waveA":
-      raisedR(false);
-      break;
-    case "waveB":
-      raisedR(true);
-      break;
-    case "cheer":
-      raisedL();
-      raisedR(false);
-      break;
-    case "chin":
-      cv.rect(21, chinY + 3, 2, 2, outline);
-      cv.rect(19, chinY, 4, 3, outline);
-      cv.rect(20, chinY + 1, 2, 1, fill);
-      break;
-    case "ears":
-      cv.rect(5, 15, 2, 6, outline);
-      cv.rect(4, 10, 3, 5, outline);
-      cv.rect(5, 11, 1, 3, fill);
-      cv.rect(25, 15, 2, 6, outline);
-      cv.rect(25, 10, 3, 5, outline);
-      cv.rect(26, 11, 1, 3, fill);
-      break;
-  }
-}
-
-function drawClassicBotV1(cv: Canvas, p: Palette, pose: BotPose, drawShadow = true) {
+/** Legacy v1 renderer retained strictly for side-by-side #/sprites review until default flips. */
+function drawLegacyBotV1(cv: Canvas, p: Palette, pose: BotPose, drawShadow = true) {
   const { dx = 0, dy = 0, eyes = "open", look = [0, 0], arms = "down", legs = "stand", lampOn = true, shadowW = 12 } = pose;
   const E = pose.eyeColor ?? p.E;
 
@@ -390,7 +177,57 @@ function drawClassicBotV1(cv: Canvas, p: Palette, pose: BotPose, drawShadow = tr
   cv.set(17, 21, pose.lampOn === false ? p.S : p.L);
   cv.rect(14, 22, 4, 1, p.S);
 
-  drawStandardArms(cv, arms, p.O, p.B, 9, 21, 20);
+  const armL = () => {
+    cv.rect(9, 20, 2, 4, p.O);
+    cv.rect(10, 21, 1, 2, p.B);
+  };
+  const armR = () => {
+    cv.rect(21, 20, 2, 4, p.O);
+    cv.rect(21, 21, 1, 2, p.B);
+  };
+  switch (arms) {
+    case "down":
+    case "ready":
+      armL();
+      armR();
+      break;
+    case "typeA":
+      cv.rect(9, 20, 2, 2, p.O);
+      cv.rect(10, 21, 3, 2, p.O);
+      cv.set(11, 21, p.B);
+      cv.rect(21, 20, 2, 3, p.O);
+      cv.rect(19, 22, 3, 2, p.O);
+      cv.set(20, 22, p.B);
+      break;
+    case "typeB":
+      cv.rect(9, 20, 2, 3, p.O);
+      cv.rect(10, 22, 3, 2, p.O);
+      cv.set(11, 22, p.B);
+      cv.rect(21, 20, 2, 2, p.O);
+      cv.rect(19, 21, 3, 2, p.O);
+      cv.set(20, 21, p.B);
+      break;
+    case "hold":
+      cv.rect(9, 20, 2, 3, p.O);
+      cv.rect(10, 22, 3, 2, p.O);
+      cv.rect(21, 20, 2, 3, p.O);
+      cv.rect(19, 22, 3, 2, p.O);
+      cv.set(10, 21, p.B);
+      cv.set(21, 21, p.B);
+      break;
+    case "point":
+      armL();
+      cv.rect(21, 20, 5, 2, p.O);
+      cv.rect(22, 20, 3, 1, p.B);
+      cv.rect(26, 19, 2, 3, p.O);
+      cv.set(26, 20, p.B);
+      break;
+    case "chin":
+    case "waveA":
+    case "waveB":
+      armL();
+      break;
+  }
 
   cv.rect(15, 3, 2, 2, p.M);
   cv.round(14, 0, 4, 4, 1, p.O);
@@ -412,513 +249,451 @@ function drawClassicBotV1(cv: Canvas, p: Palette, pose: BotPose, drawShadow = tr
   cv.round(10, 8, 12, 7, 1, p.V);
   cv.pts([[11, 9], [12, 9]], p.V2);
 
-  drawEyesOnVisor(cv, eyes, look, E, 12, 18, 10, true);
-  drawRaisedForegroundArms(cv, arms, p.O, p.B, 16);
+  const [lx, ly] = look;
+  const L = 12 + lx;
+  const R = 18 + lx;
+  const T = 10 + ly;
+  switch (eyes) {
+    case "open":
+      cv.rect(L, T, 2, 3, E);
+      cv.rect(R, T, 2, 3, E);
+      cv.set(L, T, "#ffffff");
+      cv.set(R, T, "#ffffff");
+      break;
+    case "blink":
+    case "flat":
+      cv.rect(L, 12, 2, 1, E);
+      cv.rect(R, 12, 2, 1, E);
+      break;
+    case "closed":
+      cv.pts([[11, 11], [12, 12], [13, 12], [14, 11], [17, 11], [18, 12], [19, 12], [20, 11]], E);
+      break;
+    case "happy":
+      cv.pts([[11, 12], [12, 11], [13, 11], [14, 12], [17, 12], [18, 11], [19, 11], [20, 12]], E);
+      break;
+    case "x":
+      cv.pts([[11, 10], [13, 10], [12, 11], [11, 12], [13, 12], [18, 10], [20, 10], [19, 11], [18, 12], [20, 12]], E);
+      break;
+    case "wide":
+      cv.rect(11, 10, 3, 3, E);
+      cv.rect(18, 10, 3, 3, E);
+      cv.set(11, 10, "#ffffff");
+      cv.set(18, 10, "#ffffff");
+      break;
+    case "down":
+      cv.rect(L, 12, 2, 2, E);
+      cv.rect(R, 12, 2, 2, E);
+      break;
+    case "up":
+      cv.rect(L + 1, 9, 2, 2, E);
+      cv.rect(R + 1, 9, 2, 2, E);
+      break;
+  }
+
+  const raisedR = (outward: boolean) => {
+    const x = outward ? 26 : 25;
+    cv.rect(21, 19, x - 19, 2, p.O);
+    cv.rect(22, 19, x - 21, 1, p.B);
+    cv.rect(x, 10, 2, 10, p.O);
+    cv.rect(x, 11, 1, 8, p.B);
+    cv.round(x - 1, 7, 4, 4, 1, p.O);
+    cv.rect(x, 8, 2, 2, p.B);
+  };
+  const raisedL = () => {
+    cv.rect(5, 19, 6, 2, p.O);
+    cv.rect(6, 19, 4, 1, p.B);
+    cv.rect(5, 10, 2, 10, p.O);
+    cv.rect(6, 11, 1, 8, p.B);
+    cv.round(4, 7, 4, 4, 1, p.O);
+    cv.rect(5, 8, 2, 2, p.B);
+  };
+  switch (arms) {
+    case "waveA":
+      raisedR(false);
+      break;
+    case "waveB":
+      raisedR(true);
+      break;
+    case "cheer":
+    case "stretch":
+      raisedL();
+      raisedR(false);
+      break;
+    case "chin":
+      cv.rect(21, 19, 2, 2, p.O);
+      cv.rect(19, 16, 4, 3, p.O);
+      cv.rect(20, 17, 2, 1, p.B);
+      break;
+    case "ears":
+      cv.rect(5, 15, 2, 6, p.O);
+      cv.rect(4, 10, 3, 5, p.O);
+      cv.rect(5, 11, 1, 3, p.B);
+      cv.rect(25, 15, 2, 6, p.O);
+      cv.rect(25, 10, 3, 5, p.O);
+      cv.rect(26, 11, 1, 3, p.B);
+      break;
+  }
 
   cv.dx = 0;
   cv.dy = 0;
-}
-
-// ============================================================================
-// V2: Five Silhouette-Distinct Agent Character Archetypes
-// ============================================================================
-
-/** 1. Codex: Square CRT Terminal Monitor Head + Wide Studio Over-Ear Headphones (Graphite + Emerald) */
-function drawCodexBotV2(
-  cv: Canvas,
-  pose: BotPose,
-  activity: PixelActivity,
-  frame: number,
-  gray: boolean,
-  drawShadow: boolean,
-) {
-  const { dx = 0, dy = 0, eyes = "open", look = [0, 0], arms = "down", legs = "stand", lampOn = true, shadowW = 14 } = pose;
-  const O = "#0b101b";
-  const B = gray ? "#4b5563" : "#323e52";
-  const S = gray ? "#374151" : "#1f293a";
-  const H = gray ? "#9ca3af" : "#64748b";
-  const em = gray ? "#94a3b8" : "#10b981";
-  const emHi = gray ? "#cbd5e1" : "#6ee7b7";
-  const E = pose.eyeColor ?? emHi;
-
-  if (drawShadow) {
-    cv.dx = dx;
-    cv.dy = 0;
-    cv.rect(16 - shadowW / 2, 30, shadowW, 1, "rgba(0,0,0,0.34)");
-  }
-  cv.dx = dx;
-  cv.dy = dy;
-
-  // Wide-stance workstation boots
-  const lUp = legs === "stepA" ? 1 : 0;
-  const rUp = legs === "stepB" ? 1 : 0;
-  cv.rect(9, 26 - lUp, 4, 3, O);
-  cv.rect(10, 26 - lUp, 2, 2, B);
-  cv.rect(8, 28 - lUp, 5, 1, O);
-  cv.rect(19, 26 - rUp, 4, 3, O);
-  cv.rect(20, 26 - rUp, 2, 2, B);
-  cv.rect(19, 28 - rUp, 5, 1, O);
-
-  // Desktop workstation chassis torso
-  cv.round(10, 19, 12, 7, 1, O);
-  cv.rect(11, 20, 10, 5, B);
-  cv.rect(11, 24, 10, 1, S);
-  cv.rect(12, 21, 5, 1, O); // disk drive slot
-  cv.set(19, 21, lampOn ? em : S);
-  cv.rect(12, 23, 3, 1, H);
-
-  drawStandardArms(cv, arms, O, B, 8, 22, 20);
-
-  // Over-ear studio headphone headband arch (y=1..3, x=5..26) with bright metallic rim for dark-theme contrast
-  cv.rect(8, 1, 16, 1, "#475569");
-  cv.rect(6, 2, 20, 1, "#1e293b");
-  cv.rect(10, 1, 12, 1, "#94a3b8");
-  cv.rect(5, 3, 2, 4, "#334155");
-  cv.rect(25, 3, 2, 4, "#334155");
-
-  // Chunky 3px-wide studio ear-cans (x=2..5 & x=26..29, y=7..15 — silhouette-defining!)
-  cv.round(2, 7, 4, 9, 1, O);
-  cv.rect(2, 8, 1, 7, "#334155");
-  cv.rect(3, 8, 1, 7, em);
-  cv.set(3, 10, emHi);
-  cv.rect(4, 8, 2, 7, "#1e293b");
-
-  cv.round(26, 7, 4, 9, 1, O);
-  cv.rect(29, 8, 1, 7, "#334155");
-  cv.rect(28, 8, 1, 7, em);
-  cv.set(28, 10, emHi);
-  cv.rect(26, 8, 2, 7, "#1e293b");
-
-  // Square CRT Terminal Monitor Head (x=6..25, y=3..18 — sharp r=1 boxy monitor)
-  cv.round(6, 3, 20, 16, 1, O);
-  cv.rect(7, 4, 18, 14, B);
-  cv.rect(8, 4, 16, 1, H); // top metallic chamfer
-  cv.rect(7, 16, 18, 2, S); // CRT lower chin bezel
-  cv.pts([[9, 17], [11, 17], [13, 17]], O); // chin vents
-  cv.set(22, 17, lampOn ? em : "#475569"); // CRT power LED
-
-  // Phosphor CRT glass screen (face IS the screen: x=8..23, y=5..15)
-  cv.rect(8, 5, 16, 11, "#04140f");
-  cv.rect(8, 5, 16, 1, "#0a2e22");
-
-  if (activity === "typing" || activity === "terminal") {
-    // Signature motion: scrolling code lines streaming across Codex's CRT face!
-    const widths = [9, 6, 11, 7, 10];
-    for (let row = 0; row < 4; row++) {
-      const len = widths[(row + frame) % widths.length];
-      const y = 6 + row * 2;
-      cv.set(9, y, emHi);
-      cv.rect(11, y, Math.min(11, len), 1, row % 2 === 0 ? em : "#a7f3d0");
-    }
-    if (frame % 2 === 0) cv.rect(19, 14, 3, 1, "#ffffff");
-  } else {
-    // Mini `>_` prompt in top-left of CRT face + expressive phosphor eyes
-    cv.pts([[9, 6], [10, 7], [9, 8]], em);
-    if (frame % 2 === 0) cv.rect(11, 8, 2, 1, emHi);
-    drawEyesOnVisor(cv, eyes, look, E, 12, 18, 10, true);
-  }
-
-  drawRaisedForegroundArms(cv, arms, O, B, 16);
-  cv.dx = 0;
-  cv.dy = 0;
-}
-
-/** 2. Antigravity: Spherical Glass Dome Space Helmet + Swept Wings + Legless Plasma Thruster */
-function drawAntigravityBotV2(
-  cv: Canvas,
-  pose: BotPose,
-  activity: PixelActivity,
-  frame: number,
-  gray: boolean,
-  drawShadow: boolean,
-) {
-  const { dx = 0, dy = 0, eyes = "open", look = [0, 0], arms = "down", lampOn = true } = pose;
-  // Always hovering! Extra zero-G float bob
-  const floatBob = activity === "offline" ? 0 : frame % 4 === 1 ? -1 : frame % 4 === 3 ? 1 : 0;
-  const hoverDy = dy + floatBob;
-
-  const O = "#162642";
-  const pearl = gray ? "#cbd5e1" : "#f8fafc";
-  const shade = gray ? "#94a3b8" : "#cbd5e1";
-  const sky = gray ? "#64748b" : "#38bdf8";
-  const royal = gray ? "#475569" : "#2563eb";
-  const E = pose.eyeColor ?? (gray ? "#94a3b8" : "#7dd3fc");
-
-  if (drawShadow) {
-    cv.dx = dx;
-    cv.dy = 0;
-    // Glowing blue plasma ground ring instead of flat shadow
-    cv.rect(12, 30, 8, 1, gray ? "rgba(0,0,0,0.22)" : "rgba(56,189,248,0.38)");
-  }
-  cv.dx = dx;
-  cv.dy = hoverDy;
-
-  // Swept-outward aero-thruster shoulder wings (x=3..10 & x=21..28, y=19..24)
-  cv.pts(
-    [
-      [9, 19], [8, 19], [7, 20], [6, 20], [5, 21], [4, 21], [3, 22], [3, 23],
-      [4, 23], [5, 23], [6, 22], [7, 22], [8, 21], [9, 21],
-    ],
-    O,
-  );
-  cv.pts([[8, 20], [7, 21], [6, 21], [5, 22], [4, 22]], sky);
-  cv.pts(
-    [
-      [22, 19], [23, 19], [24, 20], [25, 20], [26, 21], [27, 21], [28, 22], [28, 23],
-      [27, 23], [26, 23], [25, 22], [24, 22], [23, 21], [22, 21],
-    ],
-    O,
-  );
-  cv.pts([[23, 20], [24, 21], [25, 21], [26, 22], [27, 22]], sky);
-
-  // Legless tapered hover-pod torso + bottom thruster nozzle (NO LEGS!)
-  cv.round(10, 18, 12, 6, 1, O);
-  cv.rect(11, 19, 10, 4, pearl);
-  cv.rect(14, 20, 4, 2, lampOn ? sky : shade);
-  cv.rect(12, 23, 8, 2, O);
-  cv.rect(13, 23, 6, 1, shade);
-  cv.rect(13, 25, 6, 1, O);
-
-  // Flickering 2-4px plasma thruster flame underneath (y=26..29)
-  if (lampOn && activity !== "offline") {
-    cv.rect(14, 26, 4, 2, royal);
-    cv.rect(15, 26, 2, 2, "#e0f2fe");
-    if (frame % 2 === 0) {
-      cv.rect(15, 28, 2, 2, sky);
-      cv.set(15, 28, "#ffffff");
-    } else {
-      cv.pts([[14, 28], [17, 28], [15, 29], [16, 29]], sky);
-    }
-  }
-
-  if (arms !== "down") {
-    drawStandardArms(cv, arms, O, pearl, 8, 22, 19);
-  }
-
-  // True spherical glass fishbowl helmet dome (centered at 15.5, 9.5, radius 8.2 => y=1..17)
-  cv.disc(15.5, 9.5, 8.3, O);
-  cv.disc(15.5, 9.5, 7.3, gray ? "#94a3b8" : "#bfdbfe");
-  // Inner deep-space spherical visor
-  cv.disc(15.5, 10.2, 5.9, "#071226");
-  // Curved glass dome specular crescent highlight
-  cv.pts([[10, 4], [11, 3], [12, 3], [13, 3], [9, 5], [10, 5], [9, 6], [9, 7]], "#ffffff");
-  cv.pts([[21, 13], [20, 14]], sky);
-
-  // Gold/navy pressurized helmet seal collar
-  cv.rect(9, 17, 14, 2, O);
-  cv.rect(10, 17, 12, 1, "#fbbf24");
-
-  drawEyesOnVisor(cv, eyes, look, E, 12, 18, 9, true);
-
-  // Zero-G orbiting star particle
-  if (!gray) {
-    const orbit: Array<[number, number]> = [
-      [4, 6], [5, 3], [26, 3], [27, 6], [27, 13], [4, 13],
-    ];
-    const [sx, sy] = orbit[frame % orbit.length];
-    cv.set(sx, sy, "#fde047");
-  }
-
-  drawRaisedForegroundArms(cv, arms, O, pearl, 15);
-  cv.dx = 0;
-  cv.dy = 0;
-}
-
-/** 3. Claude Code: Low-Slung Wide Soft Cream Mochi Head + Swaying Terracotta Knit Scarf */
-function drawClaudeBotV2(
-  cv: Canvas,
-  pose: BotPose,
-  activity: PixelActivity,
-  frame: number,
-  gray: boolean,
-  drawShadow: boolean,
-) {
-  const { dx = 0, dy = 0, eyes = "open", look = [0, 0], arms = "down", legs = "stand" } = pose;
-  const O = "#361c10";
-  const cream = gray ? "#d1d5db" : "#fff7ed";
-  const biscuit = gray ? "#9ca3af" : "#fed7aa";
-  const scarfDark = gray ? "#4b5563" : "#9a3412";
-  const scarfMid = gray ? "#6b7280" : "#ea580c";
-  const scarfHi = gray ? "#9ca3af" : "#fb923c";
-  const E = pose.eyeColor ?? (gray ? "#94a3b8" : "#fb923c");
-
-  if (drawShadow) {
-    cv.dx = dx;
-    cv.dy = 0;
-    cv.rect(7, 30, 18, 1, "rgba(0,0,0,0.30)");
-  }
-  cv.dx = dx;
-  cv.dy = dy;
-
-  // Stubby wide tucked feet (y=28..29)
-  const lUp = legs === "stepA" ? 1 : 0;
-  const rUp = legs === "stepB" ? 1 : 0;
-  cv.rect(8, 28 - lUp, 5, 2, O);
-  cv.rect(9, 28 - lUp, 3, 1, biscuit);
-  cv.rect(19, 28 - rUp, 5, 2, O);
-  cv.rect(20, 28 - rUp, 3, 1, biscuit);
-
-  // Cozy wide sweater torso (x=7..24, y=22..28)
-  cv.round(7, 22, 18, 6, 1, O);
-  cv.rect(8, 23, 16, 4, biscuit);
-  cv.rect(9, 23, 14, 2, cream);
-
-  // Signature flowing terracotta scarf tail extending right (x=24..31, y=20..26, swaying!)
-  const wave = frame % 2 === 0 ? 0 : -1;
-  cv.round(24, 20 + wave, 6, 4, 1, O);
-  cv.rect(25, 21 + wave, 4, 2, scarfMid);
-  cv.pts([[29, 20 + wave], [30, 21 + wave], [30, 23 + wave], [28, 24 + wave]], scarfHi);
-  cv.pts([[31, 21 + wave], [31, 23 + wave]], biscuit); // fringe tassels
-
-  // Thick wrap-around terracotta knit scarf collar (x=5..26, y=19..22)
-  cv.round(5, 19, 22, 4, 1, O);
-  cv.rect(6, 20, 20, 2, scarfMid);
-  cv.rect(6, 21, 20, 1, scarfDark);
-  cv.pts([[8, 20], [11, 20], [14, 20], [17, 20], [20, 20], [23, 20]], biscuit);
-
-  const effectiveArms: Arms = activity === "thinking" ? "chin" : arms;
-  drawStandardArms(cv, effectiveArms, O, cream, 5, 25, 22);
-
-  // Low-set extra-wide plump mochi/dumpling head (NO antenna! y=7..19, x=3..28 — 26px wide!)
-  cv.round(4, 7, 24, 13, 2, O);
-  cv.rect(3, 12, 26, 5, O); // plump mochi cheek bulge
-  cv.round(5, 8, 22, 11, 2, cream);
-  cv.rect(4, 13, 24, 3, cream);
-  cv.rect(6, 17, 20, 2, biscuit);
-  cv.rect(9, 8, 9, 1, "#ffffff");
-
-  // Warm cocoa visor + amber eyes + rosy peach cheeks
-  cv.round(8, 11, 16, 6, 1, "#23120b");
-  if (!gray) {
-    cv.rect(5, 15, 2, 2, "#fdba74");
-    cv.rect(25, 15, 2, 2, "#fdba74");
-  }
-  drawEyesOnVisor(cv, eyes, look, E, 11, 19, 12, true);
-
-  drawRaisedForegroundArms(cv, effectiveArms, O, cream, 17);
-  cv.dx = 0;
-  cv.dy = 0;
-}
-
-/** 4. DeepSeek Harness: Bathysphere Diving Helmet + Circular Riveted Porthole + Dorsal/Side Hydro-Fins */
-function drawDshBotV2(
-  cv: Canvas,
-  pose: BotPose,
-  activity: PixelActivity,
-  frame: number,
-  gray: boolean,
-  drawShadow: boolean,
-) {
-  const { dx = 0, dy = 0, eyes = "open", look = [0, 0], arms = "down", legs = "stand", lampOn = true } = pose;
-  const O = "#061526";
-  const navy = gray ? "#374151" : "#123b61";
-  const deep = gray ? "#1f2937" : "#0b2540";
-  const cyan = gray ? "#94a3b8" : "#38bdf8";
-  const brass = gray ? "#9ca3af" : "#fbbf24";
-  const E = pose.eyeColor ?? (gray ? "#94a3b8" : "#7dd3fc");
-
-  if (drawShadow) {
-    cv.dx = dx;
-    cv.dy = 0;
-    cv.rect(8, 30, 16, 1, "rgba(0,0,0,0.36)");
-  }
-  cv.dx = dx;
-  cv.dy = dy;
-
-  // Heavy weighted diving boots (x=7..12 & x=19..24, y=27..29)
-  const lUp = legs === "stepA" ? 1 : 0;
-  const rUp = legs === "stepB" ? 1 : 0;
-  cv.rect(7, 27 - lUp, 6, 3, O);
-  cv.rect(8, 28 - lUp, 4, 1, brass);
-  cv.rect(19, 27 - rUp, 6, 3, O);
-  cv.rect(20, 28 - rUp, 4, 1, brass);
-
-  // Broad deep-sea armored suit torso (x=8..23, y=20..27)
-  cv.round(8, 20, 16, 7, 1, O);
-  cv.rect(9, 21, 14, 5, navy);
-  cv.rect(9, 25, 14, 1, deep);
-  // Chest pressure gauge
-  cv.rect(14, 22, 4, 3, O);
-  cv.rect(15, 22, 2, 2, lampOn ? cyan : "#475569");
-  cv.set(15, 22, brass);
-
-  drawStandardArms(cv, arms, O, navy, 6, 24, 21);
-
-  // Swept dorsal hydro-fin crest on top of diving bell (x=13..19, y=0..4)
-  cv.pts(
-    [
-      [15, 0], [16, 0], [14, 1], [17, 1], [13, 2], [18, 2], [13, 3], [19, 3],
-    ],
-    O,
-  );
-  cv.pts([[15, 1], [16, 1], [14, 2], [15, 2], [16, 2], [17, 2], [14, 3], [15, 3], [16, 3], [17, 3]], cyan);
-
-  // Flared low side hydro-ballast tanks (x=2..6 & x=25..29, y=12..18)
-  cv.round(2, 12, 5, 7, 1, O);
-  cv.rect(3, 13, 3, 5, deep);
-  cv.rect(3, 14, 2, 2, cyan);
-
-  cv.round(25, 12, 5, 7, 1, O);
-  cv.rect(26, 13, 3, 5, deep);
-  cv.rect(27, 14, 2, 2, cyan);
-
-  // Octagonal bathysphere diving bell helmet (x=7..24, y=4..19)
-  cv.round(7, 4, 18, 16, 2, O);
-  cv.round(8, 5, 16, 14, 2, navy);
-  cv.rect(9, 5, 14, 1, "#3b82f6");
-
-  // Circular riveted porthole visor (centered at 15.5, 11.5)
-  cv.disc(15.5, 11.5, 6.1, O);
-  cv.disc(15.5, 11.5, 5.2, "#0284c7");
-  cv.disc(15.5, 11.5, 4.1, "#03101f");
-  // 4 perimeter brass rivets on the diving porthole
-  cv.pts([[10, 7], [21, 7], [10, 16], [21, 16]], brass);
-
-  drawEyesOnVisor(cv, eyes, look, E, 13, 17, 10, true);
-
-  // Signature rising deep-sea bubbles when thinking or idle
-  if (!gray && (activity === "thinking" || activity === "idle")) {
-    const by = 7 - (frame % 6);
-    cv.set(4, Math.max(1, by), "#bae6fd");
-    if (frame % 2 === 0) cv.rect(2, Math.max(0, by - 2), 2, 2, cyan);
-  }
-
-  drawRaisedForegroundArms(cv, arms, O, navy, 16);
-  cv.dx = 0;
-  cv.dy = 0;
-}
-
-/** 5. WorkBuddy: Tall Swaying Twin-Leaf Sprout + Oversized Chibi Head & Tiny Seed-Pod Body (y=0..25) */
-function drawWorkBuddyBotV2(
-  cv: Canvas,
-  pose: BotPose,
-  activity: PixelActivity,
-  frame: number,
-  gray: boolean,
-  drawShadow: boolean,
-) {
-  const { dx = 0, dy = 0, eyes = "open", look = [0, 0], arms = "down", legs = "stand" } = pose;
-  // Extra bouncy hop on done!
-  const hopDy = activity === "done" && dy < 0 ? dy - 1 : dy;
-  const O = "#07301e";
-  const mint = gray ? "#d1d5db" : "#ecfdf5";
-  const mintShade = gray ? "#9ca3af" : "#a7f3d0";
-  const leaf = gray ? "#6b7280" : "#22c55e";
-  const leafHi = gray ? "#9ca3af" : "#86efac";
-  const E = pose.eyeColor ?? (gray ? "#94a3b8" : "#4ade80");
-
-  if (drawShadow) {
-    cv.dx = dx;
-    cv.dy = 0;
-    // Compact chibi shadow right below y=25 chibi feet
-    cv.rect(12, 26, 8, 1, "rgba(0,0,0,0.28)");
-  }
-  cv.dx = dx;
-  cv.dy = hopDy;
-
-  // Tiny chibi feet (y=24..25 — leaving y=26..29 empty for unmistakable 3:1 chibi silhouette!)
-  const lUp = legs === "stepA" ? 1 : 0;
-  const rUp = legs === "stepB" ? 1 : 0;
-  cv.rect(12, 24 - lUp, 3, 2, O);
-  cv.rect(17, 24 - rUp, 3, 2, O);
-
-  // Tiny compact seed-pod torso (x=12..19, y=19..23 — only 8x5!)
-  cv.round(12, 19, 8, 5, 1, O);
-  cv.rect(13, 20, 6, 3, mintShade);
-  cv.rect(15, 21, 2, 1, leaf);
-
-  // Tiny chibi nubby arms
-  if (arms === "cheer") {
-    cv.rect(8, 14, 2, 5, O);
-    cv.rect(22, 14, 2, 5, O);
-  } else {
-    cv.rect(10, 20, 2, 3, O);
-    cv.rect(20, 20, 2, 3, O);
-  }
-
-  // Prominent swaying Twin-Leaf Botanical Sprout Crown (x=6..25, y=0..6)
-  const sway = activity === "offline" ? 0 : frame % 4 === 1 ? 1 : frame % 4 === 3 ? -1 : 0;
-  cv.rect(15, 3, 2, 4, O); // stem
-  // Lush Left Leaf (x=6..14, y=0..4)
-  cv.round(6 + sway, 0, 8, 4, 1, O);
-  cv.rect(7 + sway, 1, 6, 2, leaf);
-  cv.rect(8 + sway, 1, 3, 1, leafHi);
-  cv.set(14 + sway, 3, O);
-  // Perky Right Leaf (x=18..25, y=1..5)
-  cv.round(18 + sway, 1, 8, 4, 1, O);
-  cv.rect(19 + sway, 2, 6, 2, leaf);
-  cv.rect(21 + sway, 2, 3, 1, leafHi);
-  cv.set(17 + sway, 3, O);
-
-  // Oversized Chibi Head (x=7..24, y=7..19 — 18x13 big round head!)
-  cv.round(7, 7, 18, 13, 2, O);
-  cv.round(8, 8, 16, 11, 1, mint);
-  cv.rect(9, 17, 14, 1, mintShade);
-  cv.pts([[10, 9], [11, 9], [10, 10]], "#ffffff");
-
-  // Big friendly curved visor + rosy pink cheeks
-  cv.round(9, 10, 14, 7, 1, "#07261a");
-  if (!gray) {
-    cv.rect(8, 16, 2, 1, "#f472b6");
-    cv.rect(22, 16, 2, 1, "#f472b6");
-  }
-  drawEyesOnVisor(cv, eyes, look, E, 11, 19, 12, true);
-
-  cv.dx = 0;
-  cv.dy = 0;
-}
-
-function drawBotCharacter(
-  cv: Canvas,
-  p: Palette,
-  pose: BotPose,
-  variant: "v1" | "v2",
-  agentType: string,
-  activity: PixelActivity,
-  frame: number,
-  drawShadow = true,
-) {
-  if (variant === "v2") {
-    const gray = activity === "offline";
-    switch (agentType) {
-      case "codex":
-        drawCodexBotV2(cv, pose, activity, frame, gray, drawShadow);
-        return;
-      case "antigravity":
-        drawAntigravityBotV2(cv, pose, activity, frame, gray, drawShadow);
-        return;
-      case "claude-code":
-        drawClaudeBotV2(cv, pose, activity, frame, gray, drawShadow);
-        return;
-      case "dsh":
-        drawDshBotV2(cv, pose, activity, frame, gray, drawShadow);
-        return;
-      case "workbuddy":
-        drawWorkBuddyBotV2(cv, pose, activity, frame, gray, drawShadow);
-        return;
-    }
-  }
-  drawClassicBotV1(cv, p, pose, drawShadow);
 }
 
 /**
- * Returns the exact set of occupied body pixel coordinates (y * 32 + x, excluding ground shadow y >= 30)
- * for automated silhouette distinctness verification.
+ * Dedicated 16/24px simplified micro renderer (S2.1):
+ * Strips noisy torso panel seams & 1px speckles, preserving bold head contour, dark visor,
+ * bright high-contrast 2px eyes, ear accent, and glowing antenna beacon so small sidebar bots never blur.
  */
-export function sampleBotSilhouette(
-  variant: "v1" | "v2",
-  agentType: string,
-  activity: PixelActivity = "idle",
-  frame = 0,
-): Set<number> {
-  const cv = new Canvas();
-  const p = palette("pearl", "#60a5fa", LAMP[activity] ?? "#60a5fa", activity === "offline");
-  drawBotCharacter(cv, p, { eyes: "open", look: [0, 0], arms: "down", legs: "stand" }, variant, agentType, activity, frame, false);
-  const mask = new Set<number>();
-  for (const idx of cv.px.keys()) {
-    if (Math.floor(idx / 32) < 30) mask.add(idx);
+function drawRefinedMicroBotV2(cv: Canvas, p: Palette, pose: BotPose, drawShadow = true) {
+  const { dx = 0, dy = 0, eyes = "open", look = [0, 0], lampOn = true } = pose;
+  const E = pose.eyeColor ?? p.E;
+  if (drawShadow) {
+    cv.dx = dx;
+    cv.dy = 0;
+    cv.rect(11, 30, 10, 1, p.SH);
   }
-  return mask;
+  cv.dx = dx;
+  cv.dy = dy;
+
+  // Clean simplified silhouette: bold antenna beacon + crisp head/visor + compact body
+  if (lampOn) {
+    cv.rect(13, 0, 6, 5, p.LH);
+  }
+  cv.rect(14, 1, 4, 4, p.OL);
+  cv.rect(15, 2, 2, 2, lampOn ? p.L : p.S);
+
+  // Bold 2px accent ears
+  cv.rect(6, 10, 2, 5, p.A);
+  cv.rect(24, 10, 2, 5, p.A);
+
+  // Crisp 16x13 head + high-contrast visor
+  cv.round(8, 5, 16, 14, 2, p.O);
+  cv.round(9, 6, 14, 12, 1, p.B);
+  cv.rect(10, 6, 10, 1, p.H);
+  cv.round(10, 8, 12, 8, 1, p.V);
+
+  // Simplified compact body + feet (no panel clutter!)
+  cv.round(11, 19, 10, 8, 1, p.O);
+  cv.rect(12, 20, 8, 6, p.B);
+  cv.rect(15, 21, 2, 2, lampOn ? p.A : p.S);
+  cv.rect(12, 27, 3, 2, p.O);
+  cv.rect(17, 27, 3, 2, p.O);
+
+  const [lx, ly] = look;
+  const L = 12 + lx;
+  const R = 18 + lx;
+  const T = 10 + ly;
+  if (eyes === "blink" || eyes === "flat" || eyes === "closed") {
+    cv.rect(12, 12, 2, 2, E);
+    cv.rect(18, 12, 2, 2, E);
+  } else if (eyes === "x") {
+    cv.rect(12, 10, 2, 4, C.red);
+    cv.rect(18, 10, 2, 4, C.red);
+  } else {
+    cv.rect(L, T, 2, 4, E);
+    cv.rect(R, T, 2, 4, E);
+    cv.set(L, T, "#ffffff");
+    cv.set(R, T, "#ffffff");
+  }
+
+  cv.dx = 0;
+  cv.dy = 0;
+}
+
+/**
+ * Unified Sleek Studio Robot v2 (S2.1):
+ * - Sleek 1.4:1 head-to-body ratio (head 14x11 inner / 16x12 outer; agile 10x8 torso with waist seam & chest panel)
+ * - 3-tier shading (H top-left key light -> B mid shell -> S right/bottom shade + D waist/panel crease)
+ * - Selective outline (OL on top-left lit rim, O on lower-right shadow rim)
+ * - Visor upper rim shine + diagonal glass reflection + soft inner eye glow
+ * - Ringed antenna collar + 1px outer beacon halo pulsing by state
+ */
+function drawRefinedBotV2(cv: Canvas, p: Palette, pose: BotPose, drawShadow = true) {
+  const {
+    dx = 0,
+    dy = 0,
+    headDx = 0,
+    headDy = 0,
+    squash = false,
+    eyes = "open",
+    look = [0, 0],
+    arms = "down",
+    legs = "stand",
+    lampOn = true,
+    lampPulse = false,
+    faceGlow = 0,
+    shadowW = 12,
+  } = pose;
+  const E = pose.eyeColor ?? p.E;
+
+  if (drawShadow) {
+    cv.dx = dx;
+    cv.dy = 0;
+    const sw = squash ? shadowW + 2 : shadowW;
+    cv.rect(16 - Math.floor(sw / 2), 30, sw, 1, p.SH);
+    cv.rect(16 - Math.floor(sw / 2) + 2, 31, Math.max(0, sw - 4), 1, "rgba(0,0,0,0.12)");
+  }
+
+  const sqY = squash || legs === "crouch" ? 1 : 0;
+  cv.dx = dx;
+  cv.dy = dy;
+
+  // 1. Sleek articulated legs with rounded foot tips (y=25..29)
+  const lUp = legs === "stepA" ? 1 : 0;
+  const rUp = legs === "stepB" ? 1 : 0;
+  const legTop = 25 + sqY;
+  const legH = legs === "crouch" ? 2 : 3;
+  // Left leg (selective outline OL on outer-left top, O on bottom/inner)
+  cv.rect(12, legTop - lUp, 3, legH, p.O);
+  cv.set(12, legTop - lUp, p.OL);
+  cv.rect(13, legTop - lUp, 1, Math.max(1, legH - 1), p.H);
+  cv.set(14, legTop - lUp + Math.max(0, legH - 1), p.S);
+  cv.pts([[11, legTop + legH - lUp], [12, legTop + legH - lUp], [13, legTop + legH - lUp], [14, legTop + legH - lUp]], p.O);
+  cv.set(12, legTop + legH - lUp, p.S); // rounded boot highlight
+
+  // Right leg
+  cv.rect(17, legTop - rUp, 3, legH, p.O);
+  cv.rect(18, legTop - rUp, 1, Math.max(1, legH - 1), p.B);
+  cv.set(19, legTop - rUp + Math.max(0, legH - 1), p.S);
+  cv.pts([[17, legTop + legH - rUp], [18, legTop + legH - rUp], [19, legTop + legH - rUp], [20, legTop + legH - rUp]], p.O);
+  cv.set(18, legTop + legH - rUp, p.S);
+
+  // 2. Sleek 10x8 torso (x=11..20, y=17..24 => 1.4:1 head-to-body ratio, chest panel + waist seam!)
+  const ty = 17 + sqY;
+  const th = squash ? 7 : 8;
+  cv.round(10, ty, 12, th + 1, 1, p.O);
+  // Selective lit-side outline on upper-left shoulder
+  cv.rect(11, ty, 5, 1, p.OL);
+  cv.rect(10, ty + 1, 1, 3, p.OL);
+  // 3-tier torso shading: H top-left -> B mid -> S right/lower flank
+  cv.rect(11, ty + 1, 10, th - 1, p.B);
+  cv.rect(11, ty + 1, 4, 1, p.H);
+  cv.rect(11, ty + 2, 1, 3, p.H);
+  cv.rect(19, ty + 2, 2, th - 2, p.S);
+  cv.rect(11, ty + th - 1, 10, 1, p.S);
+  // Waist segmentation seam
+  cv.rect(12, ty + th - 2, 8, 1, p.D);
+  // Chest control panel & glowing theme-accent core LED
+  cv.rect(13, ty + 2, 6, 3, p.D);
+  cv.rect(14, ty + 3, 2, 1, lampOn ? p.A : p.S); // accent chest lamp!
+  cv.set(17, ty + 3, lampOn ? p.L : p.S);
+
+  // 3. Rounded arms
+  const armL = (ay = ty + 1) => {
+    cv.rect(8, ay, 2, 5, p.OL);
+    cv.rect(8, ay + 3, 2, 2, p.O);
+    cv.set(9, ay + 1, p.H);
+    cv.rect(9, ay + 2, 1, 2, p.B);
+  };
+  const armR = (ay = ty + 1) => {
+    cv.rect(22, ay, 2, 5, p.O);
+    cv.rect(22, ay + 1, 1, 3, p.S);
+  };
+  switch (arms) {
+    case "down":
+      armL();
+      armR();
+      break;
+    case "ready":
+      cv.rect(8, ty + 1, 2, 3, p.OL);
+      cv.rect(9, ty + 3, 3, 2, p.O);
+      cv.set(10, ty + 3, p.H);
+      cv.rect(22, ty + 1, 2, 3, p.O);
+      cv.rect(20, ty + 3, 3, 2, p.O);
+      cv.set(21, ty + 3, p.B);
+      break;
+    case "typeA":
+      cv.rect(8, ty + 1, 2, 2, p.OL);
+      cv.rect(9, ty + 2, 4, 2, p.O);
+      cv.rect(10, ty + 2, 2, 1, p.H);
+      cv.rect(22, ty + 1, 2, 3, p.O);
+      cv.rect(19, ty + 3, 4, 2, p.O);
+      cv.rect(20, ty + 3, 2, 1, p.B);
+      break;
+    case "typeB":
+      cv.rect(8, ty + 1, 2, 3, p.OL);
+      cv.rect(9, ty + 3, 4, 2, p.O);
+      cv.rect(10, ty + 3, 2, 1, p.H);
+      cv.rect(22, ty + 1, 2, 2, p.O);
+      cv.rect(19, ty + 2, 4, 2, p.O);
+      cv.rect(20, ty + 2, 2, 1, p.B);
+      break;
+    case "hold":
+      cv.rect(8, ty + 1, 2, 3, p.OL);
+      cv.rect(9, ty + 3, 4, 2, p.O);
+      cv.set(10, ty + 3, p.H);
+      cv.rect(22, ty + 1, 2, 3, p.O);
+      cv.rect(19, ty + 3, 4, 2, p.O);
+      cv.set(21, ty + 3, p.B);
+      break;
+    case "point":
+      armL();
+      cv.rect(22, ty + 1, 5, 2, p.O);
+      cv.rect(22, ty + 1, 4, 1, p.B);
+      cv.rect(26, ty, 2, 3, p.O);
+      cv.set(26, ty + 1, p.H);
+      break;
+    case "chin":
+    case "waveA":
+    case "waveB":
+      armL();
+      break;
+    case "cheer":
+    case "ears":
+    case "stretch":
+      break;
+  }
+
+  // 4. Head + Ringed Antenna + Selective Outline + 3-Tier Shading (follows headDx/headDy for head-tilt & nods!)
+  cv.dx = dx + headDx;
+  cv.dy = dy + headDy + sqY;
+
+  // Antenna base ring collar + mast + 1px outer beacon halo
+  cv.rect(14, 5, 4, 1, p.M);
+  cv.set(14, 5, p.H);
+  cv.rect(15, 3, 2, 2, p.M);
+  if (lampOn) {
+    const haloR = lampPulse ? 1 : 0;
+    cv.round(13 - haloR, 0, 6 + haloR * 2, 4 + haloR, 1, p.LH);
+  }
+  cv.round(14, 0, 4, 4, 1, p.OL);
+  cv.rect(15, 1, 2, 2, lampOn ? p.L : p.S);
+  if (lampOn) cv.set(15, 1, "#ffffff");
+
+  // Sleek contoured ears with theme accent (outside head x=8..23)
+  const earC = pose.earGlow ? "#ffffff" : p.A;
+  cv.rect(6, 9, 1, 5, p.OL);
+  cv.rect(7, 9, 1, 5, earC);
+  cv.set(7, 9, "#ffffff");
+  cv.rect(25, 9, 1, 5, p.O);
+  cv.rect(24, 9, 1, 5, earC);
+
+  // Head shell (14x12 outer: x=9..22, y=5..16 => sleek 1.4:1 head-to-body ratio!)
+  cv.round(8, 5, 16, 12, 2, p.O);
+  // Selective outline on top & left lit rim
+  cv.rect(10, 5, 10, 1, p.OL);
+  cv.pts([[9, 6], [8, 7], [8, 8], [8, 9], [8, 10], [8, 11]], p.OL);
+  // 3-tier head shading
+  cv.round(9, 6, 14, 10, 1, p.B);
+  // Top-left key light
+  cv.rect(10, 6, 8, 1, p.H);
+  cv.pts([[9, 7], [10, 7], [11, 7], [9, 8], [9, 9]], p.H);
+  // Right flank & lower jaw 3rd-tier shade
+  cv.rect(21, 8, 2, 7, p.S);
+  cv.rect(9, 15, 14, 1, p.S);
+  cv.rect(11, 16, 10, 1, p.D);
+  // Screen bounce-light reflecting onto lower chin during active typing/terminal!
+  if (faceGlow > 0) {
+    cv.rect(12, 15, 8, 1, faceGlow > 1 ? p.A : p.LH);
+  }
+
+  // Visor glass (x=10..21, y=8..14) with upper rim shine, diagonal reflection streak & soft eye halo
+  cv.round(10, 8, 12, 7, 1, p.V);
+  cv.rect(11, 8, 10, 1, "#1f2b42"); // upper visor glass bevel
+  cv.pts([[11, 9], [12, 9], [11, 10], [13, 8]], p.V2); // diagonal specular reflection!
+
+  const [lx, ly] = look;
+  const L = 12 + lx;
+  const R = 18 + lx;
+  const T = 10 + ly;
+  // Subtle ambient eye glow inside visor
+  if (lampOn && eyes !== "closed") {
+    cv.rect(L - 1, T, 4, 3, p.VG);
+    cv.rect(R - 1, T, 4, 3, p.VG);
+  }
+
+  switch (eyes) {
+    case "open":
+      cv.rect(L, T, 2, 3, E);
+      cv.rect(R, T, 2, 3, E);
+      cv.set(L, T, "#ffffff");
+      cv.set(R, T, "#ffffff");
+      break;
+    case "blink":
+    case "flat":
+      cv.rect(L, 12, 2, 1, E);
+      cv.rect(R, 12, 2, 1, E);
+      break;
+    case "closed":
+      cv.pts([[11, 11], [12, 12], [13, 12], [14, 11], [17, 11], [18, 12], [19, 12], [20, 11]], E);
+      break;
+    case "happy":
+      cv.pts([[11, 12], [12, 11], [13, 11], [14, 12], [17, 12], [18, 11], [19, 11], [20, 12]], E);
+      break;
+    case "x":
+      cv.pts([[11, 10], [13, 10], [12, 11], [11, 12], [13, 12], [18, 10], [20, 10], [19, 11], [18, 12], [20, 12]], E);
+      break;
+    case "wide":
+      cv.rect(11, 10, 3, 3, E);
+      cv.rect(18, 10, 3, 3, E);
+      cv.set(11, 10, "#ffffff");
+      cv.set(18, 10, "#ffffff");
+      break;
+    case "down":
+      cv.rect(L, 11, 2, 3, E);
+      cv.rect(R, 11, 2, 3, E);
+      cv.set(L, 11, "#ffffff");
+      cv.set(R, 11, "#ffffff");
+      break;
+    case "up":
+      cv.rect(L + 1, 9, 2, 2, E);
+      cv.rect(R + 1, 9, 2, 2, E);
+      break;
+  }
+
+  // 5. Raised foreground arms
+  cv.dx = dx;
+  cv.dy = dy + sqY;
+  const raisedR = (outward: boolean, high = false) => {
+    const x = outward ? 26 : 25;
+    const top = high ? 6 : 8;
+    cv.rect(22, 18, x - 20, 2, p.O);
+    cv.rect(22, 18, x - 21, 1, p.B);
+    cv.rect(x, top + 2, 2, 18 - top, p.O);
+    cv.rect(x, top + 3, 1, 16 - top, p.B);
+    cv.round(x - 1, top, 4, 4, 1, p.O);
+    cv.rect(x, top + 1, 2, 2, p.H);
+  };
+  const raisedL = (high = false) => {
+    const top = high ? 6 : 8;
+    cv.rect(5, 18, 5, 2, p.OL);
+    cv.rect(6, 18, 4, 1, p.H);
+    cv.rect(5, top + 2, 2, 18 - top, p.OL);
+    cv.rect(6, top + 3, 1, 16 - top, p.H);
+    cv.round(4, top, 4, 4, 1, p.OL);
+    cv.rect(5, top + 1, 2, 2, p.H);
+  };
+  switch (arms) {
+    case "waveA":
+      raisedR(false);
+      break;
+    case "waveB":
+      raisedR(true, true);
+      break;
+    case "cheer":
+      raisedL(false);
+      raisedR(false, false);
+      break;
+    case "stretch":
+      raisedL(true);
+      raisedR(true, true);
+      break;
+    case "chin":
+      cv.rect(22, 17, 2, 3, p.O);
+      cv.rect(19, 15, 4, 3, p.O);
+      cv.rect(20, 16, 2, 1, p.H);
+      break;
+    case "ears":
+      cv.rect(5, 14, 2, 6, p.OL);
+      cv.rect(4, 9, 3, 5, p.OL);
+      cv.rect(5, 10, 1, 3, p.H);
+      cv.rect(25, 14, 2, 6, p.O);
+      cv.rect(25, 9, 3, 5, p.O);
+      cv.rect(26, 10, 1, 3, p.B);
+      break;
+  }
+
+  cv.dx = 0;
+  cv.dy = 0;
 }
 
 // ---------- props ----------
@@ -928,16 +703,16 @@ function laptop(cv: Canvas, p: Palette, frame: number) {
   cv.rect(10, 24, 12, 3, C.laptop);
   cv.rect(10, 26, 12, 1, C.laptopDark);
   cv.set(15, 25, p.A);
-  cv.set(16, 25, p.A);
+  cv.set(16, 25, frame % 2 === 0 ? "#ffffff" : p.A);
   cv.rect(8, 28, 16, 1, p.O);
   const bits = [
     [4, 18, C.green],
-    [26, 16, C.blue],
-    [3, 12, C.violet],
-    [27, 9, C.amber],
+    [26, 17, C.blue],
+    [3, 13, C.violet],
+    [27, 10, C.amber],
   ] as const;
   bits.forEach(([x, y, c], i) => {
-    const yy = y - ((frame + i * 2) % 6);
+    const yy = y - ((frame + i * 2) % 8);
     cv.rect(x, yy, 2 + (i % 2), 1, c);
   });
 }
@@ -950,20 +725,31 @@ function terminal(cv: Canvas, p: Palette, frame: number) {
   cv.set(24, 9, C.amber);
   cv.set(26, 9, C.green);
   const lines = [6, 4, 8, 5, 7];
-  const shown = frame % 7;
+  const shown = (frame % 8) + 1;
   for (let i = 0; i < Math.min(shown, lines.length); i++) {
     cv.set(22, 11 + i * 2, C.green);
     cv.rect(23, 11 + i * 2, lines[i] - 1, 1, i % 2 ? C.ink : C.white);
   }
-  const row = Math.min(shown, lines.length - 1);
-  if (frame % 2 === 0) cv.rect(22 + (shown > row ? lines[row] : 1), 11 + row * 2, 1, 1, C.green);
+  const row = Math.min(shown - 1, lines.length - 1);
+  if (frame % 2 === 0) cv.rect(22 + lines[row], 11 + row * 2, 1, 1, C.green);
 }
 
 function magnifier(cv: Canvas, frame: number) {
-  const xs = [11, 13, 15, 17, 19, 17, 15, 13];
+  const xs = [10, 12, 15, 18, 20, 18, 15, 12];
   const cx = xs[frame % xs.length];
-  const cy = 11;
-  cv.pts([[cx - 1, cy - 3], [cx, cy - 3], [cx + 1, cy - 3], [cx - 2, cy - 2], [cx + 2, cy - 2], [cx - 3, cy - 1], [cx + 3, cy - 1], [cx - 3, cy], [cx + 3, cy], [cx - 3, cy + 1], [cx + 3, cy + 1], [cx - 2, cy + 2], [cx + 2, cy + 2], [cx - 1, cy + 3], [cx, cy + 3], [cx + 1, cy + 3]], "#334155");
+  const cy = 11 + (frame % 2 === 0 ? 0 : -1);
+  cv.pts(
+    [
+      [cx - 1, cy - 3], [cx, cy - 3], [cx + 1, cy - 3],
+      [cx - 2, cy - 2], [cx + 2, cy - 2],
+      [cx - 3, cy - 1], [cx + 3, cy - 1],
+      [cx - 3, cy], [cx + 3, cy],
+      [cx - 3, cy + 1], [cx + 3, cy + 1],
+      [cx - 2, cy + 2], [cx + 2, cy + 2],
+      [cx - 1, cy + 3], [cx, cy + 3], [cx + 1, cy + 3],
+    ],
+    "#334155",
+  );
   cv.rect(cx - 2, cy - 1, 5, 3, "rgba(147,197,253,0.55)");
   cv.rect(cx - 1, cy - 2, 3, 1, "rgba(147,197,253,0.55)");
   cv.rect(cx - 1, cy + 2, 3, 1, "rgba(147,197,253,0.55)");
@@ -976,16 +762,19 @@ function book(cv: Canvas, p: Palette, frame: number) {
   cv.rect(10, 21, 5, 5, C.paper);
   cv.rect(17, 21, 5, 5, C.paper);
   cv.rect(15, 21, 2, 5, "#cbd5e1");
+  const lineW = 2 + (frame % 2);
   for (let i = 0; i < 3; i++) {
-    cv.rect(11, 22 + i, 3, 1, C.ink);
-    cv.rect(18, 22 + i, 3, 1, C.ink);
+    cv.rect(11, 22 + i, i === frame % 3 ? lineW : 3, 1, C.ink);
+    cv.rect(18, 22 + i, i === (frame + 1) % 3 ? lineW : 3, 1, C.ink);
   }
-  const f = frame % 6;
-  if (f === 4) {
+  const f = frame % 8;
+  if (f === 5) {
     cv.rect(17, 19, 4, 6, C.white);
     cv.rect(17, 19, 4, 1, p.O);
-  } else if (f === 5) {
-    cv.rect(13, 19, 3, 6, C.white);
+  } else if (f === 6) {
+    cv.rect(15, 18, 3, 7, C.white);
+  } else if (f === 7) {
+    cv.rect(12, 19, 3, 6, C.white);
   }
 }
 
@@ -995,61 +784,72 @@ function monitor(cv: Canvas, p: Palette, frame: number) {
   cv.rect(21, 10, 9, 2, "#93c5fd");
   cv.rect(21, 13, 5, 1, C.ink);
   cv.rect(21, 15, 4, 1, C.ink);
-  const clicked = frame % 6 === 4 || frame % 6 === 5;
+  const clicked = frame % 8 >= 5 && frame % 8 <= 6;
   cv.rect(26, 15, 4, 3, clicked ? "#86efac" : C.green);
   cv.rect(24, 20, 3, 2, p.O);
   cv.rect(22, 21, 7, 1, p.O);
-  const path: Array<[number, number]> = [[21, 12], [23, 13], [25, 14], [27, 15], [27, 16], [27, 16]];
+  const path: Array<[number, number]> = [[21, 11], [22, 12], [24, 13], [26, 14], [27, 15], [27, 16], [26, 16], [23, 14]];
   const [x, y] = path[frame % path.length];
   cv.pts([[x, y], [x, y + 1], [x, y + 2], [x, y + 3], [x + 1, y + 1], [x + 1, y + 2], [x + 2, y + 2]], "#0f172a");
   cv.set(x + 1, y + 2, "#ffffff");
   if (clicked) cv.pts([[x - 1, y - 1], [x + 3, y - 1], [x - 1, y + 4], [x + 3, y + 4]], C.amber);
 }
 
-function thinkBubble(cv: Canvas, frame: number) {
-  const n = frame % 4;
-  if (n >= 1) cv.rect(24, 6, 2, 2, C.violet);
-  if (n >= 2) cv.rect(26, 3, 2, 2, C.violet);
-  if (n >= 3) {
-    cv.round(27, 0, 4, 3, 1, C.violet);
-    cv.set(28, 1, "#ffffff");
-  }
+/** Sequential 3-dot thought bubble (S3: bubble trail + 3 dots lighting up 1 -> 2 -> 3 -> glow). */
+function thinkBubble(cv: Canvas, p: Palette, frame: number) {
+  const f = frame % 8;
+  cv.set(23, 7, C.violet);
+  if (f >= 1) cv.rect(24, 5, 2, 2, C.violet);
+  // Speech/thought cloud pill at top-right (x=23..31, y=0..4)
+  cv.round(23, 0, 9, 5, 1, p.OL);
+  cv.rect(24, 1, 7, 3, "#1e1b4b");
+  const d1 = f >= 1 && f !== 7 ? "#e9d5ff" : "#6d28d9";
+  const d2 = f >= 3 && f <= 6 ? "#e9d5ff" : "#6d28d9";
+  const d3 = f >= 5 && f <= 6 ? "#ffffff" : f === 4 ? "#c4b5fd" : "#6d28d9";
+  cv.set(25, 2, d1);
+  cv.set(27, 2, d2);
+  cv.set(29, 2, d3);
 }
 
 function chatBubble(cv: Canvas, p: Palette, frame: number) {
-  cv.round(22, 1, 10, 6, 1, p.O);
-  cv.rect(23, 2, 8, 4, C.white);
-  cv.set(23, 7, p.O);
-  cv.set(24, 6, C.white);
-  for (let i = 0; i < 3; i++) if (frame % 4 > i) cv.set(24 + i * 2, 4, C.gray);
+  const bob = frame % 2 === 0 ? 0 : 1;
+  cv.round(22, 1 + bob, 10, 6, 1, p.O);
+  cv.rect(23, 2 + bob, 8, 4, C.white);
+  cv.set(23, 7 + bob, p.O);
+  cv.set(24, 6 + bob, C.white);
+  const dots = (frame % 4) + 1;
+  for (let i = 0; i < 3; i++) if (dots > i) cv.set(24 + i * 2, 4 + bob, i === dots - 1 ? p.A : C.gray);
 }
 
-function bang(cv: Canvas, on: boolean) {
-  if (!on) return;
-  cv.rect(26, 0, 4, 9, "#1a1203");
-  cv.rect(27, 1, 2, 4, C.amber);
-  cv.rect(27, 6, 2, 2, C.amber);
+/** Bouncing alert exclamation badge for waiting_approval (S3). */
+function bang(cv: Canvas, frame: number) {
+  const ys = [0, 1, 2, 1, 0, 0, 1, 0];
+  const y = ys[frame % ys.length];
+  cv.round(26, y, 5, 9, 1, "#1a1203");
+  cv.rect(28, y + 1, 2, 4, frame % 2 === 0 ? "#fde047" : C.amber);
+  cv.rect(28, y + 6, 2, 2, frame % 2 === 0 ? "#fde047" : C.amber);
 }
 
 function smoke(cv: Canvas, frame: number) {
-  const f = frame % 4;
-  cv.round(21, 4 - f, 3, 3, 1, C.smoke);
-  if (f > 0) cv.round(24, 2 - f + 1, 4, 3, 1, "#7d889b");
-  if (f % 2 === 0) cv.pts([[9, 3], [7, 5]], C.amber);
-  else cv.pts([[23, 6], [26, 7]], C.red);
+  const f = frame % 8;
+  const rise = f % 4;
+  cv.round(21 + (f % 2), 4 - rise, 3, 3, 1, C.smoke);
+  if (rise > 0) cv.round(24, 3 - rise, 4, 3, 1, "#7d889b");
+  if (f % 2 === 0) cv.pts([[8, 3 + (f % 3)], [6, 5]], C.amber);
+  else cv.pts([[24, 6], [27, 7 - (f % 3)]], C.red);
 }
 
 function confetti(cv: Canvas, frame: number) {
   const bits: Array<[number, number, string]> = [
-    [3, 2, C.amber],
-    [27, 4, C.blue],
-    [6, 7, C.red],
-    [25, 10, C.green],
-    [2, 13, C.violet],
-    [29, 15, C.amber],
+    [3, 1, C.amber],
+    [27, 3, C.blue],
+    [6, 6, C.red],
+    [25, 9, C.green],
+    [2, 12, C.violet],
+    [29, 14, C.amber],
   ];
   for (const [x, y, c] of bits) {
-    const yy = (y + frame * 2) % 20;
+    const yy = (y + frame * 2) % 22;
     cv.rect(x, yy, 1 + ((x + frame) % 2), 1, c);
   }
 }
@@ -1061,37 +861,60 @@ function zzz(cv: Canvas, frame: number) {
     cv.set(x + 1, y + 1, c);
     cv.rect(x, y + 2, 3, 1, c);
   };
-  z(24, 6 - Math.floor(f / 2), "#94a3b8");
-  if (f >= 3) z(27, 2 - Math.floor((f - 3) / 2), "#cbd5e1");
+  z(23 + (f % 2), 6 - Math.floor(f / 2), "#94a3b8");
+  if (f >= 2) z(27, 4 - Math.floor((f - 2) / 2), "#cbd5e1");
 }
 
 function waves(cv: Canvas, frame: number, inward: boolean, color: string) {
-  const f = frame % 3;
+  const f = frame % 4;
   const arcs = [
     [[26, 10], [27, 11], [27, 12], [26, 13]],
     [[28, 8], [29, 9], [29, 10], [29, 11], [29, 12], [29, 13], [28, 14]],
     [[30, 7], [31, 8], [31, 9], [31, 10], [31, 11], [31, 12], [31, 13], [31, 14], [30, 15]],
   ] as Array<Array<[number, number]>>;
-  const visible = inward ? 2 - f : f;
+  const visible = inward ? 2 - (f % 3) : f % 3;
   for (let i = 0; i <= visible; i++) cv.pts(arcs[i], color);
+  if (f === 3) cv.set(25, 11, "#ffffff");
   if (inward) {
     const mirror = arcs.map((a) => a.map(([x, y]) => [31 - x, y] as [number, number]));
     for (let i = 0; i <= visible; i++) cv.pts(mirror[i], color);
   }
 }
 
-// ---------- frame sequences ----------
+// ---------- palette & frame sequences ----------
 
-function palette(body: PixelBody, accent: string, lamp: string, gray: boolean): Palette {
+function hexWithAlpha(hex: string, alpha: number): string {
+  const m = hex.trim().match(/^#([0-9a-f]{6})$/i);
+  if (!m) return `rgba(96,165,250,${alpha})`;
+  const n = parseInt(m[1], 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
+}
+
+function palette(body: PixelBody, accent: string, lamp: string, gray: boolean, lightTheme = false): Palette {
   const base = BODIES[body];
-  const pal: Palette = { ...base, V: "#111826", V2: "#2a3448", E: accent, A: accent, L: lamp, SH: "rgba(0,0,0,0.32)" };
+  const pal: Palette = {
+    ...base,
+    O: lightTheme && body !== "obsidian" ? base.OL : base.O,
+    OL: lightTheme && body !== "obsidian" ? base.D : base.OL,
+    V: "#0d1422",
+    V2: "#3b4f73",
+    VG: hexWithAlpha(accent, 0.2),
+    E: accent,
+    A: accent,
+    L: lamp,
+    LH: hexWithAlpha(lamp, lightTheme ? 0.28 : 0.36),
+    SH: lightTheme ? "rgba(15,23,42,0.18)" : "rgba(0,0,0,0.32)",
+  };
   if (gray) {
     pal.E = "#64748b";
     pal.A = "#64748b";
     pal.L = "#475569";
-    pal.B = body === "obsidian" ? "#3b4254" : "#a8b0bf";
-    pal.S = body === "obsidian" ? "#2a303e" : "#8a93a5";
-    pal.H = "#c3c9d4";
+    pal.LH = "rgba(71,85,105,0.2)";
+    pal.VG = "rgba(100,116,139,0.12)";
+    pal.B = body === "obsidian" ? "#3b4254" : "#b4bccb";
+    pal.S = body === "obsidian" ? "#2a303e" : "#949eb2";
+    pal.D = body === "obsidian" ? "#1c212c" : "#788399";
+    pal.H = "#d1d7e3";
   }
   return pal;
 }
@@ -1113,20 +936,31 @@ const LAMP: Partial<Record<PixelActivity, string>> = {
 };
 
 const cache = new Map<string, PixelFrameSet>();
+const transCache = new Map<string, PixelFrameSet>();
+
+export interface PixelRenderOptions {
+  variant?: "v1" | "v2";
+  micro?: boolean;
+  light?: boolean;
+  longIdle?: boolean;
+}
 
 export function pixelFrames(
   activity: PixelActivity,
   body: PixelBody,
   accent: string,
   look: [number, number] = [0, 0],
-  variant: "v1" | "v2" = "v1",
-  agentType = "",
+  opts: PixelRenderOptions = {},
 ): PixelFrameSet {
-  const key = `${variant}|${agentType}|${activity}|${body}|${accent}|${look[0]},${look[1]}`;
+  const variant = opts.variant ?? "v1";
+  const micro = Boolean(opts.micro) && variant === "v2";
+  const light = Boolean(opts.light);
+  const longIdle = Boolean(opts.longIdle);
+  const key = `${variant}|${micro ? 1 : 0}|${light ? 1 : 0}|${longIdle ? 1 : 0}|${activity}|${body}|${accent}|${look[0]},${look[1]}`;
   const hit = cache.get(key);
   if (hit) return hit;
 
-  const p = palette(body, accent, LAMP[activity] ?? accent, activity === "offline");
+  const p = palette(body, accent, LAMP[activity] ?? accent, activity === "offline", light);
   const seq: BotPose[] = [];
   const extras: Array<(cv: Canvas, i: number) => void> = [];
   let fps = 6;
@@ -1134,96 +968,264 @@ export function pixelFrames(
   switch (activity) {
     case "idle": {
       fps = 5;
-      const eyes: Eyes[] = ["open", "open", "open", "open", "blink", "open", "open", "open", "open", "open"];
-      const looks: Array<[number, number]> = [look, look, look, [-1, 0], [-1, 0], look, look, [1, 0], [1, 0], look];
-      for (let i = 0; i < 10; i++) seq.push({ eyes: eyes[i], look: look[0] || look[1] ? look : looks[i], dy: i % 5 >= 3 ? 1 : 0 });
+      // 12 distinct frames: gentle breathing + 1px squash rebound, left/right curiosity glance, blink, and stretch
+      const poses: BotPose[] = [
+        { eyes: "open", look, dy: 0, lampPulse: false },
+        { eyes: "open", look, dy: 0, lampPulse: true },
+        { eyes: "open", look, dy: 1, squash: true },
+        { eyes: "open", look: look[0] || look[1] ? look : [-1, 0], dy: 0, headDx: -1 },
+        { eyes: "blink", look: look[0] || look[1] ? look : [-1, 0], dy: 0, headDx: -1 },
+        { eyes: "open", look: look[0] || look[1] ? look : [-1, 0], dy: 0 },
+        { eyes: "open", look, dy: 1, lampPulse: true },
+        { eyes: "open", look: look[0] || look[1] ? look : [1, 0], dy: 0, headDx: 1 },
+        { eyes: "open", look: look[0] || look[1] ? look : [1, 0], dy: 0, headDx: 1, lampPulse: true },
+        { eyes: longIdle ? "happy" : "open", look, dy: longIdle ? -1 : 0, arms: longIdle ? "stretch" : "ready" },
+        { eyes: longIdle ? "happy" : "blink", look, dy: 0, arms: longIdle ? "cheer" : "down" },
+        { eyes: "open", look, dy: 1, arms: "down" },
+      ];
+      seq.push(...poses);
       break;
     }
-    case "sleeping":
+    case "sleeping": {
       fps = 3;
-      for (let i = 0; i < 6; i++) seq.push({ eyes: "closed", dy: i % 3 === 0 ? 1 : 0, lampOn: false });
+      const poses: BotPose[] = [
+        { eyes: "closed", dy: 0, lampOn: false },
+        { eyes: "closed", dy: 1, squash: true, lampOn: false },
+        { eyes: "closed", dy: 1, headDy: 1, lampOn: false },
+        { eyes: "closed", dy: 1, lampOn: false },
+        { eyes: "closed", dy: 0, headDy: 1, lampOn: false },
+        { eyes: "closed", dy: 0, lampOn: false },
+      ];
+      seq.push(...poses);
       extras.push((cv, i) => zzz(cv, i));
       break;
+    }
     case "offline":
-      fps = 1;
+      fps = 2;
       seq.push({ eyes: "closed", lampOn: false });
       break;
-    case "paused":
-      fps = 2;
-      for (let i = 0; i < 4; i++) seq.push({ eyes: i === 3 ? "blink" : "flat" });
+    case "paused": {
+      fps = 3;
+      const poses: BotPose[] = [
+        { eyes: "flat", dy: 0, lampOn: true },
+        { eyes: "flat", dy: 0, lampOn: false },
+        { eyes: "flat", dy: 1, lampOn: true },
+        { eyes: "blink", dy: 1, lampOn: false },
+        { eyes: "flat", dy: 0, headDx: -1, lampOn: true },
+        { eyes: "flat", dy: 0, headDx: 0, lampOn: true, lampPulse: true },
+      ];
+      seq.push(...poses);
       break;
-    case "thinking":
+    }
+    case "thinking": {
       fps = 4;
-      for (let i = 0; i < 8; i++) seq.push({ eyes: i === 5 ? "blink" : "up", arms: "chin", dy: i % 4 >= 2 ? 1 : 0 });
-      extras.push((cv, i) => thinkBubble(cv, i));
+      // 8 distinct frames: head tilt + chin rest + sequential 3-dot thought bubble
+      for (let i = 0; i < 8; i++) {
+        seq.push({
+          eyes: i === 5 ? "blink" : "up",
+          arms: "chin",
+          headDx: i >= 2 && i <= 6 ? 1 : 0,
+          dy: i % 4 >= 2 ? 1 : 0,
+          lampPulse: i % 2 === 1,
+        });
+      }
+      extras.push((cv, i) => thinkBubble(cv, p, i));
       break;
-    case "typing":
+    }
+    case "typing": {
       fps = 8;
-      for (let i = 0; i < 6; i++) seq.push({ eyes: i === 5 ? "blink" : "down", arms: i % 2 ? "typeA" : "typeB" });
+      // 8 distinct frames: alternating dual-hand typing, subtle 1px press-down on power strokes, flickering screen bounce-light
+      for (let i = 0; i < 8; i++) {
+        seq.push({
+          eyes: i === 6 ? "blink" : "down",
+          look: [i % 4 < 2 ? -1 : 0, 0],
+          arms: i % 2 === 0 ? "typeA" : "typeB",
+          headDy: i === 2 || i === 5 ? 1 : 0,
+          faceGlow: i % 2 === 0 ? 2 : 1,
+          lampPulse: i % 3 === 0,
+        });
+      }
       extras.push((cv, i) => laptop(cv, p, i));
       break;
-    case "terminal":
+    }
+    case "terminal": {
       fps = 5;
-      for (let i = 0; i < 7; i++) seq.push({ dx: -5, eyes: "open", look: [1, 0], arms: "point", legs: "stand" });
+      // 8 distinct frames: watch terminal output stream -> subtle head-nod when command line finishes
+      for (let i = 0; i < 8; i++) {
+        const nod = i === 5 || i === 7;
+        seq.push({
+          dx: -5,
+          eyes: i === 6 ? "blink" : "open",
+          look: [1, nod ? 1 : 0],
+          headDy: nod ? 1 : 0,
+          arms: i === 4 ? "ready" : "point",
+          faceGlow: i % 2 === 0 ? 1 : 2,
+          lampPulse: nod,
+        });
+      }
       extras.push((cv, i) => terminal(cv, p, i));
       break;
-    case "searching":
+    }
+    case "searching": {
       fps = 6;
+      const lxs = [-1, -1, 0, 1, 1, 1, 0, -1];
       for (let i = 0; i < 8; i++) {
-        const lx = [-1, -1, 0, 1, 1, 1, 0, -1][i];
-        seq.push({ eyes: "open", look: [lx, 0], arms: "hold", legs: i % 4 === 0 ? "stepA" : i % 4 === 2 ? "stepB" : "stand" });
+        seq.push({
+          eyes: "open",
+          look: [lxs[i], 0],
+          headDx: lxs[i],
+          arms: "hold",
+          legs: i % 4 === 0 ? "stepA" : i % 4 === 2 ? "stepB" : "stand",
+          lampPulse: i % 2 === 0,
+        });
       }
       extras.push((cv, i) => magnifier(cv, i));
       break;
-    case "reading":
+    }
+    case "reading": {
       fps = 4;
-      for (let i = 0; i < 6; i++) seq.push({ eyes: i === 2 ? "blink" : "down", arms: "hold" });
+      const lxs = [-1, 0, 1, -1, 0, 1, 0, -1];
+      for (let i = 0; i < 8; i++) {
+        seq.push({
+          eyes: i === 3 ? "blink" : "down",
+          look: [lxs[i], 0],
+          headDy: i >= 5 ? 1 : 0,
+          arms: "hold",
+          lampPulse: i === 6,
+        });
+      }
       extras.push((cv, i) => book(cv, p, i));
       break;
-    case "operating":
-      fps = 5;
-      for (let i = 0; i < 6; i++) seq.push({ dx: -5, eyes: "open", look: [1, 0], arms: "point" });
+    }
+    case "operating": {
+      fps = 6;
+      for (let i = 0; i < 8; i++) {
+        const clickFrame = i === 5 || i === 6;
+        seq.push({
+          dx: -5,
+          eyes: clickFrame ? "wide" : "open",
+          look: [1, 0],
+          headDx: clickFrame ? 1 : 0,
+          arms: "point",
+          faceGlow: clickFrame ? 2 : 1,
+          lampPulse: clickFrame,
+        });
+      }
       extras.push((cv, i) => monitor(cv, p, i));
       break;
-    case "chatting":
+    }
+    case "chatting": {
       fps = 5;
-      for (let i = 0; i < 4; i++) seq.push({ eyes: i === 3 ? "happy" : "open", arms: "down", dy: i % 2 });
+      for (let i = 0; i < 8; i++) {
+        seq.push({
+          eyes: i === 3 || i === 7 ? "happy" : i === 5 ? "blink" : "open",
+          arms: i % 4 === 2 ? "ready" : "down",
+          dy: i % 2,
+          headDx: i % 4 === 1 ? 1 : 0,
+          lampPulse: i % 2 === 0,
+        });
+      }
       extras.push((cv, i) => chatBubble(cv, p, i));
       break;
-    case "waiting":
-      fps = 4;
-      for (let i = 0; i < 4; i++) seq.push({ eyes: "wide", eyeColor: C.amber, arms: i % 2 ? "waveA" : "waveB", dy: i % 2 ? -1 : 0 });
-      extras.push((cv, i) => bang(cv, i % 2 === 0));
+    }
+    case "waiting": {
+      fps = 5;
+      // 8 distinct frames: bouncing alert `!`, wide energetic wave, pulsing amber beacon
+      for (let i = 0; i < 8; i++) {
+        seq.push({
+          eyes: i === 6 ? "blink" : "wide",
+          eyeColor: C.amber,
+          arms: i % 2 === 0 ? "waveA" : "waveB",
+          dy: i % 2 === 1 ? -1 : i === 4 ? 1 : 0,
+          lampPulse: i % 2 === 0,
+          shadowW: i % 2 === 1 ? 10 : 12,
+        });
+      }
+      extras.push((cv, i) => bang(cv, i));
       break;
-    case "error":
-      fps = 6;
-      for (let i = 0; i < 6; i++) seq.push({ eyes: "x", eyeColor: C.red, dx: i % 3 === 1 ? -1 : i % 3 === 2 ? 1 : 0 });
+    }
+    case "error": {
+      fps = 7;
+      // 8 distinct frames: initial jolt pop -> smoke rising + left/right head shake + red beacon
+      const dxs = [0, 0, -2, 2, -1, 1, -1, 0];
+      const dys = [-2, -1, 0, 0, 0, 0, 1, 0];
+      for (let i = 0; i < 8; i++) {
+        seq.push({
+          eyes: i === 0 ? "wide" : "x",
+          eyeColor: C.red,
+          dx: dxs[i],
+          dy: dys[i],
+          headDx: i >= 2 ? (i % 2 === 0 ? -1 : 1) : 0,
+          arms: i < 2 ? "ears" : "ready",
+          lampPulse: i % 2 === 0,
+        });
+      }
       extras.push((cv, i) => smoke(cv, i));
       break;
+    }
     case "done": {
-      fps = 7;
-      const dys = [0, -2, -4, -4, -2, 0, 0, 0];
-      for (let i = 0; i < 8; i++) seq.push({ eyes: "happy", eyeColor: C.green, arms: dys[i] < 0 ? "cheer" : "down", dy: dys[i], shadowW: dys[i] < -2 ? 8 : dys[i] < 0 ? 10 : 12 });
+      fps = 8;
+      // 10 distinct frames: crouch anticipation -> launch -> apex cheer -> landing squash -> rebound settle!
+      const dys = [0, 1, -2, -4, -5, -3, -1, 1, 0, 0];
+      for (let i = 0; i < 10; i++) {
+        const crouch = i <= 1;
+        const airborne = dys[i] < 0;
+        const landSquash = i === 1 || i === 7;
+        seq.push({
+          eyes: i === 0 ? "wide" : crouch ? "open" : "happy",
+          eyeColor: C.green,
+          arms: airborne ? (i === 4 ? "stretch" : "cheer") : crouch || landSquash || i === 8 ? "ready" : "down",
+          legs: crouch ? "crouch" : "stand",
+          squash: landSquash,
+          dy: dys[i],
+          lampPulse: airborne || i === 8,
+          shadowW: dys[i] <= -4 ? 8 : airborne ? 10 : landSquash ? 14 : 12,
+        });
+      }
       extras.push((cv, i) => confetti(cv, i));
       break;
     }
-    case "talking":
+    case "talking": {
       fps = 7;
-      for (let i = 0; i < 6; i++) seq.push({ eyes: i % 3 === 1 ? "wide" : i % 3 === 2 ? "happy" : "open", dy: i % 2 });
+      for (let i = 0; i < 8; i++) {
+        seq.push({
+          eyes: i % 3 === 1 ? "wide" : i % 3 === 2 ? "happy" : "open",
+          dy: i % 2,
+          headDx: i % 4 === 2 ? 1 : 0,
+          arms: i % 4 === 1 ? "ready" : "down",
+          lampPulse: i % 2 === 0,
+        });
+      }
       extras.push((cv, i) => waves(cv, i, false, p.A));
       break;
-    case "listening":
-      fps = 4;
-      for (let i = 0; i < 6; i++) seq.push({ eyes: i === 4 ? "blink" : "open", arms: "ears", earGlow: i % 2 === 0 });
+    }
+    case "listening": {
+      fps = 5;
+      for (let i = 0; i < 8; i++) {
+        seq.push({
+          eyes: i === 5 ? "blink" : "open",
+          arms: "ears",
+          earGlow: i % 2 === 0,
+          headDx: i < 4 ? -1 : 1,
+          dy: i % 4 === 2 ? 1 : 0,
+          lampPulse: i % 2 === 0,
+        });
+      }
       extras.push((cv, i) => waves(cv, i, true, C.teal));
       break;
+    }
   }
 
   const frames = seq.map((pose, i) => {
     const cv = new Canvas();
+    if (micro) {
+      drawRefinedMicroBotV2(cv, p, pose, true);
+      return cv.paths();
+    }
     const side = activity === "terminal" || activity === "operating";
     if (side) extras.forEach((fn) => fn(cv, i));
-    drawBotCharacter(cv, p, pose, variant, agentType, activity, i, true);
+    if (variant === "v2") drawRefinedBotV2(cv, p, pose, true);
+    else drawLegacyBotV1(cv, p, pose, true);
     if (!side) extras.forEach((fn) => fn(cv, i));
     return cv.paths();
   });
@@ -1231,6 +1233,110 @@ export function pixelFrames(
   const set = { fps, frames };
   cache.set(key, set);
   return set;
+}
+
+/**
+ * 3-frame smooth bridge sequence played via one-shot CSS step-end animation when transitioning
+ * between two different activities (S3: no abrupt jump cuts, zero JS per-frame loops).
+ */
+export function pixelTransitionFrames(
+  from: PixelActivity,
+  to: PixelActivity,
+  body: PixelBody,
+  accent: string,
+  opts: PixelRenderOptions = {},
+): PixelFrameSet {
+  const light = Boolean(opts.light);
+  const key = `tr|${light ? 1 : 0}|${from}->${to}|${body}|${accent}`;
+  const hit = transCache.get(key);
+  if (hit) return hit;
+
+  const p = palette(body, accent, LAMP[to] ?? accent, to === "offline", light);
+  let poses: [BotPose, BotPose, BotPose];
+
+  if (to === "typing" || to === "reading") {
+    poses = [
+      { eyes: "open", look: [0, 1], headDy: 0, arms: "down" },
+      { eyes: "down", headDy: 1, arms: "ready", lampPulse: true },
+      { eyes: "down", headDy: 1, arms: to === "typing" ? "typeA" : "hold", faceGlow: 1 },
+    ];
+  } else if (to === "terminal" || to === "operating") {
+    poses = [
+      { dx: -2, eyes: "open", look: [1, 0], arms: "ready" },
+      { dx: -4, eyes: "open", look: [1, 0], headDx: 1, arms: "ready", lampPulse: true },
+      { dx: -5, eyes: "open", look: [1, 0], arms: "point", faceGlow: 1 },
+    ];
+  } else if (to === "thinking") {
+    poses = [
+      { eyes: "open", look: [0, -1], arms: "ready" },
+      { eyes: "up", headDx: 1, arms: "ready", lampPulse: true },
+      { eyes: "up", headDx: 1, arms: "chin", lampPulse: true },
+    ];
+  } else if (to === "done") {
+    poses = [
+      { eyes: "wide", eyeColor: C.green, arms: "ready", dy: 0 },
+      { eyes: "open", eyeColor: C.green, legs: "crouch", squash: true, arms: "ready", dy: 1 },
+      { eyes: "happy", eyeColor: C.green, arms: "cheer", dy: -2, lampPulse: true },
+    ];
+  } else if (to === "error") {
+    poses = [
+      { eyes: "wide", eyeColor: C.red, dy: -1, lampPulse: true },
+      { eyes: "wide", eyeColor: C.red, dy: -2, arms: "ears" },
+      { eyes: "x", eyeColor: C.red, dx: -1, arms: "ears", lampPulse: true },
+    ];
+  } else if (to === "waiting") {
+    poses = [
+      { eyes: "wide", eyeColor: C.amber, arms: "ready", lampPulse: true },
+      { eyes: "wide", eyeColor: C.amber, arms: "waveA", dy: -1 },
+      { eyes: "wide", eyeColor: C.amber, arms: "waveB", dy: 0, lampPulse: true },
+    ];
+  } else {
+    // Returning to idle / calm posture
+    poses = [
+      { eyes: "open", arms: "ready", dy: 0 },
+      { eyes: "blink", arms: "down", dy: 1, squash: true },
+      { eyes: "open", arms: "down", dy: 0, lampPulse: true },
+    ];
+  }
+
+  const frames = poses.map((pose) => {
+    const cv = new Canvas();
+    drawRefinedBotV2(cv, p, pose, true);
+    return cv.paths();
+  });
+  const set = { fps: 14, frames };
+  transCache.set(key, set);
+  return set;
+}
+
+/**
+ * Samples the full 32x32 pixel color map (key = y * 32 + x, value = color string, excluding shadow rows y >= 30)
+ * for automated appearance & motion quality testing (`pixel-motion.test.mjs`).
+ */
+export function samplePixelFrameMap(
+  variant: "v1" | "v2",
+  activity: PixelActivity = "idle",
+  frameIndex = 0,
+  opts: { micro?: boolean; body?: PixelBody; accent?: string } = {},
+): Map<number, string> {
+  const set = pixelFrames(activity, opts.body ?? "pearl", opts.accent ?? "#60a5fa", [0, 0], {
+    variant,
+    micro: opts.micro,
+  });
+  const f = set.frames[frameIndex % set.frames.length] ?? [];
+  const map = new Map<number, string>();
+  for (const part of f) {
+    const re = /M(\d+)\s+(\d+)h(\d+)v1h-\d+z/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(part.d)) !== null) {
+      const x0 = Number(m[1]);
+      const y = Number(m[2]);
+      const w = Number(m[3]);
+      if (y >= 30) continue;
+      for (let i = 0; i < w; i++) map.set(y * 32 + x0 + i, part.c);
+    }
+  }
+  return map;
 }
 
 export const ACTIVITY_LABEL: Record<PixelActivity, string> = {

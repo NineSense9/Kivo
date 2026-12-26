@@ -6,7 +6,7 @@ import type {UsageReading} from "@kivo/protocol";
 import {transcriptUsage} from "./transcript.js";
 
 type Cursor={key:string; offset:number; size:number; mtime:number; skip:boolean; waiting?:boolean};
-type DbCursor={mtime:number; walMtime:number; lastIdx:number};
+type DbCursor={mtime:number; walMtime:number; walSize:number; lastIdx:number; more:boolean; fastTail?:Set<number>};
 const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const block=512*1024, maxLine=16*1024*1024;
 
@@ -140,12 +140,19 @@ export function antigravityUsageReader(home:string){
           }))).filter(x=>x.mtimeMs>=from).sort((a,b)=>b.mtimeMs-a.mtimeMs||a.id.localeCompare(b.id)).map(x=>x.id);
           const keepDb=new Set(foundDb);
           for(const id of dbCursors.keys())if(!keepDb.has(id))dbCursors.delete(id);
+          // Every 15s refresh, force a fast B-tree tail peek (`idx > lastIdx`) on the 2 newest active DBs
+          // in case Windows NTFS deferred updating `.db-wal` mtime/size on in-place WAL page writes.
+          for(const activeId of foundDb.slice(0,2)){
+            const cur=dbCursors.get(activeId);
+            if(cur&&!cur.more)cur.more=true;
+          }
           const resumeDb=dbIds[dbNext];dbIds=foundDb;dbNext=Math.max(0,dbIds.indexOf(resumeDb));
         }else{dbIds=[];}
       }catch{dbIds=[];}
     }
     let idle=0,bytes=0;
-    for(let n=0;ids.length>0&&n<24&&idle<ids.length&&bytes<4*block&&rows.length<256;n++){
+    const trCap=dbIds.length>0?160:256;
+    for(let n=0;ids.length>0&&n<24&&idle<ids.length&&bytes<4*block&&rows.length<trCap;n++){
       const id=ids[next];next=(next+1)%ids.length;idle++;
       let handle;
       try{
@@ -176,7 +183,7 @@ export function antigravityUsageReader(home:string){
             c.skip=true;c.offset+=bytesRead;break;
           }
           let pos=0;
-          while(pos<bytesRead&&rows.length<256){
+          while(pos<bytesRead&&rows.length<trCap){
             const lf=data.indexOf(10,pos),tail=lf<0;
             if(tail&&c.offset+bytesRead<st.size){
               if(!pos&&bytesRead===length){c.skip=true;pos=bytesRead;}
@@ -207,37 +214,81 @@ export function antigravityUsageReader(home:string){
     const sq=dbIds.length>0&&rows.length<256?getSqlite():null;
     if(sq){
       let dbIdle=0;
-      for(let k=0;k<8&&dbIdle<dbIds.length&&rows.length<256;k++){
+      for(let k=0;k<12&&dbIdle<dbIds.length&&rows.length<256;k++){
         const id=dbIds[dbNext];dbNext=(dbNext+1)%dbIds.length;dbIdle++;
         const dbFile=path.join(convDir,`${id}.db`);
         let db:import("node:sqlite").DatabaseSync|undefined;
         try{
           const st=await fs.lstat(dbFile);
           if(!st.isFile()||st.isSymbolicLink())continue;
-          let walMtime=0;
+          let walMtime=0,walSize=0;
           if(existsSync(dbFile+"-wal")){
-            try{walMtime=(await fs.lstat(dbFile+"-wal")).mtimeMs;}catch{}
+            try{const wst=await fs.lstat(dbFile+"-wal");walMtime=wst.mtimeMs;walSize=wst.size;}catch{}
           }
           let dc=dbCursors.get(id);
-          if(!dc){dc={mtime:0,walMtime:0,lastIdx:-1};dbCursors.set(id,dc);}
-          if(dc.mtime===st.mtimeMs&&dc.walMtime===walMtime)continue;
+          if(!dc){dc={mtime:0,walMtime:0,walSize:0,lastIdx:-1,more:true};dbCursors.set(id,dc);}
+          if(!dc.more&&dc.mtime===st.mtimeMs&&dc.walMtime===walMtime&&dc.walSize===walSize)continue;
+          const budget=256-rows.length;
+          if(budget<=0)break;
           db=new sq.DatabaseSync(dbFile,{readOnly:true});
           db.exec("PRAGMA busy_timeout=120;");
+          const maxRow=db.prepare("SELECT coalesce(max(idx),-1) AS maxIdx FROM steps").get() as {maxIdx:number}|undefined;
+          const maxIdx=maxRow?.maxIdx??-1;
+          // Cold-start fast-fill: on huge multi-hundred-step active DBs, emit the newest <=24 completed turns on batch #1
+          // and remember their idx values so the forward ASC scan skips re-emitting them.
+          if(dc.lastIdx===-1&&maxIdx>250&&budget>=32&&!dc.fastTail){
+            dc.fastTail=new Set<number>();
+            const tailFast=db.prepare(
+              "SELECT idx, metadata FROM steps WHERE step_type=15 AND length(metadata)>0 ORDER BY idx DESC LIMIT 24"
+            ).all() as Array<{idx:number;metadata:Uint8Array}>;
+            for(const tr of tailFast){
+              if(rows.length>=256)break;
+              const parsed=parseDbStepMetadataUsage(tr.metadata);
+              if(parsed){
+                dc.fastTail.add(tr.idx);
+                if(parsed.at>=from&&parsed.at<=now+300000){
+                  rows.push({sessionId:id,...parsed});
+                  dbIdle=0;
+                }
+              }
+            }
+          }
+          const ascBudget=256-rows.length;
+          if(ascBudget<=0){dc.more=true;break;}
+          const fetchLimit=Math.min(128,ascBudget);
           const stepRows=db.prepare(
-            "SELECT idx, metadata FROM steps WHERE step_type=15 AND idx>? AND length(metadata)>0 ORDER BY idx ASC LIMIT 128"
-          ).all(dc.lastIdx) as Array<{idx:number;metadata:Uint8Array}>;
-          for(const sr of stepRows){
-            if(rows.length>=256)break;
-            dc.lastIdx=sr.idx;
+            "SELECT idx, status, metadata FROM steps WHERE step_type=15 AND idx>? AND length(metadata)>0 ORDER BY idx ASC LIMIT ?"
+          ).all(dc.lastIdx,fetchLimit) as Array<{idx:number;status:number;metadata:Uint8Array}>;
+          let pendingTail=false;
+          for(let ri=0;ri<stepRows.length;ri++){
+            const sr=stepRows[ri];
             const parsed=parseDbStepMetadataUsage(sr.metadata);
-            if(parsed&&parsed.at>=from&&parsed.at<=now+300000){
+            if(!parsed){
+              // If this is the live tail step (status=1 RUNNING or highest idx in steps) and usage metadata
+              // has not been written yet, do NOT advance lastIdx past it so next poll captures thinking_tokens!
+              const hasNewerSteps=ri<stepRows.length-1||maxIdx>sr.idx;
+              if(!hasNewerSteps){
+                pendingTail=true;
+                break;
+              }
+              dc.lastIdx=sr.idx;
+              continue;
+            }
+            dc.lastIdx=sr.idx;
+            if(dc.fastTail?.delete(sr.idx))continue;
+            if(parsed.at>=from&&parsed.at<=now+300000){
               rows.push({sessionId:id,...parsed});
               dbIdle=0;
             }
           }
-          if(stepRows.length<128){
+          if(!pendingTail&&stepRows.length<fetchLimit){
+            dc.more=false;
             dc.mtime=st.mtimeMs;
             dc.walMtime=walMtime;
+            dc.walSize=walSize;
+          }else{
+            dc.more=true;
+            if(stepRows.length>0)dbIdle=0;
           }
         }catch{/* locked or partial WAL; retry on later pass */}
         finally{try{db?.close();}catch{}}

@@ -340,6 +340,102 @@
   50% { opacity: 1; transform: scale(1.04); }
 }
 
+/* ============ Unified v2 Vector Robot motion (S3: pure CSS keyframes, zero blur filters) ============ */
+.kbot-v2 .kb-v2-rig {
+  transform-box: view-box;
+  transform-origin: 60px 118px;
+  animation: kb-v2-breathe 3.4s ease-in-out infinite;
+}
+.kbot-v2 .kb-v2-head {
+  transform-box: view-box;
+  transform-origin: 60px 73px;
+}
+.kbot-v2.kbot--running .kb-v2-rig {
+  animation: kb-v2-work 1.45s ease-in-out infinite;
+}
+.kbot-v2.kbot--thinking .kb-v2-rig {
+  animation: kb-v2-breathe 3.8s ease-in-out infinite;
+}
+.kbot-v2.kbot--thinking .kb-v2-head {
+  animation: kb-v2-head-tilt 3s ease-in-out infinite;
+}
+.kbot-v2.kbot--waiting_approval .kb-v2-rig {
+  animation: kb-v2-alert-hop 1.25s ease-in-out infinite;
+}
+.kbot-v2.kbot--done .kb-v2-rig {
+  animation: kb-v2-done-jump 2.1s cubic-bezier(0.25, 0.8, 0.35, 1) infinite;
+}
+.kbot-v2.kbot--done .kb-shadow {
+  animation: kb-shadow-hop 2.1s cubic-bezier(0.25, 0.8, 0.35, 1) infinite;
+}
+.kbot-v2.kbot--error .kb-v2-rig {
+  animation: kb-v2-error-jolt 2.2s ease-in-out infinite;
+}
+.kbot-v2.kbot--error .kb-v2-head {
+  animation: kb-v2-head-shake 2.2s ease-in-out infinite;
+}
+.kbot-v2.kbot--sleeping .kb-v2-rig {
+  animation: kb-v2-sleep 5.2s ease-in-out infinite;
+}
+.kbot-v2.kbot--offline .kb-v2-rig,
+.kbot-v2.kbot--offline .kb-shadow {
+  animation: none;
+}
+
+@keyframes kb-v2-breathe {
+  0%, 100% { transform: translateY(0) scale(1, 1); }
+  50% { transform: translateY(1px) scale(1.022, 0.978); }
+}
+@keyframes kb-v2-work {
+  0%, 100% { transform: translateY(0) scale(1, 1); }
+  35% { transform: translateY(1.2px) scale(1.018, 0.982); }
+  70% { transform: translateY(-2px) scale(0.992, 1.008); }
+}
+@keyframes kb-v2-head-tilt {
+  0%, 100% { transform: rotate(-2deg) translateY(0); }
+  50% { transform: rotate(5deg) translateY(-1.5px); }
+}
+@keyframes kb-v2-alert-hop {
+  0%, 65%, 100% { transform: translateY(0) scale(1, 1); }
+  15% { transform: translateY(1.2px) scale(1.03, 0.97); }
+  38% { transform: translateY(-7px) scale(0.975, 1.025); }
+}
+@keyframes kb-v2-done-jump {
+  0%, 76%, 100% { transform: translateY(0) scale(1, 1); }
+  14% { transform: translateY(2px) scale(1.05, 0.94); }
+  38% { transform: translateY(-10px) scale(0.96, 1.04); }
+  58% { transform: translateY(1.6px) scale(1.045, 0.955); }
+  68% { transform: translateY(-1.5px) scale(0.99, 1.01); }
+}
+@keyframes kb-v2-error-jolt {
+  0%, 68%, 100% { transform: translateY(0); }
+  10% { transform: translateY(-4px) scale(0.98, 1.02); }
+  22% { transform: translateY(1px) scale(1.03, 0.97); }
+}
+@keyframes kb-v2-head-shake {
+  0%, 20%, 72%, 100% { transform: translateX(0) rotate(0deg); }
+  28% { transform: translateX(-2.5px) rotate(-4deg); }
+  38% { transform: translateX(2.5px) rotate(4deg); }
+  48% { transform: translateX(-2px) rotate(-3deg); }
+  58% { transform: translateX(2px) rotate(3deg); }
+}
+@keyframes kb-v2-sleep {
+  0%, 100% { transform: translateY(0) scale(1, 1); }
+  50% { transform: translateY(1.4px) scale(1.018, 0.982); }
+}
+
+[data-reduced="true"] .pxbot .pxf,
+[data-reduced="true"] .pxbot .pxf-tr,
+[data-reduced="true"] .kbot *,
+[data-reduced="true"] .kbot,
+[data-reduced="true"] .kblob *,
+[data-reduced="true"] .kblob {
+  animation: none !important;
+}
+[data-reduced="true"] .pxbot g.pxf:first-of-type {
+  visibility: visible;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .kblob *,
   .kblob {

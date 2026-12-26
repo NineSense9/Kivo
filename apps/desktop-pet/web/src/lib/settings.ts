@@ -18,7 +18,6 @@ export interface KivoSettings {
   surface: "graphite" | "midnight" | "slate" | "light";
   accent: "blue" | "mint" | "violet";
   botStyle: "pixel" | "vector";
-  agentBotVariant: "signature" | "classic";
   agentIndicator: "bot" | "dot";
   botBody: BotBody;
   botAccent: string;
@@ -53,7 +52,6 @@ export const DEFAULT_SETTINGS: KivoSettings = {
   compact:false, collapsed:false, reduced:false, hideSpeed:false, quotaUsed:false, lowQuota:15, pollSeconds:60,
   fontStyle:"modern",surface:"graphite", accent:"blue",
   botStyle: "pixel",
-  agentBotVariant: "classic",
   agentIndicator: "dot",
   botBody: "pearl",
   botAccent: "#67e8f9",

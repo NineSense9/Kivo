@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { antigravityUsageReader } from "@kivo/adapter-antigravity";
-import { KivoLocalDaemon } from "@kivo/daemon";
+import { defaultCliProbeRunner, KivoLocalDaemon } from "@kivo/daemon";
 import { createDefaultPolicyConfig, UsageLedger, type AgentAdapter } from "@kivo/protocol";
 import { KivoCloudServer } from "../src/index.js";
+
+const FIXTURE_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../test/fixtures/dubias-sample-profiles.json",
+);
 
 function encodeVarint(n: number): Buffer {
   const bytes: number[] = [];
@@ -39,6 +46,17 @@ function buildStepMetadataProto(unixSec: number, input: number, cache: number, o
     encodeIntField(10, Math.max(0, output - thinking)),
   ]);
   return Buffer.concat([encodeSubmsg(1, ts), encodeSubmsg(9, usage)]);
+}
+
+async function waitForProbeJob(base: string, nodeId: string, jobId: string): Promise<any> {
+  for (let i = 0; i < 80; i++) {
+    const res = await fetch(`${base}/api/nodes/${nodeId}/probe/jobs/${jobId}`);
+    assert.equal(res.status, 200);
+    const job = (await res.json()) as any;
+    if (job.status !== "running") return job;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Probe job ${jobId} did not finish in time`);
 }
 
 test("v0.8.4 Antigravity conversations/*.db thinking_tokens reconciles with transcript.jsonl without double-counting and captures DB-only steps", async () => {
@@ -97,15 +115,99 @@ test("v0.8.4 Antigravity conversations/*.db thinking_tokens reconciles with tran
   }
 });
 
-test("v0.8.4 Coding Agent Probe detects healthy flagship, degraded thinking/accuracy drop, and PRNG uniform cheating across cluster RPC", async () => {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-probe-e2e-"));
-  let phase: "healthy" | "degraded" | "uniform" = "healthy";
+test("v0.8.4 Antigravity DB reader never freezes newest steps on 256-row batch cap and re-reads streaming tail step after thinking_tokens arrive", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-agy-batch-tail-"));
+  try {
+    const id = "9637c84a-1486-4eb7-badb-898a871fb824";
+    const logDir = path.join(tmp, "brain", id, ".system_generated", "logs");
+    const convDir = path.join(tmp, "conversations");
+    await fs.mkdir(logDir, { recursive: true });
+    await fs.mkdir(convDir, { recursive: true });
 
-  // 50-number sample calibrated to ~34% end37 (17/50), ~10% end05 (5/50), ~28% primes (14/50), balanced across 1..355
-  const flagshipPool = [
-    17, 28, 37, 45, 58, 67, 74, 83, 92, 98, 107, 114, 123, 130, 138, 147, 152, 163, 168, 174, 183, 188, 195, 204, 213,
-    218, 227, 234, 243, 248, 257, 264, 273, 280, 288, 297, 304, 313, 322, 335, 344, 19, 61, 109, 151, 199, 241, 283, 126, 176,
-  ];
+    // 180 turns in transcript (>160 transcript cap) + 115 completed steps in DB (>96 remaining batch budget, <128!)
+    // plus 1 in-progress streaming tail step (idx=200) that initially has timestamp metadata WITHOUT usage!
+    const baseSec = Math.floor(Date.now() / 1000) - 500;
+    const trLines: string[] = [];
+    for (let i = 1; i <= 180; i++) {
+      trLines.push(
+        JSON.stringify({
+          step_index: i,
+          type: "PLANNER_RESPONSE",
+          created_at: new Date((baseSec + i) * 1000).toISOString(),
+          model: "gemini-4-carbon-high",
+          input_tokens: 1000 + i,
+          cache_read_tokens: 5000,
+          output_tokens: 200 + i,
+        }),
+      );
+    }
+    await fs.writeFile(path.join(logDir, "transcript.jsonl"), trLines.join("\n") + "\n", "utf8");
+
+    const dbFile = path.join(convDir, `${id}.db`);
+    const db = new DatabaseSync(dbFile);
+    db.exec(
+      "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 3, metadata BLOB)",
+    );
+    const ins = db.prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 15, ?, ?)");
+    // Populate thinking_tokens for the newest 115 turns (i = 66..180)
+    for (let i = 66; i <= 180; i++) {
+      ins.run(i, 3, buildStepMetadataProto(baseSec + i, 1000 + i, 5000, 200 + i, 80 + (i % 50)));
+    }
+    // Insert an in-progress streaming tail step (idx=200, status=1) with ONLY field 1 timestamp (no field 9 usage yet!)
+    const partialTsOnly = encodeSubmsg(1, Buffer.concat([encodeIntField(1, baseSec + 200), encodeIntField(2, 0)]));
+    ins.run(200, 1, partialTsOnly);
+    db.close();
+
+    const reader = antigravityUsageReader(tmp);
+    const ledger = new UsageLedger(path.join(tmp, "node-config.json"));
+    try {
+      // Drain all initial batches
+      for (let pass = 0; pass < 8; pass++) {
+        const batch = await reader();
+        if (batch.length > 0) ledger.captureHistory("ninesense", batch, "antigravity");
+      }
+      const snap1 = ledger.read(0);
+      assert.equal(snap1.rows.length, 180);
+      // Verify the VERY NEWEST completed step (i=180) was NOT frozen out by the 256-row batch boundary!
+      const newest180 = snap1.rows.find((r: any) => r.output === 380) as any;
+      assert.ok(newest180, "Newest step 180 must exist");
+      assert.equal(newest180.thinking, 80 + (180 % 50), "Newest step 180 must have thinking_tokens reconciled");
+
+      // Now complete the streaming tail step (idx=200 -> status=3 with field 9 usage + thinking=444)
+      const db2 = new DatabaseSync(dbFile);
+      db2
+        .prepare("UPDATE steps SET status=3, metadata=? WHERE idx=200")
+        .run(buildStepMetadataProto(baseSec + 200, 3200, 6000, 777, 444));
+      db2.close();
+
+      const tailBatch = await reader();
+      assert.ok(tailBatch.length >= 1, "Completed tail step 200 must not have been skipped by lastIdx");
+      ledger.captureHistory("ninesense", tailBatch, "antigravity");
+      const snap2 = ledger.read(0);
+      const step200 = snap2.rows.find((r: any) => r.output === 777) as any;
+      assert.ok(step200, "Completed tail step 200 must be captured");
+      assert.equal(step200.thinking, 444);
+    } finally {
+      ledger.close();
+    }
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v0.8.4 offline async probe jobs, schema-3 standalone records, secret redaction, verified session cleanup, retry & cancel", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-probe-e2e-"));
+  let phase: "healthy" | "degraded" | "uniform" | "agy_cleanup" | "agy_slow_cancel" = "healthy";
+  let simulateCleanupFailureOnce = true;
+  const cleanedBatches: Array<{ adapterType: string; ids: string[] }> = [];
+
+  const sampleProfiles = JSON.parse(await fs.readFile(FIXTURE_PATH, "utf8")) as Array<{
+    id: string;
+    family: string;
+    vendor: string;
+    samples: number[];
+  }>;
+  const flagshipPool = sampleProfiles[0].samples;
 
   const mockCodex: AgentAdapter = {
     type: "codex",
@@ -127,6 +229,43 @@ test("v0.8.4 Coding Agent Probe detects healthy flagship, degraded thinking/accu
     },
   };
 
+  const mockAgy: AgentAdapter = {
+    type: "antigravity",
+    displayName: "Antigravity",
+    async discover() {
+      return {
+        type: "antigravity",
+        displayName: "Antigravity",
+        installed: true,
+        running: false,
+        capabilities: {
+          l1Observe: true,
+          l1Watch: true,
+          l2Dispatch: true,
+          l2Resume: true,
+          l2Approve: false,
+          l2Abort: true,
+          l2FocusWindow: false,
+          workspaceDispatch: true,
+        },
+      };
+    },
+    async listSessions() {
+      return [];
+    },
+    async getSessionDetail() {
+      return null;
+    },
+  };
+
+  let agySeq = 0;
+  const spawnedAgyUuids = [
+    "11111111-2222-4333-8444-555555555501",
+    "11111111-2222-4333-8444-555555555502",
+    "11111111-2222-4333-8444-555555555503",
+    "11111111-2222-4333-8444-555555555504",
+  ];
+
   const daemon = new KivoLocalDaemon({
     host: "127.0.0.1",
     port: 0,
@@ -134,36 +273,95 @@ test("v0.8.4 Coding Agent Probe detects healthy flagship, degraded thinking/accu
     nodeId: "ninesense-win32",
     displayName: "NineSense",
     nodeConfigFilePath: path.join(tmp, "node.json"),
+    // Offline isolation (S5.4): never access network or ~/.kivo!
+    probeDetectorCachePath: path.join(tmp, "offline-dubias-detector.bin"),
+    probeAllowNetworkLoad: false,
     initialPolicy: { ...createDefaultPolicyConfig("autopilot"), mode: "turbo" },
-    adapters: [mockCodex],
-    probeRunner: async ({ prompt }) => {
+    adapters: [mockCodex, mockAgy],
+    probeCleanupHandler: async ({ adapterType, conversationIds }) => {
+      cleanedBatches.push({ adapterType, ids: [...conversationIds] });
+      const now = new Date().toISOString();
+      if (adapterType === "antigravity" && simulateCleanupFailureOnce && conversationIds.length >= 2) {
+        simulateCleanupFailureOnce = false;
+        return {
+          items: conversationIds.map((id, idx) =>
+            idx === 0
+              ? { conversationId: id, adapterType, status: "cleaned" as const, verifiedAt: now }
+              : { conversationId: id, adapterType, status: "failed" as const, verifiedAt: now, error: "模拟临时文件占用" },
+          ),
+          allClean: false,
+          cleanedCount: 1,
+          failedCount: conversationIds.length - 1,
+          lastCheckedAt: now,
+        };
+      }
+      return {
+        items: conversationIds.length
+          ? conversationIds.map((id) => ({ conversationId: id, adapterType, status: "cleaned" as const, verifiedAt: now }))
+          : [{ conversationId: "ephemeral", adapterType, status: "not_needed" as const, verifiedAt: now }],
+        allClean: true,
+        cleanedCount: conversationIds.length,
+        failedCount: 0,
+        lastCheckedAt: now,
+      };
+    },
+    probeRunner: async ({ adapterType, prompt, signal, onConversationId }) => {
+      if (phase === "agy_slow_cancel") {
+        const cid = spawnedAgyUuids[3];
+        onConversationId?.(cid);
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(resolve, 10_000);
+          signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(t);
+              reject(new Error("测智任务已取消"));
+            },
+            { once: true },
+          );
+        });
+      }
+      const conversationId = adapterType === "antigravity" ? spawnedAgyUuids[agySeq++ % 3] : undefined;
+      if (conversationId) onConversationId?.(conversationId);
+
       if (prompt.includes("PROPOSE(14)")) {
         return phase === "degraded"
-          ? { text: '{"epoch":3,"leader":"N2","committedSum":47}', firstTokenMs: 410, totalMs: 900, inputTokens: 220, outputTokens: 200, thinkingTokens: 18, reportedModel: "gpt-5.2-codex" }
-          : { text: '{"epoch":5,"leader":"N2","committedSum":47}', firstTokenMs: 520, totalMs: 2100, inputTokens: 220, outputTokens: 500, thinkingTokens: 360, reportedModel: "gpt-5.2-codex" };
+          ? { text: '{"epoch":3,"leader":"N2","committedSum":47}', firstTokenMs: 410, totalMs: 900, inputTokens: 14200, outputTokens: 200, thinkingTokens: 18, reportedModel: "gpt-5.2-codex", conversationId }
+          : {
+              // Embed a synthetic API key to verify standalone detail file automatically redacts secrets!
+              text: '{"epoch":5,"leader":"N2","committedSum":47} // debug sk-live-SuperSecretToken123456789',
+              firstTokenMs: 520,
+              totalMs: 2100,
+              inputTokens: 14200,
+              outputTokens: 500,
+              thinkingTokens: 360,
+              reportedModel: adapterType === "antigravity" ? "gemini-4-neon" : "gpt-5.2-codex",
+              conversationId,
+            };
       }
       if (prompt.includes("fetchPacket")) {
         return phase === "degraded"
-          ? { text: '{"poisonedCacheCleanup":false,"utf8ByteTruncation":true,"fixApi":"Buffer.alloc"}', firstTokenMs: 390, totalMs: 850, inputTokens: 260, outputTokens: 180, thinkingTokens: 12, reportedModel: "gpt-5.2-codex" }
-          : { text: '{"poisonedCacheCleanup":true,"utf8ByteTruncation":true,"fixApi":"Buffer.from"}', firstTokenMs: 540, totalMs: 2250, inputTokens: 260, outputTokens: 480, thinkingTokens: 340, reportedModel: "gpt-5.2-codex" };
+          ? { text: '{"poisonedCacheCleanup":false,"utf8ByteTruncation":true,"fixApi":"Buffer.alloc"}', firstTokenMs: 390, totalMs: 850, inputTokens: 14600, outputTokens: 180, thinkingTokens: 12, reportedModel: "gpt-5.2-codex", conversationId }
+          : { text: '{"poisonedCacheCleanup":true,"utf8ByteTruncation":true,"fixApi":"Buffer.from"}', firstTokenMs: 540, totalMs: 2250, inputTokens: 14600, outputTokens: 480, thinkingTokens: 340, reportedModel: adapterType === "antigravity" ? "gemini-4-neon" : "gpt-5.2-codex", conversationId };
       }
       if (prompt.includes("JSON 数组")) {
         return {
           text: '[{"id":"P1","prime":59,"word":"flux"},{"id":"P2","prime":53,"word":"myth"},{"id":"P3","prime":47,"word":"grid"},{"id":"P4","prime":43,"word":"sync"}]',
           firstTokenMs: 480,
           totalMs: 1800,
-          inputTokens: 210,
+          inputTokens: 14100,
           outputTokens: 400,
           thinkingTokens: phase === "degraded" ? 15 : 280,
-          reportedModel: "gpt-5.2-codex",
+          reportedModel: adapterType === "antigravity" ? "gemini-4-neon" : "gpt-5.2-codex",
+          conversationId,
         };
       }
       if (phase === "uniform") {
         const nums = Array.from({ length: 330 }, (_, i) => ((i * 137 + 53) % 355) + 1);
-        return { text: nums.join(" "), firstTokenMs: 300, totalMs: 900, inputTokens: 120, outputTokens: 320, thinkingTokens: 40 };
+        return { text: nums.join(" "), firstTokenMs: 300, totalMs: 900, inputTokens: 15000, outputTokens: 320, thinkingTokens: 40, conversationId };
       }
       const nums = Array.from({ length: 330 }, (_, i) => flagshipPool[(i * 7 + 3) % flagshipPool.length]);
-      return { text: nums.join(" "), firstTokenMs: 510, totalMs: 1950, inputTokens: 120, outputTokens: 420, thinkingTokens: phase === "degraded" ? 20 : 290, reportedModel: "gpt-5.2-codex" };
+      return { text: nums.join(" "), firstTokenMs: 510, totalMs: 1950, inputTokens: 15000, outputTokens: 420, thinkingTokens: phase === "degraded" ? 20 : 290, reportedModel: "gpt-5.2-codex", conversationId };
     },
   });
 
@@ -187,55 +385,171 @@ test("v0.8.4 Coding Agent Probe detects healthy flagship, degraded thinking/accu
 
   try {
     const base = `http://127.0.0.1:${cAddr.port}`;
-    // Seed a custom reference profile for the synthetic fixture pool OR use real Dubias detector if cached
+    // 1. Seed bundled offline fixture profiles without touching internet or ~/.kivo
     const imp0 = (await (
       await fetch(`${base}/api/nodes/ninesense-win32/probe/reference-bank`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          profiles: [{ id: "custom-lab-model", family: "Lab Custom v1", vendor: "openai", samples: flagshipPool }],
-        }),
+        body: JSON.stringify({ profiles: sampleProfiles }),
       })
     ).json()) as any;
-    assert.equal(imp0.imported, 1);
+    assert.equal(imp0.imported, 2);
 
-    const r1 = (await (
-      await fetch(`${base}/api/nodes/ninesense-win32/probe`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ adapterType: "codex", mode: "full", rounds: 3 }),
-      })
-    ).json()) as any;
+    // 2. Async background full probe -> returns 202 + jobId immediately -> poll until completed
+    const start1 = await fetch(`${base}/api/nodes/ninesense-win32/probe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ adapterType: "codex", mode: "full", rounds: 3 }),
+    });
+    assert.equal(start1.status, 202);
+    const start1Json = (await start1.json()) as any;
+    assert.equal(start1Json.async, true);
+    const job1 = await waitForProbeJob(base, "ninesense-win32", start1Json.jobId);
+    assert.equal(job1.status, "completed");
+    const r1 = job1.record;
+    assert.equal(r1.schema, 3);
     assert.equal(r1.capability.passed, 3);
     assert.equal(r1.baselineComparison.verdict, "healthy");
     assert.ok(r1.telemetry.thinkingRatio > 0.65);
+    assert.ok(r1.telemetry.estimatedCostUsd > 0);
+    // Index record strips bulky rawExcerpt & roundSamples
+    assert.equal(r1.capability.cases[0].rawExcerpt, undefined);
+    assert.equal(r1.fingerprint.roundSamples, undefined);
 
+    // Standalone detail endpoint returns full rawExcerpt (with secret redacted!) & 3-round integer sequences
+    const detail1 = (await (await fetch(`${base}/api/nodes/ninesense-win32/probe/records/${r1.probeId}`)).json()) as any;
+    assert.equal(detail1.schema, 3);
+    assert.equal(detail1.capability.cases[0].rawExcerpt.includes("SuperSecretToken"), false, "Secret must be redacted");
+    assert.equal(detail1.capability.cases[0].rawExcerpt.includes("sk-[REDACTED]"), true);
+    assert.equal(detail1.fingerprint.roundSamples.length, 3);
+    assert.equal(detail1.fingerprint.roundSamples[0].numbers.length, detail1.fingerprint.roundSamples[0].expectedCount);
+    assert.ok(detail1.fingerprint.roundSamples[0].numbers.length >= 250);
+    assert.equal(fsSync.existsSync(path.join(tmp, "probes", `${r1.probeId}.json`)), true);
+
+    // 3. Degraded thinking & capability accuracy drop detection
     phase = "degraded";
-    const r2 = (await (
+    const start2 = (await (
       await fetch(`${base}/api/nodes/ninesense-win32/probe`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ adapterType: "codex", mode: "capability" }),
       })
     ).json()) as any;
-    assert.equal(r2.capability.passed, 1);
-    assert.equal(r2.baselineComparison.verdict, "degraded");
-    assert.ok(r2.baselineComparison.thinkingDeltaPct <= -80);
+    const job2 = await waitForProbeJob(base, "ninesense-win32", start2.jobId);
+    assert.equal(job2.record.capability.passed, 1);
+    assert.equal(job2.record.baselineComparison.verdict, "degraded");
+    assert.ok(job2.record.baselineComparison.thinkingDeltaPct <= -80);
 
+    // 4. Uniform PRNG cheating detection
     phase = "uniform";
-    const r3 = (await (
+    const start3 = (await (
       await fetch(`${base}/api/nodes/ninesense-win32/probe`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ adapterType: "codex", mode: "fingerprint", rounds: 3 }),
       })
     ).json()) as any;
-    assert.equal(r3.fingerprint.topMatch.id, "uniform-prng-code");
-    assert.equal(r3.fingerprint.cheatingSuspected, true);
-    assert.equal(r3.baselineComparison.verdict, "mismatch");
+    const job3 = await waitForProbeJob(base, "ninesense-win32", start3.jobId);
+    assert.equal(job3.record.fingerprint.topMatch.id, "uniform-prng-code");
+    assert.equal(job3.record.fingerprint.cheatingSuspected, true);
+    assert.equal(job3.record.baselineComparison.verdict, "mismatch");
+
+    // 5. Antigravity post-probe conversation cleanup + retry-cleanup on partial failure
+    phase = "agy_cleanup";
+    const start4 = (await (
+      await fetch(`${base}/api/nodes/ninesense-win32/probe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ adapterType: "antigravity", mode: "capability" }),
+      })
+    ).json()) as any;
+    const job4 = await waitForProbeJob(base, "ninesense-win32", start4.jobId);
+    assert.equal(job4.record.cleanup.cleanedCount, 1);
+    assert.equal(job4.record.cleanup.failedCount, 2);
+    assert.equal(job4.record.cleanup.allClean, false);
+
+    // Retry cleanup -> cleans only the 2 failed UUIDs and updates standalone detail + index
+    const retried = (await (
+      await fetch(`${base}/api/nodes/ninesense-win32/probe/records/${job4.record.probeId}/retry-cleanup`, {
+        method: "POST",
+      })
+    ).json()) as any;
+    assert.equal(retried.cleanup.allClean, true);
+    assert.equal(retried.cleanup.cleanedCount, 3);
+    assert.equal(retried.cleanup.failedCount, 0);
+
+    // 6. Mid-probe cancellation cleans up already-spawned conversation UUIDs!
+    phase = "agy_slow_cancel";
+    const batchesBeforeCancel = cleanedBatches.length;
+    const start5 = (await (
+      await fetch(`${base}/api/nodes/ninesense-win32/probe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ adapterType: "antigravity", mode: "capability" }),
+      })
+    ).json()) as any;
+    await new Promise((r) => setTimeout(r, 40));
+    const cancelled = (await (
+      await fetch(`${base}/api/nodes/ninesense-win32/probe/jobs/${start5.jobId}/cancel`, { method: "POST" })
+    ).json()) as any;
+    assert.equal(cancelled.status, "cancelled");
+    assert.ok(cleanedBatches.length > batchesBeforeCancel, "Cancelled probe must clean up spawned conversation IDs");
+    assert.deepEqual(cleanedBatches[cleanedBatches.length - 1].ids, [spawnedAgyUuids[3]]);
+
+    // 7. Deleting a record removes both the index entry and standalone probes/<probeId>.json
+    const delRes = (await (
+      await fetch(`${base}/api/nodes/ninesense-win32/probe/records/${r1.probeId}`, { method: "DELETE" })
+    ).json()) as any;
+    assert.equal(delRes.deleted, true);
+    assert.equal(fsSync.existsSync(path.join(tmp, "probes", `${r1.probeId}.json`)), false);
   } finally {
     await daemon.stop();
     await cloud.stop();
+    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v0.8.4 Claude Code / CLI upstream no-response watchdog reports model-aware diagnostic instead of generic timeout", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-probe-watchdog-"));
+  const prevClaudeBin = process.env.KIVO_CLAUDE_BIN;
+  try {
+    // Create a cross-platform fake CLI script that emits Claude's `system/init` JSON event and then hangs with 0 model output
+    const jsPath = path.join(tmp, "fake-claude.js");
+    await fs.writeFile(
+      jsPath,
+      [
+        'process.stdout.write(JSON.stringify({ type: "system", subtype: "init", model: "claude-opus-5" }) + "\\n");',
+        "setInterval(() => {}, 10000);",
+      ].join("\n"),
+      "utf8",
+    );
+    let binPath = jsPath;
+    if (process.platform === "win32") {
+      binPath = path.join(tmp, "fake-claude.cmd");
+      await fs.writeFile(binPath, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, "utf8");
+    } else {
+      await fs.writeFile(jsPath, `#!/usr/bin/env node\n` + (await fs.readFile(jsPath, "utf8")), "utf8");
+      await fs.chmod(jsPath, 0o755);
+    }
+    process.env.KIVO_CLAUDE_BIN = binPath;
+
+    await assert.rejects(
+      () =>
+        defaultCliProbeRunner({
+          adapterType: "claude-code",
+          prompt: "Reply with OK",
+          timeoutMs: 10_000,
+          upstreamNoResponseMs: 350,
+        }),
+      (err: Error) => {
+        assert.match(err.message, /CLI 已启动（模型 claude-opus-5）/);
+        assert.match(err.message, /模型无响应/);
+        return true;
+      },
+    );
+  } finally {
+    if (prevClaudeBin === undefined) delete process.env.KIVO_CLAUDE_BIN;
+    else process.env.KIVO_CLAUDE_BIN = prevClaudeBin;
     await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
   }
 });

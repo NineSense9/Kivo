@@ -37,7 +37,14 @@ import {
 import { DispatchJournal, fingerprint, unknownDispatch } from "./receipts.js";
 import { extractAgentIcons, ICON_DIR } from "./icons.js";
 import { LocalCuaController, type CuaBridgeExecutor, type StartCuaRunInput } from "./cua.js";
-import { AgentProbeService, type ProbeAgentType, type ProbeEffort, type ProbeMode, type ProbeTurnRunner } from "./agent-probe.js";
+import {
+  AgentProbeService,
+  type ProbeAgentType,
+  type ProbeCleanupHandler,
+  type ProbeEffort,
+  type ProbeMode,
+  type ProbeTurnRunner,
+} from "./agent-probe.js";
 
 export interface PeerUplinkConfig {
   peerId: string;
@@ -63,6 +70,8 @@ export interface KivoDaemonOptions {
   cuaExecutor?: CuaBridgeExecutor;
   probeRunner?: ProbeTurnRunner;
   probeDetectorCachePath?: string;
+  probeAllowNetworkLoad?: boolean;
+  probeCleanupHandler?: ProbeCleanupHandler;
 }
 
 interface PersistedNodeConfig {
@@ -263,7 +272,9 @@ export class KivoLocalDaemon {
     this.probe = new AgentProbeService({
       storePath: this.nodeConfigFilePath ? path.join(path.dirname(this.nodeConfigFilePath), "agent-probes-v1.json") : undefined,
       detectorCachePath: options.probeDetectorCachePath,
+      allowNetworkLoad: options.probeAllowNetworkLoad,
       runner: options.probeRunner,
+      cleanupHandler: options.probeCleanupHandler,
     });
     if (this.nodeConfigFilePath) {
       this.fileSource=new FileSource(this.nodeConfigFilePath,()=>({cloudUrl:this.cloudUrl,cloudToken:this.cloudToken}));
@@ -1885,17 +1896,53 @@ export class KivoLocalDaemon {
                                                               ? await this.probe.updateReferenceBank()
                                                               : msg.method === "agent_probe_import"
                                                                 ? this.probe.importReferenceBank(msg.params.probe?.profiles)
-                                                                : msg.method === "agent_probe"
-                                                                  ? await this.probe.runProbe({
-                                                                      nodeId: this.nodeId,
-                                                                      nodeName: this.displayName,
-                                                                      adapterType: String(msg.params.probe?.adapterType ?? "codex") as ProbeAgentType,
-                                                                      mode: msg.params.probe?.mode as ProbeMode | undefined,
-                                                                      model: typeof msg.params.probe?.model === "string" ? msg.params.probe.model : undefined,
-                                                                      effort: typeof msg.params.probe?.effort === "string" ? (msg.params.probe.effort as ProbeEffort) : undefined,
-                                                                      rounds: typeof msg.params.probe?.rounds === "number" ? msg.params.probe.rounds : undefined,
-                                                                      concurrency: typeof msg.params.probe?.concurrency === "number" ? msg.params.probe.concurrency : undefined,
-                                                                    })
+                                                                : msg.method === "agent_probe_start"
+                                                                  ? (() => {
+                                                                      const job = this.probe.startProbeJob({
+                                                                        nodeId: this.nodeId,
+                                                                        nodeName: this.displayName,
+                                                                        adapterType: String(msg.params.probe?.adapterType ?? "codex") as ProbeAgentType,
+                                                                        mode: msg.params.probe?.mode as ProbeMode | undefined,
+                                                                        model: typeof msg.params.probe?.model === "string" ? msg.params.probe.model : undefined,
+                                                                        effort: typeof msg.params.probe?.effort === "string" ? (msg.params.probe.effort as ProbeEffort) : undefined,
+                                                                        rounds: typeof msg.params.probe?.rounds === "number" ? msg.params.probe.rounds : undefined,
+                                                                        concurrency: typeof msg.params.probe?.concurrency === "number" ? msg.params.probe.concurrency : undefined,
+                                                                      });
+                                                                      return { ok: true, async: true, jobId: job.jobId, job };
+                                                                    })()
+                                                                  : msg.method === "agent_probe_job"
+                                                                    ? (() => {
+                                                                        const job = this.probe.getProbeJob(String(msg.params.probe?.jobId ?? ""));
+                                                                        if (!job) throw new Error("未找到测智任务");
+                                                                        return job;
+                                                                      })()
+                                                                    : msg.method === "agent_probe_cancel"
+                                                                      ? await (async () => {
+                                                                          const job = await this.probe.cancelProbeJob(String(msg.params.probe?.jobId ?? ""));
+                                                                          if (!job) throw new Error("未找到测智任务");
+                                                                          return job;
+                                                                        })()
+                                                                      : msg.method === "agent_probe_record"
+                                                                        ? (() => {
+                                                                            const rec = this.probe.getRecordDetail(String(msg.params.probe?.probeId ?? ""));
+                                                                            if (!rec) throw new Error("未找到测智记录");
+                                                                            return rec;
+                                                                          })()
+                                                                        : msg.method === "agent_probe_delete"
+                                                                          ? this.probe.deleteRecord(String(msg.params.probe?.probeId ?? ""))
+                                                                          : msg.method === "agent_probe_retry_cleanup"
+                                                                            ? await this.probe.retryCleanup(String(msg.params.probe?.probeId ?? ""))
+                                                                            : msg.method === "agent_probe"
+                                                                              ? await this.probe.runProbe({
+                                                                                  nodeId: this.nodeId,
+                                                                                  nodeName: this.displayName,
+                                                                                  adapterType: String(msg.params.probe?.adapterType ?? "codex") as ProbeAgentType,
+                                                                                  mode: msg.params.probe?.mode as ProbeMode | undefined,
+                                                                                  model: typeof msg.params.probe?.model === "string" ? msg.params.probe.model : undefined,
+                                                                                  effort: typeof msg.params.probe?.effort === "string" ? (msg.params.probe.effort as ProbeEffort) : undefined,
+                                                                                  rounds: typeof msg.params.probe?.rounds === "number" ? msg.params.probe.rounds : undefined,
+                                                                                  concurrency: typeof msg.params.probe?.concurrency === "number" ? msg.params.probe.concurrency : undefined,
+                                                                                })
                                                                 : msg.method === "quota"
                                                             ? await this.getQuota(msg.params.adapterType ?? "")
                                                             : await this.getSessionDetail(
@@ -2106,8 +2153,9 @@ export class KivoLocalDaemon {
             effort?: ProbeEffort;
             rounds?: number;
             concurrency?: number;
+            wait?: boolean;
           };
-          const out = await this.probe.runProbe({
+          const probeArgs = {
             nodeId: this.nodeId,
             nodeName: this.displayName,
             adapterType: String(body?.adapterType ?? "codex") as ProbeAgentType,
@@ -2116,8 +2164,49 @@ export class KivoLocalDaemon {
             effort: body?.effort,
             rounds: body?.rounds,
             concurrency: body?.concurrency,
-          });
-          sendJson(res, 200, out);
+          };
+          if (body?.wait === true) {
+            const out = await this.probe.runProbe(probeArgs);
+            sendJson(res, 200, out);
+            return;
+          }
+          const job = this.probe.startProbeJob(probeArgs);
+          sendJson(res, 202, { ok: true, async: true, jobId: job.jobId, job });
+          return;
+        }
+
+        const probeJobCancelMatch = url.pathname.match(/^\/api\/probe\/jobs\/([^/]+)\/cancel$/);
+        if (req.method === "POST" && probeJobCancelMatch) {
+          const job = await this.probe.cancelProbeJob(decodeURIComponent(probeJobCancelMatch[1]));
+          if (!job) sendJson(res, 404, { error: "未找到测智任务" });
+          else sendJson(res, 200, job);
+          return;
+        }
+
+        const probeJobMatch = url.pathname.match(/^\/api\/probe\/jobs\/([^/]+)$/);
+        if (req.method === "GET" && probeJobMatch) {
+          const job = this.probe.getProbeJob(decodeURIComponent(probeJobMatch[1]));
+          if (!job) sendJson(res, 404, { error: "未找到测智任务" });
+          else sendJson(res, 200, job);
+          return;
+        }
+
+        const probeRecordRetryMatch = url.pathname.match(/^\/api\/probe\/records\/([^/]+)\/retry-cleanup$/);
+        if (req.method === "POST" && probeRecordRetryMatch) {
+          const rec = await this.probe.retryCleanup(decodeURIComponent(probeRecordRetryMatch[1]));
+          sendJson(res, 200, rec);
+          return;
+        }
+
+        const probeRecordMatch = url.pathname.match(/^\/api\/probe\/records\/([^/]+)$/);
+        if (probeRecordMatch && req.method === "GET") {
+          const rec = this.probe.getRecordDetail(decodeURIComponent(probeRecordMatch[1]));
+          if (!rec) sendJson(res, 404, { error: "未找到测智记录" });
+          else sendJson(res, 200, rec);
+          return;
+        }
+        if (probeRecordMatch && req.method === "DELETE") {
+          sendJson(res, 200, this.probe.deleteRecord(decodeURIComponent(probeRecordMatch[1])));
           return;
         }
 

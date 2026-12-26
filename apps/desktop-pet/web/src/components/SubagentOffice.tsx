@@ -69,8 +69,6 @@ export function SubagentOffice({ adapterType, subagents, subtitle, compact }: Pr
                     seatIndex={idx}
                     width={148}
                     seed={`seat-${sub.id}-${idx}`}
-                    variant={settings.agentBotVariant === "signature" ? "v2" : "v1"}
-                    agentType={adapterType}
                     light={settings.surface === "light"}
                   />
                 </div>

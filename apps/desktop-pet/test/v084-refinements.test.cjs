@@ -200,4 +200,18 @@ test("v0.8.4 full-repo copy & dialog audit: zero non-regex '主控' strings acro
 
   const mainSrc = fs.readFileSync(path.join(repoRoot, "apps/desktop-pet/electron/main.cjs"), "utf8");
   assert.equal(mainSrc.includes("kivo:confirm-request"), true, "main.cjs must send in-app kivo:confirm-request");
+
+  // S5.5 Guard: every runtime dependency of local-daemon and cloud-server must be staged into runtime/node_modules in electron-builder.yml
+  const builderYml = fs.readFileSync(path.join(repoRoot, "apps/desktop-pet/electron-builder.yml"), "utf8");
+  for (const pkgRel of ["packages/local-daemon/package.json", "packages/cloud-server/package.json"]) {
+    const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, pkgRel), "utf8"));
+    for (const dep of Object.keys(pkg.dependencies || {})) {
+      if (dep === "@kivo/daemon" || dep === "@kivo/cloud") continue;
+      assert.equal(
+        builderYml.includes(`to: runtime/node_modules/${dep}`),
+        true,
+        `${pkgRel} runtime dependency '${dep}' is missing from electron-builder.yml extraResources!`,
+      );
+    }
+  }
 });

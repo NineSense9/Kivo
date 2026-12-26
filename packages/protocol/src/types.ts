@@ -723,6 +723,12 @@ export type WireMessage =
         | "sync_policy_mode"
         | "rename_node"
         | "agent_probe"
+        | "agent_probe_start"
+        | "agent_probe_job"
+        | "agent_probe_cancel"
+        | "agent_probe_record"
+        | "agent_probe_delete"
+        | "agent_probe_retry_cleanup"
         | "agent_probe_history"
         | "agent_probe_import"
         | "agent_probe_update_bank";

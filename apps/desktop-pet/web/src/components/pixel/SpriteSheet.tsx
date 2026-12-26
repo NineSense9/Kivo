@@ -1,29 +1,63 @@
 import { useEffect, useState } from "react";
 import { KivoBlob } from "../KivoBlob";
-import { KivoBot, type BotMood } from "../KivoBot";
+import { KivoBot, type BotBody, type BotMood } from "../KivoBot";
 import { PixelBot } from "./PixelBot";
 import { SeatedDeskBot } from "./SeatedDeskBot";
 import { ACTIVITY_LABEL, type PixelActivity } from "./sprites";
 
-const AGENT_COMPARE: Array<{ type: string; name: string; trait: string; accent: string }> = [
-  { type: "codex", name: "Codex", trait: "方形 CRT 终端屏头 · 宽边监听耳机 · 滚动代码脸", accent: "#10b981" },
-  { type: "antigravity", name: "Antigravity", trait: "圆形玻璃鱼缸宇航盔 · 无腿等离子喷焰悬浮", accent: "#60a5fa" },
-  { type: "claude-code", name: "Claude Code", trait: "低重心宽圆奶油糯米团 · 摆动陶土橙针织围巾", accent: "#fb923c" },
-  { type: "dsh", name: "DeepSeek Harness", trait: "背鳍深海潜水钟 · 铆钉圆形舷窗 + 上浮气泡", accent: "#38bdf8" },
-  { type: "workbuddy", name: "WorkBuddy", trait: "3:1 大头小身 Q 版 · 头顶双叶摇摆嫩芽", accent: "#4ade80" },
+const PIXEL_STATES: Array<{ act: PixelActivity; note: string; longIdle?: boolean }> = [
+  { act: "idle", note: "12 帧 · 呼吸挤压 + 错峰张望" },
+  { act: "typing", note: "8 帧 · 按键下压 + 屏幕映脸" },
+  { act: "terminal", note: "8 帧 · 盯终端 + 输出完点头" },
+  { act: "thinking", note: "8 帧 · 歪头托腮 + 三点渐亮" },
+  { act: "waiting", note: "8 帧 · 弹跳感叹号 + 琥珀闪灯" },
+  { act: "done", note: "10 帧 · 下蹲蓄力→起跳→落地挤压" },
+  { act: "error", note: "8 帧 · 被弹震→冒烟左右摇头" },
+  { act: "searching", note: "8 帧 · 身体随放大镜转向" },
+  { act: "reading", note: "8 帧 · 翻页低头跟随" },
+  { act: "sleeping", note: "6 帧 · 慢呼吸 + 逐字飘 Z" },
 ];
 
-const PIXEL_STATES: PixelActivity[] = ["idle", "typing", "terminal", "thinking", "done", "error"];
+const AGENT_THEME_SWATCHES = [
+  { name: "Codex", accent: "#10b981" },
+  { name: "Antigravity", accent: "#60a5fa" },
+  { name: "Claude Code", accent: "#fb923c" },
+  { name: "DeepSeek Harness", accent: "#38bdf8" },
+  { name: "WorkBuddy", accent: "#4ade80" },
+  { name: "未来新 Agent", accent: "#c084fc" },
+];
+
+const BODY_SKINS: Array<{ id: BotBody; name: string }> = [
+  { id: "pearl", name: "珍珠白" },
+  { id: "obsidian", name: "曜石黑" },
+  { id: "mint", name: "薄荷青" },
+  { id: "sakura", name: "樱花粉" },
+];
+
 const VECTOR_STATES: Array<{ mood: BotMood; label: string }> = [
   { mood: "idle", label: "待命" },
   { mood: "running", label: "执行中" },
-  { mood: "thinking", label: "思考中" },
-  { mood: "done", label: "完成" },
+  { mood: "thinking", label: "思考歪头" },
+  { mood: "waiting_approval", label: "等审批" },
+  { mood: "done", label: "完成起跳" },
+  { mood: "error", label: "出错抖动" },
 ];
 
-/** Visual Before/After Comparison Studio (#/sprites): 3 Agent Suites (Pixel, Vector, Subagent Office) v1 vs v2. */
+const SEATED_STATES: Array<{ act: PixelActivity; label: string; note: string }> = [
+  { act: "idle", label: "待命", note: "8 帧 · 喝咖啡 + 转椅" },
+  { act: "typing", label: "写代码", note: "8 帧 · 屏幕光映脸" },
+  { act: "terminal", label: "跑命令", note: "8 帧 · 输出完点头" },
+  { act: "thinking", label: "思考中", note: "8 帧 · 后仰歪头三点" },
+  { act: "done", label: "完成啦", note: "8 帧 · 转椅一圈欢呼" },
+  { act: "error", label: "出错了", note: "8 帧 · 双手抱头摇晃" },
+];
+
+/** Round-3 Unified Robot Appearance & Motion Before/After Studio (#/sprites). */
 export function SpriteSheet() {
-  const [light, setLight] = useState(() => new URLSearchParams(window.location.hash.split("?")[1] || "").get("theme") === "light");
+  const [light, setLight] = useState(
+    () => new URLSearchParams(window.location.hash.split("?")[1] || "").get("theme") === "light",
+  );
+  const [demoAct, setDemoAct] = useState<PixelActivity>("idle");
 
   useEffect(() => {
     const syncTheme = () => {
@@ -47,13 +81,13 @@ export function SpriteSheet() {
       style={{
         minHeight: "100vh",
         overflow: "auto",
-        padding: "20px 26px 36px",
+        padding: "20px 26px 34px",
         background: bg,
         color: text0,
         fontFamily: "var(--font-ui)",
       }}
     >
-      <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16, gap: 16 }}>
+      <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14, gap: 16 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
           <div
             style={{
@@ -66,18 +100,18 @@ export function SpriteSheet() {
               border: `1px solid ${border}`,
             }}
           >
-            <KivoBlob mood="running" size={40} shadow={false} />
+            <KivoBlob mood="running" size={38} shadow={false} />
             <div>
               <div style={{ fontSize: 11.5, fontWeight: 800 }}>主形象 Kivo · 锁定 v1</div>
-              <div style={{ fontSize: 10.5, color: text2 }}>保持原版纯净白团子</div>
+              <div style={{ fontSize: 10.5, color: text2 }}>原版纯净团子不变</div>
             </div>
           </div>
           <div>
-            <h1 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>
-              5 大 Agent 三套形象轮廓重绘新旧对照（像素版 · 矢量版 · 子代理办公工位）
+            <h1 style={{ margin: 0, fontSize: 19.5, fontWeight: 800 }}>
+              Kivo v0.8.4 · 共用机器人统一外观与逐帧过渡动作新旧对照（旧版 v1 vs 新版 v2）
             </h1>
             <div style={{ fontSize: 12, color: text2, marginTop: 3 }}>
-              按头型与剪影轮廓彻底区分（任意两造型剪影像素差异 &gt; 35%，16px 缩略图仍可一眼认出；零商标图形）。确认满意后再切换全站默认。
+              所有 Agent 共用同一套匀称修长机器人（1.4:1 头身比 + 三阶明暗 + 选择性描边 + 面罩斜向反光 + 天线光晕），仅通过主题色（耳朵/眼睛/胸灯）自动适配任意新 Agent。
             </div>
           </div>
         </div>
@@ -115,244 +149,220 @@ export function SpriteSheet() {
         </div>
       </header>
 
-      {/* Suite 1: Pixel Bots + 16 / 24 / 32px Micro-Scale Recognition Strip */}
-      <section style={{ background: cardBg, border: `1px solid ${border}`, borderRadius: 14, padding: "14px 18px", marginBottom: 16 }}>
+      {/* Suite 1: Pixel Robot States (v1 vs v2) */}
+      <section style={{ background: cardBg, border: `1px solid ${border}`, borderRadius: 14, padding: "13px 16px", marginBottom: 14 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-          <div style={{ fontWeight: 800, fontSize: 14.5 }}>
-            一、像素版 Agent 小机器人（左 v1 通用模板 · 右 v2 独立轮廓重绘，含 16 / 24 / 32px 微缩辨识度实测）
+          <div style={{ fontWeight: 800, fontSize: 14 }}>
+            一、像素版共用机器人 · 10 态外观与动作对照（左 旧版 v1 · 右 新版 v2）
           </div>
-          <span style={{ fontSize: 11.5, color: text2 }}>用于默认侧栏、工作室总览工位与任务审批卡片</span>
-        </div>
-        <div style={{ display: "grid", gap: 9 }}>
-          {AGENT_COMPARE.map((ag) => (
-            <div
-              key={ag.type}
-              style={{
-                display: "grid",
-                gridTemplateColumns: "242px repeat(6, 1fr)",
-                gap: 8,
-                alignItems: "center",
-                background: subBg,
-                border: `1px solid ${border}`,
-                borderRadius: 11,
-                padding: "8px 12px",
-              }}
-            >
-              <div>
-                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                  <span style={{ width: 9, height: 9, borderRadius: "50%", background: ag.accent, display: "inline-block" }} />
-                  <strong style={{ fontSize: 13.5 }}>{ag.name}</strong>
-                </div>
-                <div style={{ fontSize: 11, color: text2, marginTop: 2, lineHeight: 1.35 }}>{ag.trait}</div>
-                <div style={{ display: "flex", alignItems: "center", gap: 7, marginTop: 6 }}>
-                  <span style={{ fontSize: 10.5, color: text2 }}>v1 32:</span>
-                  <PixelBot activity="idle" size={32} accent={ag.accent} variant="v1" />
-                  <span style={{ fontSize: 10.5, color: text2 }}>→ v2 16/24/32:</span>
-                  <PixelBot activity="idle" size={16} accent={ag.accent} variant="v2" agentType={ag.type} />
-                  <PixelBot activity="idle" size={24} accent={ag.accent} variant="v2" agentType={ag.type} />
-                  <PixelBot activity="idle" size={32} accent={ag.accent} variant="v2" agentType={ag.type} />
-                </div>
-              </div>
-              {PIXEL_STATES.map((act) => (
-                <div
-                  key={act}
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "1fr 1fr",
-                    gap: 4,
-                    alignItems: "center",
-                    padding: "4px 5px",
-                    borderRadius: 9,
-                    border: `1px solid ${border}`,
-                    background: cardBg,
-                  }}
-                >
-                  <div style={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
-                    <PixelBot activity={act} size={64} accent={ag.accent} variant="v1" />
-                    <span style={{ fontSize: 10, color: text2 }}>{ACTIVITY_LABEL[act]}·v1</span>
-                  </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      alignItems: "center",
-                      background: v2Bg,
-                      border: `1px solid ${v2Border}`,
-                      borderRadius: 7,
-                      padding: "2px 0",
-                    }}
-                  >
-                    <PixelBot activity={act} size={64} accent={ag.accent} variant="v2" agentType={ag.type} />
-                    <span style={{ fontSize: 10, fontWeight: 700, color: light ? "#1d4ed8" : "#93c5fd" }}>v2</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {/* Suite 2 & Suite 3 side-by-side or stacked cleanly */}
-      <div style={{ display: "grid", gridTemplateColumns: "1.12fr 1fr", gap: 16 }}>
-        {/* Suite 2: Vector Agent Bots (KivoBot v1 vs v2) */}
-        <section style={{ background: cardBg, border: `1px solid ${border}`, borderRadius: 14, padding: "14px 18px" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-            <div style={{ fontWeight: 800, fontSize: 14.5 }}>
-              二、矢量版 Agent 机器人（设置切为「矢量」时显示 · v1 vs v2）
-            </div>
-            <span style={{ fontSize: 11, color: text2 }}>KivoBot.tsx · 5 套独立 SVG 几何结构</span>
-          </div>
-          <div style={{ display: "grid", gap: 8 }}>
-            {AGENT_COMPARE.map((ag) => (
-              <div
-                key={ag.type}
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5, color: text2 }}>
+            <span>3 帧平滑状态过渡实测：</span>
+            {(["idle", "typing", "thinking", "done", "error"] as PixelActivity[]).map((a) => (
+              <button
+                key={a}
+                type="button"
+                data-demo-act={a}
+                onClick={() => setDemoAct(a)}
                 style={{
-                  display: "grid",
-                  gridTemplateColumns: "126px 82px repeat(4, 1fr)",
-                  gap: 6,
-                  alignItems: "center",
-                  background: subBg,
-                  border: `1px solid ${border}`,
-                  borderRadius: 10,
-                  padding: "6px 10px",
+                  padding: "2px 8px",
+                  borderRadius: 6,
+                  border: `1px solid ${demoAct === a ? "#60a5fa" : border}`,
+                  background: demoAct === a ? v2Bg : subBg,
+                  color: text0,
+                  fontSize: 11,
+                  cursor: "pointer",
                 }}
               >
-                <div>
-                  <strong style={{ fontSize: 12.5 }}>{ag.name}</strong>
-                  <div style={{ fontSize: 10.5, color: text2, marginTop: 2 }}>矢量轮廓对齐像素版</div>
+                {ACTIVITY_LABEL[a]}
+              </button>
+            ))}
+            <PixelBot activity={demoAct} size={32} accent="#60a5fa" variant="v2" light={light} />
+          </div>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 9 }}>
+          {PIXEL_STATES.map((item) => (
+            <div
+              key={item.act}
+              style={{
+                background: subBg,
+                border: `1px solid ${border}`,
+                borderRadius: 10,
+                padding: "8px 10px",
+                display: "grid",
+                gap: 6,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                <strong style={{ fontSize: 12.5 }}>{ACTIVITY_LABEL[item.act]}</strong>
+                <span style={{ fontSize: 10.2, color: text2 }}>{item.note}</span>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    background: cardBg,
+                    border: `1px solid ${border}`,
+                    borderRadius: 8,
+                    padding: "4px 0",
+                  }}
+                >
+                  <PixelBot activity={item.act} size={64} accent="#60a5fa" variant="v1" light={light} />
+                  <span style={{ fontSize: 10, color: text2 }}>旧版 v1</span>
                 </div>
                 <div
                   style={{
                     display: "flex",
                     flexDirection: "column",
                     alignItems: "center",
-                    padding: "4px 2px",
+                    background: v2Bg,
+                    border: `1px solid ${v2Border}`,
                     borderRadius: 8,
-                    background: cardBg,
-                    border: `1px solid ${border}`,
+                    padding: "4px 0",
                   }}
                 >
-                  <KivoBot mood="running" size={50} accent={ag.accent} variant="v1" shadow={false} />
-                  <span style={{ fontSize: 10, color: text2 }}>v1 现行</span>
+                  <PixelBot activity={item.act} size={64} accent="#60a5fa" variant="v2" light={light} />
+                  <span style={{ fontSize: 10, fontWeight: 700, color: light ? "#1d4ed8" : "#93c5fd" }}>新版 v2</span>
                 </div>
-                {VECTOR_STATES.map((st) => (
-                  <div
-                    key={st.mood}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      alignItems: "center",
-                      padding: "4px 2px",
-                      borderRadius: 8,
-                      background: v2Bg,
-                      border: `1px solid ${v2Border}`,
-                    }}
-                  >
-                    <KivoBot mood={st.mood} size={50} accent={ag.accent} variant="v2" agentType={ag.type} shadow={false} />
-                    <span style={{ fontSize: 10, fontWeight: 700, color: light ? "#1d4ed8" : "#93c5fd" }}>
-                      v2·{st.label}
-                    </span>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Micro-scale 16/24/32px + 4 Body Skins + Auto-Accent Adaptation Strip */}
+        <div
+          style={{
+            marginTop: 10,
+            paddingTop: 10,
+            borderTop: `1px solid ${border}`,
+            display: "grid",
+            gridTemplateColumns: "1fr 1.15fr 1.35fr",
+            gap: 12,
+            alignItems: "center",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 10, background: subBg, padding: "7px 12px", borderRadius: 10, border: `1px solid ${border}` }}>
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 700 }}>16 / 24 / 32px 侧栏微缩帧</div>
+              <div style={{ fontSize: 10.5, color: text2 }}>小尺寸自动去面板杂线防糊</div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginLeft: "auto" }}>
+              <span style={{ fontSize: 10.5, color: text2 }}>v1:</span>
+              <PixelBot activity="typing" size={32} accent="#10b981" variant="v1" light={light} />
+              <span style={{ fontSize: 10.5, color: text2 }}>→ v2:</span>
+              <PixelBot activity="typing" size={16} accent="#10b981" variant="v2" light={light} />
+              <PixelBot activity="typing" size={24} accent="#10b981" variant="v2" light={light} />
+              <PixelBot activity="typing" size={32} accent="#10b981" variant="v2" light={light} />
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 10, background: subBg, padding: "7px 12px", borderRadius: 10, border: `1px solid ${border}` }}>
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 700 }}>4 种三阶明暗机身配色</div>
+              <div style={{ fontSize: 10.5, color: text2 }}>深浅主题均已校准对比度</div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginLeft: "auto" }}>
+              {BODY_SKINS.map((b) => (
+                <div key={b.id} style={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
+                  <PixelBot activity="idle" size={32} body={b.id} accent="#60a5fa" variant="v2" light={light} />
+                  <span style={{ fontSize: 9.5, color: text2 }}>{b.name}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8, background: subBg, padding: "7px 12px", borderRadius: 10, border: `1px solid ${border}` }}>
+            <div>
+              <div style={{ fontSize: 12, fontWeight: 700 }}>主题色零成本适配各 Agent</div>
+              <div style={{ fontSize: 10.5, color: text2 }}>耳朵 + 眼睛 + 胸灯三处联动</div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, marginLeft: "auto" }}>
+              {AGENT_THEME_SWATCHES.map((ag) => (
+                <div key={ag.name} style={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
+                  <PixelBot activity="idle" size={32} accent={ag.accent} variant="v2" light={light} seed={ag.name} />
+                  <span style={{ fontSize: 9.2, color: text2 }}>{ag.name.split(" ")[0]}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Suite 2 & Suite 3 */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1.15fr", gap: 14 }}>
+        {/* Suite 2: Vector Robot (KivoBot v1 vs v2) */}
+        <section style={{ background: cardBg, border: `1px solid ${border}`, borderRadius: 14, padding: "13px 16px" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+            <div style={{ fontWeight: 800, fontSize: 14 }}>
+              二、矢量版共用机器人（旧版 v1 无机身 vs 新版 v2 统一 1.4:1 修长机身）
+            </div>
+            <span style={{ fontSize: 11, color: text2 }}>无高斯模糊滤镜 · 纯 CSS 关键帧</span>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 9 }}>
+            {VECTOR_STATES.map((st) => (
+              <div
+                key={st.mood}
+                style={{
+                  background: subBg,
+                  border: `1px solid ${border}`,
+                  borderRadius: 10,
+                  padding: "8px",
+                  display: "grid",
+                  gap: 6,
+                }}
+              >
+                <strong style={{ fontSize: 12 }}>{st.label}</strong>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "center", background: cardBg, border: `1px solid ${border}`, borderRadius: 8, padding: "4px 0" }}>
+                    <KivoBot mood={st.mood} size={56} accent="#60a5fa" variant="v1" shadow={false} />
+                    <span style={{ fontSize: 10, color: text2 }}>旧版 v1</span>
                   </div>
-                ))}
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "center", background: v2Bg, border: `1px solid ${v2Border}`, borderRadius: 8, padding: "4px 0" }}>
+                    <KivoBot mood={st.mood} size={56} accent="#60a5fa" variant="v2" shadow={false} />
+                    <span style={{ fontSize: 10, fontWeight: 700, color: light ? "#1d4ed8" : "#93c5fd" }}>新版 v2</span>
+                  </div>
+                </div>
               </div>
             ))}
           </div>
         </section>
 
-        {/* Suite 3: Subagent Office Seated Workstations (SeatedDeskBot v1 vs v2) */}
-        <section style={{ background: cardBg, border: `1px solid ${border}`, borderRadius: 14, padding: "14px 18px" }}>
+        {/* Suite 3: Subagent Office Seated Workstation (SeatedDeskBot v1 vs v2) */}
+        <section style={{ background: cardBg, border: `1px solid ${border}`, borderRadius: 14, padding: "13px 16px" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-            <div style={{ fontWeight: 800, fontSize: 14.5 }}>
-              三、子代理办公区坐姿工位（v1 通用工位 vs v2 专属坐姿与深浅家具）
+            <div style={{ fontWeight: 800, fontSize: 14 }}>
+              三、子代理办公区坐姿工位（旧版 v1 4 帧 vs 新版 v2 8 帧丰富小动作）
             </div>
-            <span style={{ fontSize: 11, color: text2 }}>SeatedDeskBot.tsx · 胸牌 + 屏幕映脸</span>
+            <span style={{ fontSize: 11, color: text2 }}>统一头部面罩 + 胸前工号牌 + 屏幕映脸</span>
           </div>
-          <div style={{ display: "grid", gap: 8 }}>
-            {AGENT_COMPARE.map((ag, idx) => (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 9 }}>
+            {SEATED_STATES.map((st, idx) => (
               <div
-                key={ag.type}
+                key={st.act}
                 style={{
-                  display: "grid",
-                  gridTemplateColumns: "118px 1fr 1fr 1fr",
-                  gap: 8,
-                  alignItems: "center",
                   background: subBg,
                   border: `1px solid ${border}`,
                   borderRadius: 10,
-                  padding: "6px 10px",
+                  padding: "8px",
+                  display: "grid",
+                  gap: 6,
                 }}
               >
-                <div>
-                  <strong style={{ fontSize: 12.5 }}>{ag.name}</strong>
-                  <div style={{ fontSize: 10.5, color: text2, marginTop: 2 }}>
-                    {ag.type === "antigravity"
-                      ? "磁悬浮座垫 + 鱼缸盔"
-                      : ag.type === "codex"
-                        ? "CRT 屏头 + 监听耳机"
-                        : ag.type === "claude-code"
-                          ? "糯米团 + 椅背垂巾"
-                          : ag.type === "dsh"
-                            ? "潜水舷窗 + 冒气泡"
-                            : "双叶嫩芽 + 增高坐垫"}
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                  <strong style={{ fontSize: 12 }}>{st.label}</strong>
+                  <span style={{ fontSize: 9.8, color: text2 }}>{st.note}</span>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "center", background: cardBg, border: `1px solid ${border}`, borderRadius: 8, padding: "4px 2px" }}>
+                    <SeatedDeskBot activity={st.act} accent="#60a5fa" seatIndex={idx} width={104} variant="v1" light={light} />
+                    <span style={{ fontSize: 10, color: text2 }}>v1 (4帧)</span>
                   </div>
-                </div>
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "center",
-                    background: cardBg,
-                    border: `1px solid ${border}`,
-                    borderRadius: 8,
-                    padding: "3px 4px",
-                  }}
-                >
-                  <SeatedDeskBot activity="typing" accent={ag.accent} seatIndex={idx} width={116} variant="v1" light={light} />
-                  <span style={{ fontSize: 10, color: text2 }}>v1 写代码</span>
-                </div>
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "center",
-                    background: v2Bg,
-                    border: `1px solid ${v2Border}`,
-                    borderRadius: 8,
-                    padding: "3px 4px",
-                  }}
-                >
-                  <SeatedDeskBot
-                    activity="typing"
-                    accent={ag.accent}
-                    seatIndex={idx}
-                    width={116}
-                    variant="v2"
-                    agentType={ag.type}
-                    light={light}
-                  />
-                  <span style={{ fontSize: 10, fontWeight: 700, color: light ? "#1d4ed8" : "#93c5fd" }}>v2 写代码</span>
-                </div>
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: "center",
-                    background: v2Bg,
-                    border: `1px solid ${v2Border}`,
-                    borderRadius: 8,
-                    padding: "3px 4px",
-                  }}
-                >
-                  <SeatedDeskBot
-                    activity="thinking"
-                    accent={ag.accent}
-                    seatIndex={idx}
-                    width={116}
-                    variant="v2"
-                    agentType={ag.type}
-                    light={light}
-                  />
-                  <span style={{ fontSize: 10, fontWeight: 700, color: light ? "#1d4ed8" : "#93c5fd" }}>v2 思考中</span>
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "center", background: v2Bg, border: `1px solid ${v2Border}`, borderRadius: 8, padding: "4px 2px" }}>
+                    <SeatedDeskBot activity={st.act} accent="#60a5fa" seatIndex={0} width={104} variant="v2" light={light} />
+                    <span style={{ fontSize: 10, fontWeight: 700, color: light ? "#1d4ed8" : "#93c5fd" }}>v2 (8帧)</span>
+                  </div>
                 </div>
               </div>
             ))}

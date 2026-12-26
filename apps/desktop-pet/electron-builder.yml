@@ -67,6 +67,8 @@ extraResources:
     to: runtime/node_modules/@kivo/adapter-cursor/package.json
   - from: ../../node_modules/jose
     to: runtime/node_modules/jose
+  - from: ../../node_modules/lmfpd-sdk
+    to: runtime/node_modules/lmfpd-sdk
   - from: ../../node_modules/ws
     to: runtime/node_modules/ws
 win:

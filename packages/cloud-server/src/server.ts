@@ -3350,7 +3350,7 @@ export class KivoCloudServer {
       const timer = setTimeout(() => {
         this.pendingRpc.delete(requestId);
         resolve({ error: "Timed out waiting for node response" });
-      }, method==="agent_probe"||method==="agent_probe_update_bank"?240000:method==="existing_files"?60000:method==="collect_file"||method==="cua_start"||method==="cua_approve"||method==="cua_inspect"||method==="cua_capture"||method==="cua_step"||method==="cua_batch"||method==="cua_begin_auto"?25000:8000);
+      }, method==="agent_probe"||method==="agent_probe_update_bank"?240000:method==="existing_files"||method==="agent_probe_cancel"||method==="agent_probe_retry_cleanup"?60000:method==="collect_file"||method==="cua_start"||method==="cua_approve"||method==="cua_inspect"||method==="cua_capture"||method==="cua_step"||method==="cua_batch"||method==="cua_begin_auto"?25000:8000);
       this.pendingRpc.set(requestId, { socket: sock, resolve: (msg) => {
         clearTimeout(timer);
         resolve(msg);
@@ -4381,12 +4381,63 @@ export class KivoCloudServer {
           return;
         }
 
+        const nodeProbeJobCancelMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/probe\/jobs\/([^/]+)\/cancel$/);
+        if (req.method === "POST" && nodeProbeJobCancelMatch) {
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeProbeJobCancelMatch[1]), "agent_probe_cancel", {
+            probe: { jobId: decodeURIComponent(nodeProbeJobCancelMatch[2]) },
+          });
+          if (out.error) sendJson(res, out.error.includes("未找到") ? 404 : 502, { error: out.error });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const nodeProbeJobMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/probe\/jobs\/([^/]+)$/);
+        if (req.method === "GET" && nodeProbeJobMatch) {
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeProbeJobMatch[1]), "agent_probe_job", {
+            probe: { jobId: decodeURIComponent(nodeProbeJobMatch[2]) },
+          });
+          if (out.error) sendJson(res, out.error.includes("未找到") ? 404 : 502, { error: out.error });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const nodeProbeRecordRetryMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/probe\/records\/([^/]+)\/retry-cleanup$/);
+        if (req.method === "POST" && nodeProbeRecordRetryMatch) {
+          const out = await this.requestNodeRpc(
+            decodeURIComponent(nodeProbeRecordRetryMatch[1]),
+            "agent_probe_retry_cleanup",
+            { probe: { probeId: decodeURIComponent(nodeProbeRecordRetryMatch[2]) } },
+          );
+          if (out.error) sendJson(res, out.error.includes("未找到") ? 404 : 502, { error: out.error });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
+        const nodeProbeRecordMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/probe\/records\/([^/]+)$/);
+        if (nodeProbeRecordMatch && req.method === "GET") {
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeProbeRecordMatch[1]), "agent_probe_record", {
+            probe: { probeId: decodeURIComponent(nodeProbeRecordMatch[2]) },
+          });
+          if (out.error) sendJson(res, out.error.includes("未找到") ? 404 : 502, { error: out.error });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+        if (nodeProbeRecordMatch && req.method === "DELETE") {
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeProbeRecordMatch[1]), "agent_probe_delete", {
+            probe: { probeId: decodeURIComponent(nodeProbeRecordMatch[2]) },
+          });
+          if (out.error) sendJson(res, 502, { error: out.error });
+          else sendJson(res, 200, out.result);
+          return;
+        }
+
         const nodeProbeRunMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/probe$/);
         if (req.method === "POST" && nodeProbeRunMatch) {
           const body = (await readJsonBody(req)) as Record<string, unknown>;
-          const out = await this.requestNodeRpc(decodeURIComponent(nodeProbeRunMatch[1]), "agent_probe", { probe: body });
+          const rpcMethod = body?.wait === true ? "agent_probe" : "agent_probe_start";
+          const out = await this.requestNodeRpc(decodeURIComponent(nodeProbeRunMatch[1]), rpcMethod, { probe: body });
           if (out.error) sendJson(res, 502, { error: out.error });
-          else sendJson(res, 200, out.result);
+          else sendJson(res, body?.wait === true ? 200 : 202, out.result);
           return;
         }
 

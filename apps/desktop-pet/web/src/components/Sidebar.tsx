@@ -55,7 +55,7 @@ interface SidebarProps {
 }
 
 export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onManageAgents }: SidebarProps) {
-  const { settings, updateSettings, nodes, hives, deliveries, source, link } = useKivo();
+  const { settings, updateSettings, nodes, peerLinks, hives, deliveries, source, link } = useKivo();
   const [agentsCollapsed, setAgentsCollapsed] = useState(() => localStorage.getItem("kivo.agents.collapsed") === "1");
   const [resourcesCollapsed, setResourcesCollapsed] = useState(() => localStorage.getItem("kivo.resources.collapsed") === "1");
   const page = route[0] ?? "";
@@ -78,9 +78,12 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
     </button>
   );
 
+  const hasOnlinePeers = peerLinks.some((p) => p.online) || online > 1;
   const linkLabel =
     source === "cloud"
-      ? "已连接云端控制面"
+      ? hasOnlinePeers
+        ? "对等协同在线"
+        : "本机服务在线"
       : source === "local"
         ? "已连接本机节点"
         : source === "demo"
@@ -282,7 +285,7 @@ export function Sidebar({ route, navigate, groups, hiddenCount, approvals, onMan
             <div className="link-card-sub truncate">
               {source === "demo"
                 ? "正在显示模拟数据"
-                : `${online}/${nodes.length} 台设备在线 · 本机 ${link.local === "online" ? "✓" : "×"} · 云端 ${link.cloud === "online" ? "✓" : "×"}`}
+                : `${online}/${nodes.length} 台设备在线 · 节点 ${link.local === "online" ? "✓" : "×"} · 控制面 ${link.cloud === "online" ? "✓" : "×"}`}
             </div>
           </div>
         </div>

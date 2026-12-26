@@ -115,10 +115,30 @@ function stripSystemTags(raw: string): string {
     .trim();
 }
 
+export function isRawNumericOrNoiseText(raw?: string): boolean {
+  if (!raw) return true;
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  // Pure punctuation / numbers / array brackets, e.g. "217 43 302 158 91 275 12 341..."
+  if (/^[\d\s,.;:[\](){}<>+\-*/=|"'`]+$/.test(trimmed)) return true;
+  // Token-level check: 4+ tokens where >=70% are bare numbers
+  const tokens = trimmed.split(/[\s,;|[\]()]+/).filter(Boolean);
+  if (tokens.length >= 4) {
+    const numericCount = tokens.filter((t) => /^[+-]?\d+(?:\.\d+)?$/.test(t)).length;
+    if (numericCount / tokens.length >= 0.7) return true;
+  }
+  // Long unbroken hex/base64 token without natural language characters
+  if (trimmed.length >= 40 && !/\s/.test(trimmed) && /^[A-Za-z0-9+/=_-]+$/.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
 function isValidTitle(title?: string): boolean {
   if (!title) return false;
   const cleaned = title.replace(/[\uFFFD\s\p{C}]/gu, "");
-  return cleaned.length >= 2;
+  if (cleaned.length < 2) return false;
+  return !isRawNumericOrNoiseText(title);
 }
 
 function decodeProjectDirName(dirName: string): string {
@@ -348,9 +368,11 @@ export class WorkBuddyAdapter implements AgentAdapter {
         if (rec.type === "message" && rec.role === "user") {
           const clean = stripSystemTags(extractTextContent(rec.content));
           if (clean) {
-            if (!firstUserPrompt) firstUserPrompt = clean;
+            if (!firstUserPrompt && !isRawNumericOrNoiseText(clean)) firstUserPrompt = clean;
             lastEventType = "user";
-            currentStep = `用户：${clean.slice(0, 60)}`;
+            currentStep = isRawNumericOrNoiseText(clean)
+              ? aiTitle ?? "已接收用户输入"
+              : `用户：${clean.slice(0, 60)}`;
             if (includeSteps) {
               steps.push({
                 id: rec.id ?? `u-${i}`,
@@ -421,7 +443,10 @@ export class WorkBuddyAdapter implements AgentAdapter {
             lastError = undefined;
           }
           if (text) {
-            currentStep = text.replace(/\s+/g, " ").slice(0, 72);
+            const compact = text.replace(/\s+/g, " ");
+            currentStep = isRawNumericOrNoiseText(compact)
+              ? aiTitle ?? "本轮任务完成"
+              : compact.slice(0, 72);
             if (includeSteps) {
               steps.push({
                 id: rec.id ?? `a-${i}`,
@@ -495,6 +520,14 @@ export class WorkBuddyAdapter implements AgentAdapter {
       if (workspacePath) this.cwdMap.set(sessionId, workspacePath);
       this.sessionFileMap.set(sessionId, filePath);
 
+      const cleanStep = lastError
+        ? lastError.slice(0, 80)
+        : state === "done" && (!currentStep || isRawNumericOrNoiseText(currentStep))
+          ? aiTitle ?? "本轮任务完成"
+          : currentStep && isRawNumericOrNoiseText(currentStep)
+            ? aiTitle ?? "处理中"
+            : currentStep;
+
       return {
         sessionId,
         filePath,
@@ -502,7 +535,7 @@ export class WorkBuddyAdapter implements AgentAdapter {
         workspacePath,
         model,
         state,
-        currentStep: lastError ? lastError.slice(0, 80) : currentStep,
+        currentStep: cleanStep,
         currentTool,
         startedAt: new Date(firstTs).toISOString(),
         updatedAt: new Date(Math.max(st.mtimeMs, lastTs)).toISOString(),

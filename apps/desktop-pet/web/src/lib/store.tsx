@@ -84,12 +84,15 @@ interface CloudSnapshot {
     uiHosted: boolean;
     lanUrls?: string[];
     lanEndpoints?: Array<{ url: string; kind: "lan" | "tailscale" | "zerotier"; label: string }>;
+    peerClusterId?: string;
   };
   authInfo?: CloudAuthInfo;
+  peerLinks?: import("@kivo/protocol").PeerLinkSummary[];
   pairedDevices?: PairedDeviceInfo[];
   preferences?: {
     hiddenAgents?: string[];
     sessionMeta?: Record<string, SessionCustomMeta>;
+    deviceNames?: Record<string, { name: string; updatedAt: number }>;
     memory?: import("@kivo/protocol").MemoryDocument;
     companion?: { version: number; updatedAt: number; anchor?: string; recent: import("@kivo/protocol").Dialogue[] };
     prompts?: import("@kivo/protocol").PromptLibraryDocument;
@@ -134,7 +137,10 @@ export interface KivoContextValue {
   voiceProfile?: VoiceEngineProfile;
   serverInfo?: CloudSnapshot["serverInfo"];
   authInfo?: CloudAuthInfo;
+  peerLinks: import("@kivo/protocol").PeerLinkSummary[];
   pairedDevices: PairedDeviceInfo[];
+  renameDevice: (nodeId: string, displayName: string) => Promise<{ ok: boolean; error?: string }>;
+  unpairPeer: (peerId: string) => Promise<boolean>;
   hives: HiveSession[];
   cloudMemory?: import("@kivo/protocol").MemoryDocument;
   cloudCompanion?: import("@kivo/protocol").CompanionContext;
@@ -309,6 +315,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   const [tick, setTick] = useState(0);
   const [bootGrace, setBootGrace] = useState(true);
   const [authLocked, setAuthLocked] = useState(false);
+  const [demoDeviceNames, setDemoDeviceNames] = useState<Record<string, string>>({});
 
   useEffect(() => {
     const t = setTimeout(() => setBootGrace(false), 1800);
@@ -411,6 +418,51 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     };
   }, [cloudLink, settings.cloudUrl, cloudHeaders]);
 
+  // v0.9.0 de-controllerization:
+  // 1) If desktop client had a legacy 0.8.x remote controller IP saved in settings.cloudUrl that is offline,
+  //    transparently heal back to the local 127.0.0.1:4730 control plane supervised by resident.cjs.
+  useEffect(() => {
+    if (!desktop?.services) return;
+    const isLoopback = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(settings.cloudUrl);
+    if (isLoopback) return;
+    if (localStorage.getItem("kivo.v090.peer.migrated") === "1" && cloudLink === "online") return;
+    let alive = true;
+    fetch("http://127.0.0.1:4730/api/health")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { ok?: boolean; service?: string } | null) => {
+        if (alive && d?.ok && d.service === "kivo-cloud") {
+          localStorage.setItem("kivo.v090.peer.migrated", "1");
+          updateSettings({ cloudUrl: "http://127.0.0.1:4730" });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [settings.cloudUrl, cloudLink, updateSettings]);
+
+  // 2) Auto-provision loopback session token when unlocked on 127.0.0.1 so local file retrieval works out-of-the-box.
+  useEffect(() => {
+    if (cloudLink !== "online" || authLocked || settings.cloudToken?.trim()) return;
+    if (!/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(settings.cloudUrl)) return;
+    let alive = true;
+    fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "" }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { ok?: boolean; sessionToken?: string } | null) => {
+        if (alive && d?.ok && d.sessionToken) {
+          updateSettings({ cloudToken: d.sessionToken });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [cloudLink, authLocked, settings.cloudUrl, settings.cloudToken, updateSettings]);
+
   // Seed recent events from the local REST endpoint once it's reachable.
   useEffect(() => {
     if (localLink !== "online") return;
@@ -451,18 +503,27 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   },[tick,cloud,authLocked,isDemo,cloudLink,settings.cloudUrl,settings.cloudToken]);
 
   const nodes = useMemo<MachineNode[]>(() => {
-    if (isDemo) return demoNodes();
+    if (isDemo) {
+      return demoNodes().map((n) => (demoDeviceNames[n.nodeId] ? { ...n, displayName: demoDeviceNames[n.nodeId] } : n));
+    }
+    const nameOverrides = cloud?.preferences?.deviceNames ?? {};
+    const applyName = (n: MachineNode): MachineNode => {
+      const custom = nameOverrides[n.nodeId]?.name;
+      return custom ? { ...n, displayName: custom } : n;
+    };
     const cloudNodes = cloudLink === "online" ? (cloud?.nodes ?? []) : [];
     if (cloudNodes.length > 0) {
       if (local && localLink === "online" && !cloudNodes.some((n) => n.nodeId === local.node.nodeId)) {
-        return [local.node, ...cloudNodes];
+        return [applyName(local.node), ...cloudNodes.map(applyName)];
       }
-      return cloudNodes.map((n) => (local && localLink === "online" && n.nodeId === local.node.nodeId ? local.node : n));
+      return cloudNodes.map((n) =>
+        applyName(local && localLink === "online" && n.nodeId === local.node.nodeId ? local.node : n),
+      );
     }
-    return local && localLink === "online" ? [local.node] : [];
+    return local && localLink === "online" ? [applyName(local.node)] : [];
     // tick keeps demo data animated
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDemo, cloud, local, cloudLink, localLink, isDemo ? tick : 0]);
+  }, [isDemo, demoDeviceNames, cloud, local, cloudLink, localLink, isDemo ? tick : 0]);
 
   const source: KivoContextValue["source"] = isDemo
     ? "demo"
@@ -1006,7 +1067,41 @@ export function KivoProvider({ children }: { children: ReactNode }) {
 
   const pairWithCodeOnLocalNode = useCallback(
     async (cfg: { cloudUrl: string; code: string; displayName?: string }) => {
-      if (localLink !== "online") return { ok: false, error: "本机 Kivo 节点未启动，无法执行配对" };
+      const isLocalControlPlane =
+        cloudLink === "online" &&
+        /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/*$/i.test(settings.cloudUrl);
+      if (isLocalControlPlane) {
+        const res = await fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/peers/pair`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...cloudHeaders },
+          body: JSON.stringify({
+            targetUrl: cfg.cloudUrl,
+            code: cfg.code,
+            displayName: cfg.displayName,
+          }),
+        }).catch((e: Error) => new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500 }));
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          sessionToken?: string;
+          error?: string;
+        };
+        if (data.ok) {
+          if (data.sessionToken && !settings.cloudToken?.trim()) {
+            updateSettings({ cloudToken: data.sessionToken });
+          }
+          if (localLink === "online" && cfg.displayName?.trim()) {
+            await jsonFetch(`${settings.localUrl}/api/node/name`, {
+              method: "PUT",
+              body: JSON.stringify({ displayName: cfg.displayName.trim() }),
+            }).catch(() => undefined);
+          }
+          await refresh();
+          return { ok: true };
+        }
+        return { ok: false, error: data.error ?? "关联失败" };
+      }
+
+      if (localLink !== "online") return { ok: false, error: "本机 Kivo 节点未启动，无法执行关联" };
       const res = await fetch(`${settings.localUrl}/api/pair`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1017,19 +1112,78 @@ export function KivoProvider({ children }: { children: ReactNode }) {
         updateSettings({ cloudUrl: data.httpBase });
         return { ok: true };
       }
-      return { ok: false, error: data.error ?? "配对失败" };
+      return { ok: false, error: data.error ?? "关联失败" };
     },
-    [localLink, settings.localUrl, updateSettings]
+    [cloudLink, localLink, settings.cloudUrl, settings.cloudToken, settings.localUrl, cloudHeaders, updateSettings, refresh]
   );
 
   const generatePairingCode = useCallback(async () => {
-    if (cloudLink !== "online") return { ok: false, error: "云端控制面未在线" };
-    const r = await jsonFetch<{ ok?: boolean; code?: string; expiresAt?: string; lanUrls?: string[]; error?: string }>(
+    if (cloudLink !== "online") return { ok: false, error: "本机控制面未在线" };
+    const r = await jsonFetch<{
+      ok?: boolean;
+      code?: string;
+      expiresAt?: string;
+      lanUrls?: string[];
+      sessionToken?: string;
+      error?: string;
+    }>(
       `${settings.cloudUrl}/api/pairing/code`,
       { method: "POST", headers: cloudHeaders }
     ).catch((e: Error) => ({ ok: false, error: e.message }));
+    if (r.ok && "sessionToken" in r && r.sessionToken && !settings.cloudToken?.trim()) {
+      updateSettings({ cloudToken: r.sessionToken });
+    }
     return { ok: Boolean(r.ok), ...r };
-  }, [cloudLink, settings.cloudUrl, cloudHeaders]);
+  }, [cloudLink, settings.cloudUrl, settings.cloudToken, cloudHeaders, updateSettings]);
+
+  const renameDevice = useCallback(
+    async (nodeId: string, displayName: string) => {
+      const clean = displayName.trim().slice(0, 48);
+      if (!clean) return { ok: false, error: "设备名称不能为空" };
+      if (isDemo) {
+        setDemoDeviceNames((prev) => ({ ...prev, [nodeId]: clean }));
+        return { ok: true };
+      }
+      let ok = false;
+      let lastError: string | undefined;
+      if (isLocalNode(nodeId)) {
+        const lr = await jsonFetch<{ ok?: boolean; error?: string }>(`${settings.localUrl}/api/node/name`, {
+          method: "PUT",
+          body: JSON.stringify({ displayName: clean }),
+        }).catch((e: Error) => ({ ok: false, error: e.message }));
+        if (lr.ok) ok = true;
+        else lastError = lr.error;
+      }
+      if (cloudLink === "online") {
+        const cr = await jsonFetch<{ ok?: boolean; error?: string }>(
+          `${settings.cloudUrl}/api/devices/${encodeURIComponent(nodeId)}/name`,
+          {
+            method: "PUT",
+            headers: cloudHeaders,
+            body: JSON.stringify({ displayName: clean }),
+          }
+        ).catch((e: Error) => ({ ok: false, error: e.message }));
+        if (cr.ok) ok = true;
+        else lastError = cr.error ?? lastError;
+      }
+      if (ok) await refresh();
+      return ok ? { ok: true } : { ok: false, error: lastError ?? "重命名失败" };
+    },
+    [isDemo, isLocalNode, cloudLink, settings.localUrl, settings.cloudUrl, cloudHeaders, refresh]
+  );
+
+  const unpairPeer = useCallback(
+    async (peerId: string) => {
+      if (cloudLink !== "online") return false;
+      const r = await jsonFetch<{ ok?: boolean }>(
+        `${settings.cloudUrl}/api/peers/${encodeURIComponent(peerId)}`,
+        { method: "DELETE", headers: cloudHeaders }
+      ).catch(() => ({ ok: false }));
+      if (r.ok) await refresh();
+      return Boolean(r.ok);
+    },
+    [cloudLink, settings.cloudUrl, cloudHeaders, refresh]
+  );
 
   const setRequirePairing = useCallback(
     async (enabled: boolean) => {
@@ -1463,7 +1617,10 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     voiceProfile: cloud?.voiceProfile,
     serverInfo: cloud?.serverInfo,
     authInfo: cloud?.authInfo,
+    peerLinks: cloud?.peerLinks ?? [],
     pairedDevices: cloud?.pairedDevices ?? [],
+    renameDevice,
+    unpairPeer,
     hives: cloud?.hives ?? [],
     cloudMemory: cloud?.preferences?.memory,
     cloudCompanion: cloud?.preferences?.companion,
@@ -1484,7 +1641,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     autoCollectNodes:cloud?.autoCollectNodes??[],
     controllerChecks:cloudLink==="online" && cloud?.artifactCheck===true,
     async deliveryAction(id,action){
-      if(isDemo||cloudLink!=="online"||!cloud?.deliveryMode)throw Error("主控未连接");
+      if(isDemo||cloudLink!=="online"||!cloud?.deliveryMode)throw Error("本机控制面未连接");
       const r=await jsonFetch<ReceiptResult & {ok:boolean}>(settings.cloudUrl+"/api/deliveries/"+encodeURIComponent(id)+"/"+action,{method:"POST",headers:cloudHeaders},11000);
       if(!r.ok)throw Error("记录已变化");
       return r;

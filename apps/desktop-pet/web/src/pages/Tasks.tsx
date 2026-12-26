@@ -461,10 +461,10 @@ export function Tasks({ navigate }: Pick<StudioProps, "navigate">) {
           {devices.filter((n) => n.online).length} / {devices.length} 台在线
         </small>
       </nav>}
-      {!isDemo && link.cloud !== "online" && (
+      {!isDemo && (authLocked || (link.cloud !== "online" && link.local !== "online")) && (
         <p className="tk-note">
           <WifiOff size={14} />
-          {authLocked ? "主控尚未解锁" : "主控未连接"}，仅显示可用的本机数据。
+          {authLocked ? "当前访问已加锁，请先解锁后查看完整数据。" : "本机后台服务连接中，暂仅显示缓存数据。"}
         </p>
       )}
       {!files && <div className="desk-tools tk-tools">

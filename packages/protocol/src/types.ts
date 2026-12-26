@@ -618,6 +618,21 @@ export interface HiveSession {
   updatedAt: string;
 }
 
+export interface PeerLinkSummary {
+  peerId: string;
+  nodeId: string;
+  displayName: string;
+  osPlatform?: string;
+  endpoints: string[];
+  activeEndpoint?: string;
+  channelKind?: "lan" | "tailscale" | "zerotier";
+  status: "allowed" | "revoked";
+  online: boolean;
+  pairedAt: string;
+  lastSeenAt?: string;
+  lastSyncAt?: string;
+}
+
 // --- Cloud <-> Daemon Wire Protocol ---
 
 export type WireMessage =
@@ -643,6 +658,7 @@ export type WireMessage =
   | {
       type: "state_sync";
       nodeId: string;
+      displayName?: string;
       lastSeq: number;
       adapters: AgentDiscoveryResult[];
       sessions: AgentSessionSnapshot[];
@@ -703,7 +719,8 @@ export type WireMessage =
         | "cua_stop"
         | "cua_runs"
         | "cua_revoke"
-        | "sync_policy_mode";
+        | "sync_policy_mode"
+        | "rename_node";
       params: {
         packet?: string;
         adapterType?: AgentAdapterType;
@@ -715,6 +732,7 @@ export type WireMessage =
         cua?: Record<string, unknown>;
         policyMode?: PolicyConfig["mode"];
         confirmTurbo?: boolean;
+        displayName?: string;
       };
     }
   | {

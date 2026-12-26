@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { WorkBuddyAdapter } from "../src/index.js";
+import { isRawNumericOrNoiseText, WorkBuddyAdapter } from "../src/index.js";
 
 test("WorkBuddyAdapter parses WorkBuddy 5.x projects JSONL sessions, titles, tokens, and timeline", async () => {
   const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-wb-test-"));
@@ -118,6 +118,56 @@ test("WorkBuddyAdapter parses WorkBuddy 5.x projects JSONL sessions, titles, tok
     assert.ok(detail.steps.some((s) => s.kind === "user" && s.detail?.includes("排查一下登录超时")));
     assert.ok(detail.steps.some((s) => s.kind === "tool" && s.tool === "Bash" && s.durationMs === 1500));
     assert.ok(detail.steps.some((s) => s.kind === "message" && s.detail?.includes("已定位根因")));
+  } finally {
+    await fs.rm(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("WorkBuddyAdapter sanitizes raw numeric arrays in completed session currentStep and titles", async () => {
+  assert.equal(isRawNumericOrNoiseText("217 43 302 158 91 275 12 341 68 199 25 310"), true);
+  assert.equal(isRawNumericOrNoiseText("[12, 45, 88, 102, 309]"), true);
+  assert.equal(isRawNumericOrNoiseText("排查第 3 个接口的 502 超时问题"), false);
+
+  const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-wb-num-"));
+  try {
+    const projDir = path.join(tmpHome, "projects", "E-Algorithm-Lab");
+    await fs.mkdir(projDir, { recursive: true });
+    const oldTs = Date.now() - 120_000;
+    const sid = "numeric-output-session";
+    const lines = [
+      JSON.stringify({
+        id: "u1",
+        timestamp: oldTs,
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "217 43 302 158 91 275 12 341 68 199 25" }],
+      }),
+      JSON.stringify({
+        id: "a1",
+        timestamp: oldTs + 1000,
+        type: "message",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: "217 43 302 158 91 275 12 341 68 199 25 400 512" }],
+      }),
+      JSON.stringify({
+        id: "end1",
+        timestamp: oldTs + 1500,
+        type: "acp-terminal-state",
+        stopReason: "end_turn",
+      }),
+    ];
+    const file = path.join(projDir, `${sid}.jsonl`);
+    await fs.writeFile(file, lines.join("\n") + "\n", "utf8");
+    const pastDate = new Date(oldTs + 1500);
+    await fs.utimes(file, pastDate, pastDate);
+
+    const adapter = new WorkBuddyAdapter({ workbuddyHome: tmpHome });
+    const sessions = await adapter.listSessions("node-test");
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].state, "done");
+    assert.equal(isRawNumericOrNoiseText(sessions[0].title), false);
+    assert.equal(sessions[0].currentStep, "本轮任务完成");
   } finally {
     await fs.rm(tmpHome, { recursive: true, force: true });
   }

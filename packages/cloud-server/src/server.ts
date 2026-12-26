@@ -61,6 +61,21 @@ import {
 } from "@kivo/voice";
 import { HiveManager, HivePlanError, type CreateHiveInput } from "./hive.js";
 import { VoiceCallBridge, type BackgroundVoiceNotice } from "./voice-bridge.js";
+import {
+  computeHelloAckProof,
+  detectOutboundLocalEndpoint,
+  extractRemoteIpv4Endpoint,
+  normalizeHttpEndpoint,
+  openPeerVoiceConfig,
+  PeerDiscoveryBeacon,
+  PeerHttpAuthenticator,
+  sealPeerVoiceConfig,
+  signPeerHttpHeaders,
+  toPeerLinkSummary,
+  type DeviceNameStamp,
+  type PeerLinkRecord,
+  type PeerSyncBundle,
+} from "./peer-mesh.js";
 
 // A reconnecting Windows node can register before its asynchronous Store probe settles.
 function detectingCodex(node: MachineNode) {
@@ -136,16 +151,25 @@ export interface SessionCustomMeta {
 
 interface PersistedCloudConfig {
   policy?: PolicyConfig;
+  policyModeUpdatedAt?: number;
   voiceConfig?: Partial<VoiceConfig>;
+  voiceConfigUpdatedAt?: number;
   alerts?: AlertChannelConfig;
   preferences?: {
     hiddenAgents?: string[];
+    hiddenAgentsUpdatedAt?: number;
     sessionMeta?: Record<string, SessionCustomMeta>;
+    sessionMetaUpdatedAt?: number;
+    deviceNames?: Record<string, DeviceNameStamp>;
     memory?: MemoryDocument;
     companion?: CompanionContext;
     prompts?: PromptLibraryDocument;
   };
   auth?: PersistedAuthConfig;
+  mesh?: {
+    peerClusterId?: string;
+    peers?: PeerLinkRecord[];
+  };
 }
 
 export interface KivoCloudOptions {
@@ -163,6 +187,10 @@ export interface KivoCloudOptions {
   alerts?: AlertChannelConfig;
   realtimeSocketFactory?: RealtimeSocketFactory;
   cuaPlannerDecide?: CuaPlannerDecideFn;
+  localDaemonUrl?: string;
+  discoveryPort?: number | false;
+  discoveryTargets?: string[];
+  discoveryIntervalMs?: number;
 }
 
 function sha256Hex(input: string): string {
@@ -315,13 +343,18 @@ function discoverLanUrls(port: number): string[] {
 }
 
 export class KivoCloudServer {
-  private readonly host: string;
+  private host: string;
+  private readonly explicitHost?: string;
   private readonly managed: boolean;
   private readonly port: number;
   private readonly authToken: string;
   private readonly consoleToken: string;
   private readonly configFilePath?: string;
   private readonly uiHtmlPath?: string;
+  private readonly localDaemonUrl?: string;
+  private readonly discoveryPortOption?: number | false;
+  private readonly discoveryTargetsOption?: string[];
+  private readonly discoveryIntervalMs?: number;
 
   private readonly nodes = new Map<string, MachineNode>();
   private readonly nodeSockets = new Map<string, WebSocket>();
@@ -346,6 +379,7 @@ export class KivoCloudServer {
       }
     }
     for (const id of this.nodeSockets.keys()) void this.recoverReceipts(id);
+    void this.reconcilePeers();
   }
 
   private readonly recovering = new Set<string>();
@@ -381,17 +415,26 @@ export class KivoCloudServer {
   private readonly chatHistory: Array<{ role: "user" | "assistant"; content: string }> = [];
 
   private policy: PolicyConfig;
+  private policyModeUpdatedAt = 0;
   private voiceConfig: VoiceConfig;
+  private voiceConfigUpdatedAt = 0;
   private voiceSession: CascadeVoiceSession;
   private alerts: AlertChannelConfig;
   private hiddenAgents: string[] = [];
+  private hiddenAgentsUpdatedAt = 0;
   private sessionMeta: Record<string, SessionCustomMeta> = {};
+  private sessionMetaUpdatedAt = 0;
+  private deviceNames: Record<string, DeviceNameStamp> = {};
   private memory?: MemoryDocument;
   private companion?: CompanionContext;
   private prompts?: PromptLibraryDocument;
   private adminPasswordHash?: string;
   private sessionSecret: string;
   private requirePairing = false;
+  private peerClusterId: string;
+  private readonly peerLinks = new Map<string, PeerLinkRecord>();
+  private readonly peerAuth = new PeerHttpAuthenticator();
+  private discoveryBeacon?: PeerDiscoveryBeacon;
   private readonly pairedDevices = new Map<string, PairedDeviceRecord>();
   private readonly pairingCodes = new Map<string, ActivePairingCode>();
   private readonly hiveManager: HiveManager;
@@ -409,9 +452,18 @@ export class KivoCloudServer {
   constructor(options: KivoCloudOptions = {}) {
     this.downloadDir=options.downloadDir ?? path.join(os.homedir(),"Downloads","Kivo");
     this.managed = !!options.managed;
+    this.explicitHost = options.host;
     this.realtimeSocketFactory = options.realtimeSocketFactory;
     this.cuaPlannerDecide = options.cuaPlannerDecide;
     this.port = options.port ?? Number(process.env.KIVO_CLOUD_PORT ?? 4730);
+    const defaultCloudPort = Number(process.env.KIVO_CLOUD_PORT ?? 4730);
+    const defaultDaemonPort = Number(process.env.KIVO_DAEMON_PORT ?? 4720);
+    this.localDaemonUrl =
+      options.localDaemonUrl ??
+      (this.port === defaultCloudPort ? `http://127.0.0.1:${defaultDaemonPort}` : undefined);
+    this.discoveryPortOption = options.discoveryPort;
+    this.discoveryTargetsOption = options.discoveryTargets;
+    this.discoveryIntervalMs = options.discoveryIntervalMs;
     this.authToken = options.authToken ?? process.env.KIVO_CLOUD_TOKEN ?? "";
     this.consoleToken = options.consoleToken ?? process.env.KIVO_CONSOLE_TOKEN ?? "";
     this.configFilePath = typeof options.configFilePath === "string" ? options.configFilePath : undefined;
@@ -440,6 +492,7 @@ export class KivoCloudServer {
     }
 
     this.policy = options.initialPolicy ?? (saved.policy ? { ...createDefaultPolicyConfig("copilot"), ...saved.policy } : createDefaultPolicyConfig("copilot"));
+    this.policyModeUpdatedAt = typeof saved.policyModeUpdatedAt === "number" ? saved.policyModeUpdatedAt : 0;
     const mergedVoice: Partial<VoiceConfig> = {
       ...(saved.voiceConfig ?? {}),
       ...(options.voiceConfig ?? {}),
@@ -449,6 +502,7 @@ export class KivoCloudServer {
       } as VoiceConfig["llm"],
     };
     this.voiceConfig = createDefaultVoiceConfig(mergedVoice);
+    this.voiceConfigUpdatedAt = typeof saved.voiceConfigUpdatedAt === "number" ? saved.voiceConfigUpdatedAt : 0;
     this.voiceSession = new CascadeVoiceSession(this.voiceConfig);
     this.alerts = {
       ntfyUrl: options.alerts?.ntfyUrl ?? saved.alerts?.ntfyUrl ?? process.env.KIVO_NTFY_URL,
@@ -460,10 +514,21 @@ export class KivoCloudServer {
     this.hiddenAgents = Array.isArray(saved.preferences?.hiddenAgents)
       ? [...new Set(saved.preferences.hiddenAgents.filter((x): x is string => typeof x === "string" && x.trim().length > 0))]
       : [];
+    this.hiddenAgentsUpdatedAt =
+      typeof saved.preferences?.hiddenAgentsUpdatedAt === "number" ? saved.preferences.hiddenAgentsUpdatedAt : 0;
     this.sessionMeta =
       saved.preferences?.sessionMeta && typeof saved.preferences.sessionMeta === "object"
         ? { ...saved.preferences.sessionMeta }
         : {};
+    this.sessionMetaUpdatedAt =
+      typeof saved.preferences?.sessionMetaUpdatedAt === "number" ? saved.preferences.sessionMetaUpdatedAt : 0;
+    if (saved.preferences?.deviceNames && typeof saved.preferences.deviceNames === "object") {
+      for (const [k, v] of Object.entries(saved.preferences.deviceNames)) {
+        if (v && typeof v.name === "string" && v.name.trim() && typeof v.updatedAt === "number") {
+          this.deviceNames[k] = { name: v.name.trim().slice(0, 48), updatedAt: v.updatedAt };
+        }
+      }
+    }
     this.memory = sanitizeDocument(saved.preferences?.memory);
     this.companion = saved.preferences?.companion ? sanitizeCompanionContext(saved.preferences.companion) : undefined;
     this.prompts = saved.preferences?.prompts ? sanitizePromptLibrary(saved.preferences.prompts) : undefined;
@@ -471,12 +536,25 @@ export class KivoCloudServer {
     const envAdminPwd = options.adminPassword ?? process.env.KIVO_ADMIN_PASSWORD;
     this.adminPasswordHash = saved.auth?.adminPasswordHash ?? (envAdminPwd ? hashPassword(envAdminPwd) : undefined);
     this.requirePairing = Boolean(saved.auth?.requirePairing);
-    this.host = this.managed && !this.lanProtected() ? "127.0.0.1" : options.host ?? "0.0.0.0";
-    for (const dev of saved.auth?.devices ?? []) {
-      if (dev?.nodeId && (dev?.tokenHash || dev?.status==="revoked")) {
-        this.pairedDevices.set(dev.nodeId, dev);
+    this.peerClusterId = saved.mesh?.peerClusterId || crypto.randomUUID();
+    for (const p of saved.mesh?.peers ?? []) {
+      if (p?.peerId && p?.nodeId && p?.sharedSecret) {
+        this.peerLinks.set(p.peerId, {
+          ...p,
+          endpoints: Array.isArray(p.endpoints) ? p.endpoints.map(normalizeHttpEndpoint).filter(Boolean) : [],
+        });
       }
     }
+    for (const dev of saved.auth?.devices ?? []) {
+      if (dev?.nodeId && (dev?.tokenHash || dev?.status==="revoked")) {
+        const named = this.deviceNames[dev.nodeId]?.name;
+        this.pairedDevices.set(dev.nodeId, named ? { ...dev, displayName: named } : dev);
+      }
+    }
+    this.host =
+      this.managed && !this.lanProtected() && !this.peerMeshEnabled()
+        ? "127.0.0.1"
+        : options.host ?? "0.0.0.0";
 
     const hivePersistPath = this.configFilePath
       ? path.join(path.dirname(this.configFilePath), "hives.json")
@@ -560,7 +638,7 @@ export class KivoCloudServer {
   }
 
   private async persistConfig(): Promise<void> {
-    if (this.managed && !this.lanProtected() && this.host !== "127.0.0.1") {
+    if (this.managed && !this.lanProtected() && !this.peerMeshEnabled() && this.host !== "127.0.0.1") {
       for (const server of [this.consoleWss, this.nodeWss]) {
         for (const socket of server?.clients ?? []) socket.terminate();
       }
@@ -570,11 +648,16 @@ export class KivoCloudServer {
       await fsp.mkdir(path.dirname(this.configFilePath), { recursive: true });
       const payload: PersistedCloudConfig = {
         policy: this.policy,
+        ...(this.policyModeUpdatedAt ? { policyModeUpdatedAt: this.policyModeUpdatedAt } : {}),
         voiceConfig: this.voiceConfig,
+        ...(this.voiceConfigUpdatedAt ? { voiceConfigUpdatedAt: this.voiceConfigUpdatedAt } : {}),
         alerts: this.alerts,
         preferences: {
           hiddenAgents: this.hiddenAgents,
+          ...(this.hiddenAgentsUpdatedAt ? { hiddenAgentsUpdatedAt: this.hiddenAgentsUpdatedAt } : {}),
           sessionMeta: this.sessionMeta,
+          ...(this.sessionMetaUpdatedAt ? { sessionMetaUpdatedAt: this.sessionMetaUpdatedAt } : {}),
+          ...(Object.keys(this.deviceNames).length ? { deviceNames: this.deviceNames } : {}),
           ...(this.memory ? { memory: this.memory } : {}),
           ...(this.companion ? { companion: this.companion } : {}),
           ...(this.prompts ? { prompts: this.prompts } : {}),
@@ -584,6 +667,10 @@ export class KivoCloudServer {
           sessionSecret: this.sessionSecret,
           requirePairing: this.requirePairing,
           devices: [...this.pairedDevices.values()],
+        },
+        mesh: {
+          peerClusterId: this.peerClusterId,
+          peers: [...this.peerLinks.values()],
         },
       };
       const temp = this.configFilePath + "." + crypto.randomUUID() + ".tmp";
@@ -606,6 +693,18 @@ export class KivoCloudServer {
     return { host: this.host, port: this.port };
   }
 
+  getDiscoveryPort(): number {
+    return this.discoveryBeacon?.getPort() ?? 0;
+  }
+
+  addDiscoveryTarget(hostPort: string): void {
+    this.discoveryBeacon?.addTarget(hostPort);
+  }
+
+  triggerDiscoveryBroadcast(): void {
+    this.discoveryBeacon?.broadcastOnce();
+  }
+
   private lanHints?: { port: number; at: number; endpoints: LanEndpoint[] };
 
   // Interface discovery is synchronous and can dominate bursts of status updates.
@@ -614,8 +713,61 @@ export class KivoCloudServer {
     return !!(this.adminPasswordHash || this.consoleToken) && !!(this.authToken || this.requirePairing);
   }
 
+  private peerMeshEnabled(): boolean {
+    if (this.getActivePairingCode()) return true;
+    for (const p of this.peerLinks.values()) {
+      if (p.status === "allowed") return true;
+    }
+    return false;
+  }
+
+  private async ensurePeerListenerOpen(): Promise<void> {
+    if (!this.requirePairing && !this.authToken) {
+      this.requirePairing = true;
+    }
+    if (this.managed && !this.explicitHost && this.host === "127.0.0.1" && (this.lanProtected() || this.peerMeshEnabled())) {
+      const currentPort = this.getAddress().port;
+      this.host = "0.0.0.0";
+      this.lanHints = undefined;
+      if (this.server?.listening) {
+        await new Promise<void>((resolve) => {
+          this.server!.close(() => resolve());
+        });
+        await new Promise<void>((resolve) => {
+          this.server!.listen(currentPort, "0.0.0.0", () => resolve());
+        });
+      }
+    }
+    await this.ensureDiscoveryBeaconStarted();
+  }
+
+  private async ensureDiscoveryBeaconStarted(): Promise<void> {
+    if (this.stopping || this.discoveryBeacon || this.discoveryPortOption === false) return;
+    const defaultCloudPort = Number(process.env.KIVO_CLOUD_PORT ?? 4730);
+    // Avoid binding UDP 4731 during isolated port:0 unit tests unless explicitly requested.
+    if (this.discoveryPortOption === undefined && this.port !== defaultCloudPort) return;
+    const listenPort = typeof this.discoveryPortOption === "number" ? this.discoveryPortOption : 4731;
+    this.discoveryBeacon = new PeerDiscoveryBeacon({
+      listenPort,
+      intervalMs: this.discoveryIntervalMs,
+      initialTargets: this.discoveryTargetsOption,
+      getHttpPort: () => this.getAddress().port,
+      getAllowedPeers: () => [...this.peerLinks.values()].filter((p) => p.status === "allowed"),
+      onCandidateEndpoint: (peer, candidateUrl) => {
+        void this.verifyAndAdoptPeerEndpoint(peer.peerId, candidateUrl);
+      },
+    });
+    await this.discoveryBeacon.start();
+  }
+
+  private getPeerSummaries() {
+    return [...this.peerLinks.values()].map((p) =>
+      toPeerLinkSummary(p, Boolean(this.nodes.get(p.nodeId)?.online)),
+    );
+  }
+
   private getLanEndpoints(refresh = false): LanEndpoint[] {
-    if (this.managed && (this.host === "127.0.0.1" || !this.lanProtected())) return [];
+    if (this.managed && (this.host === "127.0.0.1" || (!this.lanProtected() && !this.peerMeshEnabled()))) return [];
     const { port } = this.getAddress();
     const now = Date.now();
     const cached = this.lanHints;
@@ -644,7 +796,7 @@ export class KivoCloudServer {
       offlineQueue: this.deliveries.list().filter(t=>t.status==="queued"),
       deliveryMode: this.deliveries.mode,
       artifactCheck: true,
-      artifactCollect: this.lanProtected(),
+      artifactCollect: this.lanProtected() || this.peerMeshEnabled(),
       autoCollectNodes: nodes.filter(n=>this.renewable.has(this.nodeSockets.get(n.nodeId)!)).map(n=>n.nodeId),
       deliveries: this.deliveries.list().map(row=>{
         if(!row.artifact?.collect)return row;
@@ -692,16 +844,18 @@ export class KivoCloudServer {
         uiHosted: Boolean(this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)),
         lanUrls: this.getLanUrls(),
         lanEndpoints: this.getLanEndpoints(),
-        localOnly: this.managed && (this.host === '127.0.0.1' || !this.lanProtected()),
+        localOnly: this.managed && (this.host === "127.0.0.1" || (!this.lanProtected() && !this.peerMeshEnabled())),
+        peerClusterId: this.peerClusterId,
       },
       authInfo: {
         passwordEnabled: Boolean(this.adminPasswordHash),
         requirePairing: this.requirePairing,
         activePairingCode: this.getActivePairingCode(),
       },
+      peerLinks: this.getPeerSummaries(),
       pairedDevices: [...this.pairedDevices.values()].map((d) => ({
         nodeId: d.nodeId,
-        displayName: d.displayName,
+        displayName: this.deviceNames[d.nodeId]?.name ?? d.displayName,
         status: d.status,
         pairedAt: d.pairedAt,
         lastSeenAt: d.lastSeenAt,
@@ -710,6 +864,7 @@ export class KivoCloudServer {
       preferences: {
         hiddenAgents: this.hiddenAgents,
         sessionMeta: this.sessionMeta,
+        ...(Object.keys(this.deviceNames).length ? { deviceNames: this.deviceNames } : {}),
         ...(this.memory ? { memory: this.memory } : {}),
         ...(this.companion ? { companion: this.companion } : {}),
         ...(this.prompts ? { prompts: this.prompts } : {}),
@@ -1020,6 +1175,603 @@ export class KivoCloudServer {
     });
     await this.persistConfig();
     this.broadcastCluster();
+    this.pushSyncToAllPeers();
+  }
+
+  private async getLocalPrimaryNodeInfo(): Promise<{ nodeId: string; displayName: string; osPlatform: string }> {
+    const pairedIds = new Set(this.pairedDevices.keys());
+    const localConnected = [...this.nodes.values()].find((n) => n.online && !pairedIds.has(n.nodeId));
+    if (localConnected) {
+      return {
+        nodeId: localConnected.nodeId,
+        displayName: this.deviceNames[localConnected.nodeId]?.name ?? localConnected.displayName,
+        osPlatform: localConnected.osPlatform || os.platform(),
+      };
+    }
+    if (this.localDaemonUrl) {
+      try {
+        const res = await fetch(`${this.localDaemonUrl.replace(/\/+$/, "")}/api/uplink`, {
+          signal: AbortSignal.timeout(2500),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { nodeId?: string; displayName?: string };
+          if (data.nodeId) {
+            return {
+              nodeId: data.nodeId,
+              displayName: this.deviceNames[data.nodeId]?.name ?? data.displayName ?? os.hostname(),
+              osPlatform: os.platform(),
+            };
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    const fallbackNode = [...this.nodes.values()][0];
+    if (fallbackNode) {
+      return {
+        nodeId: fallbackNode.nodeId,
+        displayName: this.deviceNames[fallbackNode.nodeId]?.name ?? fallbackNode.displayName,
+        osPlatform: fallbackNode.osPlatform || os.platform(),
+      };
+    }
+    const fallbackId = `${os.hostname().toLowerCase().replace(/[^a-z0-9-_]/g, "-")}-${os.platform()}`;
+    return { nodeId: fallbackId, displayName: os.hostname(), osPlatform: os.platform() };
+  }
+
+  private async configureLocalDaemonPeer(peer: PeerLinkRecord): Promise<void> {
+    if (!this.localDaemonUrl || peer.status !== "allowed" || !peer.tokenForUsToJoinPeer || !peer.endpoints.length) {
+      return;
+    }
+    const orderedUrls = [
+      ...(peer.activeEndpoint ? [peer.activeEndpoint] : []),
+      ...peer.endpoints.filter((e) => e !== peer.activeEndpoint),
+    ];
+    try {
+      await fetch(`${this.localDaemonUrl.replace(/\/+$/, "")}/api/peers`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(3500),
+        body: JSON.stringify({
+          peerId: peer.peerId,
+          displayName: peer.displayName,
+          urls: orderedUrls,
+          token: peer.tokenForUsToJoinPeer,
+        }),
+      });
+    } catch {
+      /* daemon may connect shortly after startup */
+    }
+  }
+
+  private async removeLocalDaemonPeer(peerId: string): Promise<void> {
+    if (!this.localDaemonUrl) return;
+    try {
+      await fetch(`${this.localDaemonUrl.replace(/\/+$/, "")}/api/peers/${encodeURIComponent(peerId)}`, {
+        method: "DELETE",
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private buildPeerSyncBundle(targetPeer: PeerLinkRecord, localInfo?: { nodeId: string; displayName: string }): PeerSyncBundle {
+    const hasConfiguredVoiceKeys = Boolean(
+      this.voiceConfigUpdatedAt > 0 ||
+        this.voiceConfig.llm.apiKey ||
+        this.voiceConfig.realtime?.apiKey ||
+        this.voiceConfig.asr?.apiKey ||
+        this.voiceConfig.tts?.apiKey,
+    );
+    const voiceStamp = this.voiceConfigUpdatedAt || (hasConfiguredVoiceKeys ? 1 : 0);
+    return {
+      senderPeerId: this.peerClusterId,
+      ...(localInfo ? { senderNodeId: localInfo.nodeId, senderDisplayName: localInfo.displayName } : {}),
+      senderEndpoints: this.getLanUrls(),
+      ...(this.policy.mode
+        ? { policyMode: { mode: this.policy.mode, updatedAt: this.policyModeUpdatedAt || 1 } }
+        : {}),
+      ...(this.hiddenAgentsUpdatedAt > 0 || this.hiddenAgents.length > 0
+        ? { hiddenAgents: { items: this.hiddenAgents, updatedAt: this.hiddenAgentsUpdatedAt || 1 } }
+        : {}),
+      ...(this.sessionMetaUpdatedAt > 0 || Object.keys(this.sessionMeta).length > 0
+        ? { sessionMeta: { items: this.sessionMeta, updatedAt: this.sessionMetaUpdatedAt || 1 } }
+        : {}),
+      ...(Object.keys(this.deviceNames).length > 0 ? { deviceNames: this.deviceNames } : {}),
+      ...(this.memory ? { memory: this.memory } : {}),
+      ...(this.companion ? { companion: this.companion } : {}),
+      ...(this.prompts ? { prompts: this.prompts } : {}),
+      ...(voiceStamp > 0
+        ? {
+            encryptedVoiceConfig: {
+              updatedAt: voiceStamp,
+              ...sealPeerVoiceConfig(targetPeer.sharedSecret, this.voiceConfig),
+            },
+          }
+        : {}),
+    };
+  }
+
+  private async applyPeerSyncBundle(
+    peer: PeerLinkRecord,
+    bundle: PeerSyncBundle | undefined,
+    fromHttpEndpoint?: string,
+  ): Promise<boolean> {
+    if (!bundle || typeof bundle !== "object") return false;
+    let changed = false;
+    let policyModeChangedTo: ("strict" | "smart" | "turbo") | undefined;
+    const renamedNodes: Array<{ nodeId: string; name: string }> = [];
+
+    if (fromHttpEndpoint) {
+      const cleanEp = normalizeHttpEndpoint(fromHttpEndpoint);
+      if (cleanEp) {
+        if (peer.activeEndpoint !== cleanEp) {
+          peer.activeEndpoint = cleanEp;
+          changed = true;
+        }
+        if (!peer.endpoints.includes(cleanEp)) {
+          peer.endpoints = [cleanEp, ...peer.endpoints].slice(0, 8);
+          changed = true;
+        }
+      }
+    }
+    if (Array.isArray(bundle.senderEndpoints)) {
+      for (const rawEp of bundle.senderEndpoints) {
+        const cleanEp = normalizeHttpEndpoint(rawEp);
+        if (cleanEp && !peer.endpoints.includes(cleanEp)) {
+          peer.endpoints = [...peer.endpoints, cleanEp].slice(0, 8);
+          changed = true;
+        }
+      }
+    }
+    if (bundle.senderDisplayName?.trim() && !this.deviceNames[peer.nodeId]) {
+      const nextName = bundle.senderDisplayName.trim().slice(0, 48);
+      if (peer.displayName !== nextName) {
+        peer.displayName = nextName;
+        changed = true;
+      }
+    }
+
+    if (bundle.deviceNames && typeof bundle.deviceNames === "object") {
+      for (const [nId, entry] of Object.entries(bundle.deviceNames)) {
+        if (!entry || typeof entry.name !== "string" || !entry.name.trim() || typeof entry.updatedAt !== "number") {
+          continue;
+        }
+        const cur = this.deviceNames[nId];
+        if (!cur || entry.updatedAt > cur.updatedAt) {
+          const cleanName = entry.name.trim().slice(0, 48);
+          this.deviceNames[nId] = { name: cleanName, updatedAt: entry.updatedAt };
+          const node = this.nodes.get(nId);
+          if (node) node.displayName = cleanName;
+          const dev = this.pairedDevices.get(nId);
+          if (dev) dev.displayName = cleanName;
+          for (const p of this.peerLinks.values()) {
+            if (p.nodeId === nId) p.displayName = cleanName;
+          }
+          renamedNodes.push({ nodeId: nId, name: cleanName });
+          changed = true;
+        }
+      }
+    }
+
+    if (
+      bundle.policyMode &&
+      (bundle.policyMode.mode === "strict" || bundle.policyMode.mode === "smart" || bundle.policyMode.mode === "turbo") &&
+      typeof bundle.policyMode.updatedAt === "number" &&
+      bundle.policyMode.updatedAt > this.policyModeUpdatedAt
+    ) {
+      this.policyModeUpdatedAt = bundle.policyMode.updatedAt;
+      if (this.policy.mode !== bundle.policyMode.mode) {
+        this.policy = {
+          ...this.policy,
+          mode: bundle.policyMode.mode,
+          tier:
+            bundle.policyMode.mode === "turbo"
+              ? "autopilot"
+              : bundle.policyMode.mode === "strict"
+                ? "observer"
+                : "copilot",
+        };
+        policyModeChangedTo = bundle.policyMode.mode;
+        changed = true;
+      }
+    }
+
+    if (
+      bundle.hiddenAgents &&
+      Array.isArray(bundle.hiddenAgents.items) &&
+      typeof bundle.hiddenAgents.updatedAt === "number" &&
+      bundle.hiddenAgents.updatedAt > this.hiddenAgentsUpdatedAt
+    ) {
+      this.hiddenAgentsUpdatedAt = bundle.hiddenAgents.updatedAt;
+      this.hiddenAgents = [
+        ...new Set(bundle.hiddenAgents.items.filter((x): x is string => typeof x === "string" && x.trim().length > 0)),
+      ];
+      changed = true;
+    }
+
+    if (
+      bundle.sessionMeta &&
+      bundle.sessionMeta.items &&
+      typeof bundle.sessionMeta.items === "object" &&
+      typeof bundle.sessionMeta.updatedAt === "number" &&
+      bundle.sessionMeta.updatedAt > this.sessionMetaUpdatedAt
+    ) {
+      this.sessionMetaUpdatedAt = bundle.sessionMeta.updatedAt;
+      const clean: Record<string, SessionCustomMeta> = {};
+      for (const [k, v] of Object.entries(bundle.sessionMeta.items)) {
+        if (!v || typeof v !== "object") continue;
+        const alias = typeof v.alias === "string" ? v.alias.trim().slice(0, 80) : "";
+        const pinned = Boolean(v.pinned);
+        if (alias || pinned) clean[k] = { ...(alias ? { alias } : {}), ...(pinned ? { pinned: true } : {}) };
+      }
+      this.sessionMeta = clean;
+      changed = true;
+    }
+
+    if (bundle.memory && typeof bundle.memory === "object") {
+      const before = JSON.stringify(this.memory ?? null);
+      this.memory = mergeMemoryDocument(this.memory, sanitizeDocument(bundle.memory));
+      if (JSON.stringify(this.memory) !== before) changed = true;
+    }
+
+    if (bundle.companion && typeof bundle.companion === "object") {
+      const before = JSON.stringify(this.companion ?? null);
+      this.companion = mergeCompanionContext(this.companion, bundle.companion);
+      if (JSON.stringify(this.companion) !== before) changed = true;
+    }
+
+    if (bundle.prompts && typeof bundle.prompts === "object") {
+      const before = JSON.stringify(this.prompts ?? null);
+      this.prompts = mergePromptLibrary(this.prompts, sanitizePromptLibrary(bundle.prompts));
+      if (JSON.stringify(this.prompts) !== before) changed = true;
+    }
+
+    if (
+      bundle.encryptedVoiceConfig &&
+      typeof bundle.encryptedVoiceConfig.updatedAt === "number" &&
+      bundle.encryptedVoiceConfig.updatedAt > this.voiceConfigUpdatedAt
+    ) {
+      const opened = openPeerVoiceConfig(peer.sharedSecret, bundle.encryptedVoiceConfig);
+      if (opened) {
+        this.voiceConfigUpdatedAt = bundle.encryptedVoiceConfig.updatedAt;
+        this.voiceConfig = createDefaultVoiceConfig({
+          ...this.voiceConfig,
+          ...opened,
+          llm: { ...this.voiceConfig.llm, ...(opened.llm ?? {}) },
+          asr: opened.asr ? { ...(this.voiceConfig.asr ?? { provider: "windows-sapi" as const, language: "zh-CN" }), ...opened.asr } : this.voiceConfig.asr,
+          tts: opened.tts ? { ...(this.voiceConfig.tts ?? { provider: "browser-speech" as const, voice: "zh-CN" }), ...opened.tts } : this.voiceConfig.tts,
+          realtime: opened.realtime ? { ...(this.voiceConfig.realtime ?? { provider: "qwen-omni-realtime" as const }), ...opened.realtime } : this.voiceConfig.realtime,
+        });
+        this.voiceSession = new CascadeVoiceSession(this.voiceConfig);
+        changed = true;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    peer.lastSeenAt = nowIso;
+    peer.lastSyncAt = nowIso;
+
+    if (changed) {
+      await this.persistConfig();
+      this.broadcastCluster();
+    }
+    if (policyModeChangedTo) {
+      await this.syncPolicyModeToNodes(policyModeChangedTo, policyModeChangedTo === "turbo");
+    }
+    for (const item of renamedNodes) {
+      if (this.nodeSockets.has(item.nodeId)) {
+        void this.requestNodeRpc(item.nodeId, "rename_node", { displayName: item.name });
+      }
+    }
+    return changed;
+  }
+
+  private async pushSyncToPeer(peerId: string): Promise<boolean> {
+    if (this.stopping) return false;
+    const peer = this.peerLinks.get(peerId);
+    if (!peer || peer.status !== "allowed") return false;
+    const candidates = [
+      ...(peer.activeEndpoint ? [peer.activeEndpoint] : []),
+      ...peer.endpoints.filter((e) => e !== peer.activeEndpoint),
+    ];
+    if (!candidates.length) return false;
+    const localInfo = await this.getLocalPrimaryNodeInfo();
+    const rawBody = JSON.stringify(this.buildPeerSyncBundle(peer, localInfo));
+    const pathname = "/api/peers/sync";
+    const myPort = this.getAddress().port;
+
+    for (const base of candidates) {
+      try {
+        const headers = signPeerHttpHeaders({
+          senderPeerId: this.peerClusterId,
+          senderHttpPort: myPort,
+          sharedSecret: peer.sharedSecret,
+          method: "POST",
+          pathname,
+          rawBody,
+        });
+        const res = await fetch(`${base}${pathname}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...headers },
+          body: rawBody,
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!res.ok) continue;
+        const data = (await res.json().catch(() => ({}))) as { ok?: boolean; syncBundle?: PeerSyncBundle };
+        if (data.ok) {
+          if (peer.activeEndpoint !== base) {
+            peer.activeEndpoint = base;
+            await this.configureLocalDaemonPeer(peer);
+          }
+          if (data.syncBundle) {
+            await this.applyPeerSyncBundle(peer, data.syncBundle, base);
+          } else {
+            peer.lastSeenAt = new Date().toISOString();
+            peer.lastSyncAt = peer.lastSeenAt;
+          }
+          return true;
+        }
+      } catch {
+        /* try next candidate endpoint */
+      }
+    }
+    return false;
+  }
+
+  private pushSyncToAllPeers(excludePeerId?: string): void {
+    for (const peer of this.peerLinks.values()) {
+      if (peer.status === "allowed" && peer.peerId !== excludePeerId) {
+        void this.pushSyncToPeer(peer.peerId);
+      }
+    }
+  }
+
+  private readonly verifyingEndpoints = new Set<string>();
+
+  private async verifyAndAdoptPeerEndpoint(peerId: string, candidateHttpUrl: string): Promise<boolean> {
+    if (this.stopping) return false;
+    const peer = this.peerLinks.get(peerId);
+    const cleanUrl = normalizeHttpEndpoint(candidateHttpUrl);
+    if (!peer || peer.status !== "allowed" || !cleanUrl) return false;
+    const nodeOnline = Boolean(this.nodes.get(peer.nodeId)?.online);
+    if (nodeOnline && peer.activeEndpoint === cleanUrl) return true;
+
+    const lockKey = `${peerId}:${cleanUrl}`;
+    if (this.verifyingEndpoints.has(lockKey)) return false;
+    this.verifyingEndpoints.add(lockKey);
+    try {
+      const pathname = "/api/peers/hello";
+      const nonce = crypto.randomBytes(16).toString("hex");
+      const headers = signPeerHttpHeaders({
+        senderPeerId: this.peerClusterId,
+        senderHttpPort: this.getAddress().port,
+        sharedSecret: peer.sharedSecret,
+        method: "GET",
+        pathname,
+        rawBody: "",
+        nonce,
+      });
+      const res = await fetch(`${cleanUrl}${pathname}`, {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(3500),
+      });
+      if (!res.ok) return false;
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        peerId?: string;
+        proof?: string;
+        displayName?: string;
+        endpoints?: string[];
+      };
+      if (!data.ok || data.peerId !== peer.peerId || typeof data.proof !== "string") return false;
+      const expectedProof = computeHelloAckProof(peer.sharedSecret, nonce, peer.peerId);
+      if (
+        data.proof.length !== expectedProof.length ||
+        !crypto.timingSafeEqual(Buffer.from(data.proof, "utf8"), Buffer.from(expectedProof, "utf8"))
+      ) {
+        return false;
+      }
+
+      peer.activeEndpoint = cleanUrl;
+      peer.endpoints = [cleanUrl, ...peer.endpoints.filter((e) => e !== cleanUrl)].slice(0, 8);
+      if (Array.isArray(data.endpoints)) {
+        for (const ep of data.endpoints.map(normalizeHttpEndpoint).filter(Boolean)) {
+          if (!peer.endpoints.includes(ep) && peer.endpoints.length < 8) peer.endpoints.push(ep);
+        }
+      }
+      peer.lastSeenAt = new Date().toISOString();
+      await this.persistConfig();
+      await this.configureLocalDaemonPeer(peer);
+      void this.pushSyncToPeer(peer.peerId);
+      this.broadcastCluster();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this.verifyingEndpoints.delete(lockKey);
+    }
+  }
+
+  private async reconcilePeers(): Promise<void> {
+    if (this.stopping) return;
+    for (const peer of this.peerLinks.values()) {
+      if (peer.status !== "allowed") continue;
+      if (!this.nodes.get(peer.nodeId)?.online) {
+        await this.configureLocalDaemonPeer(peer);
+      }
+      void this.pushSyncToPeer(peer.peerId);
+    }
+  }
+
+  async renameDevice(nodeId: string, rawName: string): Promise<{ nodeId: string; displayName: string }> {
+    const cleanName = String(rawName ?? "").trim().slice(0, 48);
+    if (!nodeId || !cleanName) throw new Error("设备名称不能为空");
+    const prevStamp = this.deviceNames[nodeId]?.updatedAt ?? 0;
+    const updatedAt = Math.max(Date.now(), prevStamp + 1);
+    this.deviceNames[nodeId] = { name: cleanName, updatedAt };
+
+    const liveNode = this.nodes.get(nodeId);
+    if (liveNode) liveNode.displayName = cleanName;
+    const paired = this.pairedDevices.get(nodeId);
+    if (paired) paired.displayName = cleanName;
+    for (const p of this.peerLinks.values()) {
+      if (p.nodeId === nodeId) p.displayName = cleanName;
+    }
+
+    await this.persistConfig();
+    if (this.nodeSockets.has(nodeId)) {
+      await this.requestNodeRpc(nodeId, "rename_node", { displayName: cleanName }).catch(() => undefined);
+    }
+    this.broadcastCluster();
+    this.pushSyncToAllPeers();
+    return { nodeId, displayName: cleanName };
+  }
+
+  async pairWithRemotePeer(params: { targetUrl: string; code: string; displayName?: string }) {
+    const targetHttpBase = normalizeHttpEndpoint(params.targetUrl);
+    const code = String(params.code ?? "").replace(/[\s-]/g, "");
+    if (!targetHttpBase || !/^\d{6}$/.test(code)) {
+      throw new Error("请输入对方设备地址与 6 位关联码");
+    }
+
+    await this.ensurePeerListenerOpen();
+    let localInfo = await this.getLocalPrimaryNodeInfo();
+    if (params.displayName?.trim() && params.displayName.trim() !== localInfo.displayName) {
+      await this.renameDevice(localInfo.nodeId, params.displayName.trim());
+      localInfo = { ...localInfo, displayName: params.displayName.trim().slice(0, 48) };
+    }
+
+    const myPort = this.getAddress().port;
+    const routedLocal = await detectOutboundLocalEndpoint(targetHttpBase, myPort);
+    const myEndpoints = [
+      ...new Set(
+        [...(routedLocal ? [routedLocal] : []), ...this.getLanUrls(true)].map(normalizeHttpEndpoint).filter(Boolean),
+      ),
+    ];
+    const tokenForRemoteToJoinUs = `kivo_dev_${crypto.randomBytes(24).toString("hex")}`;
+
+    const res = await fetch(`${targetHttpBase}/api/peers/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({
+        code,
+        peerId: this.peerClusterId,
+        nodeId: localInfo.nodeId,
+        displayName: localInfo.displayName,
+        osPlatform: localInfo.osPlatform,
+        httpPort: myPort,
+        endpoints: myEndpoints,
+        nodeTokenForPeer: tokenForRemoteToJoinUs,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      peerId?: string;
+      nodeId?: string;
+      displayName?: string;
+      osPlatform?: string;
+      endpoints?: string[];
+      sharedSecret?: string;
+      nodeTokenForCaller?: string;
+      syncBundle?: PeerSyncBundle;
+    };
+    if (
+      !res.ok ||
+      !data.ok ||
+      !data.peerId ||
+      !data.nodeId ||
+      !data.sharedSecret ||
+      !data.nodeTokenForCaller
+    ) {
+      throw new Error(data.error || `关联失败 (HTTP ${res.status})`);
+    }
+    if (data.peerId === this.peerClusterId) {
+      throw new Error("不能将当前设备与自身关联");
+    }
+
+    const nowIso = new Date().toISOString();
+    const remoteEndpoints = [
+      ...new Set([targetHttpBase, ...(data.endpoints ?? []).map(normalizeHttpEndpoint)].filter(Boolean)),
+    ].slice(0, 8);
+    const remoteName = this.deviceNames[data.nodeId]?.name ?? (data.displayName?.trim() || data.nodeId);
+
+    this.pairedDevices.set(data.nodeId, {
+      nodeId: data.nodeId,
+      displayName: remoteName,
+      tokenHash: sha256Hex(tokenForRemoteToJoinUs),
+      status: "allowed",
+      pairedAt: nowIso,
+      lastSeenAt: nowIso,
+      osPlatform: data.osPlatform,
+    });
+
+    const peerRecord: PeerLinkRecord = {
+      peerId: data.peerId,
+      nodeId: data.nodeId,
+      displayName: remoteName,
+      osPlatform: data.osPlatform,
+      sharedSecret: data.sharedSecret,
+      endpoints: remoteEndpoints,
+      activeEndpoint: targetHttpBase,
+      tokenHashIssuedToPeer: sha256Hex(tokenForRemoteToJoinUs),
+      tokenForUsToJoinPeer: data.nodeTokenForCaller,
+      status: "allowed",
+      pairedAt: nowIso,
+      lastSeenAt: nowIso,
+    };
+    this.peerLinks.set(peerRecord.peerId, peerRecord);
+
+    if (data.syncBundle) {
+      await this.applyPeerSyncBundle(peerRecord, data.syncBundle, targetHttpBase);
+    }
+    await this.persistConfig();
+    await this.ensurePeerListenerOpen();
+    await this.configureLocalDaemonPeer(peerRecord);
+    this.broadcastCluster();
+    void this.pushSyncToPeer(peerRecord.peerId);
+
+    const sessionToken = !this.adminPasswordHash && !this.consoleToken ? this.issueSessionToken() : undefined;
+    return {
+      ok: true,
+      peer: toPeerLinkSummary(peerRecord, Boolean(this.nodes.get(peerRecord.nodeId)?.online)),
+      ...(sessionToken ? { sessionToken } : {}),
+    };
+  }
+
+  private async unpairPeerByNodeOrId(target: { peerId?: string; nodeId?: string }, notifyRemote = true): Promise<void> {
+    const matched = [...this.peerLinks.values()].filter(
+      (p) => (target.peerId && p.peerId === target.peerId) || (target.nodeId && p.nodeId === target.nodeId),
+    );
+    for (const peer of matched) {
+      if (notifyRemote && peer.status === "allowed") {
+        const ep = peer.activeEndpoint ?? peer.endpoints[0];
+        if (ep) {
+          const pathname = "/api/peers/unpair";
+          const rawBody = JSON.stringify({ peerId: this.peerClusterId });
+          const headers = signPeerHttpHeaders({
+            senderPeerId: this.peerClusterId,
+            senderHttpPort: this.getAddress().port,
+            sharedSecret: peer.sharedSecret,
+            method: "POST",
+            pathname,
+            rawBody,
+          });
+          void fetch(`${ep}${pathname}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...headers },
+            body: rawBody,
+            signal: AbortSignal.timeout(2500),
+          }).catch(() => undefined);
+        }
+      }
+      await this.removeLocalDaemonPeer(peer.peerId);
+      this.peerLinks.delete(peer.peerId);
+    }
   }
 
   private async executeVoiceTool(
@@ -1948,9 +2700,9 @@ export class KivoCloudServer {
     const sock=this.nodeSockets.get(nodeId);
     const online=!!(target.online && sock && sock.readyState===WebSocket.OPEN);
     if(request.autoCollect && (!sock || !this.renewable.has(sock)))return refuse("自动保存需要两端都升级到 0.5.9 或更高版本");
-    if (request.artifact?.collect && (!allowOfflineQueue || !online || !this.lanProtected() ||
+    if (request.artifact?.collect && (!allowOfflineQueue || !online || (!this.lanProtected() && !this.peerMeshEnabled()) ||
         !this.pairedDevices.get(nodeId)?.tokenHash || this.pairedDevices.get(nodeId)?.status!=="allowed"))
-      return refuse("取回文件需要启用密码保护，并选择已配对的在线设备");
+      return refuse("取回文件需要已关联的在线设备");
     if(!allowOfflineQueue){
       if(!online)return {...refuse("等待目标设备上线"),nodeId,queued:true};
       if (request.approvalEach && (this.pairedDevices.get(nodeId)?.status==="revoked" || !supports(target,request)))
@@ -2153,7 +2905,7 @@ export class KivoCloudServer {
 
   private trusted(t:Delivery, sock:WebSocket){
     const paired=this.pairedDevices.get(t.targetNodeId),node=this.nodes.get(t.targetNodeId);
-    return this.lanProtected() && !this.stopping && !this.updateHeld && !this.deliveries.fault &&
+    return (this.lanProtected() || this.peerMeshEnabled()) && !this.stopping && !this.updateHeld && !this.deliveries.fault &&
       this.nodeSockets.get(t.targetNodeId)===sock && node?.online && paired?.status==="allowed" &&
       !!paired.tokenHash && t.device===deviceKey(node,paired.tokenHash) && t.status==="accepted" &&
       evaluatePolicy(this.policy,{nodeId:t.targetNodeId,adapterType:t.adapterType,actionClass:"cross_machine",workspacePath:t.workspacePath}).decision!=="deny";
@@ -2295,7 +3047,7 @@ export class KivoCloudServer {
   private updateHeld = false;
   private mutations = 0;
   releaseUpdate() { this.updateHeld = false; }
-  updateBlocker(hold = false): string | null {
+  updateBlocker(hold = false, allowOfflinePeers = false): string | null {
     if(this.pulls.busy)return "等待已有文件取回结束";
     if(this.saving||this.fetchingFile||this.requesting.size)return "等待取回文件或申请授权结束";
     if(this.renewalIds.size && this.deliveries.list().some(row=>this.access(row).renewalId))return "等待文件取回审批";
@@ -2317,12 +3069,16 @@ export class KivoCloudServer {
       if (session && ["done","error"].includes(session.state) || (session?.state==="paused" && session.metadata?.endedAt)) {
         this.confirmedFinished.add(d.requestId);
       } else if (Date.parse(d.updatedAt) >= this.runtimeStart && !this.confirmedFinished.has(d.requestId)) {
+        if (!n?.online && allowOfflinePeers) continue;
         return n?.online ? "等待设备确认任务结束" : "等待执行设备重新连接";
       }
     }
     for (const n of this.nodes.values()) {
       const reason = sessionBlocker(n);
-      if (reason) return n.online ? reason : "执行设备已离线，等待核实任务状态";
+      if (reason) {
+        if (!n.online && allowOfflinePeers) continue;
+        return n.online ? reason : "执行设备已离线，等待核实任务状态";
+      }
     }
     if (hold) this.updateHeld = true;
     return null;
@@ -2337,7 +3093,20 @@ export class KivoCloudServer {
         sendJson(res, 503, {error:"Kivo 正在更新，请稍后重试"});
         return;
       }
-      if (this.managed && !this.lanProtected() && !isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+      const pathnameOnly = (req.url ?? "/").split("?")[0];
+      const isPeerProtocolRoute =
+        pathnameOnly === "/api/health" ||
+        pathnameOnly === "/api/pairing/claim" ||
+        pathnameOnly === "/api/peers/exchange" ||
+        pathnameOnly === "/api/peers/hello" ||
+        pathnameOnly === "/api/peers/sync" ||
+        pathnameOnly === "/api/peers/unpair";
+      if (
+        this.managed &&
+        !this.lanProtected() &&
+        !isLoopbackAddress(req.socket.remoteAddress ?? "") &&
+        !(this.peerMeshEnabled() && isPeerProtocolRoute)
+      ) {
         sendJson(res, 403, { error: "LAN access disabled" });
         return;
       }
@@ -2481,6 +3250,187 @@ export class KivoCloudServer {
           return;
         }
 
+        if (req.method === "POST" && url.pathname === "/api/peers/exchange") {
+          const body = (await readJsonBody(req)) as {
+            code?: string;
+            peerId?: string;
+            nodeId?: string;
+            displayName?: string;
+            osPlatform?: string;
+            httpPort?: number;
+            endpoints?: string[];
+            nodeTokenForPeer?: string;
+          };
+          const normalized = String(body.code ?? "").replace(/[\s-]/g, "");
+          const callerPeerId = String(body.peerId ?? "").trim();
+          const callerNodeId = String(body.nodeId ?? "").trim();
+          const tokenForUsToJoinCaller = String(body.nodeTokenForPeer ?? "").trim();
+          if (!normalized || !callerPeerId || !callerNodeId || !tokenForUsToJoinCaller) {
+            sendJson(res, 400, { ok: false, error: "缺少关联码或对等设备信息" });
+            return;
+          }
+          if (callerPeerId === this.peerClusterId) {
+            sendJson(res, 400, { ok: false, error: "不能将同一台设备与自身关联" });
+            return;
+          }
+          const rec = this.pairingCodes.get(normalized);
+          if (!rec || rec.used || rec.expiresAtMs <= Date.now()) {
+            this.pairingCodes.delete(normalized);
+            sendJson(res, 403, { ok: false, error: "关联码无效或已过期，请重新生成" });
+            return;
+          }
+          rec.used = true;
+          this.pairingCodes.delete(normalized);
+
+          const sharedSecret = crypto.randomBytes(32).toString("hex");
+          const nodeTokenForCaller = `kivo_dev_${crypto.randomBytes(24).toString("hex")}`;
+          const nowIso = new Date().toISOString();
+          const observedEp = extractRemoteIpv4Endpoint(req.socket.remoteAddress, Number(body.httpPort ?? 0));
+          const callerEndpoints = [
+            ...new Set(
+              [...(observedEp ? [observedEp] : []), ...(body.endpoints ?? []).map(normalizeHttpEndpoint)].filter(
+                Boolean,
+              ),
+            ),
+          ].slice(0, 8);
+          const callerName =
+            this.deviceNames[callerNodeId]?.name ?? (body.displayName?.trim().slice(0, 48) || callerNodeId);
+
+          this.pairedDevices.set(callerNodeId, {
+            nodeId: callerNodeId,
+            displayName: callerName,
+            tokenHash: sha256Hex(nodeTokenForCaller),
+            status: "allowed",
+            pairedAt: nowIso,
+            lastSeenAt: nowIso,
+            osPlatform: body.osPlatform,
+          });
+
+          const peerRecord: PeerLinkRecord = {
+            peerId: callerPeerId,
+            nodeId: callerNodeId,
+            displayName: callerName,
+            osPlatform: body.osPlatform,
+            sharedSecret,
+            endpoints: callerEndpoints,
+            activeEndpoint: callerEndpoints[0],
+            tokenHashIssuedToPeer: sha256Hex(nodeTokenForCaller),
+            tokenForUsToJoinPeer: tokenForUsToJoinCaller,
+            status: "allowed",
+            pairedAt: nowIso,
+            lastSeenAt: nowIso,
+          };
+          this.peerLinks.set(peerRecord.peerId, peerRecord);
+
+          await this.ensurePeerListenerOpen();
+          await this.persistConfig();
+          await this.configureLocalDaemonPeer(peerRecord);
+          this.broadcastCluster();
+
+          const localInfo = await this.getLocalPrimaryNodeInfo();
+          const myPort = this.getAddress().port;
+          const myEndpoints = this.getLanUrls(true);
+          sendJson(res, 200, {
+            ok: true,
+            peerId: this.peerClusterId,
+            nodeId: localInfo.nodeId,
+            displayName: localInfo.displayName,
+            osPlatform: localInfo.osPlatform,
+            httpPort: myPort,
+            endpoints: myEndpoints,
+            sharedSecret,
+            nodeTokenForCaller,
+            syncBundle: this.buildPeerSyncBundle(peerRecord, localInfo),
+          });
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/peers/hello") {
+          const verified = this.peerAuth.verify(req, url.pathname, "", (id) => this.peerLinks.get(id));
+          if (!verified.ok) {
+            sendJson(res, 403, { ok: false, error: verified.error });
+            return;
+          }
+          const observedSender = extractRemoteIpv4Endpoint(req.socket.remoteAddress, verified.senderPort);
+          if (observedSender && verified.peer.activeEndpoint !== observedSender) {
+            verified.peer.activeEndpoint = observedSender;
+            verified.peer.endpoints = [
+              observedSender,
+              ...verified.peer.endpoints.filter((e) => e !== observedSender),
+            ].slice(0, 8);
+            verified.peer.lastSeenAt = new Date().toISOString();
+            await this.persistConfig();
+            await this.configureLocalDaemonPeer(verified.peer);
+            this.broadcastCluster();
+          }
+          const localInfo = await this.getLocalPrimaryNodeInfo();
+          sendJson(res, 200, {
+            ok: true,
+            peerId: this.peerClusterId,
+            nodeId: localInfo.nodeId,
+            displayName: localInfo.displayName,
+            endpoints: this.getLanUrls(),
+            proof: computeHelloAckProof(verified.peer.sharedSecret, verified.nonce, this.peerClusterId),
+          });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/peers/sync") {
+          const rawBuf = await readRawBody(req, 2 * 1024 * 1024);
+          const rawText = rawBuf.toString("utf8");
+          const verified = this.peerAuth.verify(req, url.pathname, rawText, (id) => this.peerLinks.get(id));
+          if (!verified.ok) {
+            sendJson(res, 403, { ok: false, error: verified.error });
+            return;
+          }
+          const incoming = (rawText.trim() ? JSON.parse(rawText) : {}) as PeerSyncBundle;
+          const observedSender = extractRemoteIpv4Endpoint(req.socket.remoteAddress, verified.senderPort);
+          const changed = await this.applyPeerSyncBundle(verified.peer, incoming, observedSender ?? undefined);
+          if (observedSender) {
+            await this.configureLocalDaemonPeer(verified.peer);
+          }
+          if (changed && this.peerLinks.size > 1) {
+            this.pushSyncToAllPeers(verified.peer.peerId);
+          }
+          const localInfo = await this.getLocalPrimaryNodeInfo();
+          sendJson(res, 200, {
+            ok: true,
+            syncBundle: this.buildPeerSyncBundle(verified.peer, localInfo),
+          });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/peers/unpair") {
+          const rawBuf = await readRawBody(req, 64 * 1024);
+          const rawText = rawBuf.toString("utf8");
+          const verified = this.peerAuth.verify(req, url.pathname, rawText, (id) => this.peerLinks.get(id));
+          if (!verified.ok) {
+            sendJson(res, 403, { ok: false, error: verified.error });
+            return;
+          }
+          const nodeId = verified.peer.nodeId;
+          await this.unpairPeerByNodeOrId({ peerId: verified.peer.peerId }, false);
+          const sock = this.nodeSockets.get(nodeId);
+          if (sock) {
+            try {
+              sock.close(4003, "Unpaired");
+            } catch {
+              /* ignore */
+            }
+            this.dropContinuations(nodeId);
+            this.nodeSockets.delete(nodeId);
+          }
+          this.deliveries.cancelNode(nodeId);
+          this.pairedDevices.delete(nodeId);
+          const liveNode = this.nodes.get(nodeId);
+          if (liveNode) liveNode.online = false;
+          this.nodes.delete(nodeId);
+          await this.persistConfig();
+          this.broadcastCluster();
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+
         if (url.pathname.startsWith("/api/") && !this.isConsoleAuthorized(req, url)) {
           sendJson(res, 401, { error: "Unauthorized console session", locked: true });
           return;
@@ -2531,10 +3481,14 @@ export class KivoCloudServer {
             return;
           }
           this.policy = { ...this.policy, ...body };
+          if (body.mode === "strict" || body.mode === "smart" || body.mode === "turbo") {
+            this.policyModeUpdatedAt = Math.max(Date.now(), this.policyModeUpdatedAt + 1);
+          }
           await this.persistConfig();
           this.broadcastCluster();
           if (body.mode === "strict" || body.mode === "smart" || body.mode === "turbo") {
             await this.syncPolicyModeToNodes(body.mode, body.mode === "turbo" && turboConfirmed);
+            this.pushSyncToAllPeers();
           }
           sendJson(res, 200, this.policy);
           return;
@@ -2552,6 +3506,7 @@ export class KivoCloudServer {
             this.hiddenAgents = [
               ...new Set(body.hiddenAgents.filter((x): x is string => typeof x === "string" && x.trim().length > 0)),
             ];
+            this.hiddenAgentsUpdatedAt = Math.max(Date.now(), this.hiddenAgentsUpdatedAt + 1);
           }
           if (body.memory && typeof body.memory === "object" && !Array.isArray(body.memory)) {
             this.memory = mergeMemoryDocument(this.memory, sanitizeDocument(body.memory as Partial<MemoryDocument>));
@@ -2573,9 +3528,11 @@ export class KivoCloudServer {
               }
             }
             this.sessionMeta = clean;
+            this.sessionMetaUpdatedAt = Math.max(Date.now(), this.sessionMetaUpdatedAt + 1);
           }
           await this.persistConfig();
           this.broadcastCluster();
+          this.pushSyncToAllPeers();
           sendJson(res, 200, {
             ok: true,
             hiddenAgents: this.hiddenAgents,
@@ -2592,8 +3549,14 @@ export class KivoCloudServer {
           const expiresAtMs = Date.now() + 5 * 60 * 1000;
           this.pairingCodes.clear();
           this.pairingCodes.set(code, { code, expiresAtMs, used: false });
+          await this.ensurePeerListenerOpen();
+          await this.persistConfig();
           const lanEndpoints = this.getLanEndpoints(true);
           const lanUrls = lanEndpoints.map((e) => e.url);
+          const sessionToken =
+            isLoopbackAddress(req.socket.remoteAddress) && !this.adminPasswordHash && !this.consoleToken
+              ? this.issueSessionToken()
+              : undefined;
           this.broadcastCluster();
           sendJson(res, 200, {
             ok: true,
@@ -2602,7 +3565,76 @@ export class KivoCloudServer {
             ttlSec: 300,
             lanUrls,
             lanEndpoints,
+            ...(sessionToken ? { sessionToken } : {}),
           });
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/peers") {
+          sendJson(res, 200, {
+            ok: true,
+            peerClusterId: this.peerClusterId,
+            peers: this.getPeerSummaries(),
+          });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/peers/pair") {
+          const body = (await readJsonBody(req)) as {
+            targetUrl?: string;
+            cloudUrl?: string;
+            code?: string;
+            displayName?: string;
+          };
+          try {
+            const out = await this.pairWithRemotePeer({
+              targetUrl: body.targetUrl ?? body.cloudUrl ?? "",
+              code: body.code ?? "",
+              displayName: body.displayName,
+            });
+            sendJson(res, 200, out);
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : "对等关联失败" });
+          }
+          return;
+        }
+
+        const peerRemoveMatch = url.pathname.match(/^\/api\/peers\/([^/]+)$/);
+        if (req.method === "DELETE" && peerRemoveMatch) {
+          const peerId = decodeURIComponent(peerRemoveMatch[1]);
+          const peer = this.peerLinks.get(peerId);
+          await this.unpairPeerByNodeOrId({ peerId }, true);
+          if (peer) {
+            const sock = this.nodeSockets.get(peer.nodeId);
+            if (sock) {
+              try {
+                sock.close(4003, "Removed");
+              } catch {
+                /* ignore */
+              }
+              this.dropContinuations(peer.nodeId);
+              this.nodeSockets.delete(peer.nodeId);
+            }
+            this.deliveries.cancelNode(peer.nodeId);
+            this.pairedDevices.delete(peer.nodeId);
+            this.nodes.delete(peer.nodeId);
+          }
+          await this.persistConfig();
+          this.broadcastCluster();
+          sendJson(res, 200, { ok: true, removed: peerId });
+          return;
+        }
+
+        const devRenameMatch = url.pathname.match(/^\/api\/devices\/([^/]+)\/name$/);
+        if (req.method === "PUT" && devRenameMatch) {
+          const nodeId = decodeURIComponent(devRenameMatch[1]);
+          const body = (await readJsonBody(req)) as { displayName?: string };
+          if (!body.displayName?.trim()) {
+            sendJson(res, 400, { ok: false, error: "设备名称不能为空" });
+            return;
+          }
+          const renamed = await this.renameDevice(nodeId, body.displayName);
+          sendJson(res, 200, { ok: true, ...renamed });
           return;
         }
 
@@ -2663,6 +3695,12 @@ export class KivoCloudServer {
           });
           if (action === "revoke") {
             this.deliveries.cancelNode(nodeId);
+            for (const p of this.peerLinks.values()) {
+              if (p.nodeId === nodeId) {
+                p.status = "revoked";
+                await this.removeLocalDaemonPeer(p.peerId);
+              }
+            }
             const sock = this.nodeSockets.get(nodeId);
             if (sock) {
               try {
@@ -2675,6 +3713,13 @@ export class KivoCloudServer {
               this.nodeSockets.delete(nodeId);
             }
             if (liveNode) liveNode.online = false;
+          } else {
+            for (const p of this.peerLinks.values()) {
+              if (p.nodeId === nodeId) {
+                p.status = "allowed";
+                await this.configureLocalDaemonPeer(p);
+              }
+            }
           }
           await this.persistConfig();
           this.broadcastCluster();
@@ -2685,6 +3730,7 @@ export class KivoCloudServer {
         const devDeleteMatch = url.pathname.match(/^\/api\/devices\/([^/]+)$/);
         if (req.method === "DELETE" && devDeleteMatch) {
           const nodeId = decodeURIComponent(devDeleteMatch[1]);
+          await this.unpairPeerByNodeOrId({ nodeId }, true);
           const sock = this.nodeSockets.get(nodeId);
           if (sock) {
             try {
@@ -3274,9 +4320,11 @@ export class KivoCloudServer {
             tts: nextTts,
             realtime: nextRealtime,
           });
+          this.voiceConfigUpdatedAt = Math.max(Date.now(), this.voiceConfigUpdatedAt + 1);
           this.voiceSession = new CascadeVoiceSession(this.voiceConfig);
           await this.persistConfig();
           this.broadcastCluster();
+          this.pushSyncToAllPeers();
           sendJson(res, 200, {
             ok: true,
             mode: this.voiceConfig.mode,
@@ -3415,11 +4463,17 @@ export class KivoCloudServer {
     this.voiceWss = new WebSocketServer({ noServer: true });
 
     this.server.on("upgrade", (req, socket, head) => {
-      if (this.managed && !this.lanProtected() && !isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+      const allowPeerNodeWs = url.pathname === "/ws/node" && this.peerMeshEnabled();
+      if (
+        this.managed &&
+        !this.lanProtected() &&
+        !isLoopbackAddress(req.socket.remoteAddress ?? "") &&
+        !allowPeerNodeWs
+      ) {
         socket.destroy();
         return;
       }
-      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
       if (url.pathname === "/ws/node") {
         this.nodeWss!.handleUpgrade(req, socket, head, (ws) => {
           this.nodeWss!.emit("connection", ws, req);
@@ -3518,15 +4572,26 @@ export class KivoCloudServer {
             if(msg.collectionRenew===true)this.renewable.add(ws);
             if(typeof msg.collectionEpoch==="string"&&/^[a-f0-9-]{36}$/.test(msg.collectionEpoch))
               this.collectionEpochs.set(ws,msg.collectionEpoch);
+            const customName = this.deviceNames[boundNodeId]?.name;
+            const resolvedDisplayName = customName || msg.node.displayName;
             if (devRec) {
               devRec.lastSeenAt = new Date().toISOString();
-              devRec.displayName = msg.node.displayName || devRec.displayName;
+              devRec.displayName = resolvedDisplayName || devRec.displayName;
               devRec.osPlatform = msg.node.osPlatform || devRec.osPlatform;
+            }
+            for (const p of this.peerLinks.values()) {
+              if (p.nodeId === boundNodeId) {
+                p.lastSeenAt = new Date().toISOString();
+                if (resolvedDisplayName) p.displayName = resolvedDisplayName;
+              }
             }
             const old=this.nodeSockets.get(boundNodeId);
             this.nodeSockets.set(boundNodeId, ws);
             old?.close(4002,"Connection replaced");
-            this.nodes.set(boundNodeId, { ...msg.node, online: true });
+            this.nodes.set(boundNodeId, { ...msg.node, displayName: resolvedDisplayName, online: true });
+            if (customName && msg.node.displayName !== customName) {
+              void this.requestNodeRpc(boundNodeId, "rename_node", { displayName: customName });
+            }
             this.usage.capture(boundNodeId,msg.node.sessions);
             usageEnabled=!!(this.configFilePath&&msg.usageProtocol===1&&(isLoopbackAddress(remoteAddr)||tokenMatchesDevice||tokenMatchesShared));
             if(usageEnabled)ws.send(JSON.stringify({type:"usage_ready",antigravity:true,claude:true} satisfies WireMessage));
@@ -3561,6 +4626,13 @@ export class KivoCloudServer {
               const wasDetecting = detectingCodex(node);
               node.online = true;
               node.lastHeartbeatAt = new Date().toISOString();
+              if (msg.displayName?.trim() && !this.deviceNames[boundNodeId]) {
+                node.displayName = msg.displayName.trim();
+                const dev = this.pairedDevices.get(boundNodeId);
+                if (dev) dev.displayName = node.displayName;
+              } else if (this.deviceNames[boundNodeId]?.name) {
+                node.displayName = this.deviceNames[boundNodeId].name;
+              }
               node.adapters = msg.adapters;
               node.sessions = msg.sessions;
               this.usage.capture(boundNodeId,node.sessions);
@@ -3638,6 +4710,12 @@ export class KivoCloudServer {
     await new Promise<void>((resolve) => {
       this.server!.listen(this.port, this.host, () => resolve());
     });
+    if (this.peerLinks.size > 0) {
+      await this.ensureDiscoveryBeaconStarted();
+      for (const peer of this.peerLinks.values()) {
+        if (peer.status === "allowed") void this.configureLocalDaemonPeer(peer);
+      }
+    }
     this.monitor = setInterval(() => this.probeConnections(), 15000);
     this.monitor.unref();
     this.hiveManager.start();
@@ -3648,6 +4726,8 @@ export class KivoCloudServer {
     this.stopping=true;
     this.cuaEpoch++;
     this.dropContinuations();
+    await this.discoveryBeacon?.stop();
+    this.discoveryBeacon = undefined;
     await this.pulls.stop();
     clearInterval(this.monitor);
     await this.hiveManager.stop();

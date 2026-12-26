@@ -14,7 +14,7 @@ function parseCombinedPairingText(text) {
     url = url.replace(/\/?#\/\?pair=\d{6}.*$/i, "").replace(/\?pair=\d{6}.*$/i, "").replace(/\/+$/, "");
   }
   const withoutUrl = urlMatch ? raw.replace(urlMatch[0], " ") : raw;
-  const codeMatch = withoutUrl.match(/(?:配对码[^\d]*)?(\d{3}[\s-]?\d{3})\b/);
+  const codeMatch = withoutUrl.match(/(?:(?:配对|关联)码[^\d]*)?(\d{3}[\s-]?\d{3})\b/);
   const code = codeFromUrl ?? (codeMatch ? codeMatch[1].replace(/\D/g, "") : undefined);
   return { ...(url ? { url } : {}), ...(code && code.length === 6 ? { code } : {}) };
 }
@@ -60,6 +60,10 @@ test("offline ISO/IEC 18004 QR encoder generates valid finder, timing, dark modu
 });
 
 test("combined pairing paste parser splits URL and 6-digit pairing code without false-matching ports", () => {
+  assert.deepEqual(
+    parseCombinedPairingText("设备地址：http://172.26.45.188:4730\n关联码：609645"),
+    { url: "http://172.26.45.188:4730", code: "609645" },
+  );
   assert.deepEqual(
     parseCombinedPairingText("主控地址：http://192.168.31.10:4730\n配对码：482910"),
     { url: "http://192.168.31.10:4730", code: "482910" },

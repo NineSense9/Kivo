@@ -14,7 +14,7 @@ const labels:Record<string,string>={paused:"已暂停",cancelling:"正在清理"
 const messages:Record<string,string>={
   OFFLINE:"设备离线或尚未配对，请确认来源设备。",NEED_LINK:"首次使用请从来源电脑复制文件连接密钥。",CHANNEL:"来源目录授权已变更或暂不可用，请先核对来源电脑的「本机授权」。",SESSION_EXPIRED:"续传时间已到，临时文件已清理。请重新核对文件。",BAD_OFFSET:"已写入位置不一致，请重新核对文件。",
   FILE_CHANGED:"文件已更改或移出目录，请重新搜索。",HASH_MISMATCH:"文件校验失败，已拒绝保存。",ROOT_REVOKED:"来源目录授权已撤销，请先核对来源电脑的「本机授权」。",
-  BAD_FILTER:"关键词不能包含路径，后缀请用逗号分隔。",LOCAL_ONLY:"请在主控电脑解锁后使用。",NAME_CONFLICT:"存在同名文件，请分开取回。",
+  BAD_FILTER:"关键词不能包含路径，后缀请用逗号分隔。",LOCAL_ONLY:"请在本机桌面端解锁后使用。",NAME_CONFLICT:"存在同名文件，请分开取回。",
   PLAN_EXPIRED:"计划已过期，请重新核对文件。",SEARCH_EXPIRED:"候选已过期，请重新搜索。",CURSOR_EXPIRED:"候选已过期，请重新搜索。",
   SEARCH_LIMIT:"目录过大，请授权更小的子目录。",BUSY:"请等待当前取回结束。",TOO_LARGE:"单批最多 1 GiB。",NO_REPLY:"设备未响应，请检查连接。",
   INTERRUPTED:"后台已重启，未确认落盘。",RECEIPT_MISSING:"缺少落盘回执，请核对下载目录，勿重复取回。",CLEANUP_FAILED:"清理未完成，请检查下载目录。"
@@ -35,14 +35,14 @@ export function LocalRoots(){
     lock(true);tell("");
     try{
       set(await desktop!.roots!(action,id));
-      if(action==="copy"){setTime(Date.now());setUntil(Date.now()+90000);tell("已复制。仅粘贴到主控的连接目录。")}
-    }catch{tell("请确认本机已配对，并选择未授权的本地普通文件夹。")}
+      if(action==="copy"){setTime(Date.now());setUntil(Date.now()+90000);tell("已复制。粘贴到关联设备的「连接目录」即可搜索取回。")}
+    }catch{tell("请确认本机已关联设备，并选择未授权的本地普通文件夹。")}
     finally{lock(false)}
   }
   useEffect(()=>{if(desktop?.roots)void change("list")},[]);
   return <section className="pull-pane">
     <h3><FolderOpen size={17}/>本机授权目录</h3>
-    <p>在存放文件的电脑上添加文件夹。配对主控可搜索并取回其中的普通文件。撤销后，正在进行的读取也会停止。</p>
+    <p>在存放文件的电脑上添加文件夹。已关联设备可只读搜索并取回其中的普通文件（落盘至发起取回的电脑）。撤销后，正在进行的读取也会立即停止。</p>
     {!desktop?.roots?<p>请使用 Windows 桌面客户端管理本机目录。</p>:<>
       {items.map(i=><div className="pull-line" key={i.rootId}><span>{i.dir}</span>
         <button className="btn sm" disabled={busy} onClick={()=>void change("remove",i.rootId)}>撤销授权</button></div>)}
@@ -206,7 +206,7 @@ export function ExistingFiles(){
   async function control(j:Job,action:string){
     await api("transfers/"+j.transferId+"/"+action,{requestId:j.requestId,offset:action==="resume"?j.bytesConfirmed:undefined});await refresh();
   }
-  if(!allowed)return <p className="tk-note">请在主控电脑解锁后取回文件。来源电脑可在「本机授权」添加目录。</p>;
+  if(!allowed)return <p className="tk-note">请在本机桌面客户端解锁后取回文件。来源电脑可在「本机授权」添加目录。</p>;
   return <div className="pull-grid">
     <section className="pull-pane">
       <h3><Search size={16}/>查找已有文件 <small>只读 · 无需 Agent</small></h3>

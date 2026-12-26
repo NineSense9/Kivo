@@ -120,7 +120,12 @@ export function UpdateStrip() {
   const downloading = phase === "downloading";
   const countdown = phase === "countdown";
   const waiting = phase === "waiting";
-  const offlineWait = waiting && (Boolean(current.canBypassOffline) || message.includes("主控连接中断"));
+  const offlineWait =
+    waiting &&
+    (Boolean(current.canBypassOffline) ||
+      message.includes("主控连接中断") ||
+      message.includes("等待执行设备重新连接") ||
+      message.includes("执行设备已离线"));
   const installing = phase === "installing";
   const failed = phase === "failed";
 

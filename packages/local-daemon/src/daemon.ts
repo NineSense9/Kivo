@@ -38,6 +38,13 @@ import { DispatchJournal, fingerprint, unknownDispatch } from "./receipts.js";
 import { extractAgentIcons, ICON_DIR } from "./icons.js";
 import { LocalCuaController, type CuaBridgeExecutor, type StartCuaRunInput } from "./cua.js";
 
+export interface PeerUplinkConfig {
+  peerId: string;
+  displayName?: string;
+  urls: string[];
+  token: string;
+}
+
 export interface KivoDaemonOptions {
   port?: number;
   host?: string;
@@ -51,6 +58,7 @@ export interface KivoDaemonOptions {
   adapters?: AgentAdapter[];
   cloudUrl?: string;
   cloudToken?: string;
+  peers?: PeerUplinkConfig[];
   cuaExecutor?: CuaBridgeExecutor;
 }
 
@@ -58,6 +66,36 @@ interface PersistedNodeConfig {
   cloudUrl?: string;
   cloudToken?: string;
   displayName?: string;
+  peers?: PeerUplinkConfig[];
+}
+
+interface PeerUplinkRuntime {
+  ws?: WebSocket;
+  connected: boolean;
+  activeUrl?: string;
+  heartbeatTimer?: NodeJS.Timeout;
+  reconnectTimer?: NodeJS.Timeout;
+  revoked?: boolean;
+}
+
+function normalizeNodeWsUrl(raw: string): string {
+  let nextUrl = raw.trim();
+  if (!nextUrl) return "";
+  if (!/^(https?|wss?):\/\//i.test(nextUrl)) nextUrl = `ws://${nextUrl}`;
+  if (/^https?:\/\//i.test(nextUrl)) nextUrl = nextUrl.replace(/^http/i, "ws");
+  nextUrl = nextUrl.replace(/\/+$/, "");
+  if (!nextUrl.endsWith("/ws/node")) nextUrl += "/ws/node";
+  return nextUrl;
+}
+
+function isLoopbackWsUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const h = new URL(raw).hostname;
+    return h === "127.0.0.1" || h === "localhost" || h === "[::1]";
+  } catch {
+    return false;
+  }
 }
 
 type Receiver = {seal: ReturnType<typeof fileRecipient>; generation:number};
@@ -123,8 +161,16 @@ export class KivoLocalDaemon {
     id:string; adapter:string; session:string; cwd:string; rule:ArtifactRule;
   }>();
 
+  private hasAuthenticatedUplink(): boolean {
+    if (this.cloudToken) return true;
+    for (const p of this.peerUplinks.values()) {
+      if (p.token && p.urls.length > 0) return true;
+    }
+    return false;
+  }
+
   private checkRenewal(id:string, adapter:string, session:string, cwd:string, rule:ArtifactRule) {
-    if (!this.cloudToken || this.updateHeld || !rule?.collect || !this.journal?.matchesWorkspace(id,cwd))
+    if (!this.hasAuthenticatedUplink() || this.updateHeld || !rule?.collect || !this.journal?.matchesWorkspace(id,cwd))
       throw Error("unavailable");
     validateSandbox({nodeId:this.nodeId,requestId:id,adapterType:adapter,workspacePath:cwd,prompt:"",
       codexSandbox:adapter==="codex"?"workspace-write":undefined,artifact:rule},true);
@@ -161,7 +207,7 @@ export class KivoLocalDaemon {
   private async collectFile(id?:string) {
     const grant = id && this.grants.get(id);
     if (!id || !grant || grant.generation!==this.generation || this.collecting ||
-        this.updateHeld || !this.cloudToken) throw Error("unavailable");
+        this.updateHeld || !this.hasAuthenticatedUplink()) throw Error("unavailable");
     const result = this.lookupDispatch(id, grant.adapter, grant.fingerprint);
     const proof = result?.execution;
     if (result?.sessionId!==grant.session || proof?.state!=="done" || !proof.artifact ||
@@ -195,6 +241,8 @@ export class KivoLocalDaemon {
   private cloudConnected = false;
   private cloudUrl?: string;
   private cloudToken?: string;
+  private readonly peerUplinks = new Map<string, PeerUplinkConfig>();
+  private readonly peerRuntimes = new Map<string, PeerUplinkRuntime>();
   private stopped = false;
   readonly cua: LocalCuaController;
 
@@ -215,15 +263,64 @@ export class KivoLocalDaemon {
     this.policy = options.initialPolicy ?? createDefaultPolicyConfig("copilot");
     this.cloudUrl = options.cloudUrl ?? process.env.KIVO_CLOUD_URL ?? process.env.KIVO_DEFAULT_CLOUD_URL;
     this.cloudToken = options.cloudToken ?? process.env.KIVO_CLOUD_TOKEN;
+    for (const peer of options.peers ?? []) {
+      const urls = [...new Set((peer.urls ?? []).map(normalizeNodeWsUrl).filter(Boolean))];
+      if (peer.peerId && peer.token && urls.length > 0) {
+        this.peerUplinks.set(peer.peerId, {
+          peerId: peer.peerId,
+          displayName: peer.displayName,
+          urls,
+          token: peer.token.trim(),
+        });
+      }
+    }
 
     if (this.nodeConfigFilePath && fs.existsSync(this.nodeConfigFilePath)) {
       try {
         const saved = JSON.parse(fs.readFileSync(this.nodeConfigFilePath, "utf8")) as PersistedNodeConfig;
-        if (!options.cloudUrl && !process.env.KIVO_CLOUD_URL && saved.cloudUrl) {
-          this.cloudUrl = saved.cloudUrl;
+        if (Array.isArray(saved.peers)) {
+          for (const peer of saved.peers) {
+            const urls = [...new Set((peer?.urls ?? []).map(normalizeNodeWsUrl).filter(Boolean))];
+            if (peer?.peerId && peer?.token && urls.length > 0 && !this.peerUplinks.has(peer.peerId)) {
+              this.peerUplinks.set(peer.peerId, {
+                peerId: peer.peerId,
+                displayName: peer.displayName,
+                urls,
+                token: peer.token.trim(),
+              });
+            }
+          }
         }
-        if (!options.cloudToken && !process.env.KIVO_CLOUD_TOKEN && saved.cloudToken) {
-          this.cloudToken = saved.cloudToken;
+        const managedDefault = process.env.KIVO_MANAGED === "1" ? process.env.KIVO_DEFAULT_CLOUD_URL : undefined;
+        if (
+          managedDefault &&
+          isLoopbackWsUrl(managedDefault) &&
+          !options.cloudUrl &&
+          !process.env.KIVO_CLOUD_URL &&
+          saved.cloudUrl &&
+          !isLoopbackWsUrl(saved.cloudUrl) &&
+          saved.cloudToken
+        ) {
+          // v0.9.0 auto-migration: keep primary uplink on local loopback control plane,
+          // and preserve legacy remote controller uplink as a symmetric peer uplink.
+          const legacyWs = normalizeNodeWsUrl(saved.cloudUrl);
+          const legacyId = "legacy-" + crypto.createHash("sha256").update(saved.cloudToken).digest("hex").slice(0, 12);
+          if (legacyWs && !this.peerUplinks.has(legacyId)) {
+            this.peerUplinks.set(legacyId, {
+              peerId: legacyId,
+              urls: [legacyWs],
+              token: saved.cloudToken.trim(),
+            });
+          }
+          this.cloudUrl = managedDefault;
+          this.cloudToken = undefined;
+        } else {
+          if (!options.cloudUrl && !process.env.KIVO_CLOUD_URL && saved.cloudUrl) {
+            this.cloudUrl = saved.cloudUrl;
+          }
+          if (!options.cloudToken && !process.env.KIVO_CLOUD_TOKEN && saved.cloudToken) {
+            this.cloudToken = saved.cloudToken;
+          }
         }
         if (!options.displayName && !process.env.KIVO_NODE_NAME && saved.displayName) {
           this.displayName = saved.displayName;
@@ -345,7 +442,7 @@ export class KivoLocalDaemon {
       online: true,
       lastHeartbeatAt: new Date().toISOString(),
       tags: this.tags,
-      adapters: this.discoveredAdapters.map(a=>a.capabilities.artifactCheck && this.cloudToken && this.journal
+      adapters: this.discoveredAdapters.map(a=>a.capabilities.artifactCheck && this.hasAuthenticatedUplink() && this.journal
         ? {...a,capabilities:{...a.capabilities,artifactCollect:true}} : a),
       sessions,
       pendingApprovals: [...this.pendingApprovals.values()],
@@ -442,9 +539,14 @@ export class KivoLocalDaemon {
         }
       }
     }
+    const wirePayload = JSON.stringify({ type: "event", event } satisfies WireMessage);
     if (this.cloudWs && this.cloudWs.readyState === WebSocket.OPEN) {
-      const wire: WireMessage = { type: "event", event };
-      this.cloudWs.send(JSON.stringify(wire));
+      this.cloudWs.send(wirePayload);
+    }
+    for (const rt of this.peerRuntimes.values()) {
+      if (rt.ws && rt.ws.readyState === WebSocket.OPEN) {
+        rt.ws.send(wirePayload);
+      }
     }
     return event;
   }
@@ -473,8 +575,8 @@ export class KivoLocalDaemon {
     cloudDecision: PolicyDecision = "allow",
     receiver?: Receiver
   ): Promise<DispatchTaskResult> {
-    if (request.artifact?.collect && (!receiver || !this.cloudToken || !this.journal))
-      return {dispatched:false,nodeId:this.nodeId,adapterType:request.adapterType,message:"取回文件需要已配对的主控与执行节点"};
+    if (request.artifact?.collect && (!receiver || !this.hasAuthenticatedUplink() || !this.journal))
+      return {dispatched:false,nodeId:this.nodeId,adapterType:request.adapterType,message:"取回文件需要已关联设备凭证与执行节点"};
     if (this.updateHeld) return {dispatched:false,nodeId:this.nodeId,adapterType:request.adapterType,message:"Kivo 正在更新，请稍后派发"};
     this.launching++;
     try { return await this.dispatchChecked(request,cloudDecision,receiver); }
@@ -1103,18 +1205,139 @@ export class KivoLocalDaemon {
   }
 
   private syncToCloud(): void {
-    if (!this.cloudWs || this.cloudWs.readyState !== WebSocket.OPEN) return;
     const node = this.getNodeSnapshot();
-    const msg: WireMessage = {
+    const payload = JSON.stringify({
       type: "state_sync",
       nodeId: this.nodeId,
+      displayName: this.displayName,
       lastSeq: this.seq,
       adapters: node.adapters,
       sessions: node.sessions,
       pendingApprovals: node.pendingApprovals,
       cuaActive: node.cuaActive,
-    };
-    this.cloudWs.send(JSON.stringify(msg));
+    } satisfies WireMessage);
+    if (this.cloudWs && this.cloudWs.readyState === WebSocket.OPEN) {
+      this.cloudWs.send(payload);
+    }
+    for (const rt of this.peerRuntimes.values()) {
+      if (rt.ws && rt.ws.readyState === WebSocket.OPEN) {
+        rt.ws.send(payload);
+      }
+    }
+  }
+
+  private async persistNodeConfig(): Promise<void> {
+    if (!this.nodeConfigFilePath) return;
+    try {
+      await fsp.mkdir(path.dirname(this.nodeConfigFilePath), { recursive: true });
+      const payload: PersistedNodeConfig = {
+        cloudUrl: this.cloudUrl,
+        cloudToken: this.cloudToken,
+        displayName: this.displayName,
+        ...(this.peerUplinks.size > 0 ? { peers: [...this.peerUplinks.values()] } : {}),
+      };
+      const tmp = `${this.nodeConfigFilePath}.${crypto.randomUUID()}.tmp`;
+      await fsp.writeFile(tmp, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+      await fsp.rename(tmp, this.nodeConfigFilePath);
+    } catch {
+      /* ignore write failure */
+    }
+  }
+
+  async renameNode(nextName: string): Promise<{ nodeId: string; displayName: string }> {
+    const clean = String(nextName ?? "").trim().slice(0, 48);
+    if (!clean) throw new Error("设备名称不能为空");
+    this.displayName = clean;
+    await this.persistNodeConfig();
+    this.broadcastSnapshot();
+    this.syncToCloud();
+    return { nodeId: this.nodeId, displayName: this.displayName };
+  }
+
+  getPeersStatus() {
+    return [...this.peerUplinks.values()].map((p) => {
+      const rt = this.peerRuntimes.get(p.peerId);
+      return {
+        peerId: p.peerId,
+        displayName: p.displayName,
+        urls: p.urls,
+        connected: Boolean(rt?.connected && rt.ws?.readyState === WebSocket.OPEN),
+        activeUrl: rt?.activeUrl,
+        revoked: Boolean(rt?.revoked),
+      };
+    });
+  }
+
+  async upsertPeerUplink(input: PeerUplinkConfig) {
+    const peerId = String(input.peerId ?? "").trim();
+    const token = String(input.token ?? "").trim();
+    const urls = [...new Set((input.urls ?? []).map(normalizeNodeWsUrl).filter(Boolean))];
+    if (!peerId || !token || urls.length === 0) {
+      throw new Error("缺少对等设备关联凭证或地址");
+    }
+    const existing = this.peerUplinks.get(peerId);
+    const rt = this.peerRuntimes.get(peerId);
+    const tokenChanged = Boolean(existing && existing.token !== token);
+    this.peerUplinks.set(peerId, {
+      peerId,
+      displayName: input.displayName?.trim() || existing?.displayName,
+      urls,
+      token,
+    });
+    await this.persistNodeConfig();
+
+    const activeStillValid =
+      !tokenChanged &&
+      rt?.connected &&
+      rt.ws?.readyState === WebSocket.OPEN &&
+      Boolean(rt.activeUrl && urls.includes(rt.activeUrl));
+
+    if (!activeStillValid) {
+      this.closePeerRuntime(peerId);
+      if (!this.stopped) {
+        this.connectPeerUplink(peerId, 0, 1000);
+      }
+    }
+    this.broadcastSnapshot();
+    return this.getPeersStatus().find((p) => p.peerId === peerId)!;
+  }
+
+  async removePeerUplink(peerId: string): Promise<boolean> {
+    const clean = String(peerId ?? "").trim();
+    const existed = this.peerUplinks.delete(clean);
+    this.closePeerRuntime(clean);
+    this.peerRuntimes.delete(clean);
+    if (existed) {
+      await this.persistNodeConfig();
+      this.broadcastSnapshot();
+    }
+    return existed;
+  }
+
+  private closePeerRuntime(peerId: string): void {
+    const rt = this.peerRuntimes.get(peerId);
+    if (!rt) return;
+    if (rt.reconnectTimer) {
+      clearTimeout(rt.reconnectTimer);
+      rt.reconnectTimer = undefined;
+    }
+    if (rt.heartbeatTimer) {
+      clearInterval(rt.heartbeatTimer);
+      rt.heartbeatTimer = undefined;
+    }
+    const oldWs = rt.ws;
+    rt.ws = undefined;
+    rt.connected = false;
+    rt.activeUrl = undefined;
+    if (oldWs) {
+      try {
+        oldWs.removeAllListeners();
+        oldWs.on("error", () => {});
+        oldWs.close();
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   getUplinkStatus() {
@@ -1124,34 +1347,35 @@ export class KivoLocalDaemon {
       cloudUrl: this.cloudUrl ?? "",
       hasToken: Boolean(this.cloudToken),
       cloudConnected: this.cloudConnected,
+      peers: this.getPeersStatus(),
     };
   }
 
   async updateUplink(patch: { cloudUrl?: string; cloudToken?: string; displayName?: string; clearToken?: boolean }) {
-    if (patch.cloudUrl!==undefined || patch.clearToken || patch.cloudToken!==undefined) {
-      this.generation++;
-      this.collectionEpoch=crypto.randomUUID();
-      this.grants.clear();
-      for(const key of this.renewals.keys()){
-        const a=this.pendingApprovals.get(key);
-        if(a)a.status="expired";
+    const changingConnection =
+      patch.cloudUrl !== undefined || Boolean(patch.clearToken) || patch.cloudToken !== undefined;
+    if (!changingConnection) {
+      if (patch.displayName !== undefined && patch.displayName.trim()) {
+        await this.renameNode(patch.displayName);
       }
-      this.renewals.clear();
+      return this.getUplinkStatus();
     }
+
+    this.generation++;
+    this.collectionEpoch=crypto.randomUUID();
+    this.grants.clear();
+    for(const key of this.renewals.keys()){
+      const a=this.pendingApprovals.get(key);
+      if(a)a.status="expired";
+    }
+    this.renewals.clear();
+
     if (patch.displayName !== undefined && patch.displayName.trim()) {
-      this.displayName = patch.displayName.trim();
+      this.displayName = patch.displayName.trim().slice(0, 48);
     }
     if (patch.cloudUrl !== undefined) {
-      let nextUrl = patch.cloudUrl.trim();
-      if (nextUrl) {
-        if (/^https?:\/\//i.test(nextUrl)) {
-          nextUrl = nextUrl.replace(/^http/i, "ws").replace(/\/+$/, "");
-          if (!nextUrl.endsWith("/ws/node")) nextUrl += "/ws/node";
-        }
-        this.cloudUrl = nextUrl;
-      } else {
-        this.cloudUrl = undefined;
-      }
+      const nextUrl = patch.cloudUrl.trim();
+      this.cloudUrl = nextUrl ? normalizeNodeWsUrl(nextUrl) : undefined;
     }
     if (patch.clearToken) {
       this.cloudToken = undefined;
@@ -1159,19 +1383,7 @@ export class KivoLocalDaemon {
       this.cloudToken = patch.cloudToken.trim();
     }
 
-    if (this.nodeConfigFilePath) {
-      try {
-        await fsp.mkdir(path.dirname(this.nodeConfigFilePath), { recursive: true });
-        const payload: PersistedNodeConfig = {
-          cloudUrl: this.cloudUrl,
-          cloudToken: this.cloudToken,
-          displayName: this.displayName,
-        };
-        await fsp.writeFile(this.nodeConfigFilePath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
-      } catch {
-        /* ignore write failure */
-      }
-    }
+    await this.persistNodeConfig();
 
     if (this.cloudReconnectTimer) {
       clearTimeout(this.cloudReconnectTimer);
@@ -1278,87 +1490,134 @@ export class KivoLocalDaemon {
     this.localMeter=setTimeout(tick,0);
   }
 
-  private connectToCloud(backoffMs = 1500): void {
-    if (this.stopped || !this.cloudUrl) return;
-    const ws = new WebSocket(this.cloudUrl, { handshakeTimeout: 12000 });
+  private attachUplinkProtocol(
+    ws: WebSocket,
+    ctx: {
+      targetUrl: string;
+      token: string;
+      isPeer: boolean;
+      isCurrent: () => boolean;
+      onOpen: (startHeartbeat: () => NodeJS.Timeout) => void;
+      onClose: (code: number) => void;
+    },
+  ): void {
     let awaitingPong = false;
-    // History is independent of task polling. Only a negotiated, current connection can receive it.
-    const trustedHistory=!!this.cloudToken?.trim()||["localhost","127.0.0.1","[::1]"].includes(new URL(this.cloudUrl).hostname);
-    const supportsUsage=trustedHistory&&!!(this.adapters.get("codex")?.openUsageReader||this.adapters.get("antigravity")?.openUsageReader||this.adapters.get("claude-code")?.openUsageReader);
-    let readUsage:ReturnType<KivoLocalDaemon["openHistory"]>;
-    let seq=0,busy=false,retryAt=0,unconfirmed:{adapter:"codex"|"antigravity"|"claude-code";rows:UsageReading[]}|undefined;
-    let meter:ReturnType<typeof setInterval>|undefined;
-    const pump=async()=>{
-      if(!readUsage||busy||Date.now()<retryAt||ws.bufferedAmount>128*1024||ws!==this.cloudWs||ws.readyState!==WebSocket.OPEN)return;
-      busy=true;
-      try{
-        if(!unconfirmed){
-          unconfirmed=await readUsage();
-          if(!unconfirmed)return;
+    let trustedHost = false;
+    try {
+      trustedHost = ["localhost", "127.0.0.1", "[::1]"].includes(new URL(ctx.targetUrl).hostname);
+    } catch {
+      trustedHost = false;
+    }
+    const trustedHistory = Boolean(ctx.token.trim()) || trustedHost;
+    const supportsUsage =
+      trustedHistory &&
+      Boolean(
+        this.adapters.get("codex")?.openUsageReader ||
+          this.adapters.get("antigravity")?.openUsageReader ||
+          this.adapters.get("claude-code")?.openUsageReader,
+      );
+    let readUsage: ReturnType<KivoLocalDaemon["openHistory"]>;
+    let seq = 0,
+      busy = false,
+      retryAt = 0,
+      unconfirmed: { adapter: "codex" | "antigravity" | "claude-code"; rows: UsageReading[] } | undefined;
+    let meter: ReturnType<typeof setInterval> | undefined;
+    const pump = async () => {
+      if (
+        !readUsage ||
+        busy ||
+        Date.now() < retryAt ||
+        ws.bufferedAmount > 128 * 1024 ||
+        !ctx.isCurrent() ||
+        ws.readyState !== WebSocket.OPEN
+      )
+        return;
+      busy = true;
+      try {
+        if (!unconfirmed) {
+          unconfirmed = await readUsage();
+          if (!unconfirmed) return;
           seq++;
         }
-        if(ws!==this.cloudWs||ws.readyState!==WebSocket.OPEN)return;
-        retryAt=Date.now()+30000;
-        ws.send(JSON.stringify({type:"usage_history",seq,rows:unconfirmed.rows,adapter:unconfirmed.adapter} satisfies WireMessage));
-      }catch{/* Telemetry is optional and never affects dispatch. */}
-      finally{busy=false;}
+        if (!ctx.isCurrent() || ws.readyState !== WebSocket.OPEN) return;
+        retryAt = Date.now() + 30000;
+        ws.send(
+          JSON.stringify({
+            type: "usage_history",
+            seq,
+            rows: unconfirmed.rows,
+            adapter: unconfirmed.adapter,
+          } satisfies WireMessage),
+        );
+      } catch {
+        /* Telemetry is optional and never affects dispatch. */
+      } finally {
+        busy = false;
+      }
     };
-    ws.on("pong", () => { awaitingPong = false; });
-    this.cloudWs = ws;
+    ws.on("pong", () => {
+      awaitingPong = false;
+    });
 
     ws.on("open", () => {
-      this.cloudConnected = true;
+      if (!ctx.isCurrent()) return;
       const node = this.getNodeSnapshot();
       const { online: _omit, ...rest } = node;
       const hello: WireMessage = {
         type: "hello",
         usageProtocol: supportsUsage ? 1 : undefined,
-        collectionEpoch:this.collectionEpoch,collectionRenew:true,
-        token: this.cloudToken ?? "",
+        collectionEpoch: this.collectionEpoch,
+        collectionRenew: true,
+        token: ctx.token,
         node: rest,
         lastSeq: this.seq,
       };
       ws.send(JSON.stringify(hello));
+      ctx.onOpen(() =>
+        setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            if (awaitingPong) {
+              ws.terminate();
+              return;
+            }
+            awaitingPong = true;
+            ws.ping();
+            const snap = this.getNodeSnapshot();
+            const hb: WireMessage = {
+              type: "heartbeat",
+              nodeId: this.nodeId,
+              timestamp: new Date().toISOString(),
+              lastSeq: this.seq,
+              activeSessions: snap.sessions.filter((s) => s.state === "running" || s.state === "thinking").length,
+            };
+            ws.send(JSON.stringify(hb));
+          }
+        }, 12_000),
+      );
       this.broadcastSnapshot();
-
-      this.cloudHeartbeatTimer = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          if (awaitingPong) { ws.terminate(); return; }
-          awaitingPong = true;
-          ws.ping();
-          const snap = this.getNodeSnapshot();
-          const hb: WireMessage = {
-            type: "heartbeat",
-            nodeId: this.nodeId,
-            timestamp: new Date().toISOString(),
-            lastSeq: this.seq,
-            activeSessions: snap.sessions.filter((s) => s.state === "running" || s.state === "thinking")
-              .length,
-          };
-          ws.send(JSON.stringify(hb));
-        }
-      }, 12_000);
     });
 
     ws.on("message", async (raw) => {
       try {
         const msg = JSON.parse(raw.toString("utf8")) as WireMessage;
-        if (this.cloudWs!==ws) return;
-        if(msg.type==="usage_ready"&&!readUsage&&supportsUsage){
-          readUsage=this.openHistory(msg.antigravity===true, msg.claude===true);
-          if(!readUsage)return;
-          meter=setInterval(()=>void pump(),1000);
+        if (!ctx.isCurrent()) return;
+        if (msg.type === "usage_ready" && !readUsage && supportsUsage) {
+          readUsage = this.openHistory(msg.antigravity === true, msg.claude === true);
+          if (!readUsage) return;
+          meter = setInterval(() => void pump(), 1000);
           void pump();
-        }else if(msg.type==="usage_ack"&&unconfirmed&&msg.seq===seq){
-          unconfirmed=undefined;retryAt=0;
-          // Continue the bounded history backfill promptly. The interval remains
-          // as a safety net, while ACK-driven pumping avoids one second per batch.
-          setTimeout(()=>void pump(),100).unref();
-        }else if (msg.type === "dispatch_task") {
-          let receiver:Receiver|undefined;
+        } else if (msg.type === "usage_ack" && unconfirmed && msg.seq === seq) {
+          unconfirmed = undefined;
+          retryAt = 0;
+          setTimeout(() => void pump(), 100).unref();
+        } else if (msg.type === "dispatch_task") {
+          let receiver: Receiver | undefined;
           if (msg.request.artifact?.collect && msg.receiver) {
-            try { receiver = {seal:fileRecipient(msg.receiver), generation:this.generation}; }
-            catch { /* A malformed recipient must not create a grant. */ }
+            try {
+              receiver = { seal: fileRecipient(msg.receiver), generation: this.generation };
+            } catch {
+              /* A malformed recipient must not create a grant. */
+            }
           }
           const result = await this.dispatchTask(msg.request, msg.cloudDecision, receiver);
           const reply: WireMessage = { type: "dispatch_result", taskId: msg.taskId, result };
@@ -1372,154 +1631,251 @@ export class KivoLocalDaemon {
         } else if (msg.type === "rpc_request") {
           let reply: WireMessage;
           try {
-            if (msg.method.startsWith("cua_") && !["cua_stop","cua_revoke","cua_runs"].includes(msg.method)) {
+            if (msg.method.startsWith("cua_") && !["cua_stop", "cua_revoke", "cua_runs"].includes(msg.method)) {
               if (this.updateHeld || this.stopped) throw Error("正在更新或停止，暂不可执行桌面操作");
-              if ((msg.method==="cua_capture" || msg.method==="cua_patch_hash" || msg.method==="cua_relocate") && !msg.params.cua?.runId) throw Error("CUA_NOT_AUTHORIZED");
+              if (
+                (msg.method === "cua_capture" || msg.method === "cua_patch_hash" || msg.method === "cua_relocate") &&
+                !msg.params.cua?.runId
+              )
+                throw Error("CUA_NOT_AUTHORIZED");
             }
             const result =
-              msg.method === "existing_files" ? await (async()=>{
-                if(ws!==this.cloudWs||!this.fileSource||this.updateHeld||this.stopped||!this.cloudToken)throw Error("CHANNEL");
-                try{return await this.fileSource.receive(this.nodeId,msg.params.packet)}catch{throw Error("CHANNEL")}
-              })()
-              : msg.method === "renew_file"  ? this.requestRenewal(msg.params)
-              : msg.method === "collect_file" ? await this.collectFile(msg.params.attemptId)
-              : msg.method === "dispatch_receipt" && msg.params.attemptId && msg.params.adapterType
-                ? { attemptId:msg.params.attemptId, receipt:this.lookupDispatch(msg.params.attemptId,msg.params.adapterType) }
-              : msg.method === "stop_worker"
-                ? await this.stopWorker(msg.params)
-                : msg.method === "cua_windows"
-                ? await this.cua.listWindows()
-              : msg.method === "cua_inspect"
-                ? await this.cua.inspectWindow(
-                    String(msg.params.cua?.hwnd ?? ""),
-                    Number(msg.params.cua?.pid ?? 0),
-                    Number(msg.params.cua?.maxNodes ?? 200),
-                  )
-              : msg.method === "cua_capture"
-                ? await this.cua.captureWindow(
-                    String(msg.params.cua?.hwnd ?? ""),
-                    Number(msg.params.cua?.pid ?? 0),
-                    {
-                      runId: typeof msg.params.cua?.runId === "string" ? msg.params.cua.runId : undefined,
-                      maxNodes: Number(msg.params.cua?.maxNodes ?? 160),
-                      maxWidth: Number(msg.params.cua?.maxWidth ?? 1280),
-                      annotateSom: msg.params.cua?.annotateSom !== false,
-                      format: msg.params.cua?.format === "jpeg" ? "jpeg" : "png",
-                      ...(msg.params.cua?.includeDirtyRoi === true ? { includeDirtyRoi: true } : {}),
-                      ...(typeof msg.params.cua?.drawGrid === "boolean" ? { drawGrid: msg.params.cua.drawGrid } : {}),
-                      ...(msg.params.cua?.zoomRect && typeof msg.params.cua.zoomRect === "object"
-                        ? { zoomRect: msg.params.cua.zoomRect as { rx: number; ry: number; rw: number; rh: number } }
-                        : {}),
-                    },
-                  )
-              : msg.method === "cua_runs"
-                ? this.cua.listRuns()
-              : msg.method === "cua_begin_auto"
+              msg.method === "existing_files"
                 ? await (async () => {
-                    const evalRes = evaluatePolicy(this.policy, {
-                      nodeId: this.nodeId,
-                      adapterType: "cua",
-                      actionClass: "desktop_cua",
-                      command: String(msg.params.cua?.goal ?? ""),
-                    });
-                    if (evalRes.decision === "deny") throw Error(`CUA denied by local policy: ${evalRes.reason}`);
-                    return this.cua.beginAutonomousRun({
-                      requireStartApproval: true,
-                      hwnd: String(msg.params.cua?.hwnd ?? ""),
-                      pid: Number(msg.params.cua?.pid ?? 0),
-                      goal: String(msg.params.cua?.goal ?? "桌面操作"),
-                      maxSteps: Number(msg.params.cua?.maxSteps ?? 14),
-                      ttlSec: Number(msg.params.cua?.ttlSec ?? 240),
-                    });
-                  })()
-              : msg.method === "cua_step"
-                ? await this.cua.executeAutonomousStep(
-                    String(msg.params.cua?.runId ?? ""),
-                    (msg.params.cua?.step ?? {}) as unknown as import("@kivo/protocol").CuaActionStep,
-                    {
-                      requireSnapshot: true,
-                      autoCommit: msg.params.cua?.autoCommit === true && this.isTurboPolicy() && evaluatePolicy(this.policy, {
-                        nodeId:this.nodeId, adapterType:"cua", actionClass:"desktop_cua", command:"桌面操作",
-                      }).decision === "allow",
-                    },
-                  )
-              : msg.method === "cua_batch"
-                ? await this.cua.executeAutonomousBatch(
-                    String(msg.params.cua?.runId ?? ""),
-                    (Array.isArray(msg.params.cua?.steps) ? msg.params.cua?.steps : []) as unknown as import("@kivo/protocol").CuaActionStep[],
-                    {
-                      requireSnapshot: true,
-                      autoCommit: msg.params.cua?.autoCommit === true && this.isTurboPolicy() && evaluatePolicy(this.policy, {
-                        nodeId:this.nodeId, adapterType:"cua", actionClass:"desktop_cua", command:"桌面操作",
-                      }).decision === "allow",
-                    },
-                  )
-              : msg.method === "cua_patch_hash"
-                ? await this.cua.computeVisualAnchor(
-                    String(msg.params.cua?.runId ?? ""),
-                    String(msg.params.cua?.hwnd ?? ""),
-                    Number(msg.params.cua?.rx ?? 500),
-                    Number(msg.params.cua?.ry ?? 500),
-                    typeof msg.params.cua?.halfSize === "number" ? msg.params.cua.halfSize : 32,
-                  )
-              : msg.method === "cua_relocate"
-                ? await this.cua.relocateVisualAnchor(
-                    String(msg.params.cua?.runId ?? ""),
-                    String(msg.params.cua?.hwnd ?? ""),
-                    Number(msg.params.cua?.rx ?? 500),
-                    Number(msg.params.cua?.ry ?? 500),
-                    {
-                      patchHash64: typeof msg.params.cua?.patchHash64 === "string" ? msg.params.cua.patchHash64 : undefined,
-                      patchDescriptor: typeof msg.params.cua?.patchDescriptor === "string" ? msg.params.cua.patchDescriptor : undefined,
-                      maxHamming: typeof msg.params.cua?.maxHamming === "number" ? msg.params.cua.maxHamming : undefined,
-                      minScore: typeof msg.params.cua?.minScore === "number" ? msg.params.cua.minScore : undefined,
-                      minMargin: typeof msg.params.cua?.minMargin === "number" ? msg.params.cua.minMargin : undefined,
-                    },
-                  )
-              : msg.method === "cua_finish_auto"
-                ? this.cua.completeAutonomousRun(
-                    String(msg.params.cua?.runId ?? ""),
-                    typeof msg.params.cua?.summary === "string" ? msg.params.cua.summary : undefined,
-                    Boolean(msg.params.cua?.failed),
-                  )
-              : msg.method === "cua_start"
-                ? await (async () => {
-                    const evalRes = evaluatePolicy(this.policy, {
-                      nodeId: this.nodeId,
-                      adapterType: "cua",
-                      actionClass: "desktop_cua",
-                      command: String(msg.params.cua?.draftText ?? msg.params.cua?.workflowTitle ?? ""),
-                    });
-                    if (evalRes.decision === "deny") throw Error(`CUA denied by local policy: ${evalRes.reason}`);
-                    const rawInput = (msg.params.cua ?? {}) as unknown as StartCuaRunInput;
-                    return this.cua.startRun({
-                      ...rawInput,
-                      requireStartApproval: evalRes.decision === "require_approval" || !!rawInput.requireStartApproval,
-                      autoCommit: evalRes.decision === "allow" && this.isTurboPolicy() && rawInput.autoCommit === true,
-                    });
-                  })()
-              : msg.method === "cua_approve"
-                ? await this.approveCua(String(msg.params.cua?.runId ?? ""), msg.params.cua?.allow === true, msg.params.cua?.approvalId)
-              : msg.method === "cua_stop"
-                ? this.cua.stopRun(String(msg.params.cua?.runId ?? ""), String(msg.params.cua?.reason ?? "云端急停"))
-              : msg.method === "cua_revoke"
-                ? { stopped: this.cua.emergencyStopAll(String(msg.params.cua?.reason ?? "全局一键急停")) }
-              : msg.method === "sync_policy_mode"
-                ? await (async () => {
-                    if (ws !== this.cloudWs) throw Error("POLICY_SYNC_DENIED");
-                    const nextMode = msg.params.policyMode;
-                    if (nextMode !== "strict" && nextMode !== "smart" && nextMode !== "turbo") {
-                      throw Error("INVALID_POLICY_MODE");
+                    if (!ctx.isCurrent() || !this.fileSource || this.updateHeld || this.stopped || !ctx.token)
+                      throw Error("CHANNEL");
+                    try {
+                      return await this.fileSource.receive(this.nodeId, msg.params.packet, {
+                        cloudUrl: ctx.targetUrl,
+                        cloudToken: ctx.token,
+                        isPeer: ctx.isPeer,
+                      });
+                    } catch {
+                      throw Error("CHANNEL");
                     }
-                    const confirmed = nextMode === "turbo" && msg.params.confirmTurbo === true;
-                    const updated = await this.updatePolicy({ mode: nextMode }, confirmed);
-                    return { ok: true, mode: updated.mode };
                   })()
-              : msg.method === "list_dirs"
-                ? await this.listDirectories(msg.params.dirPath)
-                : msg.method === "quota"
-                  ? await this.getQuota(msg.params.adapterType ?? "")
-                  : await this.getSessionDetail(msg.params.adapterType ?? "", msg.params.sessionId ?? "");
+                : msg.method === "renew_file"
+                  ? this.requestRenewal(msg.params)
+                  : msg.method === "collect_file"
+                    ? await this.collectFile(msg.params.attemptId)
+                    : msg.method === "dispatch_receipt" && msg.params.attemptId && msg.params.adapterType
+                      ? {
+                          attemptId: msg.params.attemptId,
+                          receipt: this.lookupDispatch(msg.params.attemptId, msg.params.adapterType),
+                        }
+                      : msg.method === "stop_worker"
+                        ? await this.stopWorker(msg.params)
+                        : msg.method === "cua_windows"
+                          ? await this.cua.listWindows()
+                          : msg.method === "cua_inspect"
+                            ? await this.cua.inspectWindow(
+                                String(msg.params.cua?.hwnd ?? ""),
+                                Number(msg.params.cua?.pid ?? 0),
+                                Number(msg.params.cua?.maxNodes ?? 200),
+                              )
+                            : msg.method === "cua_capture"
+                              ? await this.cua.captureWindow(
+                                  String(msg.params.cua?.hwnd ?? ""),
+                                  Number(msg.params.cua?.pid ?? 0),
+                                  {
+                                    runId: typeof msg.params.cua?.runId === "string" ? msg.params.cua.runId : undefined,
+                                    maxNodes: Number(msg.params.cua?.maxNodes ?? 160),
+                                    maxWidth: Number(msg.params.cua?.maxWidth ?? 1280),
+                                    annotateSom: msg.params.cua?.annotateSom !== false,
+                                    format: msg.params.cua?.format === "jpeg" ? "jpeg" : "png",
+                                    ...(msg.params.cua?.includeDirtyRoi === true ? { includeDirtyRoi: true } : {}),
+                                    ...(typeof msg.params.cua?.drawGrid === "boolean"
+                                      ? { drawGrid: msg.params.cua.drawGrid }
+                                      : {}),
+                                    ...(msg.params.cua?.zoomRect && typeof msg.params.cua.zoomRect === "object"
+                                      ? {
+                                          zoomRect: msg.params.cua.zoomRect as {
+                                            rx: number;
+                                            ry: number;
+                                            rw: number;
+                                            rh: number;
+                                          },
+                                        }
+                                      : {}),
+                                  },
+                                )
+                              : msg.method === "cua_runs"
+                                ? this.cua.listRuns()
+                                : msg.method === "cua_begin_auto"
+                                  ? await (async () => {
+                                      const evalRes = evaluatePolicy(this.policy, {
+                                        nodeId: this.nodeId,
+                                        adapterType: "cua",
+                                        actionClass: "desktop_cua",
+                                        command: String(msg.params.cua?.goal ?? ""),
+                                      });
+                                      if (evalRes.decision === "deny")
+                                        throw Error(`CUA denied by local policy: ${evalRes.reason}`);
+                                      return this.cua.beginAutonomousRun({
+                                        requireStartApproval: true,
+                                        hwnd: String(msg.params.cua?.hwnd ?? ""),
+                                        pid: Number(msg.params.cua?.pid ?? 0),
+                                        goal: String(msg.params.cua?.goal ?? "桌面操作"),
+                                        maxSteps: Number(msg.params.cua?.maxSteps ?? 14),
+                                        ttlSec: Number(msg.params.cua?.ttlSec ?? 240),
+                                      });
+                                    })()
+                                  : msg.method === "cua_step"
+                                    ? await this.cua.executeAutonomousStep(
+                                        String(msg.params.cua?.runId ?? ""),
+                                        (msg.params.cua?.step ?? {}) as unknown as import("@kivo/protocol").CuaActionStep,
+                                        {
+                                          requireSnapshot: true,
+                                          autoCommit:
+                                            msg.params.cua?.autoCommit === true &&
+                                            this.isTurboPolicy() &&
+                                            evaluatePolicy(this.policy, {
+                                              nodeId: this.nodeId,
+                                              adapterType: "cua",
+                                              actionClass: "desktop_cua",
+                                              command: "桌面操作",
+                                            }).decision === "allow",
+                                        },
+                                      )
+                                    : msg.method === "cua_batch"
+                                      ? await this.cua.executeAutonomousBatch(
+                                          String(msg.params.cua?.runId ?? ""),
+                                          (Array.isArray(msg.params.cua?.steps)
+                                            ? msg.params.cua?.steps
+                                            : []) as unknown as import("@kivo/protocol").CuaActionStep[],
+                                          {
+                                            requireSnapshot: true,
+                                            autoCommit:
+                                              msg.params.cua?.autoCommit === true &&
+                                              this.isTurboPolicy() &&
+                                              evaluatePolicy(this.policy, {
+                                                nodeId: this.nodeId,
+                                                adapterType: "cua",
+                                                actionClass: "desktop_cua",
+                                                command: "桌面操作",
+                                              }).decision === "allow",
+                                          },
+                                        )
+                                      : msg.method === "cua_patch_hash"
+                                        ? await this.cua.computeVisualAnchor(
+                                            String(msg.params.cua?.runId ?? ""),
+                                            String(msg.params.cua?.hwnd ?? ""),
+                                            Number(msg.params.cua?.rx ?? 500),
+                                            Number(msg.params.cua?.ry ?? 500),
+                                            typeof msg.params.cua?.halfSize === "number" ? msg.params.cua.halfSize : 32,
+                                          )
+                                        : msg.method === "cua_relocate"
+                                          ? await this.cua.relocateVisualAnchor(
+                                              String(msg.params.cua?.runId ?? ""),
+                                              String(msg.params.cua?.hwnd ?? ""),
+                                              Number(msg.params.cua?.rx ?? 500),
+                                              Number(msg.params.cua?.ry ?? 500),
+                                              {
+                                                patchHash64:
+                                                  typeof msg.params.cua?.patchHash64 === "string"
+                                                    ? msg.params.cua.patchHash64
+                                                    : undefined,
+                                                patchDescriptor:
+                                                  typeof msg.params.cua?.patchDescriptor === "string"
+                                                    ? msg.params.cua.patchDescriptor
+                                                    : undefined,
+                                                maxHamming:
+                                                  typeof msg.params.cua?.maxHamming === "number"
+                                                    ? msg.params.cua.maxHamming
+                                                    : undefined,
+                                                minScore:
+                                                  typeof msg.params.cua?.minScore === "number"
+                                                    ? msg.params.cua.minScore
+                                                    : undefined,
+                                                minMargin:
+                                                  typeof msg.params.cua?.minMargin === "number"
+                                                    ? msg.params.cua.minMargin
+                                                    : undefined,
+                                              },
+                                            )
+                                          : msg.method === "cua_finish_auto"
+                                            ? this.cua.completeAutonomousRun(
+                                                String(msg.params.cua?.runId ?? ""),
+                                                typeof msg.params.cua?.summary === "string"
+                                                  ? msg.params.cua.summary
+                                                  : undefined,
+                                                Boolean(msg.params.cua?.failed),
+                                              )
+                                            : msg.method === "cua_start"
+                                              ? await (async () => {
+                                                  const evalRes = evaluatePolicy(this.policy, {
+                                                    nodeId: this.nodeId,
+                                                    adapterType: "cua",
+                                                    actionClass: "desktop_cua",
+                                                    command: String(
+                                                      msg.params.cua?.draftText ?? msg.params.cua?.workflowTitle ?? "",
+                                                    ),
+                                                  });
+                                                  if (evalRes.decision === "deny")
+                                                    throw Error(`CUA denied by local policy: ${evalRes.reason}`);
+                                                  const rawInput = (msg.params.cua ?? {}) as unknown as StartCuaRunInput;
+                                                  return this.cua.startRun({
+                                                    ...rawInput,
+                                                    requireStartApproval:
+                                                      evalRes.decision === "require_approval" ||
+                                                      !!rawInput.requireStartApproval,
+                                                    autoCommit:
+                                                      evalRes.decision === "allow" &&
+                                                      this.isTurboPolicy() &&
+                                                      rawInput.autoCommit === true,
+                                                  });
+                                                })()
+                                              : msg.method === "cua_approve"
+                                                ? await this.approveCua(
+                                                    String(msg.params.cua?.runId ?? ""),
+                                                    msg.params.cua?.allow === true,
+                                                    msg.params.cua?.approvalId,
+                                                  )
+                                                : msg.method === "cua_stop"
+                                                  ? this.cua.stopRun(
+                                                      String(msg.params.cua?.runId ?? ""),
+                                                      String(msg.params.cua?.reason ?? "远程急停"),
+                                                    )
+                                                  : msg.method === "cua_revoke"
+                                                    ? {
+                                                        stopped: this.cua.emergencyStopAll(
+                                                          String(msg.params.cua?.reason ?? "全局一键急停"),
+                                                        ),
+                                                      }
+                                                    : msg.method === "sync_policy_mode"
+                                                      ? await (async () => {
+                                                          if (!ctx.isCurrent() || (ctx.isPeer && !ctx.token))
+                                                            throw Error("POLICY_SYNC_DENIED");
+                                                          const nextMode = msg.params.policyMode;
+                                                          if (
+                                                            nextMode !== "strict" &&
+                                                            nextMode !== "smart" &&
+                                                            nextMode !== "turbo"
+                                                          ) {
+                                                            throw Error("INVALID_POLICY_MODE");
+                                                          }
+                                                          const confirmed =
+                                                            nextMode === "turbo" && msg.params.confirmTurbo === true;
+                                                          const updated = await this.updatePolicy(
+                                                            { mode: nextMode },
+                                                            confirmed,
+                                                          );
+                                                          return { ok: true, mode: updated.mode };
+                                                        })()
+                                                      : msg.method === "rename_node"
+                                                        ? await (async () => {
+                                                            if (!ctx.isCurrent() || (ctx.isPeer && !ctx.token))
+                                                              throw Error("RENAME_DENIED");
+                                                            return this.renameNode(String(msg.params.displayName ?? ""));
+                                                          })()
+                                                        : msg.method === "list_dirs"
+                                                          ? await this.listDirectories(msg.params.dirPath)
+                                                          : msg.method === "quota"
+                                                            ? await this.getQuota(msg.params.adapterType ?? "")
+                                                            : await this.getSessionDetail(
+                                                                msg.params.adapterType ?? "",
+                                                                msg.params.sessionId ?? "",
+                                                              );
             reply = { type: "rpc_response", requestId: msg.requestId, result };
           } catch (err) {
             reply = {
@@ -1537,20 +1893,95 @@ export class KivoLocalDaemon {
 
     ws.on("close", (code) => {
       clearInterval(meter);
-      if (this.cloudWs !== ws) return;
-      this.cloudConnected = false;
-      // R30/v0.8.0 safety invariant: disconnect stops active CUA immediately; reconnect never auto-resumes!
-      this.cua.emergencyStopAll("与主控连接断开，已自动停止桌面操控");
-      if (this.cloudHeartbeatTimer) clearInterval(this.cloudHeartbeatTimer);
-      this.broadcastSnapshot();
-      if (!this.stopped && code !== 4002) {
-        const nextBackoff = Math.min(backoffMs * 1.6, 30_000);
-        this.cloudReconnectTimer = setTimeout(() => this.connectToCloud(nextBackoff), backoffMs);
-      }
+      ctx.onClose(code);
     });
 
     ws.on("error", () => {
       // Close event handles reconnect
+    });
+  }
+
+  private connectToCloud(backoffMs = 1500): void {
+    if (this.stopped || !this.cloudUrl) return;
+    const targetUrl = this.cloudUrl;
+    const ws = new WebSocket(targetUrl, { handshakeTimeout: 12000 });
+    this.cloudWs = ws;
+    this.attachUplinkProtocol(ws, {
+      targetUrl,
+      token: this.cloudToken ?? "",
+      isPeer: false,
+      isCurrent: () => this.cloudWs === ws,
+      onOpen: (startHeartbeat) => {
+        this.cloudConnected = true;
+        this.cloudHeartbeatTimer = startHeartbeat();
+      },
+      onClose: (code) => {
+        if (this.cloudWs !== ws) return;
+        this.cloudConnected = false;
+        // R30/v0.8.0 safety invariant: disconnect stops active CUA immediately; reconnect never auto-resumes!
+        this.cua.emergencyStopAll("与控制面连接断开，已自动停止桌面操控");
+        if (this.cloudHeartbeatTimer) clearInterval(this.cloudHeartbeatTimer);
+        this.broadcastSnapshot();
+        if (!this.stopped && code !== 4002) {
+          const nextBackoff = Math.min(backoffMs * 1.6, 30_000);
+          this.cloudReconnectTimer = setTimeout(() => this.connectToCloud(nextBackoff), backoffMs);
+        }
+      },
+    });
+  }
+
+  private connectPeerUplink(peerId: string, urlIdx = 0, backoffMs = 1500): void {
+    if (this.stopped) return;
+    const peer = this.peerUplinks.get(peerId);
+    if (!peer || peer.urls.length === 0 || !peer.token) return;
+    const idx = urlIdx % peer.urls.length;
+    const targetUrl = peer.urls[idx];
+    const rt: PeerUplinkRuntime = this.peerRuntimes.get(peerId) ?? { connected: false };
+    this.peerRuntimes.set(peerId, rt);
+    if (rt.reconnectTimer) {
+      clearTimeout(rt.reconnectTimer);
+      rt.reconnectTimer = undefined;
+    }
+    const ws = new WebSocket(targetUrl, { handshakeTimeout: 8000 });
+    rt.ws = ws;
+    rt.revoked = false;
+
+    this.attachUplinkProtocol(ws, {
+      targetUrl,
+      token: peer.token,
+      isPeer: true,
+      isCurrent: () => this.peerRuntimes.get(peerId)?.ws === ws,
+      onOpen: (startHeartbeat) => {
+        rt.connected = true;
+        rt.activeUrl = targetUrl;
+        rt.heartbeatTimer = startHeartbeat();
+      },
+      onClose: (code) => {
+        if (this.peerRuntimes.get(peerId)?.ws !== ws) return;
+        const wasConnected = rt.connected;
+        rt.connected = false;
+        rt.activeUrl = undefined;
+        if (rt.heartbeatTimer) {
+          clearInterval(rt.heartbeatTimer);
+          rt.heartbeatTimer = undefined;
+        }
+        if (this.cua.hasActiveRun()) {
+          this.cua.emergencyStopAll("与关联设备连接断开，已自动停止桌面操控");
+        }
+        this.broadcastSnapshot();
+        if (code === 4003) {
+          rt.revoked = true;
+          return;
+        }
+        if (!this.stopped && code !== 4002 && this.peerUplinks.has(peerId)) {
+          const currentPeer = this.peerUplinks.get(peerId)!;
+          const nextIdx = (idx + 1) % currentPeer.urls.length;
+          // Try alternate URLs (e.g. Tailscale after LAN fails) quickly before applying full backoff
+          const delay = wasConnected ? 1500 : nextIdx !== 0 ? 400 : backoffMs;
+          const nextBackoff = wasConnected ? 1500 : nextIdx === 0 ? Math.min(backoffMs * 1.6, 25_000) : backoffMs;
+          rt.reconnectTimer = setTimeout(() => this.connectPeerUplink(peerId, nextIdx, nextBackoff), delay);
+        }
+      },
     });
   }
 
@@ -1675,6 +2106,44 @@ export class KivoLocalDaemon {
           const updated = await this.updateUplink(body);
           sendJson(res, 200, { ok: true, ...updated });
           return;
+        }
+
+        if (req.method === "PUT" && url.pathname === "/api/node/name") {
+          const body = (await readJsonBody(req)) as { displayName?: string };
+          if (!body.displayName?.trim()) {
+            sendJson(res, 400, { ok: false, error: "设备名称不能为空" });
+            return;
+          }
+          const updated = await this.renameNode(body.displayName);
+          sendJson(res, 200, { ok: true, ...updated });
+          return;
+        }
+
+        if (url.pathname === "/api/peers" || url.pathname.startsWith("/api/peers/")) {
+          if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "")) {
+            sendJson(res, 403, { ok: false, error: "仅限本机管理对等关联" });
+            return;
+          }
+          if (req.method === "GET" && url.pathname === "/api/peers") {
+            sendJson(res, 200, { ok: true, nodeId: this.nodeId, displayName: this.displayName, peers: this.getPeersStatus() });
+            return;
+          }
+          if (req.method === "POST" && url.pathname === "/api/peers") {
+            const body = (await readJsonBody(req)) as PeerUplinkConfig;
+            try {
+              const peer = await this.upsertPeerUplink(body);
+              sendJson(res, 200, { ok: true, peer, peers: this.getPeersStatus() });
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : "配置对等关联失败" });
+            }
+            return;
+          }
+          const peerDelMatch = url.pathname.match(/^\/api\/peers\/([^/]+)$/);
+          if (req.method === "DELETE" && peerDelMatch) {
+            const removed = await this.removePeerUplink(decodeURIComponent(peerDelMatch[1]));
+            sendJson(res, 200, { ok: true, removed, peers: this.getPeersStatus() });
+            return;
+          }
         }
 
         if (req.method === "POST" && url.pathname === "/api/pair") {
@@ -1922,6 +2391,9 @@ export class KivoLocalDaemon {
     if (this.cloudUrl) {
       this.connectToCloud();
     }
+    for (const peerId of this.peerUplinks.keys()) {
+      this.connectPeerUplink(peerId, 0);
+    }
 
     return this.getAddress();
   }
@@ -1944,6 +2416,10 @@ export class KivoLocalDaemon {
     if (this.cloudHeartbeatTimer) clearInterval(this.cloudHeartbeatTimer);
     if (this.cloudReconnectTimer) clearTimeout(this.cloudReconnectTimer);
     this.cloudWs?.close();
+    for (const peerId of [...this.peerRuntimes.keys()]) {
+      this.closePeerRuntime(peerId);
+    }
+    this.peerRuntimes.clear();
     this.wss?.close();
     if (this.server) {
       await new Promise<void>((resolve) => this.server!.close(() => resolve()));

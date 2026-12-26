@@ -189,7 +189,7 @@ function SavedCopy({d,entry}:{d:Delivery;entry:NonNullable<ReturnType<typeof sav
     }
   }
   return <section className="fc-local" aria-label="已自动保存的文件">
-    <div className="fc-location"><FileCheck2 size={17}/><div><b>已自动保存到主控</b>
+    <div className="fc-location"><FileCheck2 size={17}/><div><b>已自动保存到本机</b>
       <small title={"下载 / Kivo / "+d.taskId}>下载 / Kivo / {d.taskId}</small></div></div>
     <div className="fc-local-actions">
       <button className="btn primary sm" disabled={state.pending} onClick={()=>void useCopy("open")}><ArrowUpRight size={14}/>打开文件</button>
@@ -216,7 +216,7 @@ export function FileTransfer({d}:{d:Delivery}){
     return <SavedCopy key={JSON.stringify([entry,settings.cloudUrl,settings.cloudToken])} d={d} entry={entry}/>;
   return <>
     {d.autoCollect && <div className="fc-saved" role="status" data-ok={d.autoSave==="saved"}>
-      <span>{d.autoSave==="saved"?"已自动保存到主控 · 下载 / Kivo":d.autoSaving?"正在自动取回并核验…":
+      <span>{d.autoSave==="saved"?"已自动保存到本机 · 下载 / Kivo":d.autoSaving?"正在自动取回并核验…":
         d.autoSave==="failed"?"自动保存失败，请手动取回":d.collectionReset||d.collectionUntil?"自动保存中断，请手动取回":"等待自动取回"}</span>
       {entry && local && desktop?.openSavedFolder &&
         <button className="btn sm" onClick={async()=>show(!await desktop?.openSavedFolder?.(d.taskId))}><FolderOpen size={14}/>打开文件夹</button>}

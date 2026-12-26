@@ -18,7 +18,11 @@
 
 ---
 
-## Highlights (v0.8.1)
+## Highlights (v0.8.2)
+
+- **De-Controllerized Symmetric Peer Mesh & DHCP Auto-Rediscovery (`v0.8.2`)**:
+  - **Zero Single-Point-of-Failure**: Every desktop instance runs on its own local control plane + multi-peer uplink pool — powering off or sleeping *any* machine leaves every other machine 100% online with zero degraded banners or blocked software updates.
+  - **Privacy-Preserving LAN UDP Auto-Discovery & Symmetric Sync**: Rolling `HMAC-SHA256` UDP beacons (leaking zero cleartext hostname or node ID on campus/dorm Wi-Fi) automatically rediscover paired peers after power-outage DHCP IP changes; permissions, prompt library, bi-temporal memory, inline custom device names, `AES-256-GCM` encrypted LLM/Realtime API keys, and symmetric file pulls (`Downloads/Kivo` on whichever machine initiates retrieval) converge bidirectionally across all associated PCs.
 
 - **Cloud Dual-Engine Full-Duplex Realtime Voice (`@kivo/voice`)**:
   - **Zero Heavy Local Models**: Native full-duplex WebSocket Realtime bridge (**Alibaba Bailian `Qwen3.8-Omni-Flash-Realtime`**, OpenAI Realtime, Gemini Live, or custom proxy) with automatic cloud-cascade fallback (SenseVoice/Whisper ASR + streaming LLM + Neural TTS).

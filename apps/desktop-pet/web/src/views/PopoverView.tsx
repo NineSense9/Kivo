@@ -121,7 +121,7 @@ export function PopoverView() {
 
             <div className="pop-foot">
               <span>{source === "demo" ? "演示数据" : source === "cloud" ? "对等协同" : source === "local" ? "本机模式" : "离线"}</span>
-              <span className="num">Alt+K · v0.8.3</span>
+              <span className="num">Alt+K · v0.8.4</span>
             </div>
           </>
         )}

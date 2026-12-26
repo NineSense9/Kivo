@@ -18,7 +18,12 @@
 
 ---
 
-## Highlights (v0.8.3)
+## Highlights (v0.8.4)
+
+- **Async Zero-Residue Coding Agent Probe (Dubias 89-Model Bank), Full Thinking-Token Ledger, Expanded MCP Sync & Unified `v2` GPU-Composited Robot Suite (`v0.8.4`)**:
+  - **Async Multi-Agent Capability & Model-Fingerprint Probe**: Non-blocking background probe jobs (`HTTP 202` + 2s live progress sync, immune to cross-device proxy timeouts) combining 3 deterministic anti-degradation coding challenges with the official MIT **`lmfpd-sdk`** 89-model Dubias numerical-preference detector; persists standalone redacted `schema: 3` detail records (`~/.kivo/probes/<probeId>.json`) **before** automatically cleaning temporary CLI probe sessions with crash-safe recovery.
+  - **Antigravity Protobuf `.db` Thinking-Token Reconciliation & Codex/DSH MCP Sync**: Reconciles `conversations/*.db` + WAL Protobuf `thinking_tokens` into the 30-day usage ledger (100% Gemini coverage + cold-start tail fast-fill), extends Skill Hub MCP sync & byte-identical rollback to **Codex `config.toml`** and **DeepSeek Harness `cordis.patch.yml`**, removes unused Hive UI, and enforces zero raw native OS confirm/alert/prompt dialogs repo-wide.
+  - **Unified `v2` Sleek Robot Suite (`-51%` to `-81%` 20-Bot CPU)**: Single-animation `steps()` horizontal sprite strips for Pixel & Subagent Office bots plus GPU-composited CSS box layers for Vector `v2` (`0%` per-frame layout, 3-zone automatic Agent theme-accent tinting, 3-frame state transitions, and full reduced-motion support) while preserving pure `v1` Kivo main character.
 
 - **Cross-Device Skill Hub & MCP Sync, Global Agent Rules & UI Precision Polish (`v0.8.3`)**:
   - **Skill Hub Batch Toolbar, Newest-First Conflict Resolution & Peer Bundle Sync**: Select-all / invert / unmanaged-only / Shift-range batch toolbar, 4-tier newest-version recommendation (`version > mtime > source tier`) with side-by-side `SKILL.md` diff modal, `"Updatable"` badges, HMAC-authenticated cross-device managed Skill bundle pull with `SHA-256` verification, and atomic **MCP Server cross-agent sync** (`Claude Code / Antigravity / Cursor / WorkBuddy`).

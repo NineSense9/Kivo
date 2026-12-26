@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -26,13 +27,469 @@ import { useKivo } from "../lib/store";
 import type { AgentGroup } from "../lib/aggregate";
 
 type ProbeMode = "full" | "capability" | "fingerprint";
-type ProbeEffort = "" | "low" | "medium" | "high" | "xhigh";
+type ProbeEffort = "" | "low" | "medium" | "high" | "xhigh" | "max";
 type ProbeAdapter = "codex" | "claude-code" | "antigravity";
+
+interface ProbeModelOption {
+  id: string;
+  label: string;
+  efforts?: string[];
+  hidden?: boolean;
+}
 
 interface CliCap {
   supported: boolean;
   executable?: string;
   reason?: string;
+  defaultModel?: string;
+  models?: ProbeModelOption[];
+}
+
+const BUILTIN_UI_MODELS: Record<ProbeAdapter, ProbeModelOption[]> = {
+  codex: [
+    { id: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
+    { id: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
+    { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
+    { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
+    { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
+    { id: "gpt-6-astra", label: "GPT-6 Astra" },
+    { id: "gpt-6-sol", label: "GPT-6 Sol" },
+    { id: "gpt-6-luna", label: "GPT-6 Luna" },
+    { id: "gpt-5.6-luna", label: "GPT-5.6 Luna" },
+    { id: "gpt-5.6-terra", label: "GPT-5.6 Terra" },
+    { id: "gpt-5.6-sol", label: "GPT-5.6 Sol" },
+  ],
+  antigravity: [
+    { id: "gemini-4-neon-xhigh", label: "Gemini Neon (XHigh)" },
+    { id: "gemini-4-neon-high", label: "Gemini Neon (High)" },
+    { id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" },
+    { id: "gemini-4-neon-low", label: "Gemini Neon (Low)" },
+    { id: "gemini-4-carbon-high", label: "Gemini Carbon (High)" },
+    { id: "gemini-4-carbon-medium", label: "Gemini Carbon (Medium)" },
+    { id: "gemini-4-carbon-low", label: "Gemini Carbon (Low)" },
+    { id: "gemini-4-hydrogen-xhigh", label: "Gemini Hydrogen (XHigh)" },
+    { id: "gemini-4-hydrogen-high", label: "Gemini Hydrogen (High)" },
+    { id: "gemini-4-hydrogen-medium", label: "Gemini Hydrogen (Medium)" },
+    { id: "gemini-4-hydrogen-low", label: "Gemini Hydrogen (Low)" },
+    { id: "gemini-helium-xhigh", label: "Gemini Helium (XHigh)" },
+    { id: "gemini-helium-high", label: "Gemini Helium (High)" },
+    { id: "gemini-helium-medium", label: "Gemini Helium (Medium)" },
+    { id: "gemini-helium-low", label: "Gemini Helium (Low)" },
+    { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+    { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
+    { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
+    { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
+    { id: "claude-opus-5-5-low", label: "Claude Opus 5.5 (Low)" },
+    { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)" },
+    { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
+    { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)" },
+  ],
+  "claude-code": [
+    { id: "opus", label: "Claude Opus · 默认旗舰别名" },
+    { id: "sonnet", label: "Claude Sonnet · 默认均衡别名" },
+    { id: "haiku", label: "Claude Haiku · 快速轻量别名" },
+    { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+    { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
+    { id: "claude-opus-5", label: "Claude Opus 5" },
+    { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
+    { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+    { id: "claude-sonnet-5", label: "Claude Sonnet 5" },
+    { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
+    { id: "claude-fable-5-2", label: "Claude Fable 5.2" },
+  ],
+};
+
+function canonicalizeModelIdUi(raw: string): string {
+  let s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return "";
+  s = s.replace(/\[[^\]]*\]/g, "");
+  s = s.replace(/^(openai|anthropic|google|vertex|models)\//, "");
+  if (s === "gemini-pro-orchestrator-neon") return "gemini-4-neon";
+  if (s === "gemini-pro-orchestrator") return "gemini-4-carbon";
+  s = s.replace(/-(none|low|medium|high|xhigh|max|ultra|persistent)$/, "");
+  s = s.replace(/-\d{8}$/, "");
+  s = s.replace(/(\d)-(\d)(?=$|[^0-9])/g, "$1.$2");
+  return s;
+}
+
+function uiModelsEquivalent(expectedRaw: string, candidateId: string, candidateDisplayName?: string): boolean {
+  const exp = canonicalizeModelIdUi(expectedRaw);
+  if (!exp) return true;
+  const rawTokens = [candidateId, candidateDisplayName || ""]
+    .flatMap((v) => String(v).split("/"))
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const candidates = new Set<string>();
+  for (const tok of rawTokens) {
+    const c = canonicalizeModelIdUi(tok);
+    if (!c) continue;
+    candidates.add(c);
+    if (/^\d/.test(c) && candidateId.toLowerCase().startsWith("gpt-")) {
+      candidates.add(`gpt-${c}`);
+    }
+  }
+  if (candidates.has(exp)) return true;
+  for (const tier of ["opus", "sonnet", "haiku", "fable"] as const) {
+    if ((exp === tier || exp === `claude-${tier}`) && [...candidates].some((c) => c.startsWith(`claude-${tier}`))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function estimateUiModelTier(rawModel: string): { familyKey: string; rank: number } | null {
+  const c = canonicalizeModelIdUi(rawModel);
+  if (!c) return null;
+  if (c.startsWith("gpt-")) {
+    if (c.startsWith("gpt-4o")) return { familyKey: "gpt", rank: c.includes("mini") ? 3.8 : 4.0 };
+    const m = /^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$/.exec(c);
+    if (!m) return null;
+    const sub = m[2] || "";
+    const bonus = sub.includes("astra")
+      ? 0.08
+      : sub.includes("terra")
+        ? 0.05
+        : sub.includes("sol")
+          ? 0.03
+          : sub.includes("luna")
+            ? 0.01
+            : sub.includes("mini") || sub.includes("nano")
+              ? -0.05
+              : 0;
+    return { familyKey: "gpt", rank: Math.round((Number(m[1]) + bonus) * 1000) / 1000 };
+  }
+  if (c.startsWith("claude-")) {
+    const m = /^claude-(opus|fable|sonnet|haiku)-(\d+(?:\.\d+)?)/.exec(c);
+    if (!m) return null;
+    const bonus = m[1] === "opus" || m[1] === "fable" ? 0.3 : m[1] === "sonnet" ? 0.15 : 0;
+    return { familyKey: "claude", rank: Math.round((Number(m[2]) + bonus) * 1000) / 1000 };
+  }
+  if (c.startsWith("gemini-")) {
+    if (c === "gemini-4-neon") return { familyKey: "gemini", rank: 4.5 };
+    if (c === "gemini-4-carbon" || c === "gemini-4-hydrogen") return { familyKey: "gemini", rank: 4.35 };
+    if (c === "gemini-4-argon") return { familyKey: "gemini", rank: 4.2 };
+    if (c === "gemini-helium") return { familyKey: "gemini", rank: 4.1 };
+    const m = /^gemini-(\d+(?:\.\d+)?)-(pro|flash-lite|flash)/.exec(c);
+    if (m) return { familyKey: "gemini", rank: Number(m[1]) + (m[2] === "pro" ? 0.08 : m[2] === "flash" ? 0.02 : -0.04) };
+  }
+  return null;
+}
+
+/** Evaluates record verdict & mode-accurate badge copy (also retroactively corrects pre-0.8.6 stored records). */
+function evaluateRecordUiPresentation(rec: ProbeRecord): {
+  verdict: "healthy" | "degraded" | "mismatch";
+  badgeLabel: string;
+  badgeTone: "ok" | "warn" | "err";
+  summaryText: string;
+} {
+  let verdict = rec.baselineComparison.verdict;
+  let summaryText = rec.baselineComparison.summary;
+  let isDowngrade = false;
+  const targetModel = rec.requestedModel?.trim() || rec.reportedModel?.trim() || "";
+  const fp = rec.fingerprint;
+
+  if (fp && !fp.cheatingSuspected && fp.referenceSource === "dubias_official" && targetModel) {
+    const top = fp.topMatch;
+    const topProb = top.probability ?? 0;
+    const matched = uiModelsEquivalent(targetModel, top.id, top.displayName);
+    if (!matched && topProb >= 0.5) {
+      const targetTier = estimateUiModelTier(targetModel);
+      const topTier = estimateUiModelTier(top.id);
+      const inTop5 = fp.rankings.find((r) => uiModelsEquivalent(targetModel, r.id, r.displayName));
+      const targetProb = inTop5?.probability ?? null;
+      if (targetProb == null || targetProb < 0.25) {
+        verdict = "mismatch";
+        isDowngrade = Boolean(targetTier && topTier && targetTier.familyKey === topTier.familyKey && topTier.rank < targetTier.rank);
+        if (rec.baselineComparison.verdict === "healthy") {
+          const probSuffix = targetProb != null ? `（${targetModel} 后验仅 ${(targetProb * 100).toFixed(1)}%）` : "";
+          summaryText = `${isDowngrade ? "疑似模型降档" : "模型指纹不符"}：目标 ${targetModel}，但 Dubias 指纹以 ${(
+            topProb * 100
+          ).toFixed(1)}% 后验指向 ${top.displayName || top.id}${probSuffix}`;
+        }
+      }
+    }
+  }
+
+  if (verdict === "mismatch") {
+    const label = fp?.cheatingSuspected
+      ? "疑似伪随机非模型序列"
+      : isDowngrade || summaryText.includes("降档")
+        ? "疑似模型降档 / 替换"
+        : "模型指纹不符";
+    return { verdict: "mismatch", badgeLabel: label, badgeTone: "err", summaryText };
+  }
+  if (verdict === "degraded") {
+    return { verdict: "degraded", badgeLabel: "疑似思考缩水 / 降智", badgeTone: "warn", summaryText };
+  }
+
+  // Healthy: never claim "智力与思考正常" on a fingerprint-only run where capability wasn't tested!
+  const matchedExplicit = Boolean(
+    targetModel && fp?.referenceSource === "dubias_official" && uiModelsEquivalent(targetModel, fp.topMatch.id, fp.topMatch.displayName),
+  );
+  const badgeLabel =
+    rec.mode === "fingerprint"
+      ? matchedExplicit
+        ? "模型指纹吻合"
+        : "指纹识别完成"
+      : rec.mode === "capability"
+        ? "推理与思考正常"
+        : matchedExplicit
+          ? "能力与模型吻合"
+          : "能力与思考正常";
+  return { verdict: "healthy", badgeLabel, badgeTone: "ok", summaryText };
+}
+
+function ProbeSelect<T extends string | number>({
+  label,
+  value,
+  options,
+  onChange,
+  width = 122,
+  disabled = false,
+}: {
+  label: string;
+  value: T;
+  options: Array<{ value: T; label: string }>;
+  onChange: (next: T) => void;
+  width?: number;
+  disabled?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const current = options.find((o) => o.value === value) ?? options[0];
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("click", onDocDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("click", onDocDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  return (
+    <div className="hstack" style={{ gap: 6, fontSize: 12, color: "var(--text-2)" }} ref={wrapRef}>
+      <span>{label}</span>
+      <div className="probe-dd" style={{ width }}>
+        <button
+          type="button"
+          className={`probe-dd-btn${open ? " open" : ""}`}
+          style={{ width: "100%" }}
+          disabled={disabled}
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          onClick={() => setOpen((o) => !o)}
+        >
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{current?.label ?? String(value)}</span>
+          <ChevronDown size={13} style={{ flexShrink: 0, opacity: 0.72 }} />
+        </button>
+        {open && (
+          <div className="probe-dd-menu" role="listbox" aria-label={label}>
+            <div className="probe-dd-list">
+              {options.map((opt) => {
+                const active = opt.value === value;
+                return (
+                  <button
+                    key={String(opt.value)}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    className={`probe-dd-item${active ? " active" : ""}`}
+                    onClick={() => {
+                      onChange(opt.value);
+                      setOpen(false);
+                    }}
+                  >
+                    <span>{opt.label}</span>
+                    {active && <Check size={13} style={{ flexShrink: 0 }} />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ProbeModelCombo({
+  value,
+  onChange,
+  groups,
+  defaultHint,
+  disabled = false,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  groups: Array<{ adapterType: ProbeAdapter; title: string; models: ProbeModelOption[] }>;
+  defaultHint: string;
+  disabled?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+      return;
+    }
+    const t = window.setTimeout(() => inputRef.current?.focus(), 20);
+    const onDocDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("click", onDocDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.clearTimeout(t);
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("click", onDocDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const allModels = useMemo(() => groups.flatMap((g) => g.models), [groups]);
+  const activeOption = allModels.find((m) => m.id === value);
+  const q = query.trim().toLowerCase();
+  const filteredGroups = useMemo(
+    () =>
+      groups
+        .map((g) => ({
+          ...g,
+          models: q
+            ? g.models.filter((m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q))
+            : g.models,
+        }))
+        .filter((g) => g.models.length > 0),
+    [groups, q],
+  );
+  const exactInAll = query.trim() ? allModels.some((m) => m.id.toLowerCase() === q) : true;
+
+  return (
+    <div className="probe-dd" style={{ minWidth: 280 }} ref={wrapRef}>
+      <button
+        type="button"
+        className={`probe-dd-btn${open ? " open" : ""}`}
+        style={{ width: "100%" }}
+        disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+      >
+        {value ? (
+          <span className="hstack" style={{ gap: 6, overflow: "hidden", minWidth: 0 }}>
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{activeOption ? activeOption.label : value}</span>
+            {activeOption && activeOption.label.toLowerCase() !== value.toLowerCase() && (
+              <span className="probe-dd-slug">{value}</span>
+            )}
+          </span>
+        ) : (
+          <span style={{ color: "var(--text-2)", fontWeight: 550 }}>{defaultHint}</span>
+        )}
+        <ChevronDown size={13} style={{ flexShrink: 0, opacity: 0.75 }} />
+      </button>
+
+      {open && (
+        <div
+          className="probe-dd-menu"
+          style={{ minWidth: 392, maxWidth: "min(440px, calc(100vw - 48px))" }}
+          role="listbox"
+          aria-label="选择测试模型"
+        >
+          <div className="probe-dd-search">
+            <input
+              ref={inputRef}
+              type="text"
+              placeholder="搜索预设模型，或输入自定义模型 ID 回车…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && query.trim()) {
+                  e.preventDefault();
+                  onChange(query.trim());
+                  setOpen(false);
+                }
+              }}
+            />
+          </div>
+          <div className="probe-dd-list">
+            <button
+              type="button"
+              role="option"
+              aria-selected={!value}
+              className={`probe-dd-item${!value ? " active" : ""}`}
+              onClick={() => {
+                onChange("");
+                setOpen(false);
+              }}
+            >
+              <span>{defaultHint}</span>
+              {!value && <Check size={13} style={{ flexShrink: 0 }} />}
+            </button>
+
+            {query.trim() && !exactInAll && (
+              <button
+                type="button"
+                role="option"
+                aria-selected={value === query.trim()}
+                className="probe-dd-item"
+                onClick={() => {
+                  onChange(query.trim());
+                  setOpen(false);
+                }}
+              >
+                <span>使用自定义模型 ID</span>
+                <span className="probe-dd-item-sub">{query.trim()}</span>
+              </button>
+            )}
+
+            {filteredGroups.map((g) => (
+              <div key={g.adapterType}>
+                {groups.length > 1 && <div className="probe-dd-group">{g.title}</div>}
+                {g.models.map((m) => {
+                  const active = value === m.id;
+                  return (
+                    <button
+                      key={`${g.adapterType}:${m.id}`}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      className={`probe-dd-item${active ? " active" : ""}`}
+                      onClick={() => {
+                        onChange(m.id);
+                        setOpen(false);
+                      }}
+                    >
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{m.label}</span>
+                      {m.label.toLowerCase() !== m.id.toLowerCase() && (
+                        <span className="probe-dd-item-sub">{m.id}</span>
+                      )}
+                      {active && <Check size={13} style={{ flexShrink: 0, marginLeft: 4 }} />}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 interface ProbeCleanupItem {
@@ -630,6 +1087,72 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
   const pickedList = candidates.filter((c) => selectedTargets[c.key] && c.online && c.probeSupported);
   const est = estimateTokenRangeLabel(mode, rounds, Math.max(1, pickedList.length));
 
+  const activeAdapterTypes = useMemo<ProbeAdapter[]>(() => {
+    const fromPicked = [...new Set(pickedList.map((p) => p.adapterType))];
+    if (fromPicked.length) return fromPicked;
+    const fromOnline = [...new Set(candidates.filter((c) => c.online && c.probeSupported).map((c) => c.adapterType))];
+    return fromOnline.length ? fromOnline : ["codex", "antigravity", "claude-code"];
+  }, [pickedList, candidates]);
+
+  const modelGroupsForPicker = useMemo(() => {
+    return activeAdapterTypes.map((adType) => {
+      const seen = new Set<string>();
+      const merged: ProbeModelOption[] = [];
+      const add = (m: ProbeModelOption) => {
+        if (!m?.id || seen.has(m.id)) return;
+        seen.add(m.id);
+        merged.push(m);
+      };
+      // Prefer live models reported by the selected/online nodes for this adapterType
+      for (const nodeId of Object.keys(nodeCaps)) {
+        const cap = nodeCaps[nodeId]?.[adType];
+        if (Array.isArray(cap?.models)) {
+          for (const m of cap.models) add(m);
+        }
+      }
+      for (const b of BUILTIN_UI_MODELS[adType]) add(b);
+      return {
+        adapterType: adType,
+        title: `${agentMeta(adType).name} 可选模型`,
+        models: merged,
+      };
+    });
+  }, [activeAdapterTypes, nodeCaps]);
+
+  // If user switches from checking e.g. Codex (with a Codex-only preset selected) to checking Antigravity only,
+  // auto-clear the incompatible preset so they don't accidentally pass a Codex model ID to agy!
+  useEffect(() => {
+    const cur = modelOverride.trim();
+    if (!cur || activeAdapterTypes.length !== 1) return;
+    const currentType = activeAdapterTypes[0];
+    const inCurrent = modelGroupsForPicker[0]?.models.some((m) => m.id === cur);
+    if (inCurrent) return;
+    const otherTypes = (["codex", "antigravity", "claude-code"] as ProbeAdapter[]).filter((t) => t !== currentType);
+    const isKnownOtherPreset = otherTypes.some(
+      (ot) =>
+        BUILTIN_UI_MODELS[ot].some((m) => m.id === cur) ||
+        Object.values(nodeCaps).some((nc) => nc?.[ot]?.models?.some((m) => m.id === cur)),
+    );
+    if (isKnownOtherPreset) {
+      setModelOverride("");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeAdapterTypes.join("|")]);
+
+  function resolveModelForTarget(targetAdapter: ProbeAdapter): string | undefined {
+    const cur = modelOverride.trim();
+    if (!cur) return undefined;
+    if (activeAdapterTypes.length <= 1) return cur;
+    // Multi-adapter batch: only apply preset model to adapters whose catalog contains it (custom unknown IDs apply to all)
+    const ownerTypes = (["codex", "antigravity", "claude-code"] as ProbeAdapter[]).filter(
+      (t) =>
+        BUILTIN_UI_MODELS[t].some((m) => m.id === cur) ||
+        Object.values(nodeCaps).some((nc) => nc?.[t]?.models?.some((m) => m.id === cur)),
+    );
+    if (ownerTypes.length > 0 && !ownerTypes.includes(targetAdapter)) return undefined;
+    return cur;
+  }
+
   function toggleAllCandidates() {
     const onlineOnes = candidates.filter((c) => c.online && c.probeSupported);
     const allOn = onlineOnes.length > 0 && onlineOnes.every((c) => selectedTargets[c.key]);
@@ -697,7 +1220,7 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
         const body = JSON.stringify({
           adapterType: target.adapterType,
           mode,
-          model: modelOverride.trim() || undefined,
+          model: resolveModelForTarget(target.adapterType),
           effort: effort || undefined,
           rounds,
           concurrency: Math.min(rounds, concurrency),
@@ -898,70 +1421,64 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
           直接对所选设备上的真实 <b>Codex / Claude Code / Antigravity</b> 发起隔离只读探针；测完并落盘后自动清理 Agent 内产生的临时测智会话，结果在 Kivo 独立保存。
           <span style={{ marginLeft: 6 }}>
             <ShieldCheck size={13} style={{ verticalAlign: "-2px", marginRight: 3 }} />
-            实测额度参考：完整测一次单 Agent 约消耗 <b>10 万–17 万 Tokens</b>（大部分为客户端自带系统提示词），耗时约 3–4 分钟。
+            实测额度参考：当前模式单实例预计 <b>{est.perTarget}</b>（大部分为客户端自带系统提示词），耗时 {est.estMinutes}。
           </span>
         </div>
 
         <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
-          <label className="studio-input" style={{ minWidth: 276 }}>
-            <input
-              type="text"
-              placeholder="可选：指定测试模型（留空跟随客户端默认）"
-              value={modelOverride}
-              onChange={(e) => setModelOverride(e.target.value)}
-            />
-          </label>
-          <label className="hstack" style={{ gap: 6, fontSize: 12, color: "var(--text-2)" }}>
-            思考强度
-            <select
-              className="input"
-              style={{ width: 112, height: 32, padding: "0 8px" }}
-              value={effort}
-              onChange={(e) => setEffort(e.target.value as ProbeEffort)}
-            >
-              <option value="">默认</option>
-              <option value="low">低 (low)</option>
-              <option value="medium">中 (medium)</option>
-              <option value="high">高 (high)</option>
-              <option value="xhigh">超高 (xhigh)</option>
-            </select>
-          </label>
+          <ProbeModelCombo
+            value={modelOverride}
+            onChange={setModelOverride}
+            groups={modelGroupsForPicker}
+            defaultHint={
+              activeAdapterTypes.length === 1
+                ? `默认（跟随 ${agentMeta(activeAdapterTypes[0]).name} 客户端）`
+                : "默认（跟随各客户端当前模型）"
+            }
+            disabled={running}
+          />
+          <ProbeSelect<ProbeEffort>
+            label="思考强度"
+            value={effort}
+            onChange={setEffort}
+            width={118}
+            disabled={running}
+            options={[
+              { value: "", label: "默认" },
+              { value: "low", label: "低 (low)" },
+              { value: "medium", label: "中 (medium)" },
+              { value: "high", label: "高 (high)" },
+              { value: "xhigh", label: "超高 (xhigh)" },
+              { value: "max", label: "极高 (max)" },
+            ]}
+          />
           {mode !== "capability" && (
             <>
-              <label className="hstack" style={{ gap: 6, fontSize: 12, color: "var(--text-2)" }}>
-                采样轮数
-                <select
-                  className="input"
-                  style={{ width: 124, height: 32, padding: "0 8px" }}
-                  value={rounds}
-                  onChange={(e) => {
-                    const r = Number(e.target.value);
-                    setRounds(r);
-                    if (concurrency > r) setConcurrency(r);
-                  }}
-                >
-                  <option value={3}>3 轮 (~930数)</option>
-                  <option value={2}>2 轮 (~620数)</option>
-                  <option value={1}>1 轮 (~310数)</option>
-                </select>
-              </label>
-              <label className="hstack" style={{ gap: 6, fontSize: 12, color: "var(--text-2)" }}>
-                并发数
-                <select
-                  className="input"
-                  style={{ width: 74, height: 32, padding: "0 8px" }}
-                  value={Math.min(rounds, concurrency)}
-                  onChange={(e) => setConcurrency(Number(e.target.value))}
-                >
-                  {[1, 2, 3]
-                    .filter((n) => n <= rounds)
-                    .map((n) => (
-                      <option key={n} value={n}>
-                        {n}
-                      </option>
-                    ))}
-                </select>
-              </label>
+              <ProbeSelect<number>
+                label="采样轮数"
+                value={rounds}
+                onChange={(r) => {
+                  setRounds(r);
+                  if (concurrency > r) setConcurrency(r);
+                }}
+                width={146}
+                disabled={running}
+                options={[
+                  { value: 3, label: "3 轮 (~930数)" },
+                  { value: 2, label: "2 轮 (~620数)" },
+                  { value: 1, label: "1 轮 (~310数)" },
+                ]}
+              />
+              <ProbeSelect<number>
+                label="并发数"
+                value={Math.min(rounds, concurrency)}
+                onChange={setConcurrency}
+                width={72}
+                disabled={running}
+                options={[1, 2, 3]
+                  .filter((n) => n <= rounds)
+                  .map((n) => ({ value: n, label: String(n) }))}
+              />
             </>
           )}
           <button
@@ -1122,7 +1639,8 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
           <div style={{ display: "grid", gap: 10 }}>
             {records.slice(0, 24).map((rec) => {
               const meta = agentMeta(rec.adapterType);
-              const healthy = rec.baselineComparison.verdict === "healthy";
+              const pres = evaluateRecordUiPresentation(rec);
+              const healthy = pres.verdict === "healthy";
               const fp = rec.fingerprint;
               const detail = expandedDetails[rec.probeId];
               const cl = rec.cleanup;
@@ -1141,7 +1659,12 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
                 <article
                   key={rec.probeId}
                   style={{
-                    border: "1px solid var(--line-2)",
+                    border:
+                      pres.verdict === "mismatch"
+                        ? "1px solid rgba(248, 113, 113, 0.48)"
+                        : pres.verdict === "degraded"
+                          ? "1px solid rgba(251, 191, 36, 0.44)"
+                          : "1px solid var(--line-2)",
                     borderRadius: 11,
                     padding: "12px 14px",
                     background: "var(--bg-1)",
@@ -1154,24 +1677,25 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
                     <strong>
                       {meta.name} @ {rec.nodeName}
                     </strong>
-                    {(rec.reportedModel || rec.requestedModel) && (
-                      <code style={{ fontSize: 11.5 }}>{rec.reportedModel || rec.requestedModel}</code>
+                    {rec.requestedModel && (
+                      <code style={{ fontSize: 11.5 }} title="请求测试的目标模型">
+                        目标: {rec.requestedModel}
+                      </code>
+                    )}
+                    {rec.reportedModel && rec.reportedModel !== rec.requestedModel && (
+                      <code style={{ fontSize: 11.5 }}>{rec.reportedModel}</code>
                     )}
                     {rec.effort && <span className="pill sm muted">思考：{rec.effort}</span>}
-                    <span className={`pill sm ${healthy ? "ok" : "warn"}`}>
+                    <span className={`pill sm ${pres.badgeTone}`}>
                       {healthy ? <CheckCircle2 size={12} /> : <AlertTriangle size={12} />}
-                      {healthy
-                        ? "智力与思考正常"
-                        : rec.baselineComparison.verdict === "degraded"
-                          ? "疑似思考缩水 / 降智"
-                          : "指纹或序列异常"}
+                      {pres.badgeLabel}
                     </span>
                     {rec.capability && (
                       <span className={`pill sm ${rec.capability.passed === rec.capability.total ? "ok" : "warn"}`}>
                         能力微基准 {rec.capability.passed}/{rec.capability.total} ({rec.capability.scorePct}%)
                       </span>
                     )}
-                    {fpBadge && <span className="pill sm run">{fpBadge}</span>}
+                    {fpBadge && <span className={`pill sm ${pres.verdict === "mismatch" ? "err" : "run"}`}>{fpBadge}</span>}
                     {cl && (
                       <span className={`pill sm ${cl.failedCount > 0 ? "warn" : cl.cleanedCount > 0 ? "ok" : "muted"}`}>
                         {cl.failedCount > 0
@@ -1241,7 +1765,15 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
                     )}
                   </div>
 
-                  <div style={{ fontSize: 12.2, color: "var(--text-1)" }}>{rec.baselineComparison.summary}</div>
+                  <div
+                    style={{
+                      fontSize: 12.2,
+                      color: pres.verdict === "mismatch" ? "var(--err)" : pres.verdict === "degraded" ? "var(--warn)" : "var(--text-1)",
+                      fontWeight: pres.verdict !== "healthy" ? 650 : 400,
+                    }}
+                  >
+                    {pres.summaryText}
+                  </div>
 
                   {fp && fp.rankings.length > 1 && (
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 11.5, color: "var(--text-2)" }}>

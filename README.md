@@ -18,7 +18,12 @@
 
 ---
 
-## Highlights (v0.8.5)
+## Highlights (v0.8.6)
+
+- **Intra-Vendor Model Downgrade Detection, Live Agent Model Catalog Dropdowns, High-Contrast Dark Menus & 1-Click NSIS Tray Shutdown (`v0.8.6`)**:
+  - **Model-Identity & Tier-Downgrade Verdict Engine**: Canonical model-equivalence & intra-family tier comparison across all 89 Dubias reference models — immediately flags intra-vendor downgrades/substitutions (e.g., requesting `gpt-6.3-astra` while receiving `gpt-5.6-luna`) with red `疑似模型降档 / 替换` alerts (retroactively correcting saved history records) and mode-accurate status labels.
+  - **Live Per-Agent Model Picker & Custom High-Contrast Dropdowns**: Automatically discovers selectable models from `~/.codex/models_cache.json`, `agy models`, and `~/.claude/settings.json` in a searchable + custom-ID combobox; replaces native Windows `<select>` popups in Agent Probe with themed Kivo popover menus and fixes dark-mode `<select>` contrast app-wide.
+  - **NSIS 1-Click Running-App Shutdown (`installer.nsh`)**: Double-clicking `Kivo-Setup-*.exe` while Kivo is running in the system tray now prompts once and automatically closes background Kivo processes before upgrading.
 
 - **In-App Updater Retry Unblocking & Window-Control Accessibility Hotfix (`v0.8.5`)**:
   - Decouples `kivo:updates` `"check"` IPC return from pending user offer confirmation so clicking "Retry" inside a failed update modal never deadlocks the three offer buttons (`Skip` / `Remind Later` / `Update & Restart`).

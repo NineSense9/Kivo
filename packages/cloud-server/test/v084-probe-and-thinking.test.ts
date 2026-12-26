@@ -7,7 +7,14 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { antigravityUsageReader } from "@kivo/adapter-antigravity";
-import { defaultCliProbeRunner, findCodexProbeSessionFiles, AgentProbeService, KivoLocalDaemon } from "@kivo/daemon";
+import {
+  defaultCliProbeRunner,
+  findCodexProbeSessionFiles,
+  evaluateProbeVerdictAndSummary,
+  probeModelsEquivalent,
+  AgentProbeService,
+  KivoLocalDaemon,
+} from "@kivo/daemon";
 import { createDefaultPolicyConfig, UsageLedger, type AgentAdapter } from "@kivo/protocol";
 import { KivoCloudServer } from "../src/index.js";
 
@@ -665,5 +672,170 @@ test("v0.8.4 Codex --ephemeral check flags only session files from a Kivo probe 
     assert.equal(findCodexProbeSessionFiles(Date.now() + 60_000, root).length, 0, "files older than the probe are ignored");
   } finally {
     await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v0.8.6 probe verdict detects intra-vendor model downgrade (e.g. gpt-6.3-astra -> gpt-5.6-luna), matches CLI variant slugs, and exposes model catalogs", async () => {
+  // 1. Canonical equivalence across Antigravity / Claude / Dubias merged names
+  assert.equal(probeModelsEquivalent("gemini-4-neon-xhigh", "gemini-4-neon", "gemini-4-neon"), true);
+  assert.equal(probeModelsEquivalent("claude-opus-5-5-high", "claude-opus-5.5", "claude-opus-5.5"), true);
+  assert.equal(probeModelsEquivalent("gpt-6.1-sol", "gpt-6-astra", "gpt-6-astra/6.1-sol"), true);
+  assert.equal(probeModelsEquivalent("gpt-6.3-astra", "gpt-5.6-luna", "gpt-5.6-luna"), false);
+
+  // 2. Exact user bug reproduction: Codex requested gpt-6.3-astra, Dubias matched gpt-5.6-luna at 96.6% -> MUST be mismatch + downgrade!
+  const downgraded = evaluateProbeVerdictAndSummary({
+    adapterType: "codex",
+    mode: "fingerprint",
+    requestedModel: "gpt-6.3-astra",
+    fingerprint: {
+      rounds: 3,
+      sampleCount: 941,
+      validRangeCount: 941,
+      end37Ratio: 0.194,
+      end05Ratio: 0.192,
+      primeRatio: 0.202,
+      median: 180,
+      duplicateRate: 0.637,
+      referenceSource: "dubias_official",
+      decision: "scored",
+      topMatch: {
+        id: "gpt-5.6-luna",
+        displayName: "gpt-5.6-luna",
+        family: "gpt-5.6-luna (GPT)",
+        vendor: "openai",
+        similarity: 0.966,
+        probability: 0.9664,
+        rankingScore: 3.642,
+      },
+      rankings: [
+        {
+          id: "gpt-5.6-luna",
+          displayName: "gpt-5.6-luna",
+          family: "gpt-5.6-luna (GPT)",
+          vendor: "openai",
+          similarity: 0.966,
+          probability: 0.9664,
+          rankingScore: 3.642,
+        },
+      ],
+      cheatingSuspected: false,
+      attribution: "Dubias",
+    },
+    allScoredResults: [
+      { model: "gpt-5.6-luna", probability: 0.9664 },
+      { model: "gpt-6.3-astra", probability: 0.00001 },
+    ],
+  });
+  assert.equal(downgraded.verdict, "mismatch");
+  assert.match(downgraded.summary, /疑似模型降档.*gpt-6\.3-astra.*gpt-5\.6-luna/);
+
+  // 3. Antigravity running built-in Claude Opus 5.5 High must be healthy (not false-flagged as non-Google vendor!)
+  const agyClaude = evaluateProbeVerdictAndSummary({
+    adapterType: "antigravity",
+    mode: "fingerprint",
+    requestedModel: "claude-opus-5-5-high",
+    fingerprint: {
+      rounds: 3,
+      sampleCount: 920,
+      validRangeCount: 920,
+      end37Ratio: 0.2,
+      end05Ratio: 0.2,
+      primeRatio: 0.2,
+      median: 180,
+      duplicateRate: 0.6,
+      referenceSource: "dubias_official",
+      decision: "scored",
+      topMatch: {
+        id: "claude-opus-5.5",
+        displayName: "claude-opus-5.5",
+        family: "claude-opus-5.5 (Claude)",
+        vendor: "anthropic",
+        similarity: 0.97,
+        probability: 0.97,
+        rankingScore: 3.5,
+      },
+      rankings: [],
+      cheatingSuspected: false,
+      attribution: "Dubias",
+    },
+  });
+  assert.equal(agyClaude.verdict, "healthy");
+
+  // 4. CLI capabilities include non-empty selectable model catalogs for all 3 agents + retroactive upgrade on load
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-v086-verdict-"));
+  try {
+    const storeFile = path.join(tmp, "agent-probes-v1.json");
+    await fs.writeFile(
+      storeFile,
+      JSON.stringify({
+        schema: 3,
+        history: [
+          {
+            schema: 3,
+            probeId: "probe-stale",
+            createdAt: new Date().toISOString(),
+            nodeId: "ninesense",
+            nodeName: "NineSense",
+            adapterType: "codex",
+            requestedModel: "gpt-6.3-astra",
+            mode: "fingerprint",
+            fingerprint: {
+              rounds: 3,
+              sampleCount: 941,
+              validRangeCount: 941,
+              end37Ratio: 0.19,
+              end05Ratio: 0.19,
+              primeRatio: 0.2,
+              median: 180,
+              duplicateRate: 0.63,
+              referenceSource: "dubias_official",
+              decision: "scored",
+              topMatch: {
+                id: "gpt-5.6-luna",
+                displayName: "gpt-5.6-luna",
+                family: "gpt-5.6-luna (GPT)",
+                vendor: "openai",
+                similarity: 0.966,
+                probability: 0.966,
+                rankingScore: 3.6,
+              },
+              rankings: [],
+              cheatingSuspected: false,
+              attribution: "Dubias",
+            },
+            telemetry: {
+              avgFirstTokenMs: 1000,
+              totalElapsedMs: 5000,
+              totalInputTokens: 1000,
+              totalOutputTokens: 500,
+              totalThinkingTokens: 200,
+              thinkingRatio: 0.4,
+            },
+            baselineComparison: {
+              priorRuns: 0,
+              verdict: "healthy",
+              summary: "old buggy healthy verdict",
+            },
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const svc = new AgentProbeService({
+      storePath: storeFile,
+      allowNetworkLoad: false,
+      detectorCachePath: path.join(tmp, "none.bin"),
+      runner: async () => ({ text: "", firstTokenMs: 1, totalMs: 1 }),
+    });
+    const caps = await svc.getCliCapabilities();
+    assert.ok((caps.codex?.models?.length ?? 0) >= 8);
+    assert.ok((caps.antigravity?.models?.length ?? 0) >= 15);
+    assert.ok((caps["claude-code"]?.models?.length ?? 0) >= 8);
+
+    const histPayload = await svc.getHistory("ninesense", "NineSense");
+    assert.equal(histPayload.records[0].baselineComparison.verdict, "mismatch");
+    assert.match(histPayload.records[0].baselineComparison.summary, /疑似模型降档/);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
   }
 });

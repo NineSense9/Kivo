@@ -20,7 +20,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 export type ProbeAgentType = "codex" | "claude-code" | "antigravity";
 export type ProbeMode = "capability" | "fingerprint" | "full";
-export type ProbeEffort = "" | "low" | "medium" | "high" | "xhigh";
+export type ProbeEffort = "" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface SingleTurnProbeResult {
   text: string;
@@ -200,10 +200,393 @@ export interface CustomFingerprintProfile {
   vector: number[];
 }
 
+export interface ProbeModelOption {
+  id: string;
+  label: string;
+  efforts?: string[];
+  hidden?: boolean;
+}
+
 export interface ProbeCliCapability {
   supported: boolean;
   executable?: string;
   reason?: string;
+  defaultModel?: string;
+  models?: ProbeModelOption[];
+}
+
+export const BUILTIN_PROBE_MODELS: Record<ProbeAgentType, ProbeModelOption[]> = {
+  codex: [
+    { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "gpt-6.1-sol", label: "GPT-6.1 Sol", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "gpt-6-astra", label: "GPT-6 Astra", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "gpt-6-sol", label: "GPT-6 Sol", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "gpt-6-luna", label: "GPT-6 Luna", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "gpt-5.6-luna", label: "GPT-5.6 Luna", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "gpt-5.6-terra", label: "GPT-5.6 Terra", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { id: "gpt-5.6-sol", label: "GPT-5.6 Sol", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  ],
+  antigravity: [
+    { id: "gemini-4-neon-xhigh", label: "Gemini Neon (XHigh)" },
+    { id: "gemini-4-neon-high", label: "Gemini Neon (High)" },
+    { id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" },
+    { id: "gemini-4-neon-low", label: "Gemini Neon (Low)" },
+    { id: "gemini-4-carbon-high", label: "Gemini Carbon (High)" },
+    { id: "gemini-4-carbon-medium", label: "Gemini Carbon (Medium)" },
+    { id: "gemini-4-carbon-low", label: "Gemini Carbon (Low)" },
+    { id: "gemini-4-hydrogen-xhigh", label: "Gemini Hydrogen (XHigh)" },
+    { id: "gemini-4-hydrogen-high", label: "Gemini Hydrogen (High)" },
+    { id: "gemini-4-hydrogen-medium", label: "Gemini Hydrogen (Medium)" },
+    { id: "gemini-4-hydrogen-low", label: "Gemini Hydrogen (Low)" },
+    { id: "gemini-helium-xhigh", label: "Gemini Helium (XHigh)" },
+    { id: "gemini-helium-high", label: "Gemini Helium (High)" },
+    { id: "gemini-helium-medium", label: "Gemini Helium (Medium)" },
+    { id: "gemini-helium-low", label: "Gemini Helium (Low)" },
+    { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+    { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
+    { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
+    { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
+    { id: "claude-opus-5-5-low", label: "Claude Opus 5.5 (Low)" },
+    { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)" },
+    { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
+    { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)" },
+  ],
+  "claude-code": [
+    { id: "opus", label: "Claude Opus · 默认旗舰别名" },
+    { id: "sonnet", label: "Claude Sonnet · 默认均衡别名" },
+    { id: "haiku", label: "Claude Haiku · 快速轻量别名" },
+    { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+    { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
+    { id: "claude-opus-5", label: "Claude Opus 5" },
+    { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
+    { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+    { id: "claude-sonnet-5", label: "Claude Sonnet 5" },
+    { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
+    { id: "claude-fable-5-2", label: "Claude Fable 5.2" },
+  ],
+};
+
+let agyModelsCache: { at: number; models: ProbeModelOption[] } | null = null;
+let agyModelsInflight: Promise<void> | null = null;
+
+function discoverLocalAgentModels(
+  adapterType: ProbeAgentType,
+  executable?: string,
+): { defaultModel?: string; models: ProbeModelOption[] } {
+  const seen = new Set<string>();
+  const out: ProbeModelOption[] = [];
+  const push = (opt: ProbeModelOption) => {
+    const id = String(opt.id || "").trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push({ ...opt, id, label: String(opt.label || id).trim() });
+  };
+
+  if (adapterType === "codex") {
+    let defaultModel: string | undefined;
+    const codexDir = path.join(os.homedir(), ".codex");
+    try {
+      const tomlPath = path.join(codexDir, "config.toml");
+      if (fs.existsSync(tomlPath)) {
+        const lines = fs.readFileSync(tomlPath, "utf8").split(/\r?\n/);
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (line.startsWith("[")) break;
+          const m = /^model\s*=\s*["']([^"']+)["']/.exec(line);
+          if (m?.[1]) {
+            defaultModel = m[1].trim();
+            break;
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    for (const fname of ["models_cache.json", "models_cache.codex_work_desktop.json"]) {
+      try {
+        const fpath = path.join(codexDir, fname);
+        if (!fs.existsSync(fpath)) continue;
+        const parsed = JSON.parse(fs.readFileSync(fpath, "utf8")) as { models?: Array<Record<string, any>> };
+        if (!Array.isArray(parsed.models)) continue;
+        const listed = parsed.models.filter((m) => m && typeof m.slug === "string");
+        for (const pass of ["list", "other"] as const) {
+          for (const m of listed) {
+            const slug = String(m.slug).trim();
+            if (/^(codex-auto-review|gpt-reserve)$/i.test(slug)) continue;
+            const isList = m.visibility === "list";
+            if ((pass === "list") !== isList) continue;
+            const rawName = typeof m.display_name === "string" && m.display_name.trim() ? m.display_name.trim() : slug;
+            const cleanLabel = rawName.replace(/^GPT-(\d+(?:\.\d+)?)-([A-Za-z])/i, "GPT-$1 $2");
+            const efforts = Array.isArray(m.supported_reasoning_levels)
+              ? m.supported_reasoning_levels.map((e: any) => String(e?.effort || "")).filter(Boolean)
+              : undefined;
+            push({ id: slug, label: cleanLabel, efforts, hidden: !isList });
+          }
+        }
+        break;
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const b of BUILTIN_PROBE_MODELS.codex) push(b);
+    return { defaultModel, models: out };
+  }
+
+  if (adapterType === "antigravity") {
+    if (agyModelsCache && agyModelsCache.models.length > 0) {
+      for (const m of agyModelsCache.models) push(m);
+    }
+    for (const b of BUILTIN_PROBE_MODELS.antigravity) push(b);
+    // Refresh asynchronously in background if stale (> 15 min) and agy binary is present
+    if (executable && (!agyModelsCache || Date.now() - agyModelsCache.at > 15 * 60_000) && !agyModelsInflight) {
+      agyModelsInflight = (async () => {
+        try {
+          const { stdout } = await execFileAsync(executable, ["models"], { timeout: 15_000, windowsHide: true });
+          const parsed: ProbeModelOption[] = [];
+          for (const line of stdout.split(/\r?\n/)) {
+            const m = /^([a-z0-9][a-z0-9._-]*)\t+(.+)$/i.exec(line.trim());
+            if (m) parsed.push({ id: m[1].trim(), label: m[2].trim() });
+          }
+          if (parsed.length > 0) {
+            agyModelsCache = { at: Date.now(), models: parsed };
+          }
+        } catch {
+          /* ignore */
+        } finally {
+          agyModelsInflight = null;
+        }
+      })();
+    }
+    return { models: out };
+  }
+
+  // Claude Code: inspect ~/.claude/settings.json for active model & custom/takeover tier mappings
+  let defaultModel: string | undefined;
+  try {
+    const settingsPath = path.join(os.homedir(), ".claude", "settings.json");
+    if (fs.existsSync(settingsPath)) {
+      const cfg = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as Record<string, any>;
+      if (typeof cfg.model === "string" && cfg.model.trim()) {
+        defaultModel = cfg.model.trim();
+      }
+      const env = cfg.env && typeof cfg.env === "object" ? cfg.env : {};
+      for (const tier of ["OPUS", "SONNET", "HAIKU", "FABLE"]) {
+        const mid = env[`ANTHROPIC_DEFAULT_${tier}_MODEL`];
+        const mname = env[`ANTHROPIC_DEFAULT_${tier}_MODEL_NAME`];
+        if (typeof mid === "string" && mid.trim()) {
+          const suffix = typeof mname === "string" && mname.trim() && mname.trim() !== mid.trim() ? ` · 映射 ${mname.trim()}` : "";
+          push({ id: mid.trim(), label: `${mid.trim()}${suffix}` });
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  for (const b of BUILTIN_PROBE_MODELS["claude-code"]) push(b);
+  return { defaultModel, models: out };
+}
+
+/** Canonicalizes CLI model slugs so Antigravity/Claude/Codex variants align cleanly with Dubias 89-model IDs. */
+export function canonicalizeProbeModelId(raw: string): string {
+  let s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return "";
+  s = s.replace(/\[[^\]]*\]/g, "");
+  s = s.replace(/^(openai|anthropic|google|vertex|models)\//, "");
+  if (s === "gemini-pro-orchestrator-neon") return "gemini-4-neon";
+  if (s === "gemini-pro-orchestrator") return "gemini-4-carbon";
+  s = s.replace(/-(none|low|medium|high|xhigh|max|ultra|persistent)$/, "");
+  s = s.replace(/-\d{8}$/, "");
+  // Normalize hyphenated minor versions like claude-opus-5-5 -> claude-opus-5.5
+  s = s.replace(/(\d)-(\d)(?=$|[^0-9])/g, "$1.$2");
+  return s;
+}
+
+export function probeModelsEquivalent(expectedRaw: string, candidateId: string, candidateDisplayName?: string): boolean {
+  const exp = canonicalizeProbeModelId(expectedRaw);
+  if (!exp) return true;
+
+  const rawTokens = [candidateId, candidateDisplayName || ""]
+    .flatMap((v) => String(v).split("/"))
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const candidates = new Set<string>();
+  for (const tok of rawTokens) {
+    const c = canonicalizeProbeModelId(tok);
+    if (!c) continue;
+    candidates.add(c);
+    // Expand Dubias merged shorthand like "gpt-6-astra/6.1-sol" -> "gpt-6.1-sol"
+    if (/^\d/.test(c) && candidateId.toLowerCase().startsWith("gpt-")) {
+      candidates.add(`gpt-${c}`);
+    }
+  }
+  if (candidates.has(exp)) return true;
+
+  // Short Claude tier aliases ("opus", "sonnet", "haiku", "fable")
+  for (const tier of ["opus", "sonnet", "haiku", "fable"] as const) {
+    if (exp === tier || exp === `claude-${tier}`) {
+      if ([...candidates].some((c) => c.startsWith(`claude-${tier}`))) return true;
+    }
+  }
+  return false;
+}
+
+export function estimateProbeModelTier(rawModel: string): { familyKey: string; rank: number } | null {
+  const c = canonicalizeProbeModelId(rawModel);
+  if (!c) return null;
+  if (c.startsWith("gpt-")) {
+    if (c.startsWith("gpt-4o")) return { familyKey: "gpt", rank: c.includes("mini") ? 3.8 : 4.0 };
+    const m = /^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$/.exec(c);
+    if (!m) return null;
+    const base = Number(m[1]);
+    if (!Number.isFinite(base)) return null;
+    const sub = m[2] || "";
+    const bonus = sub.includes("astra")
+      ? 0.08
+      : sub.includes("terra")
+        ? 0.05
+        : sub.includes("sol")
+          ? 0.03
+          : sub.includes("luna")
+            ? 0.01
+            : sub.includes("mini") || sub.includes("nano")
+              ? -0.05
+              : 0;
+    return { familyKey: "gpt", rank: Math.round((base + bonus) * 1000) / 1000 };
+  }
+  if (c.startsWith("claude-")) {
+    const m = /^claude-(opus|fable|sonnet|haiku)-(\d+(?:\.\d+)?)/.exec(c);
+    if (!m) return null;
+    const tierBonus = m[1] === "opus" || m[1] === "fable" ? 0.3 : m[1] === "sonnet" ? 0.15 : 0;
+    return { familyKey: "claude", rank: Math.round((Number(m[2]) + tierBonus) * 1000) / 1000 };
+  }
+  if (c.startsWith("gemini-")) {
+    if (c === "gemini-4-neon") return { familyKey: "gemini", rank: 4.5 };
+    if (c === "gemini-4-carbon" || c === "gemini-4-hydrogen") return { familyKey: "gemini", rank: 4.35 };
+    if (c === "gemini-4-argon") return { familyKey: "gemini", rank: 4.2 };
+    if (c === "gemini-helium") return { familyKey: "gemini", rank: 4.1 };
+    const m = /^gemini-(\d+(?:\.\d+)?)-(pro|flash-lite|flash)/.exec(c);
+    if (m) {
+      const b = Number(m[1]);
+      const bonus = m[2] === "pro" ? 0.08 : m[2] === "flash" ? 0.02 : -0.04;
+      return { familyKey: "gemini", rank: Math.round((b + bonus) * 1000) / 1000 };
+    }
+  }
+  return null;
+}
+
+function inferVendorFromModelSlug(rawModel: string | undefined, adapterType: ProbeAgentType): string | null {
+  const c = canonicalizeProbeModelId(rawModel || "");
+  if (c.startsWith("gpt-") || c.startsWith("o1") || c.startsWith("o3") || c.startsWith("o4")) return "openai";
+  if (c.startsWith("claude-") || ["opus", "sonnet", "haiku", "fable"].includes(c)) return "anthropic";
+  if (c.startsWith("gemini-")) return "google";
+  if (c.startsWith("deepseek-")) return "deepseek";
+  if (c.startsWith("qwen")) return "qwen";
+  if (c.startsWith("kimi-")) return "kimi";
+  if (c.startsWith("glm-")) return "glm";
+  if (c.startsWith("mimo-")) return "mimo";
+  if (adapterType === "codex") return "openai";
+  if (adapterType === "claude-code") return "anthropic";
+  // Antigravity natively serves both Google Gemini and Anthropic Claude models
+  return null;
+}
+
+export function evaluateProbeVerdictAndSummary(input: {
+  adapterType: ProbeAgentType;
+  mode: ProbeMode;
+  requestedModel?: string;
+  reportedModel?: string;
+  capability?: AgentProbeRecord["capability"];
+  fingerprint?: AgentProbeRecord["fingerprint"];
+  baselineScorePct?: number;
+  thinkingDeltaPct?: number;
+  allScoredResults?: Array<{ model: string; display_name?: string; probability: number | null }>;
+}): { verdict: AgentProbeRecord["baselineComparison"]["verdict"]; summary: string } {
+  let verdict: AgentProbeRecord["baselineComparison"]["verdict"] = "healthy";
+  const reasons: string[] = [];
+  const { adapterType, requestedModel, reportedModel, capability, fingerprint, baselineScorePct, thinkingDeltaPct } = input;
+  const targetModel = requestedModel?.trim() || reportedModel?.trim() || "";
+  const expectedVendor = inferVendorFromModelSlug(targetModel, adapterType);
+
+  if (fingerprint?.cheatingSuspected) {
+    verdict = "mismatch";
+    reasons.push("输出序列呈伪随机或规则化特征，非自然语言模型直觉分布");
+  } else if (fingerprint && fingerprint.referenceSource === "dubias_official") {
+    const top = fingerprint.topMatch;
+    const topProb = top.probability ?? 0;
+    const matchesTarget = targetModel ? probeModelsEquivalent(targetModel, top.id, top.displayName) : true;
+
+    if (!matchesTarget && targetModel) {
+      const targetTier = estimateProbeModelTier(targetModel);
+      const topTier = estimateProbeModelTier(top.id);
+      const targetInAll = input.allScoredResults?.find((r) => probeModelsEquivalent(targetModel, r.model, r.display_name));
+      const targetInTop5 = fingerprint.rankings.find((r) => probeModelsEquivalent(targetModel, r.id, r.displayName));
+      const targetProb = targetInAll?.probability ?? targetInTop5?.probability ?? null;
+      const knownTarget = Boolean(targetInAll || targetInTop5 || targetTier);
+
+      if (expectedVendor && top.vendor !== "unknown" && top.vendor !== expectedVendor && topProb >= 0.5) {
+        verdict = "mismatch";
+        reasons.push(
+          `模型跨厂替换：目标 ${targetModel}，但 Dubias 指纹以 ${(topProb * 100).toFixed(1)}% 后验指向 ${top.family}`,
+        );
+      } else if (knownTarget && topProb >= 0.5 && (targetProb == null || targetProb < 0.25)) {
+        verdict = "mismatch";
+        const isDowngrade = Boolean(targetTier && topTier && targetTier.familyKey === topTier.familyKey && topTier.rank < targetTier.rank);
+        const targetProbNote = targetProb != null ? `（${targetModel} 后验仅 ${(targetProb * 100).toFixed(1)}%）` : "";
+        reasons.push(
+          `${isDowngrade ? "疑似模型降档" : "模型指纹不符"}：目标 ${targetModel}，但 Dubias 指纹以 ${(topProb * 100).toFixed(1)}% 后验指向 ${
+            top.displayName || top.id
+          }${targetProbNote}`,
+        );
+      }
+    } else if (!targetModel && topProb >= 0.65 && top.vendor !== "unknown") {
+      if (expectedVendor && top.vendor !== expectedVendor) {
+        verdict = "mismatch";
+        reasons.push(`Dubias 指纹匹配为 ${top.family}（后验 ${(topProb * 100).toFixed(1)}%，偏离预期 ${expectedVendor} 家族）`);
+      } else if (
+        adapterType === "antigravity" &&
+        top.vendor !== "google" &&
+        top.vendor !== "anthropic"
+      ) {
+        verdict = "mismatch";
+        reasons.push(`Dubias 指纹匹配为 ${top.family}（后验 ${(topProb * 100).toFixed(1)}%，偏离 Antigravity 官方模型池）`);
+      }
+    }
+  }
+
+  if (capability && baselineScorePct !== undefined && capability.scorePct < baselineScorePct - 20) {
+    if (verdict !== "mismatch") verdict = "degraded";
+    reasons.push(`能力得分较历史基线下降 (${baselineScorePct}% → ${capability.scorePct}%)`);
+  } else if (capability && capability.passed <= 1) {
+    if (verdict !== "mismatch") verdict = "degraded";
+    reasons.push(`微基准仅通过 ${capability.passed}/${capability.total} 题，存在明显推理退化`);
+  }
+  if (thinkingDeltaPct !== undefined && thinkingDeltaPct <= -45) {
+    if (verdict !== "mismatch") verdict = "degraded";
+    reasons.push(`思考 Token 占比较历史基线骤降 ${Math.abs(thinkingDeltaPct)}%`);
+  }
+
+  const summary = reasons.length
+    ? reasons.join("；")
+    : capability
+      ? `能力探针 ${capability.passed}/${capability.total} 通过${
+          fingerprint?.referenceSource === "dubias_official"
+            ? `，Dubias 指纹匹配 ${fingerprint.topMatch.displayName || fingerprint.topMatch.id}${
+                targetModel && probeModelsEquivalent(targetModel, fingerprint.topMatch.id, fingerprint.topMatch.displayName)
+                  ? "（与目标模型一致）"
+                  : ""
+              }`
+            : ""
+        }`
+      : fingerprint?.referenceSource === "dubias_official"
+        ? targetModel && probeModelsEquivalent(targetModel, fingerprint.topMatch.id, fingerprint.topMatch.displayName)
+          ? `Dubias 指纹验证一致：与目标模型 ${targetModel} 吻合（${fingerprint.topMatch.displayName || fingerprint.topMatch.id}）`
+          : `Dubias 真实参考库识别完成：最接近 ${fingerprint.topMatch.family}`
+        : "采样已记录至本机历史基线";
+
+  return { verdict, summary };
 }
 
 /** Redact API keys, Bearer tokens, and credentials from raw model responses and cap to maxBytes UTF-8. */
@@ -1296,7 +1679,44 @@ export class AgentProbeService {
         history?: AgentProbeRecord[];
         customProfiles?: CustomFingerprintProfile[];
       };
-      if (Array.isArray(parsed.history)) this.history = parsed.history.slice(0, 120);
+      if (Array.isArray(parsed.history)) {
+        let upgraded = false;
+        this.history = parsed.history.slice(0, 120).map((rec) => {
+          const reeval = evaluateProbeVerdictAndSummary({
+            adapterType: rec.adapterType,
+            mode: rec.mode,
+            requestedModel: rec.requestedModel,
+            reportedModel: rec.reportedModel,
+            capability: rec.capability,
+            fingerprint: rec.fingerprint,
+            baselineScorePct: rec.baselineComparison?.baselineScorePct,
+            thinkingDeltaPct: rec.baselineComparison?.thinkingDeltaPct,
+          });
+          if (
+            rec.baselineComparison &&
+            (rec.baselineComparison.verdict !== reeval.verdict ||
+              (reeval.verdict !== "healthy" && rec.baselineComparison.summary !== reeval.summary))
+          ) {
+            upgraded = true;
+            return {
+              ...rec,
+              baselineComparison: {
+                ...rec.baselineComparison,
+                verdict: reeval.verdict,
+                summary: reeval.summary,
+              },
+            };
+          }
+          return rec;
+        });
+        if (upgraded) {
+          try {
+            this.persistIndexStrict();
+          } catch {
+            /* best effort */
+          }
+        }
+      }
       if (Array.isArray(parsed.customProfiles)) this.customProfiles = parsed.customProfiles.slice(0, 200);
     } catch {
       /* ignore corrupt cache */
@@ -1356,9 +1776,9 @@ export class AgentProbeService {
   async getCliCapabilities(waitForSlowAppx = false): Promise<Partial<Record<ProbeAgentType, ProbeCliCapability>>> {
     if (this.hasCustomRunner) {
       return {
-        codex: { supported: true, executable: "custom-runner" },
-        "claude-code": { supported: true, executable: "custom-runner" },
-        antigravity: { supported: true, executable: "custom-runner" },
+        codex: { supported: true, executable: "custom-runner", models: BUILTIN_PROBE_MODELS.codex },
+        "claude-code": { supported: true, executable: "custom-runner", models: BUILTIN_PROBE_MODELS["claude-code"] },
+        antigravity: { supported: true, executable: "custom-runner", models: BUILTIN_PROBE_MODELS.antigravity },
       };
     }
     let codexBin = findProbeExecutableSyncFast("codex");
@@ -1372,18 +1792,22 @@ export class AgentProbeService {
     const claudeBin = findProbeExecutableSyncFast("claude-code");
     const agyBin = findProbeExecutableSyncFast("antigravity");
 
+    const claudeModels = discoverLocalAgentModels("claude-code", claudeBin);
+    const agyModels = discoverLocalAgentModels("antigravity", agyBin);
+    const codexModels = discoverLocalAgentModels("codex", codexBin);
+
     const out: Partial<Record<ProbeAgentType, ProbeCliCapability>> = {
       "claude-code": claudeBin
-        ? { supported: true, executable: claudeBin }
-        : { supported: false, reason: "当前设备未检测到 claude 命令行工具" },
+        ? { supported: true, executable: claudeBin, ...claudeModels }
+        : { supported: false, reason: "当前设备未检测到 claude 命令行工具", ...claudeModels },
       antigravity: agyBin
-        ? { supported: true, executable: agyBin }
-        : { supported: false, reason: "当前设备未安装 agy 命令行（仅桌面端暂不支持无副作用隔离单轮探针）" },
+        ? { supported: true, executable: agyBin, ...agyModels }
+        : { supported: false, reason: "当前设备未安装 agy 命令行（仅桌面端暂不支持无副作用隔离单轮探针）", ...agyModels },
     };
     if (codexBin) {
-      out.codex = { supported: true, executable: codexBin };
+      out.codex = { supported: true, executable: codexBin, ...codexModels };
     } else if (process.platform !== "win32" || codexAppxFinished) {
-      out.codex = { supported: false, reason: "当前设备未检测到 codex 可执行文件" };
+      out.codex = { supported: false, reason: "当前设备未检测到 codex 可执行文件", ...codexModels };
     }
     return out;
   }
@@ -1497,7 +1921,15 @@ export class AgentProbeService {
   async getHistory(nodeId: string, nodeName: string) {
     this.ensureLoaded();
     const meta = readCachedBundleMeta(this.detectorCachePath);
-    const cliCapabilities = await this.getCliCapabilities();
+    const cliCapabilities = await Promise.race([
+      this.getCliCapabilities(true),
+      new Promise<Partial<Record<ProbeAgentType, ProbeCliCapability>>>((resolve) => {
+        const t = setTimeout(() => {
+          void this.getCliCapabilities(false).then(resolve);
+        }, 4500);
+        t.unref?.();
+      }),
+    ]);
     return {
       nodeId,
       nodeName,
@@ -1646,7 +2078,7 @@ export class AgentProbeService {
     const fpRounds = Math.min(3, Math.max(1, Number(params.rounds ?? 3)));
     const concurrency = Math.min(fpRounds, Math.max(1, Number(params.concurrency ?? 3)));
     const effort: ProbeEffort =
-      params.effort && ["low", "medium", "high", "xhigh"].includes(params.effort) ? params.effort : "";
+      params.effort && ["low", "medium", "high", "xhigh", "max"].includes(params.effort) ? params.effort : "";
 
     const probeStartedAt = Date.now();
     const spawnedConversationIds = new Set<string>();
@@ -1727,6 +2159,7 @@ export class AgentProbeService {
       }
 
       let fingerprint: FingerprintSummary | undefined;
+      let allScoredResults: Array<{ model: string; display_name?: string; probability: number | null }> | undefined;
       if (mode === "fingerprint" || mode === "full") {
         const challenges = generateChallenges(fpRounds);
         const outputs: Output[] = new Array(challenges.length);
@@ -1786,6 +2219,7 @@ export class AgentProbeService {
         if (det) {
           try {
             analysis = det.analyze(outputs, { strict: false });
+            allScoredResults = analysis?.results;
           } catch {
             analysis = null;
           }
@@ -1939,38 +2373,17 @@ export class AgentProbeService {
           ? Math.round(((thinkingRatio - baselineThinkingRatio) / baselineThinkingRatio) * 100)
           : undefined;
 
-      const expectedVendor =
-        adapterType === "codex" ? "openai" : adapterType === "claude-code" ? "anthropic" : "google";
-
-      let verdict: AgentProbeRecord["baselineComparison"]["verdict"] = "healthy";
-      const reasons: string[] = [];
-      if (fingerprint?.cheatingSuspected) {
-        verdict = "mismatch";
-        reasons.push("输出序列呈伪随机或规则化特征，非自然语言模型直觉分布");
-      } else if (
-        fingerprint &&
-        fingerprint.referenceSource === "dubias_official" &&
-        fingerprint.topMatch.probability != null &&
-        fingerprint.topMatch.probability >= 0.7 &&
-        fingerprint.topMatch.vendor !== "unknown" &&
-        fingerprint.topMatch.vendor !== expectedVendor
-      ) {
-        verdict = "mismatch";
-        reasons.push(
-          `Dubias 指纹匹配为 ${fingerprint.topMatch.family}（后验 ${(fingerprint.topMatch.probability * 100).toFixed(1)}%，偏离预期 ${expectedVendor} 家族）`,
-        );
-      }
-      if (capability && baselineScorePct !== undefined && capability.scorePct < baselineScorePct - 20) {
-        verdict = "degraded";
-        reasons.push(`能力得分较历史基线下降 (${baselineScorePct}% → ${capability.scorePct}%)`);
-      } else if (capability && capability.passed <= 1) {
-        verdict = "degraded";
-        reasons.push(`微基准仅通过 ${capability.passed}/${capability.total} 题，存在明显推理退化`);
-      }
-      if (thinkingDeltaPct !== undefined && thinkingDeltaPct <= -45) {
-        verdict = "degraded";
-        reasons.push(`思考 Token 占比较历史基线骤降 ${Math.abs(thinkingDeltaPct)}%`);
-      }
+      const { verdict, summary: verdictSummary } = evaluateProbeVerdictAndSummary({
+        adapterType,
+        mode,
+        requestedModel: params.model?.trim() || undefined,
+        reportedModel,
+        capability,
+        fingerprint,
+        baselineScorePct,
+        thinkingDeltaPct,
+        allScoredResults,
+      });
 
       const fullDetailRecord: AgentProbeRecord = {
         schema: 3,
@@ -2000,17 +2413,7 @@ export class AgentProbeService {
           baselineThinkingRatio,
           thinkingDeltaPct,
           verdict,
-          summary: reasons.length
-            ? reasons.join("；")
-            : capability
-              ? `能力探针 ${capability.passed}/${capability.total} 通过${
-                  fingerprint?.referenceSource === "dubias_official"
-                    ? `，Dubias 指纹最接近 ${fingerprint.topMatch.displayName || fingerprint.topMatch.id}`
-                    : ""
-                }`
-              : fingerprint?.referenceSource === "dubias_official"
-                ? `Dubias 真实参考库识别完成：最接近 ${fingerprint.topMatch.family}`
-                : "采样已记录至本机历史基线",
+          summary: verdictSummary,
         },
       };
 

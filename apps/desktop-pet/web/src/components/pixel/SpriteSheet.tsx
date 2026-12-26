@@ -68,6 +68,50 @@ export function SpriteSheet() {
   }, []);
 
   const bg = light ? "#f4f6fa" : "#0b0f18";
+  const benchParams = new URLSearchParams(window.location.hash.split("?")[1] || "");
+  const bench = benchParams.get("bench");
+  if (bench === "v1" || bench === "v2") {
+    // Perf harness for the S3 "20 bots on screen" CPU check: #/sprites?bench=v2&n=20&style=pixel|vector|seated
+    const n = Math.min(60, Math.max(1, Number(benchParams.get("n") || 20)));
+    const style = benchParams.get("style") || "pixel";
+    const acts: PixelActivity[] = ["idle", "typing", "terminal", "thinking", "waiting", "done", "error", "searching", "reading", "sleeping"];
+    const moods: BotMood[] = ["idle", "running", "thinking", "waiting_approval", "done", "error"];
+    if (style === "stage") {
+      // Large single-subject stage for recording the motion GIF: same activity across all three robot suites.
+      const stageActs: PixelActivity[] = ["idle", "typing", "thinking", "waiting", "done", "error"];
+      const moodOf: Record<string, BotMood> = { idle: "idle", typing: "running", thinking: "thinking", waiting: "waiting_approval", done: "done", error: "error" };
+      return (
+        <div data-bench={`${bench}-stage`} style={{ padding: 18, background: bg, color: light ? "#0f172a" : "#f1f5f9", fontFamily: "var(--font-ui)" }}>
+          <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+            {stageActs.map((a) => (
+              <button key={a} type="button" className="btn sm" aria-pressed={demoAct === a} onClick={() => setDemoAct(a)}>
+                {ACTIVITY_LABEL[a]}
+              </button>
+            ))}
+            <span style={{ marginLeft: 12, fontSize: 13, color: light ? "#475569" : "#94a3b8", alignSelf: "center" }}>当前：{ACTIVITY_LABEL[demoAct]}</span>
+          </div>
+          <div data-stage-row style={{ display: "flex", alignItems: "flex-end", gap: 36 }}>
+            <PixelBot activity={demoAct} size={192} accent="#60a5fa" variant={bench} seed="stage" />
+            <KivoBot mood={moodOf[demoAct] ?? "idle"} size={150} accent="#60a5fa" variant={bench} />
+            <SeatedDeskBot activity={demoAct} seatIndex={0} width={264} variant={bench} seed="stage" />
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div data-bench={`${bench}-${style}-${n}`} style={{ display: "flex", flexWrap: "wrap", gap: 8, padding: 12, background: bg }}>
+        {Array.from({ length: n }, (_, i) =>
+          style === "vector" ? (
+            <KivoBot key={i} mood={moods[i % moods.length]} size={64} accent="#60a5fa" variant={bench} shadow={false} />
+          ) : style === "seated" ? (
+            <SeatedDeskBot key={i} activity={acts[i % acts.length]} seatIndex={i} width={120} variant={bench} seed={`b${i}`} />
+          ) : (
+            <PixelBot key={i} activity={acts[i % acts.length]} size={64} accent="#60a5fa" variant={bench} seed={`b${i}`} />
+          ),
+        )}
+      </div>
+    );
+  }
   const cardBg = light ? "#ffffff" : "#131926";
   const subBg = light ? "#eef2f8" : "#0e1320";
   const v2Bg = light ? "#eaf2ff" : "rgba(59, 130, 246, 0.11)";

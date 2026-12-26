@@ -70,6 +70,7 @@ export function SubagentOffice({ adapterType, subagents, subtitle, compact }: Pr
                     width={148}
                     seed={`seat-${sub.id}-${idx}`}
                     light={settings.surface === "light"}
+                    reduced={settings.reduced}
                   />
                 </div>
 

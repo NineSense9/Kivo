@@ -7,21 +7,25 @@ import {
 } from "./sprites";
 
 /**
- * Site-wide default robot version.
- * Kept on "v1" until the user reviews and approves the Round-3 comparison images & motion GIF (S3),
- * then flipped to "v2" in one place before packaging v0.8.4.
+ * Site-wide default robot version. Approved by the user after the Round-3 comparison review (v0.8.4).
+ * The legacy "v1" art is only kept for the #/sprites comparison sheet.
  */
-export const LIVE_BOT_VARIANT: "v1" | "v2" = "v1";
+export const LIVE_BOT_VARIANT: "v1" | "v2" = "v2";
 
 const injected = new Set<string>();
 
-function ensureLoopKeyframes(n: number) {
-  const k = `loop-${n}`;
+/**
+ * One shared keyframe per strip length: the whole frame strip slides left one cell per step, so each bot runs a
+ * single transform animation instead of one visibility animation per frame (the old approach cost one running
+ * animation + inherited-visibility style recalc per frame per bot).
+ */
+export function ensureStripKeyframes(n: number, cell: number) {
+  const k = `strip-${n}-${cell}`;
   if (n < 2 || injected.has(k)) return;
   injected.add(k);
   if (typeof document === "undefined") return;
   const style = document.createElement("style");
-  style.textContent = `@keyframes pxf${n}{0%{visibility:visible}${(100 / n).toFixed(4)}%{visibility:hidden}100%{visibility:hidden}}`;
+  style.textContent = `@keyframes pxs${n}x${cell}{from{transform:translateX(0)}to{transform:translateX(-${n * cell}px)}}`;
   document.head.appendChild(style);
 }
 
@@ -48,8 +52,9 @@ function hash(s: string): number {
   return Math.abs(h);
 }
 
-function isReducedMotionPreferred(): boolean {
-  if (typeof document !== "undefined" && document.documentElement.dataset.reduced === "true") return true;
+export function isReducedMotionPreferred(): boolean {
+  // The console applies the in-app "减少动态效果" setting as <div class="app" data-motion="reduce">.
+  if (typeof document !== "undefined" && document.querySelector('.app[data-motion="reduce"]')) return true;
   if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return true;
   return false;
 }
@@ -126,7 +131,7 @@ export function PixelBot({
   const n = isReduced ? 1 : set.frames.length;
   const dur = Math.round((n * 1000) / set.fps);
   if (!isReduced) {
-    ensureLoopKeyframes(n);
+    ensureStripKeyframes(n, 32);
     if (transSet) ensureTransitionKeyframes();
   }
   const offset = seed ? hash(seed) % Math.max(1, dur) : 0;
@@ -169,24 +174,24 @@ export function PixelBot({
             : undefined
         }
       >
-        {visibleFrames.map((frame, i) => (
+        <svg x="0" y="0" width="32" height="32" viewBox="0 0 32 32" overflow="hidden">
           <g
-            key={i}
-            className="pxf"
+            className="pxstrip"
             style={
               n > 1
-                ? {
-                    animation: `pxf${n} ${dur}ms step-end infinite`,
-                    animationDelay: `-${((n - i) % n) * (dur / n) + offset}ms`,
-                  }
-                : { visibility: "visible" }
+                ? { animation: `pxs${n}x32 ${dur}ms steps(${n}) infinite`, animationDelay: `-${offset}ms` }
+                : undefined
             }
           >
-            {frame.map((part) => (
-              <path key={part.c} d={part.d} fill={part.c} />
+            {visibleFrames.map((frame, i) => (
+              <g key={i} className="pxf" transform={i ? `translate(${i * 32} 0)` : undefined}>
+                {frame.map((part) => (
+                  <path key={part.c} d={part.d} fill={part.c} />
+                ))}
+              </g>
             ))}
           </g>
-        ))}
+        </svg>
       </g>
     </svg>
   );

@@ -20,6 +20,7 @@ import {
 import { Dialog } from "./Desk";
 import { AgentIcon } from "./ui";
 import { agentMeta } from "../lib/agents";
+import { officialReferencePriceInfo } from "../lib/meter";
 import { relTime } from "../lib/format";
 import { useKivo } from "../lib/store";
 import type { AgentGroup } from "../lib/aggregate";
@@ -293,7 +294,21 @@ function downloadTextFile(filename: string, content: string, mime = "application
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
+/**
+ * Cost shown for a probe uses the SAME reference price table as the 用量分析 page (lib/meter.ts) instead of a
+ * second hard-coded table. Probe telemetry does not split cache hits, so this is an upper bound.
+ */
+function probeCostInfo(rec: ProbeRecord): { usd: number; model: string } | null {
+  const model = rec.reportedModel || rec.requestedModel || rec.fingerprint?.topMatch.id || "";
+  const info = model ? officialReferencePriceInfo(model) : undefined;
+  if (!info) return null;
+  const [inPerM, , outPerM] = info.rates;
+  const usd = (rec.telemetry.totalInputTokens / 1e6) * inPerM + (rec.telemetry.totalOutputTokens / 1e6) * outPerM;
+  return { usd: Math.round(usd * 10000) / 10000, model };
+}
+
 function buildProbeMarkdownReport(rec: ProbeRecord): string {
+  const cost = probeCostInfo(rec);
   const lines: string[] = [
     `# Kivo 编码 Agent 测智与模型指纹报告`,
     ``,
@@ -304,7 +319,9 @@ function buildProbeMarkdownReport(rec: ProbeRecord): string {
     `- **报告模型**：\`${rec.reportedModel || rec.requestedModel || "客户端默认"}\`${rec.effort ? `（思考强度：${rec.effort}）` : ""}`,
     `- **判定结论**：${rec.baselineComparison.verdict} — ${rec.baselineComparison.summary}`,
     `- **Token 消耗**：输入 ${rec.telemetry.totalInputTokens.toLocaleString()} / 输出 ${rec.telemetry.totalOutputTokens.toLocaleString()}（其中思考 ${rec.telemetry.totalThinkingTokens.toLocaleString()}，占比 ${(rec.telemetry.thinkingRatio * 100).toFixed(1)}%）${
-      rec.telemetry.estimatedCostUsd != null ? ` · 官方参考价约 $${rec.telemetry.estimatedCostUsd.toFixed(4)}` : ""
+      cost
+        ? ` · 参考价上限约 $${cost.usd.toFixed(4)}（按 ${cost.model} 参考单价，未区分缓存命中）`
+        : " · 暂无该型号参考单价"
     }`,
     `- **耗时指标**：平均首字 ${rec.telemetry.avgFirstTokenMs} ms · 总耗时 ${(rec.telemetry.totalElapsedMs / 1000).toFixed(1)} s`,
     ``,
@@ -1185,11 +1202,17 @@ export function AgentProbePanel({ groups, deviceFilter }: { groups: AgentGroup[]
                       总用量{" "}
                       <b>{(rec.telemetry.totalInputTokens + rec.telemetry.totalOutputTokens).toLocaleString()} tok</b>
                       （输入 {rec.telemetry.totalInputTokens.toLocaleString()} / 输出 {rec.telemetry.totalOutputTokens.toLocaleString()}）
-                      {rec.telemetry.estimatedCostUsd != null && rec.telemetry.estimatedCostUsd > 0 && (
-                        <em style={{ marginLeft: 4, fontStyle: "normal", color: "var(--text-3)" }}>
-                          · 参考约 ${rec.telemetry.estimatedCostUsd.toFixed(3)}
-                        </em>
-                      )}
+                      {(() => {
+                        const cost = probeCostInfo(rec);
+                        return (
+                          <em
+                            style={{ marginLeft: 4, fontStyle: "normal", color: "var(--text-3)" }}
+                            title={cost ? `按 ${cost.model} 参考单价估算，测智未拆分缓存命中，实际费用通常更低` : "用量分析的参考价表中没有这个型号"}
+                          >
+                            · {cost ? `参考上限约 $${cost.usd.toFixed(3)}` : "暂无参考单价"}
+                          </em>
+                        );
+                      })()}
                     </span>
                     <span>
                       思考占比{" "}

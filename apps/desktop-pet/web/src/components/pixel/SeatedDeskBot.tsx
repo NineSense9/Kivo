@@ -1,6 +1,6 @@
-import { useId, useMemo } from "react";
+import { useMemo } from "react";
 import type { BotBody } from "../KivoBot";
-import { LIVE_BOT_VARIANT } from "./PixelBot";
+import { LIVE_BOT_VARIANT, ensureStripKeyframes, isReducedMotionPreferred } from "./PixelBot";
 import type { PixelActivity } from "./sprites";
 
 interface Props {
@@ -538,6 +538,81 @@ export function buildSeatedFrame(
   return r;
 }
 
+/**
+ * Collapse a frame's painter-ordered rect list (often 150+ <rect>s) into a handful of <path>s:
+ * opaque rects are rasterised onto the 48x42 grid (last write wins, exactly like painting), then emitted as
+ * one row-run path per colour; translucent glows stay as ordered overlays above the base. Every <g> toggled
+ * by the frame animation inherits `visibility`, so fewer descendants means far less style recalculation.
+ */
+export function rasterizeSeatedFrame(rects: Px[]): Array<{ c: string; o?: number; d: string }> {
+  const base: Array<string | undefined> = new Array(W * H);
+  type Overlay = { key: string; c: string; o: number; cells: Set<number> };
+  const overlays: Overlay[] = [];
+  const overlayAt = new Map<number, Overlay[]>();
+  for (const px of rects) {
+    const x0 = Math.max(0, Math.floor(px.x));
+    const y0 = Math.max(0, Math.floor(px.y));
+    const x1 = Math.min(W, Math.ceil(px.x + px.w));
+    const y1 = Math.min(H, Math.ceil(px.y + px.h));
+    if (px.o === undefined || px.o >= 1) {
+      for (let y = y0; y < y1; y++)
+        for (let x = x0; x < x1; x++) {
+          base[y * W + x] = px.c;
+          overlayAt.delete(y * W + x); // an opaque paint covers earlier glows
+        }
+    } else {
+      const key = `${px.c}|${px.o}`;
+      let ov = overlays[overlays.length - 1];
+      if (!ov || ov.key !== key) {
+        ov = { key, c: px.c, o: px.o, cells: new Set() };
+        overlays.push(ov);
+      }
+      for (let y = y0; y < y1; y++)
+        for (let x = x0; x < x1; x++) {
+          const k = y * W + x;
+          ov.cells.add(k);
+          const list = overlayAt.get(k) ?? [];
+          list.push(ov);
+          overlayAt.set(k, list);
+        }
+    }
+  }
+  const out: Array<{ c: string; o?: number; d: string }> = [];
+  const byColor = new Map<string, string[]>();
+  for (let y = 0; y < H; y++) {
+    let x = 0;
+    while (x < W) {
+      const c = base[y * W + x];
+      if (!c) {
+        x++;
+        continue;
+      }
+      let run = 1;
+      while (x + run < W && base[y * W + x + run] === c) run++;
+      const list = byColor.get(c) ?? [];
+      list.push(`M${x} ${y}h${run}v1h-${run}z`);
+      byColor.set(c, list);
+      x += run;
+    }
+  }
+  for (const [c, parts] of byColor) out.push({ c, d: parts.join("") });
+  for (const ov of overlays) {
+    // keep only cells where this overlay survived later opaque paints
+    const alive = [...ov.cells].filter((k) => overlayAt.get(k)?.includes(ov)).sort((a, b) => a - b);
+    if (!alive.length) continue;
+    const parts: string[] = [];
+    for (let i = 0; i < alive.length; ) {
+      const k = alive[i];
+      let run = 1;
+      while (i + run < alive.length && alive[i + run] === k + run && (k + run) % W !== 0) run++;
+      parts.push(`M${k % W} ${Math.floor(k / W)}h${run}v1h-${run}z`);
+      i += run;
+    }
+    out.push({ c: ov.c, o: ov.o, d: parts.join("") });
+  }
+  return out;
+}
+
 export function SeatedDeskBot({
   activity,
   accent = "#60a5fa",
@@ -549,12 +624,8 @@ export function SeatedDeskBot({
   light = false,
   reduced,
 }: Props) {
-  const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
   const isV2 = variant === "v2";
-  const isReduced =
-    reduced ??
-    ((typeof document !== "undefined" && document.documentElement.dataset.reduced === "true") ||
-      (typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches)));
+  const isReduced = reduced ?? isReducedMotionPreferred();
 
   const mode = mapSeatedMode(activity);
   const frameMs = frameDurationMs(mode, isV2);
@@ -562,15 +633,18 @@ export function SeatedDeskBot({
   const totalMs = frameMs * frameCount;
 
   const frames = useMemo(
-    () => Array.from({ length: frameCount }, (_, i) => buildSeatedFrame(mode, i, body, accent, seatIndex, variant, light)),
+    () =>
+      Array.from({ length: frameCount }, (_, i) =>
+        rasterizeSeatedFrame(buildSeatedFrame(mode, i, body, accent, seatIndex, variant, light)),
+      ),
     [mode, frameCount, body, accent, seatIndex, variant, light],
   );
 
   let hash = 0;
   for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) | 0;
-  const delayMs = -totalMs - Math.abs(hash % Math.max(1, totalMs));
+  const delayMs = Math.abs(hash % Math.max(1, totalMs));
   const height = Math.round((width * H) / W);
-  const pct = (100 / frameCount).toFixed(3);
+  if (frameCount > 1) ensureStripKeyframes(frameCount, W);
 
   return (
     <svg
@@ -582,29 +656,24 @@ export function SeatedDeskBot({
       role="img"
       aria-label={`Seated subagent ${mode}`}
     >
-      {frameCount > 1 && (
-        <style>{`
-          @keyframes sdb-${uid} {
-            0%, ${Number(pct) - 0.01}% { visibility: visible; }
-            ${pct}%, 100% { visibility: hidden; }
-          }
-        `}</style>
-      )}
-      {frames.map((rects, i) => (
+      <svg x="0" y="0" width={W} height={H} viewBox={`0 0 ${W} ${H}`} overflow="hidden">
         <g
-          key={i}
-          className="pxf"
+          className="pxstrip"
           style={
             frameCount > 1
-              ? { animation: `sdb-${uid} ${totalMs}ms step-end ${delayMs + i * frameMs}ms infinite` }
-              : { visibility: "visible" }
+              ? { animation: `pxs${frameCount}x${W} ${totalMs}ms steps(${frameCount}) infinite`, animationDelay: `-${delayMs}ms` }
+              : undefined
           }
         >
-          {rects.map((px, j) => (
-            <rect key={j} x={px.x} y={px.y} width={px.w} height={px.h} fill={px.c} fillOpacity={px.o} />
+          {frames.map((rects, i) => (
+            <g key={i} className="pxf" transform={i ? `translate(${i * W} 0)` : undefined}>
+              {rects.map((part, j) => (
+                <path key={j} d={part.d} fill={part.c} fillOpacity={part.o} />
+              ))}
+            </g>
           ))}
         </g>
-      ))}
+      </svg>
     </svg>
   );
 }

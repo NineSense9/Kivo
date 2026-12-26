@@ -5,22 +5,18 @@
   display: block;
 }
 
-/* Pixel bots: frames are toggled by generated @keyframes pxfN (step-end) */
+/* Pixel bots: all frames sit side by side in one strip (.pxstrip) that a single steps() transform
+   animation slides one cell at a time (see ensureStripKeyframes in PixelBot.tsx). */
 .pxbot {
   display: block;
   overflow: visible;
   image-rendering: pixelated;
 }
-.pxbot .pxf {
-  visibility: hidden;
-}
 @media (prefers-reduced-motion: reduce) {
-  .pxbot .pxf {
+  /* With the animation removed the strip rests on frame 0, so one representative frame stays visible. */
+  .pxbot .pxstrip,
+  .pxbot .pxf-tr {
     animation: none !important;
-  }
-  /* Seated sprites have an inline <style> before the first frame. */
-  .pxbot g.pxf:first-of-type {
-    visibility: visible;
   }
 }
 .kbot * {
@@ -424,17 +420,18 @@
   50% { transform: translateY(1.4px) scale(1.018, 0.982); }
 }
 
-[data-reduced="true"] .pxbot .pxf,
-[data-reduced="true"] .pxbot .pxf-tr,
-[data-reduced="true"] .kbot *,
-[data-reduced="true"] .kbot,
-[data-reduced="true"] .kblob *,
-[data-reduced="true"] .kblob {
+/* In-app "减少动态效果" (ConsoleApp sets .app[data-motion="reduce"]). Pixel bots also receive
+   reduced={settings.reduced} and render a single representative frame; this is a safety net so a
+   frame-toggled sprite can never end up fully hidden. */
+.app[data-motion="reduce"] .pxbot .pxstrip,
+.app[data-motion="reduce"] .pxbot .pxf-tr,
+.app[data-motion="reduce"] .kbot *,
+.app[data-motion="reduce"] .kbot,
+.app[data-motion="reduce"] .kblob *,
+.app[data-motion="reduce"] .kblob {
   animation: none !important;
 }
-[data-reduced="true"] .pxbot g.pxf:first-of-type {
-  visibility: visible;
-}
+
 
 @media (prefers-reduced-motion: reduce) {
   .kblob *,

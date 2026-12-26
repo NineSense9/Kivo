@@ -120,7 +120,21 @@ export function AgentBot({
   const meta = agentMeta(type);
   if (settings.botStyle === "pixel") {
     const act = activity ?? activityFor(state, { tool, step, lastActivityMs });
-    return <PixelBot activity={act} size={size} accent={meta.accent} body={settings.botBody} look={look} seed={seed ?? type} />;
+    // Idle for 10–30 min: occasional stretch. Past 30 min activityFor() already switches to "sleeping".
+    const longIdle =
+      act === "idle" && lastActivityMs !== undefined && Date.now() - lastActivityMs > 10 * 60_000;
+    return (
+      <PixelBot
+        activity={act}
+        size={size}
+        accent={meta.accent}
+        body={settings.botBody}
+        look={look}
+        seed={seed ?? type}
+        longIdle={longIdle}
+        reduced={settings.reduced}
+      />
+    );
   }
   const mood: BotMood = moodFor(state, lastActivityMs);
   return <KivoBot mood={mood} size={size} accent={meta.accent} body={settings.botBody} look={look} shadow={shadow ?? size > 48} />;

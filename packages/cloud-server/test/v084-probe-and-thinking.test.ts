@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { antigravityUsageReader } from "@kivo/adapter-antigravity";
-import { defaultCliProbeRunner, KivoLocalDaemon } from "@kivo/daemon";
+import { defaultCliProbeRunner, findCodexProbeSessionFiles, AgentProbeService, KivoLocalDaemon } from "@kivo/daemon";
 import { createDefaultPolicyConfig, UsageLedger, type AgentAdapter } from "@kivo/protocol";
 import { KivoCloudServer } from "../src/index.js";
 
@@ -411,7 +411,7 @@ test("v0.8.4 offline async probe jobs, schema-3 standalone records, secret redac
     assert.equal(r1.capability.passed, 3);
     assert.equal(r1.baselineComparison.verdict, "healthy");
     assert.ok(r1.telemetry.thinkingRatio > 0.65);
-    assert.ok(r1.telemetry.estimatedCostUsd > 0);
+    assert.equal(r1.telemetry.estimatedCostUsd, undefined, "cost is computed in the UI from the shared meter price table");
     // Index record strips bulky rawExcerpt & roundSamples
     assert.equal(r1.capability.cases[0].rawExcerpt, undefined);
     assert.equal(r1.fingerprint.roundSamples, undefined);
@@ -551,5 +551,119 @@ test("v0.8.4 Claude Code / CLI upstream no-response watchdog reports model-aware
     if (prevClaudeBin === undefined) delete process.env.KIVO_CLAUDE_BIN;
     else process.env.KIVO_CLAUDE_BIN = prevClaudeBin;
     await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v0.8.4 watchdog does not kill a CLI whose upstream is alive but still reasoning (stream events before first text)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-probe-alive-"));
+  const prevClaudeBin = process.env.KIVO_CLAUDE_BIN;
+  try {
+    const jsPath = path.join(tmp, "fake-claude-slow.js");
+    await fs.writeFile(
+      jsPath,
+      [
+        'const w = (o) => process.stdout.write(JSON.stringify(o) + "\\n");',
+        'w({ type: "system", subtype: "init", model: "claude-opus-5" });',
+        // First thinking delta arrives right away, then more deltas; the first text only shows up after ~1.2 s (> 600 ms watchdog)
+        'w({ type: "stream_event", event: { type: "message_start" } });',
+        'let n = 0; const t = setInterval(() => { w({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta" } } }); if (++n === 8) { clearInterval(t);',
+        '  w({ type: "assistant", message: { model: "claude-opus-5", content: [{ type: "text", text: "OK" }], usage: { input_tokens: 10, output_tokens: 2 } } });',
+        '  w({ type: "result", result: "OK", usage: { input_tokens: 10, output_tokens: 2 } }); process.exit(0); } }, 150);',
+      ].join("\n"),
+      "utf8",
+    );
+    let binPath = jsPath;
+    if (process.platform === "win32") {
+      binPath = path.join(tmp, "fake-claude-slow.cmd");
+      await fs.writeFile(binPath, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, "utf8");
+    } else {
+      await fs.writeFile(jsPath, `#!/usr/bin/env node\n` + (await fs.readFile(jsPath, "utf8")), "utf8");
+      await fs.chmod(jsPath, 0o755);
+    }
+    process.env.KIVO_CLAUDE_BIN = binPath;
+    const out = await defaultCliProbeRunner({
+      adapterType: "claude-code",
+      prompt: "Reply with OK",
+      timeoutMs: 10_000,
+      upstreamNoResponseMs: 600,
+    });
+    assert.equal(out.text, "OK");
+    assert.equal(out.reportedModel, "claude-opus-5");
+  } finally {
+    if (prevClaudeBin === undefined) delete process.env.KIVO_CLAUDE_BIN;
+    else process.env.KIVO_CLAUDE_BIN = prevClaudeBin;
+    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v0.8.4 probe conversations journaled before a daemon crash are cleaned on next startup; failures stay journaled", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-probe-pending-"));
+  try {
+    const probesDir = path.join(tmp, "probes");
+    await fs.mkdir(probesDir, { recursive: true });
+    const a = "aaaaaaaa-1111-4222-8333-444444444401";
+    const b = "aaaaaaaa-1111-4222-8333-444444444402";
+    await fs.writeFile(
+      path.join(probesDir, ".pending-cleanup.json"),
+      JSON.stringify([
+        { adapterType: "antigravity", conversationId: a, at: new Date().toISOString() },
+        { adapterType: "antigravity", conversationId: b, at: new Date().toISOString() },
+        { adapterType: "antigravity", conversationId: "not-a-uuid", at: new Date().toISOString() },
+      ]),
+      "utf8",
+    );
+    const calls: string[][] = [];
+    const svc = new AgentProbeService({
+      storePath: path.join(tmp, "agent-probes-v1.json"),
+      allowNetworkLoad: false,
+      detectorCachePath: path.join(tmp, "none.bin"),
+      runner: async () => ({ text: "", firstTokenMs: 1, totalMs: 1 }),
+      cleanupHandler: async ({ adapterType, conversationIds }) => {
+        calls.push([...conversationIds]);
+        const now = new Date().toISOString();
+        return {
+          items: conversationIds.map((id) =>
+            id === b
+              ? { conversationId: id, adapterType, status: "failed" as const, verifiedAt: now, error: "locked" }
+              : { conversationId: id, adapterType, status: "cleaned" as const, verifiedAt: now },
+          ),
+          allClean: false,
+          cleanedCount: 1,
+          failedCount: 1,
+          lastCheckedAt: now,
+        };
+      },
+    });
+    await svc.recoverPendingCleanup();
+    assert.deepEqual(calls, [[a, b]], "only well-formed UUIDs are ever passed to the cleaner");
+    const left = JSON.parse(await fs.readFile(path.join(probesDir, ".pending-cleanup.json"), "utf8"));
+    assert.deepEqual(left.map((x: any) => x.conversationId), [b]);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("v0.8.4 Codex --ephemeral check flags only session files from a Kivo probe temp dir, ignoring the user's own sessions", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "kivo-codex-sessions-"));
+  try {
+    const day = path.join(root, "2026", "12", "26");
+    await fs.mkdir(day, { recursive: true });
+    const since = Date.now() - 1000;
+    await fs.writeFile(
+      path.join(day, "rollout-user.jsonl"),
+      JSON.stringify({ type: "session_meta", payload: { cwd: "E:\\Kivo-Dev\\Kivo" } }) + "\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(day, "rollout-probe.jsonl"),
+      JSON.stringify({ type: "session_meta", payload: { cwd: "C:\\Users\\X\\AppData\\Local\\Temp\\kivo-probe-AbC123" } }) + "\n",
+      "utf8",
+    );
+    const hits = findCodexProbeSessionFiles(since, root);
+    assert.equal(hits.length, 1);
+    assert.match(hits[0], /rollout-probe\.jsonl$/);
+    assert.equal(findCodexProbeSessionFiles(Date.now() + 60_000, root).length, 0, "files older than the probe are ignored");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true }).catch(() => {});
   }
 });

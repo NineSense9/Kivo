@@ -1,16 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildSync } from "esbuild";
-import { fileURLToPath } from "node:url";
+import fs from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-function loadTsModule(relPath) {
-  const source = buildSync({
-    entryPoints: [fileURLToPath(new URL(relPath, import.meta.url))],
+// Bundle to a real file next to this test (not a data: URL) so `react` stays external and resolves to the
+// same single copy that react-dom/server uses below.
+async function loadTsModule(relPath) {
+  const entry = fileURLToPath(new URL(relPath, import.meta.url));
+  const out = fileURLToPath(new URL(`./.tmp-${relPath.replace(/[^\w]+/g, "_")}.mjs`, import.meta.url));
+  buildSync({
+    entryPoints: [entry],
     bundle: true,
     format: "esm",
-    write: false,
-  }).outputFiles[0].contents;
-  return import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
+    outfile: out,
+    external: ["react", "react-dom", "react/jsx-runtime"],
+    logLevel: "silent",
+  });
+  try {
+    return await import(pathToFileURL(out).href + `?t=${Date.now()}`);
+  } finally {
+    fs.rmSync(out, { force: true });
+  }
 }
 
 const sprites = await loadTsModule("../web/src/components/pixel/sprites.ts");
@@ -150,4 +161,78 @@ test("S3: SeatedDeskBot v2 renders 8 distinct frames per desk mode with zero ide
       );
     }
   }
+});
+
+test("S3: '减少动态效果' renders exactly one visible representative frame (no hidden sprite, no transition layer)", async () => {
+  const pix = await loadTsModule("../web/src/components/pixel/PixelBot.tsx");
+  const seat = await loadTsModule("../web/src/components/pixel/SeatedDeskBot.tsx");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const React = await import("react");
+  for (const variant of ["v1", "v2"]) {
+    const html = renderToStaticMarkup(
+      React.createElement(pix.PixelBot, { activity: "typing", size: 64, variant, reduced: true }),
+    );
+    assert.equal((html.match(/class="pxf"/g) || []).length, 1, `${variant} reduced must render 1 frame`);
+    assert.doesNotMatch(html, /animation:/, "reduced mode must not attach any frame animation");
+    assert.doesNotMatch(html, /pxf-tr/);
+    const full = renderToStaticMarkup(
+      React.createElement(pix.PixelBot, { activity: "typing", size: 64, variant, reduced: false }),
+    );
+    assert.ok((full.match(/class="pxf"/g) || []).length >= 6, `${variant} normal motion keeps all frames`);
+    assert.equal((full.match(/animation:/g) || []).length, 1, `${variant}: exactly ONE running animation per bot (sprite strip)`);
+    assert.match(full, /steps\(\d+\)/);
+  }
+  const seatHtml = renderToStaticMarkup(
+    React.createElement(seat.SeatedDeskBot, { activity: "typing", variant: "v2", reduced: true }),
+  );
+  assert.equal((seatHtml.match(/class="pxf"/g) || []).length, 1);
+  const seatFull = renderToStaticMarkup(React.createElement(seat.SeatedDeskBot, { activity: "typing", variant: "v2", reduced: false }));
+  assert.equal((seatFull.match(/class="pxf"/g) || []).length, 8);
+  assert.equal((seatFull.match(/animation:/g) || []).length, 1, "seated v2: one strip animation instead of 8");
+  assert.equal(pix.LIVE_BOT_VARIANT, "v2", "user approved v2 as the site-wide default");
+});
+
+test("S3: long-idle stretch frames differ from the normal idle loop", () => {
+  const normal = sprites.pixelFrames("idle", "pearl", "#60a5fa", [0, 0], { variant: "v2" });
+  const stretch = sprites.pixelFrames("idle", "pearl", "#60a5fa", [0, 0], { variant: "v2", longIdle: true });
+  assert.equal(normal.frames.length, stretch.frames.length);
+  const changed = normal.frames.filter((f, i) => serializeFrame(f) !== serializeFrame(stretch.frames[i])).length;
+  assert.ok(changed >= 2, `long idle must add stretch poses (changed ${changed} frames)`);
+});
+
+test("Perf: rasterised SeatedDeskBot paths paint exactly the same opaque pixels as the original rect list, with far fewer nodes", () => {
+  const W = 48, H = 42;
+  const paintRects = (rects) => {
+    const g = new Array(W * H);
+    for (const r of rects) {
+      if (r.o !== undefined && r.o < 1) continue;
+      for (let y = Math.max(0, Math.floor(r.y)); y < Math.min(H, Math.ceil(r.y + r.h)); y++)
+        for (let x = Math.max(0, Math.floor(r.x)); x < Math.min(W, Math.ceil(r.x + r.w)); x++) g[y * W + x] = r.c;
+    }
+    return g;
+  };
+  const paintPaths = (parts) => {
+    const g = new Array(W * H);
+    for (const p of parts) {
+      if (p.o !== undefined && p.o < 1) continue;
+      for (const m of p.d.matchAll(/M(\d+) (\d+)h(\d+)v1h-\d+z/g)) {
+        const x = +m[1], y = +m[2], w = +m[3];
+        for (let i = 0; i < w; i++) g[y * W + x + i] = p.c;
+      }
+    }
+    return g;
+  };
+  let rectNodes = 0, pathNodes = 0;
+  for (const mode of ["typing", "terminal", "operating", "searching", "thinking", "done", "error", "idle"]) {
+    for (let f = 0; f < 8; f++) {
+      for (const light of [false, true]) {
+        const rects = seated.buildSeatedFrame(mode, f, "pearl", "#60a5fa", f % 5, "v2", light);
+        const parts = seated.rasterizeSeatedFrame(rects);
+        assert.deepEqual(paintPaths(parts), paintRects(rects), `${mode} f${f} light=${light}`);
+        rectNodes += rects.length;
+        pathNodes += parts.length;
+      }
+    }
+  }
+  assert.ok(pathNodes * 2 < rectNodes, `expected >=2x fewer DOM nodes (rects ${rectNodes} -> paths ${pathNodes})`);
 });

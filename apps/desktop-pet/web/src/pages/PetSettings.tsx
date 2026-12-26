@@ -310,6 +310,7 @@ export function PetSettings() {
                     accent={agentMeta(type).accent}
                     body={settings.botBody}
                     seed={a}
+                    reduced={settings.reduced}
                   />
                   <span>{ACTIVITY_LABEL[a]}</span>
                 </button>

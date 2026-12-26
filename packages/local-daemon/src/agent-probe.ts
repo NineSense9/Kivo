@@ -64,7 +64,8 @@ export interface ProbeCleanupSummary {
 export type ProbeCleanupHandler = (input: {
   adapterType: ProbeAgentType;
   conversationIds: string[];
-  preSessionCount?: number;
+  /** Epoch ms when the probe started; used to look for unexpected Codex session files created during the probe. */
+  probeStartedAt?: number;
 }) => Promise<ProbeCleanupSummary>;
 
 export interface CapabilityCaseResult {
@@ -226,43 +227,6 @@ export function redactProbeExcerpt(raw: string, maxBytes = 2048): string {
     used += b;
   }
   return out + suffix;
-}
-
-/** Official reference USD cost estimate (per 1M tokens) for probe telemetry transparency. */
-export function estimateProbeCostUsd(
-  adapterType: ProbeAgentType,
-  model: string | undefined,
-  inputTokens: number,
-  outputTokens: number,
-): number {
-  const m = (model ?? "").toLowerCase();
-  let inPerM = 1.75;
-  let outPerM = 14.0;
-  if (adapterType === "claude-code" || m.includes("claude")) {
-    if (m.includes("opus")) {
-      inPerM = 5.0;
-      outPerM = 25.0;
-    } else if (m.includes("haiku")) {
-      inPerM = 0.8;
-      outPerM = 4.0;
-    } else {
-      inPerM = 3.0;
-      outPerM = 15.0;
-    }
-  } else if (adapterType === "antigravity" || m.includes("gemini")) {
-    if (m.includes("flash")) {
-      inPerM = 0.3;
-      outPerM = 2.5;
-    } else {
-      inPerM = 1.25;
-      outPerM = 10.0;
-    }
-  } else if (m.includes("mini")) {
-    inPerM = 0.3;
-    outPerM = 1.2;
-  }
-  const usd = (Math.max(0, inputTokens) / 1_000_000) * inPerM + (Math.max(0, outputTokens) / 1_000_000) * outPerM;
-  return Math.round(usd * 10000) / 10000;
 }
 
 function writeJsonAtomicSync(filePath: string, data: unknown) {
@@ -682,10 +646,14 @@ function extractAgyConversationUuid(ev: Record<string, any>): string | undefined
   return undefined;
 }
 
-function countCodexSessionFilesSync(): number {
-  const root = path.join(os.homedir(), ".codex", "sessions");
-  if (!fs.existsSync(root)) return 0;
-  let count = 0;
+/**
+ * Codex runs with --ephemeral, so no session file should appear. Instead of comparing a raw file count
+ * (which the user's own concurrent Codex work would also change), look only at session files modified
+ * since the probe started whose header records a Kivo probe temp directory as cwd.
+ */
+export function findCodexProbeSessionFiles(sinceMs: number, root = path.join(os.homedir(), ".codex", "sessions")): string[] {
+  if (!fs.existsSync(root)) return [];
+  const hits: string[] = [];
   const walk = (dir: string, depth: number) => {
     if (depth > 4) return;
     let ents: fs.Dirent[] = [];
@@ -695,36 +663,64 @@ function countCodexSessionFilesSync(): number {
       return;
     }
     for (const ent of ents) {
-      if (ent.isDirectory()) walk(path.join(dir, ent.name), depth + 1);
-      else if (ent.isFile() && ent.name.endsWith(".jsonl")) count++;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, depth + 1);
+        continue;
+      }
+      if (!ent.isFile() || !ent.name.endsWith(".jsonl")) continue;
+      try {
+        if (fs.statSync(full).mtimeMs < sinceMs - 2000) continue;
+        const fd = fs.openSync(full, "r");
+        try {
+          const head = Buffer.alloc(8192);
+          const n = fs.readSync(fd, head, 0, head.length, 0);
+          if (head.subarray(0, n).toString("utf8").includes("kivo-probe-")) hits.push(full);
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        /* concurrently rotated */
+      }
     }
   };
   walk(root, 0);
-  return count;
+  return hits;
 }
 
 async function defaultCleanupProbeConversations(input: {
   adapterType: ProbeAgentType;
   conversationIds: string[];
-  preSessionCount?: number;
+  /** Epoch ms when the probe started; used to look for unexpected Codex session files created during the probe. */
+  probeStartedAt?: number;
 }): Promise<ProbeCleanupSummary> {
   const nowIso = new Date().toISOString();
   if (input.adapterType === "codex") {
-    const afterCount = countCodexSessionFilesSync();
-    const clean = input.preSessionCount == null || afterCount <= input.preSessionCount;
+    const leaked = input.probeStartedAt != null ? findCodexProbeSessionFiles(input.probeStartedAt) : [];
+    // We only report; Kivo never deletes files under ~/.codex on its own.
     return {
       items: [
-        {
-          conversationId: "ephemeral (--ephemeral)",
-          adapterType: "codex",
-          status: "not_needed",
-          verifiedAt: nowIso,
-          ...(clean ? {} : { error: `检测到会话目录新增 ${afterCount - (input.preSessionCount ?? 0)} 个文件` }),
-        },
+        leaked.length
+          ? {
+              conversationId: "ephemeral (--ephemeral)",
+              adapterType: "codex",
+              status: "failed",
+              verifiedAt: nowIso,
+              error: `--ephemeral 未生效：发现 ${leaked.length} 个测智临时目录的 Codex 会话文件 (${leaked
+                .map((f) => path.basename(f))
+                .join(", ")
+                .slice(0, 160)})`,
+            }
+          : {
+              conversationId: "ephemeral (--ephemeral)",
+              adapterType: "codex",
+              status: "not_needed",
+              verifiedAt: nowIso,
+            },
       ],
-      allClean: true,
+      allClean: leaked.length === 0,
       cleanedCount: 0,
-      failedCount: 0,
+      failedCount: leaked.length ? 1 : 0,
       lastCheckedAt: nowIso,
     };
   }
@@ -884,6 +880,9 @@ export async function defaultCliProbeRunner(input: {
   let conversationId: string | undefined;
   let cliInitialized = false;
   let modelResponded = false;
+  // Any stream event after the CLI's own init (reasoning items, partial deltas, step updates) proves the
+  // upstream model is alive; only a completely silent upstream trips the no-response watchdog.
+  let sawActivity = false;
   const textParts: string[] = [];
 
   try {
@@ -918,6 +917,8 @@ export async function defaultCliProbeRunner(input: {
         "--output-format",
         "stream-json",
         "--verbose",
+        // Emit stream_event deltas (incl. thinking) so a long silent reasoning phase is not mistaken for a dead upstream.
+        "--include-partial-messages",
         ...(input.model?.trim() ? ["--model", input.model.trim()] : []),
         ...(input.effort ? ["--effort", input.effort] : []),
       ];
@@ -973,7 +974,7 @@ export async function defaultCliProbeRunner(input: {
       }
 
       const upstreamTimer = setTimeout(() => {
-        if (modelResponded) return;
+        if (modelResponded || sawActivity) return;
         killChildTree(child);
         const sec = Math.max(1, Math.round(upstreamLimitMs / 1000));
         if (cliInitialized || reportedModel) {
@@ -1015,6 +1016,13 @@ export async function defaultCliProbeRunner(input: {
         }
         try {
           const ev = JSON.parse(s) as Record<string, any>;
+          const isCliInitEvent =
+            ev.type === "thread.started" ||
+            ev.type === "turn.started" ||
+            ev.type === "session.configured" ||
+            ev.type === "system" ||
+            ev.event === "init";
+          if (!isCliInitEvent) sawActivity = true;
           if (input.adapterType === "antigravity") {
             const cid = extractAgyConversationUuid(ev);
             if (cid && cid !== conversationId) {
@@ -1203,9 +1211,85 @@ export class AgentProbeService {
         : defaultCleanupProbeConversations);
   }
 
+  private pendingCleanupPath(): string | undefined {
+    return this.detailDir ? path.join(this.detailDir, ".pending-cleanup.json") : undefined;
+  }
+
+  private readPendingCleanup(): Array<{ adapterType: ProbeAgentType; conversationId: string; at: string }> {
+    const p = this.pendingCleanupPath();
+    if (!p || !fs.existsSync(p)) return [];
+    try {
+      const arr = JSON.parse(fs.readFileSync(p, "utf8"));
+      return Array.isArray(arr)
+        ? arr.filter((x) => x && typeof x.conversationId === "string" && UUID_RE.test(x.conversationId))
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writePendingCleanup(items: Array<{ adapterType: ProbeAgentType; conversationId: string; at: string }>) {
+    const p = this.pendingCleanupPath();
+    if (!p) return;
+    try {
+      if (!items.length) {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+        return;
+      }
+      writeJsonAtomicSync(p, items.slice(-200));
+    } catch {
+      /* best effort */
+    }
+  }
+
+  /** Journal every probe-spawned conversation id the moment it is seen, so a daemon crash mid-probe can still clean it. */
+  private trackSpawnedConversation(adapterType: ProbeAgentType, cid: string, set: Set<string>) {
+    if (set.has(cid)) return;
+    set.add(cid);
+    if (!UUID_RE.test(cid)) return;
+    const cur = this.readPendingCleanup();
+    if (!cur.some((x) => x.conversationId === cid)) {
+      cur.push({ adapterType, conversationId: cid, at: new Date().toISOString() });
+      this.writePendingCleanup(cur);
+    }
+  }
+
+  private settlePendingCleanup(ids: string[], keep: string[]) {
+    const drop = new Set(ids.filter((id) => !keep.includes(id)));
+    if (!drop.size) return;
+    const cur = this.readPendingCleanup();
+    const next = cur.filter((x) => !drop.has(x.conversationId));
+    if (next.length !== cur.length) this.writePendingCleanup(next);
+  }
+
+  /** Retry cleanup of ids left by a probe that was interrupted by a daemon restart or crash. */
+  async recoverPendingCleanup(): Promise<ProbeCleanupSummary[]> {
+    const pending = this.readPendingCleanup();
+    if (!pending.length) return [];
+    const out: ProbeCleanupSummary[] = [];
+    for (const adapterType of [...new Set(pending.map((p) => p.adapterType))]) {
+      const ids = pending.filter((p) => p.adapterType === adapterType).map((p) => p.conversationId);
+      try {
+        const res = await this.cleanupHandler({ adapterType, conversationIds: ids });
+        out.push(res);
+        this.settlePendingCleanup(
+          ids,
+          res.items.filter((i) => i.status === "failed").map((i) => i.conversationId),
+        );
+      } catch {
+        /* retry on next startup */
+      }
+    }
+    return out;
+  }
+
   private ensureLoaded() {
     if (this.loaded) return;
     this.loaded = true;
+    if (this.readPendingCleanup().length) {
+      const t = setTimeout(() => void this.recoverPendingCleanup(), 3000);
+      t.unref?.();
+    }
     if (!this.storePath || !fs.existsSync(this.storePath)) return;
     try {
       const parsed = JSON.parse(fs.readFileSync(this.storePath, "utf8")) as {
@@ -1564,7 +1648,7 @@ export class AgentProbeService {
     const effort: ProbeEffort =
       params.effort && ["low", "medium", "high", "xhigh"].includes(params.effort) ? params.effort : "";
 
-    const preSessionCount = !this.hasCustomRunner && adapterType === "codex" ? countCodexSessionFilesSync() : undefined;
+    const probeStartedAt = Date.now();
     const spawnedConversationIds = new Set<string>();
     let durablySaved = false;
     let cleanupExecuted = false;
@@ -1605,7 +1689,7 @@ export class AgentProbeService {
             model: params.model,
             effort,
             signal: params.signal,
-            onConversationId: (cid) => spawnedConversationIds.add(cid),
+            onConversationId: (cid) => this.trackSpawnedConversation(adapterType, cid, spawnedConversationIds),
             onReportedModel: (m) => {
               reportedModel = m;
               emitProgress("capability", `能力题 ${ci + 1}/${CAPABILITY_CHALLENGES.length} · ${ch.title}`);
@@ -1663,7 +1747,7 @@ export class AgentProbeService {
               model: params.model,
               effort,
               signal: params.signal,
-              onConversationId: (cid) => spawnedConversationIds.add(cid),
+              onConversationId: (cid) => this.trackSpawnedConversation(adapterType, cid, spawnedConversationIds),
               onReportedModel: (m) => {
                 reportedModel = m;
                 emitProgress("fingerprint", `Dubias 指纹采样 ${finishedRounds}/${fpRounds} 轮…`);
@@ -1888,13 +1972,6 @@ export class AgentProbeService {
         reasons.push(`思考 Token 占比较历史基线骤降 ${Math.abs(thinkingDeltaPct)}%`);
       }
 
-      const estimatedCostUsd = estimateProbeCostUsd(
-        adapterType,
-        reportedModel ?? params.model ?? fingerprint?.topMatch.id,
-        totalInputTokens,
-        totalOutputTokens,
-      );
-
       const fullDetailRecord: AgentProbeRecord = {
         schema: 3,
         probeId: `probe-${crypto.randomUUID().slice(0, 8)}`,
@@ -1916,7 +1993,6 @@ export class AgentProbeService {
           totalOutputTokens,
           totalThinkingTokens,
           thinkingRatio,
-          estimatedCostUsd,
         },
         baselineComparison: {
           priorRuns: priors.length,
@@ -1958,9 +2034,11 @@ export class AgentProbeService {
       const cleanup = await this.cleanupHandler({
         adapterType,
         conversationIds: [...spawnedConversationIds],
-        preSessionCount,
+        probeStartedAt,
       });
       fullDetailRecord.cleanup = cleanup;
+      // The record (with any failed ids + retry button) now owns these ids; drop them from the restart journal.
+      this.settlePendingCleanup([...spawnedConversationIds], []);
 
       // Update saved detail & index with verified cleanup status
       if (this.storePath && this.detailDir && durablySaved) {
@@ -1986,11 +2064,19 @@ export class AgentProbeService {
       const isDiskWriteFailure = msg.includes("写入磁盘失败");
       if (!cleanupExecuted && !isDiskWriteFailure && spawnedConversationIds.size > 0) {
         cleanupExecuted = true;
-        await this.cleanupHandler({
+        const res = await this.cleanupHandler({
           adapterType,
           conversationIds: [...spawnedConversationIds],
-          preSessionCount,
-        }).catch(() => {});
+          probeStartedAt,
+        }).catch(() => undefined);
+        const stillFailed = res
+          ? res.items.filter((i) => i.status === "failed").map((i) => i.conversationId)
+          : [...spawnedConversationIds];
+        // No record exists for an aborted probe, so keep failed ids in the journal for the next startup retry.
+        this.settlePendingCleanup([...spawnedConversationIds], stillFailed);
+      } else if (isDiskWriteFailure) {
+        // Rule: never delete conversations whose results could not be saved. Hand them back to the user.
+        this.settlePendingCleanup([...spawnedConversationIds], []);
       }
       throw err;
     }

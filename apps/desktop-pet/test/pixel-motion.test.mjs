@@ -236,3 +236,21 @@ test("Perf: rasterised SeatedDeskBot paths paint exactly the same opaque pixels 
   }
   assert.ok(pathNodes * 2 < rectNodes, `expected >=2x fewer DOM nodes (rects ${rectNodes} -> paths ${pathNodes})`);
 });
+
+test("Perf: KivoBot v2 renders GPU-composited CSS box/root-svg layers with zero animated internal SVG <g> and honors reduced motion", async () => {
+  const vec = await loadTsModule("../web/src/components/KivoBot.tsx");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const React = await import("react");
+  for (const mood of ["idle", "running", "thinking", "waiting_approval", "done", "error", "sleeping", "offline"]) {
+    const html = renderToStaticMarkup(
+      React.createElement(vec.KivoBot, { mood, size: 64, accent: "#60a5fa", variant: "v2", shadow: true }),
+    );
+    assert.match(html, /^<span class="kbot kbot-v2 kbot--/, `v2 ${mood} must mount composited span stage`);
+    // Internal <g> elements inside v2 layers must never carry animation classes (all animations live on span/svg boxes)
+    assert.doesNotMatch(html, /<g[^>]*class="/, `v2 ${mood} must have zero animated internal <g> elements`);
+  }
+  const reducedHtml = renderToStaticMarkup(
+    React.createElement(vec.KivoBot, { mood: "running", size: 64, variant: "v2", reduced: true }),
+  );
+  assert.match(reducedHtml, /kbot--reduced/, "reduced=true must attach kbot--reduced class");
+});

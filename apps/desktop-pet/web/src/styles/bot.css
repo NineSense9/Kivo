@@ -19,7 +19,7 @@
     animation: none !important;
   }
 }
-.kbot * {
+.kbot:not(.kbot-v2) * {
   transform-box: fill-box;
 }
 
@@ -336,15 +336,42 @@
   50% { opacity: 1; transform: scale(1.04); }
 }
 
-/* ============ Unified v2 Vector Robot motion (S3: pure CSS keyframes, zero blur filters) ============ */
+/* ============ Unified v2 Vector Robot motion (GPU-composited CSS box layers, zero main-thread SVG repaints) ============ */
+.kbot-v2 {
+  position: relative;
+  display: block;
+  flex-shrink: 0;
+  overflow: visible;
+}
+.kbot-v2 .kb-v2-box,
+.kbot-v2 .kb-v2-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  display: block;
+  pointer-events: none;
+}
+.kbot-v2 .kb-v2-shadow {
+  transform-origin: 50% 95.31%;
+  animation: kb-shadow 3.6s ease-in-out infinite;
+}
+.kbot-v2.kbot--running .kb-v2-shadow {
+  animation-duration: 1.6s;
+}
+.kbot-v2.kbot--waiting_approval .kb-v2-shadow {
+  animation: kb-shadow-hop 1.3s ease-in-out infinite;
+}
+.kbot-v2.kbot--done .kb-v2-shadow {
+  animation: kb-shadow-hop 2.1s cubic-bezier(0.25, 0.8, 0.35, 1) infinite;
+}
 .kbot-v2 .kb-v2-rig {
-  transform-box: view-box;
-  transform-origin: 60px 118px;
+  transform-origin: 50% 92.19%;
   animation: kb-v2-breathe 3.4s ease-in-out infinite;
 }
 .kbot-v2 .kb-v2-head {
-  transform-box: view-box;
-  transform-origin: 60px 73px;
+  transform-origin: 50% 57.03%;
 }
 .kbot-v2.kbot--running .kb-v2-rig {
   animation: kb-v2-work 1.45s ease-in-out infinite;
@@ -361,9 +388,6 @@
 .kbot-v2.kbot--done .kb-v2-rig {
   animation: kb-v2-done-jump 2.1s cubic-bezier(0.25, 0.8, 0.35, 1) infinite;
 }
-.kbot-v2.kbot--done .kb-shadow {
-  animation: kb-shadow-hop 2.1s cubic-bezier(0.25, 0.8, 0.35, 1) infinite;
-}
 .kbot-v2.kbot--error .kb-v2-rig {
   animation: kb-v2-error-jolt 2.2s ease-in-out infinite;
 }
@@ -373,51 +397,136 @@
 .kbot-v2.kbot--sleeping .kb-v2-rig {
   animation: kb-v2-sleep 5.2s ease-in-out infinite;
 }
-.kbot-v2.kbot--offline .kb-v2-rig,
-.kbot-v2.kbot--offline .kb-shadow {
+.kbot-v2 .kb-v2-lamp-glow {
+  transform-origin: 50% 6.64%;
+  animation: kb-lamp 2.8s ease-in-out infinite;
+}
+.kbot-v2.kbot--running .kb-v2-lamp-glow,
+.kbot-v2.kbot--thinking .kb-v2-lamp-glow {
+  animation-duration: 1s;
+}
+.kbot-v2.kbot--waiting_approval .kb-v2-lamp-glow,
+.kbot-v2.kbot--error .kb-v2-lamp-glow {
+  animation-duration: 0.7s;
+}
+.kbot-v2.kbot--sleeping .kb-v2-lamp-glow {
+  opacity: 0.15;
   animation: none;
+}
+.kbot-v2 .kb-v2-eyes {
+  transition: transform 0.18s ease-out;
+}
+.kbot-v2 .kb-v2-eye-blink {
+  transform-origin: 50% 38.67%;
+  animation: kb-blink 5.2s infinite;
+}
+.kbot-v2.kbot--waiting_approval .kb-v2-eye-blink {
+  animation-duration: 3.4s;
+}
+.kbot-v2 .kb-v2-eye-scan {
+  animation: kb-v2-scan 1.9s ease-in-out infinite;
+}
+.kbot-v2 .kb-v2-work-bar {
+  animation: kb-v2-work-slide 1.15s ease-in-out infinite;
+}
+.kbot-v2 .kb-v2-think-1,
+.kbot-v2 .kb-v2-think-2,
+.kbot-v2 .kb-v2-think-3 {
+  animation: kb-think 1.5s ease-in-out infinite;
+}
+.kbot-v2 .kb-v2-think-1 { transform-origin: 78.33% 18.75%; }
+.kbot-v2 .kb-v2-think-2 { transform-origin: 85% 13.28%; animation-delay: 0.2s; }
+.kbot-v2 .kb-v2-think-3 { transform-origin: 92.5% 7.03%; animation-delay: 0.4s; }
+.kbot-v2 .kb-v2-alert {
+  transform-origin: 84.17% 14.06%;
+  animation: kb-v2-alert-badge 1.3s ease-in-out infinite;
+}
+.kbot-v2 .kb-v2-zzz-1,
+.kbot-v2 .kb-v2-zzz-2 {
+  opacity: 0;
+  animation: kb-v2-z 3s ease-in-out infinite;
+}
+.kbot-v2 .kb-v2-zzz-2 { animation-delay: 1.2s; }
+.kbot-v2 .kb-v2-spark-1,
+.kbot-v2 .kb-v2-spark-2 {
+  animation: kb-spark 1.8s ease-in-out infinite;
+}
+.kbot-v2 .kb-v2-spark-1 { transform-origin: 82.5% 14.45%; }
+.kbot-v2 .kb-v2-spark-2 { transform-origin: 14.17% 19.38%; animation-delay: 0.9s; }
+.kbot-v2 .kb-v2-sweat {
+  animation: kb-v2-sweat 2.4s ease-in infinite;
+}
+.kbot-v2.kbot--offline .kb-v2-rig,
+.kbot-v2.kbot--offline .kb-v2-shadow {
+  animation: none;
+}
+.kbot--reduced *,
+.kbot--reduced {
+  animation: none !important;
 }
 
 @keyframes kb-v2-breathe {
-  0%, 100% { transform: translateY(0) scale(1, 1); }
-  50% { transform: translateY(1px) scale(1.022, 0.978); }
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1, 1); }
+  50% { transform: translate3d(0, 0.78%, 0) scale(1.022, 0.978); }
 }
 @keyframes kb-v2-work {
-  0%, 100% { transform: translateY(0) scale(1, 1); }
-  35% { transform: translateY(1.2px) scale(1.018, 0.982); }
-  70% { transform: translateY(-2px) scale(0.992, 1.008); }
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1, 1); }
+  35% { transform: translate3d(0, 0.94%, 0) scale(1.018, 0.982); }
+  70% { transform: translate3d(0, -1.56%, 0) scale(0.992, 1.008); }
 }
 @keyframes kb-v2-head-tilt {
-  0%, 100% { transform: rotate(-2deg) translateY(0); }
-  50% { transform: rotate(5deg) translateY(-1.5px); }
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(-2deg); }
+  50% { transform: translate3d(0, -1.17%, 0) rotate(5deg); }
 }
 @keyframes kb-v2-alert-hop {
-  0%, 65%, 100% { transform: translateY(0) scale(1, 1); }
-  15% { transform: translateY(1.2px) scale(1.03, 0.97); }
-  38% { transform: translateY(-7px) scale(0.975, 1.025); }
+  0%, 65%, 100% { transform: translate3d(0, 0, 0) scale(1, 1); }
+  15% { transform: translate3d(0, 0.94%, 0) scale(1.03, 0.97); }
+  38% { transform: translate3d(0, -5.47%, 0) scale(0.975, 1.025); }
 }
 @keyframes kb-v2-done-jump {
-  0%, 76%, 100% { transform: translateY(0) scale(1, 1); }
-  14% { transform: translateY(2px) scale(1.05, 0.94); }
-  38% { transform: translateY(-10px) scale(0.96, 1.04); }
-  58% { transform: translateY(1.6px) scale(1.045, 0.955); }
-  68% { transform: translateY(-1.5px) scale(0.99, 1.01); }
+  0%, 76%, 100% { transform: translate3d(0, 0, 0) scale(1, 1); }
+  14% { transform: translate3d(0, 1.56%, 0) scale(1.05, 0.94); }
+  38% { transform: translate3d(0, -7.81%, 0) scale(0.96, 1.04); }
+  58% { transform: translate3d(0, 1.25%, 0) scale(1.045, 0.955); }
+  68% { transform: translate3d(0, -1.17%, 0) scale(0.99, 1.01); }
 }
 @keyframes kb-v2-error-jolt {
-  0%, 68%, 100% { transform: translateY(0); }
-  10% { transform: translateY(-4px) scale(0.98, 1.02); }
-  22% { transform: translateY(1px) scale(1.03, 0.97); }
+  0%, 68%, 100% { transform: translate3d(0, 0, 0) scale(1, 1); }
+  10% { transform: translate3d(0, -3.13%, 0) scale(0.98, 1.02); }
+  22% { transform: translate3d(0, 0.78%, 0) scale(1.03, 0.97); }
 }
 @keyframes kb-v2-head-shake {
-  0%, 20%, 72%, 100% { transform: translateX(0) rotate(0deg); }
-  28% { transform: translateX(-2.5px) rotate(-4deg); }
-  38% { transform: translateX(2.5px) rotate(4deg); }
-  48% { transform: translateX(-2px) rotate(-3deg); }
-  58% { transform: translateX(2px) rotate(3deg); }
+  0%, 20%, 72%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  28% { transform: translate3d(-2.08%, 0, 0) rotate(-4deg); }
+  38% { transform: translate3d(2.08%, 0, 0) rotate(4deg); }
+  48% { transform: translate3d(-1.67%, 0, 0) rotate(-3deg); }
+  58% { transform: translate3d(1.67%, 0, 0) rotate(3deg); }
 }
 @keyframes kb-v2-sleep {
-  0%, 100% { transform: translateY(0) scale(1, 1); }
-  50% { transform: translateY(1.4px) scale(1.018, 0.982); }
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1, 1); }
+  50% { transform: translate3d(0, 1.09%, 0) scale(1.018, 0.982); }
+}
+@keyframes kb-v2-scan {
+  0%, 100% { transform: translate3d(-2.92%, 0, 0); }
+  45%, 55% { transform: translate3d(2.92%, 0, 0); }
+}
+@keyframes kb-v2-work-slide {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(12.5%, 0, 0); }
+}
+@keyframes kb-v2-alert-badge {
+  0%, 60%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  30% { transform: translate3d(0, -3.13%, 0) scale(1.08); }
+}
+@keyframes kb-v2-z {
+  0% { opacity: 0; transform: translate3d(0, 3.13%, 0); }
+  30% { opacity: 0.9; }
+  100% { opacity: 0; transform: translate3d(5%, -7.81%, 0); }
+}
+@keyframes kb-v2-sweat {
+  0% { opacity: 0; transform: translate3d(0, -1.56%, 0); }
+  30% { opacity: 1; }
+  100% { opacity: 0; transform: translate3d(0, 6.25%, 0); }
 }
 
 /* In-app "减少动态效果" (ConsoleApp sets .app[data-motion="reduce"]). Pixel bots also receive

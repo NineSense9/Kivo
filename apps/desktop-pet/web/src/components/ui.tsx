@@ -137,7 +137,17 @@ export function AgentBot({
     );
   }
   const mood: BotMood = moodFor(state, lastActivityMs);
-  return <KivoBot mood={mood} size={size} accent={meta.accent} body={settings.botBody} look={look} shadow={shadow ?? size > 48} />;
+  return (
+    <KivoBot
+      mood={mood}
+      size={size}
+      accent={meta.accent}
+      body={settings.botBody}
+      look={look}
+      shadow={shadow ?? size > 48}
+      reduced={settings.reduced}
+    />
+  );
 }
 
 /** The main Kivo character (pet, popover, call, chat): a soft bean with a cyan mark. */

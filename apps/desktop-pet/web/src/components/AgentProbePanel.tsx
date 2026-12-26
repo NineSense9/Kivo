@@ -390,7 +390,7 @@ function buildProbeMarkdownReport(rec: ProbeRecord): string {
 
 function estimateTokenRangeLabel(mode: ProbeMode, rounds: number, targetCount: number): { perTarget: string; totalRange: string; estMinutes: string } {
   const minK = mode === "capability" ? 45 : mode === "fingerprint" ? 18 * rounds : 45 + 18 * rounds;
-  const maxK = mode === "capability" ? 75 : mode === "fingerprint" ? 32 * rounds : 75 + 32 * rounds;
+  const maxK = mode === "capability" ? 85 : mode === "fingerprint" ? 43 * rounds : 85 + 43 * rounds;
   const minMin = mode === "capability" ? 1.5 : mode === "fingerprint" ? 0.6 * rounds : 1.5 + 0.6 * rounds;
   const maxMin = mode === "capability" ? 2.2 : mode === "fingerprint" ? 0.9 * rounds : 2.2 + 0.8 * rounds;
   return {

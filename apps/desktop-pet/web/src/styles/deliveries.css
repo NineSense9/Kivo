@@ -436,9 +436,12 @@
 .app[data-surface="light"] :is(.btn.primary, .nav-badge:not(.soft)) {
   color: white;
 }
-.app[data-surface="light"] :is(input, textarea, select, option) {
+.app[data-surface="light"] :is(input:not([type="checkbox"]):not([type="radio"]), textarea, select, option) {
   color: var(--text-0);
   background-color: var(--bg-2);
+}
+.app[data-surface="light"] input[type="checkbox"]:not(:checked):not(:indeterminate) {
+  background-color: #ffffff;
 }
 .app[data-surface="light"] .nav-badge.soft {
   background: #15234b0e;

@@ -1,6 +1,7 @@
 import {SessionSort,localPrices} from "../components/SessionSort";
 import { useEffect, useState, useRef } from "react";
 import {
+  ArrowRightLeft,
   BookMarked,
   ChevronLeft,
   ChevronRight,
@@ -16,10 +17,10 @@ import {
 } from "lucide-react";
 import { Dialog, Find, Filter } from "../components/Desk";
 import { AgentIcon } from "../components/ui";
-import { useKivo } from "../lib/store";
+import { useKivo, type HandoffCardData } from "../lib/store";
 import { desktop } from "../lib/desktop";
 import { agentMeta } from "../lib/agents";
-import { useLibrary, type Note } from "../lib/studio";
+import { transfer, useLibrary, type Note } from "../lib/studio";
 import { basename, relTime } from "../lib/format";
 import { Editor } from "./Prompts";
 
@@ -124,8 +125,8 @@ function Hi({ text, q }: { text: string; q: string }) {
   );
 }
 const failure = (e: unknown) => String(e).split("Error: ").pop() || "无法读取本机历史";
-export function History() {
-  const { isDemo } = useKivo();
+export function History({ navigate }: { navigate?: (path: string) => void } = {}) {
+  const { isDemo, nodes, localNodeId } = useKivo();
   const [sort,setSort]=useState("updated-desc");
   const api = desktop?.history;
   const [q, query] = useState(""),
@@ -365,6 +366,9 @@ export function History() {
           options={[
             ["codex", "Codex"],
             ["claude-code", "Claude Code"],
+            ["antigravity", "Antigravity"],
+            ["dsh", "DeepSeek Harness"],
+            ["workbuddy", "WorkBuddy"],
           ]}
         />
         <button
@@ -417,7 +421,7 @@ export function History() {
         >
           <p style={{ margin: "4px 0 14px", lineHeight: 1.65, color: "var(--text-1)", fontSize: 13 }}>
             {confirmAction === "scan"
-              ? "仅从本机已安装 Agent 的会话记录只读提取用户与助手文本，存入 Kivo 本机 SQLite 全文索引库。原始会话文件零改动，索引内容不会上传或同步至其他设备。"
+              ? "仅从本机 Codex / Claude Code / Antigravity / DSH / WorkBuddy 只读提取用户与助手正文，每 50 个文件分批存入本机 SQLite 全文索引库（中途取消也会保留已完成批次）。原始日志零改动且对话原文只留在本机；开启交接卡预缓存时，仅最近 48 小时活跃会话的脱敏交接卡（≤6 KB）会同步给已关联设备。"
               : "将移除本机全文索引库与收藏标记，不会删除任何 Agent 的原始会话文件或已保存的提示词。清除后可随时重新建立索引。"}
           </p>
           <div className="desk-actions">
@@ -447,8 +451,8 @@ export function History() {
         <div className="desk-empty desk-pane">
           <Clock />
           <h2>找回之前的对话</h2>
-          <p>读取本机 Codex 和 Claude Code 的用户与助手文本，包括 Codex 归档。</p>
-          <p>对话明文保存在此设备，不上传。可随时清除索引，原始文件保持不变。</p>
+          <p>支持只读索引本机 Codex（含归档）、Claude Code、Antigravity、DeepSeek Harness 与 WorkBuddy 的用户与助手正文。</p>
+          <p>对话原文仅保存在此设备不上传（仅最近 48 小时活跃会话的脱敏交接卡可在关联设备间缓存）。可随时清除索引，原始文件保持不变。</p>
         </div>
       ) : (
         <div className="history-split">
@@ -509,6 +513,51 @@ export function History() {
                     {doc.dir || "未记录目录"}
                   </small>
                 </div>
+                {navigate && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={async () => {
+                      const localName = nodes.find((n) => n.nodeId === localNodeId)?.displayName || "本机";
+                      try {
+                        const card = api
+                          ? await api<HandoffCardData>("handoff", { id: doc.id, nodeName: localName })
+                          : ({
+                              cardId: `local:${doc.agent}:${doc.sid}`,
+                              nodeName: localName,
+                              adapterType: doc.agent,
+                              sessionId: doc.sid,
+                              title: doc.title,
+                              workspacePath: doc.dir || undefined,
+                              repoBasename: doc.dir ? basename(doc.dir) : undefined,
+                              updatedAt: doc.updated,
+                              generatedAt: new Date().toISOString(),
+                              markdown: `# 跨设备 / 跨 Agent 续接交接卡\n- **原会话**: ${doc.title}\n- **来源**: ${doc.agent} @ ${localName}\n- **原工作目录**: \`${doc.dir}\`\n\n## 一、原始任务目标\n${doc.items[0]?.body || doc.title}\n\n## 三、本次续接要求\n请基于以上交接上下文继续推进：\n`,
+                            } as HandoffCardData);
+                        transfer(navigate, "dispatch", {
+                          body: card.markdown,
+                          dir: card.workspacePath,
+                          agent: ["codex", "claude-code", "antigravity", "dsh"].includes(doc.agent) ? doc.agent : undefined,
+                          node: localNodeId,
+                          handoff: {
+                            sourceNodeId: localNodeId,
+                            sourceNodeName: localName,
+                            sourceAdapter: doc.agent,
+                            sessionId: doc.sid,
+                            repoBasename: card.repoBasename,
+                            cached: false,
+                            git: card.git,
+                          },
+                        });
+                      } catch (e) {
+                        fail(failure(e));
+                      }
+                    }}
+                  >
+                    <ArrowRightLeft size={13} />
+                    换设备 / 换 Agent 续接
+                  </button>
+                )}
                 {button(
                   doc.star ? "取消收藏" : "收藏会话",
                   () => void pin(doc),

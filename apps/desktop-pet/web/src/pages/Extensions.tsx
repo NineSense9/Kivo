@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { Dialog, Head } from "../components/Desk";
+import { KivoLocalMcpCard } from "../components/KivoLocalMcpCard";
 import { AgentIcon } from "../components/ui";
 import { agentMeta } from "../lib/agents";
 import { desktop } from "../lib/desktop";
@@ -1593,6 +1594,8 @@ export function Extensions({ groups }: StudioProps) {
 
       {/* Tab 3: Cross-Agent MCP Server Sync */}
       {activeTab === "mcp" && (
+        <>
+        <KivoLocalMcpCard onAfterApply={() => void refreshMcp()} />
         <section className="card skill-matrix-card">
           <div className="card-head">
             <div className="card-title">
@@ -1737,6 +1740,7 @@ export function Extensions({ groups }: StudioProps) {
             </div>
           )}
         </section>
+        </>
       )}
 
       {/* Side-by-Side SKILL.md Diff Modal */}

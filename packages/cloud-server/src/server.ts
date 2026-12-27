@@ -43,6 +43,7 @@ import {
   type DispatchTaskResult,
   type HiveSession,
   type MachineNode,
+  type PendingApproval,
   type PolicyConfig,
   type SessionDetail,
   type VoiceActionNotice,
@@ -73,10 +74,13 @@ import {
   signPeerHttpHeaders,
   toPeerLinkSummary,
   type DeviceNameStamp,
+  type PeerHandoffCard,
   type PeerLinkRecord,
   type PeerManagedSkillMeta,
   type PeerSyncBundle,
 } from "./peer-mesh.js";
+import { OutboxTransferManager, type InboxFileReceipt } from "./outbox.js";
+import { KivoMcpController } from "./mcp-server.js";
 
 // A reconnecting Windows node can register before its asynchronous Store probe settles.
 function detectingCodex(node: MachineNode) {
@@ -165,6 +169,8 @@ interface PersistedCloudConfig {
     memory?: MemoryDocument;
     companion?: CompanionContext;
     prompts?: PromptLibraryDocument;
+    shareHandoffCards?: boolean;
+    shareHandoffUpdatedAt?: number;
   };
   auth?: PersistedAuthConfig;
   mesh?: {
@@ -175,6 +181,7 @@ interface PersistedCloudConfig {
 
 export interface KivoCloudOptions {
   downloadDir?:string;
+  outboxDir?: string;
   skillsHubDir?: string;
   port?: number;
   host?: string;
@@ -432,6 +439,16 @@ export class KivoCloudServer {
   private prompts?: PromptLibraryDocument;
   private readonly skillsHubDir: string;
   private readonly peerManagedSkills = new Map<string, PeerManagedSkillMeta[]>();
+  private shareHandoffCards = true;
+  private shareHandoffUpdatedAt = 0;
+  private localHandoffCards: PeerHandoffCard[] = [];
+  private localHandoffFetchedAt = 0;
+  private readonly peerHandoffCards = new Map<string, { cachedAt: string; items: PeerHandoffCard[] }>();
+  private readonly localControlApprovals = new Map<string, PendingApproval>();
+  readonly outbox: OutboxTransferManager;
+  readonly mcp: KivoMcpController;
+  private wakeWatchTimer?: NodeJS.Timeout;
+  private lastWakeCheckMs = Date.now();
   private adminPasswordHash?: string;
   private sessionSecret: string;
   private requirePairing = false;
@@ -537,6 +554,85 @@ export class KivoCloudServer {
     this.memory = sanitizeDocument(saved.preferences?.memory);
     this.companion = saved.preferences?.companion ? sanitizeCompanionContext(saved.preferences.companion) : undefined;
     this.prompts = saved.preferences?.prompts ? sanitizePromptLibrary(saved.preferences.prompts) : undefined;
+    this.shareHandoffCards = saved.preferences?.shareHandoffCards !== false;
+    this.shareHandoffUpdatedAt =
+      typeof saved.preferences?.shareHandoffUpdatedAt === "number" ? saved.preferences.shareHandoffUpdatedAt : 0;
+    this.outbox = new OutboxTransferManager({
+      outboxRoot: options.outboxDir ?? (this.configFilePath ? path.join(path.dirname(this.configFilePath), "outbox") : undefined),
+      inboxRoot: this.downloadDir,
+      onReceived: (receipt) => {
+        this.broadcastConsoleMessage({ type: "peer_file_received", receipt });
+        this.broadcastCluster();
+      },
+    });
+    this.mcp = new KivoMcpController({
+      configFilePath: this.configFilePath,
+      downloadsRoot: this.downloadDir,
+      getPort: () => this.getAddress().port,
+      getLocalNodeId: () => this.findLocalNodeIdSync(),
+      getLocalPolicyMode: () => this.policy.mode ?? "smart",
+      getTargetPolicyMode: (_nodeId) => this.policy.mode ?? "smart",
+      listNodes: () => this.getMergedNodesList(),
+      getAuthorizedRoots: async (nodeId) => {
+        const out = await this.requestNodeRpc(nodeId, "authorized_roots", {});
+        return Array.isArray(out.result) ? (out.result as Array<{ rootId: string; dir: string }>) : [];
+      },
+      searchAuthorizedRoot: async (nodeId, params) => {
+        const out = await this.requestNodeRpc(nodeId, "authorized_search", params);
+        if (out.error) throw new Error(out.error);
+        return out.result as any;
+      },
+      readAuthorizedChunk: async (nodeId, params) => {
+        const out = await this.requestNodeRpc(nodeId, "authorized_read_chunk", params);
+        if (out.error) throw new Error(out.error);
+        return out.result as any;
+      },
+      pushFileToPeer: (nodeId, localPath) => this.pushLocalFileToPeer(nodeId, localPath),
+      dispatchSubtask: (req) => this.dispatchTask(req),
+      hasLocalInboundMcpWork: async () => {
+        const localId = this.findLocalNodeIdSync();
+        if (localId && this.nodeSockets.has(localId)) {
+          const out = await this.requestNodeRpc(localId, "mcp_inbound_status", {});
+          if (!out.error && out.result && typeof out.result === "object") {
+            return out.result as { active: boolean; count: number; sessions: string[] };
+          }
+        }
+        if (this.localDaemonUrl) {
+          try {
+            const res = await fetch(`${this.localDaemonUrl.replace(/\/+$/, "")}/api/mcp/inbound-status`, {
+              signal: AbortSignal.timeout(1500),
+            });
+            if (res.ok) {
+              const data = (await res.json()) as { active?: boolean; count?: number; sessions?: string[] };
+              return { active: Boolean(data.active), count: Number(data.count ?? 0), sessions: data.sessions ?? [] };
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        return { active: false, count: 0, sessions: [] };
+      },
+      createLocalApproval: ({ title, detail, targetNodeId, adapterType, targetPath }) => {
+        const localId = this.findLocalNodeIdSync() ?? targetNodeId;
+        const approvalId = `mcp-apr-${crypto.randomUUID().slice(0, 8)}`;
+        const now = Date.now();
+        const apr: PendingApproval = {
+          approvalId,
+          nodeId: localId,
+          adapterType: adapterType ?? "codex",
+          actionClass: "cross_machine",
+          title,
+          detail,
+          targetPath,
+          createdAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + (this.policy.approvalTimeoutSec || 300) * 1000).toISOString(),
+          status: "pending",
+        };
+        this.localControlApprovals.set(approvalId, apr);
+        this.broadcastCluster();
+        return apr;
+      },
+    });
     this.sessionSecret = saved.auth?.sessionSecret || crypto.randomBytes(32).toString("hex");
     const envAdminPwd = options.adminPassword ?? process.env.KIVO_ADMIN_PASSWORD;
     this.adminPasswordHash = saved.auth?.adminPasswordHash ?? (envAdminPwd ? hashPassword(envAdminPwd) : undefined);
@@ -666,6 +762,8 @@ export class KivoCloudServer {
           ...(this.memory ? { memory: this.memory } : {}),
           ...(this.companion ? { companion: this.companion } : {}),
           ...(this.prompts ? { prompts: this.prompts } : {}),
+          shareHandoffCards: this.shareHandoffCards,
+          ...(this.shareHandoffUpdatedAt ? { shareHandoffUpdatedAt: this.shareHandoffUpdatedAt } : {}),
         },
         auth: {
           adminPasswordHash: this.adminPasswordHash,
@@ -793,8 +891,47 @@ export class KivoCloudServer {
     return this.getLanEndpoints(refresh).map((e) => e.url);
   }
 
+  private findLocalNodeIdSync(): string | undefined {
+    const pairedIds = new Set(this.pairedDevices.keys());
+    const localConnected = [...this.nodes.values()].find((n) => n.online && !pairedIds.has(n.nodeId));
+    return localConnected?.nodeId ?? [...this.nodes.values()][0]?.nodeId;
+  }
+
+  private getMergedNodesList(): MachineNode[] {
+    const localId = this.findLocalNodeIdSync();
+    const pendingExtras = [...this.localControlApprovals.values()].filter((a) => a.status === "pending");
+    const map = new Map<string, MachineNode>();
+    for (const [id, n] of this.nodes.entries()) {
+      const extraForNode = pendingExtras.filter((a) => a.nodeId === id || (!this.nodes.has(a.nodeId) && id === localId));
+      map.set(
+        id,
+        extraForNode.length
+          ? { ...n, pendingApprovals: [...n.pendingApprovals, ...extraForNode] }
+          : n,
+      );
+    }
+    // Synthesize offline paired peers so "NineSense 离线 · 最后在线 HH:mm" is visible even right after laptop cold boot
+    for (const peer of this.peerLinks.values()) {
+      if (peer.status !== "allowed" || map.has(peer.nodeId)) continue;
+      map.set(peer.nodeId, {
+        nodeId: peer.nodeId,
+        displayName: this.deviceNames[peer.nodeId]?.name ?? peer.displayName,
+        hostname: peer.displayName,
+        osPlatform: (peer.osPlatform as any) ?? "win32",
+        arch: "x64",
+        tags: [peer.osPlatform || "win32"],
+        online: false,
+        lastHeartbeatAt: peer.lastSeenAt ?? peer.pairedAt,
+        adapters: [],
+        sessions: [],
+        pendingApprovals: [],
+      });
+    }
+    return [...map.values()].sort((a, b) => Number(b.online) - Number(a.online));
+  }
+
   getClusterSnapshot() {
-    const nodes = [...this.nodes.values()].sort((a, b) => Number(b.online) - Number(a.online));
+    const nodes = this.getMergedNodesList();
     return {
       nodes,
       visual: buildAvatarVisualState(nodes),
@@ -869,12 +1006,15 @@ export class KivoCloudServer {
       preferences: {
         hiddenAgents: this.hiddenAgents,
         sessionMeta: this.sessionMeta,
+        shareHandoffCards: this.shareHandoffCards,
         ...(Object.keys(this.deviceNames).length ? { deviceNames: this.deviceNames } : {}),
         ...(this.memory ? { memory: this.memory } : {}),
         ...(this.companion ? { companion: this.companion } : {}),
         ...(this.prompts ? { prompts: this.prompts } : {}),
       },
       peerSkills: this.listAggregatedPeerSkills(),
+      inboxFiles: this.outbox.listInboxReceipts().slice(0, 12),
+      cachedHandoffsCount: this.listValidPeerHandoffs().length,
       hives: this.hiveManager.listHives(),
       alertsConfigured: {
         ntfy: Boolean(this.alerts.ntfyUrl),
@@ -1284,8 +1424,19 @@ export class KivoCloudServer {
     return lines.join("\n");
   }
 
+  private broadcastConsoleMessage(payload: Record<string, unknown>): void {
+    if (!this.consoleWss?.clients.size) return;
+    const text = JSON.stringify(payload);
+    for (const client of this.consoleWss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(text);
+      }
+    }
+  }
+
   private broadcastCluster(): void {
     this.pumpAuto();
+    this.mcp.notifyClusterActivity();
     if (!this.consoleWss?.clients.size) return;
     const payload = JSON.stringify({ type: "cluster_snapshot", ...this.getClusterSnapshot() });
     for (const client of this.consoleWss.clients) {
@@ -1304,9 +1455,13 @@ export class KivoCloudServer {
       let delivered = false;
       let note = "";
       try {
+        const rawTitle = `Kivo: ${subject}`.replace(/[\r\n]+/g, " ").trim();
+        const headerTitle = /^[\x20-\x7e]*$/.test(rawTitle)
+          ? rawTitle
+          : `=?UTF-8?B?${Buffer.from(rawTitle, "utf8").toString("base64")}?=`;
         const res = await fetch(this.alerts.ntfyUrl, {
           method: "POST",
-          headers: { Title: `Kivo: ${subject}`, Priority: "high" },
+          headers: { Title: headerTitle, Priority: "high" },
           body,
         });
         delivered = res.ok;
@@ -1571,6 +1726,15 @@ export class KivoCloudServer {
     }
   }
 
+  private hasExternalAlertChannels(): boolean {
+    return Boolean(
+      this.alerts.ntfyUrl ||
+        this.alerts.barkUrl ||
+        this.alerts.webhookUrl ||
+        (this.policy.escalateToEmail && this.alerts.resendApiKey && this.alerts.alertEmail),
+    );
+  }
+
   private buildPeerSyncBundle(targetPeer: PeerLinkRecord, localInfo?: { nodeId: string; displayName: string }): PeerSyncBundle {
     const hasConfiguredVoiceKeys = Boolean(
       this.voiceConfigUpdatedAt > 0 ||
@@ -1598,6 +1762,12 @@ export class KivoCloudServer {
       ...(this.companion ? { companion: this.companion } : {}),
       ...(this.prompts ? { prompts: this.prompts } : {}),
       managedSkills: this.readLocalManagedSkillsSync(localInfo),
+      hasExternalAlerts: this.hasExternalAlertChannels(),
+      handoffCards: {
+        enabled: this.shareHandoffCards,
+        updatedAt: this.shareHandoffUpdatedAt || 1,
+        items: this.shareHandoffCards ? this.getPrunedLocalHandoffs() : [],
+      },
       ...(voiceStamp > 0
         ? {
             encryptedVoiceConfig: {
@@ -1772,6 +1942,48 @@ export class KivoCloudServer {
       if (JSON.stringify(cleanSkills) !== prevJson) changed = true;
     }
 
+    if (typeof bundle.hasExternalAlerts === "boolean" && peer.remoteHasExternalAlerts !== bundle.hasExternalAlerts) {
+      peer.remoteHasExternalAlerts = bundle.hasExternalAlerts;
+      changed = true;
+    }
+
+    if (bundle.handoffCards && typeof bundle.handoffCards === "object") {
+      if (bundle.handoffCards.enabled === false) {
+        if (this.peerHandoffCards.has(peer.peerId)) {
+          this.peerHandoffCards.delete(peer.peerId);
+          changed = true;
+        }
+      } else if (Array.isArray(bundle.handoffCards.items)) {
+        const cutoff = Date.now() - 48 * 3600_000;
+        const cleanCards: PeerHandoffCard[] = [];
+        for (const raw of bundle.handoffCards.items.slice(0, 40)) {
+          if (!raw || typeof raw !== "object" || typeof raw.sessionId !== "string" || typeof raw.markdown !== "string") continue;
+          if (Buffer.byteLength(raw.markdown, "utf8") > 6400) continue;
+          const t = Date.parse(raw.updatedAt);
+          if (!Number.isFinite(t) || t < cutoff) continue;
+          cleanCards.push({
+            cardId: String(raw.cardId || `${peer.nodeId}:${raw.adapterType}:${raw.sessionId}`).slice(0, 140),
+            nodeId: peer.nodeId,
+            nodeName: this.deviceNames[peer.nodeId]?.name ?? peer.displayName,
+            adapterType: String(raw.adapterType || "").slice(0, 32),
+            sessionId: String(raw.sessionId).slice(0, 96),
+            title: String(raw.title || "").slice(0, 120),
+            workspacePath: typeof raw.workspacePath === "string" ? raw.workspacePath.slice(0, 320) : undefined,
+            repoBasename: typeof raw.repoBasename === "string" ? raw.repoBasename.slice(0, 120) : undefined,
+            updatedAt: raw.updatedAt,
+            generatedAt: typeof raw.generatedAt === "string" ? raw.generatedAt : new Date().toISOString(),
+            initialGoal: String(raw.initialGoal || "").slice(0, 1000),
+            touchedFiles: Array.isArray(raw.touchedFiles) ? raw.touchedFiles.filter((x): x is string => typeof x === "string").slice(0, 16) : [],
+            git: raw.git && typeof raw.git === "object" ? raw.git : undefined,
+            markdown: raw.markdown,
+          });
+        }
+        const prevCards = JSON.stringify(this.peerHandoffCards.get(peer.peerId)?.items ?? []);
+        this.peerHandoffCards.set(peer.peerId, { cachedAt: new Date().toISOString(), items: cleanCards });
+        if (JSON.stringify(cleanCards) !== prevCards) changed = true;
+      }
+    }
+
     if (
       bundle.encryptedVoiceConfig &&
       typeof bundle.encryptedVoiceConfig.updatedAt === "number" &&
@@ -1812,6 +2024,133 @@ export class KivoCloudServer {
     return changed;
   }
 
+  private getPrunedLocalHandoffs(): PeerHandoffCard[] {
+    const cutoff = Date.now() - 48 * 3600_000;
+    this.localHandoffCards = this.localHandoffCards
+      .filter((c) => {
+        const t = Date.parse(c.updatedAt);
+        return Number.isFinite(t) && t >= cutoff && Buffer.byteLength(c.markdown, "utf8") <= 6200;
+      })
+      .slice(0, 40);
+    return this.localHandoffCards;
+  }
+
+  private async refreshLocalHandoffCardsIfNeeded(force = false): Promise<void> {
+    if (!this.shareHandoffCards) {
+      this.localHandoffCards = [];
+      return;
+    }
+    if (!force && Date.now() - this.localHandoffFetchedAt < 25_000 && this.localHandoffCards.length > 0) {
+      return;
+    }
+    this.localHandoffFetchedAt = Date.now();
+    const localId = this.findLocalNodeIdSync();
+    if (localId && this.nodeSockets.has(localId)) {
+      const out = await this.requestNodeRpc(localId, "recent_handoffs", { maxAgeMs: 48 * 3600_000, maxItems: 40 });
+      if (!out.error && Array.isArray(out.result)) {
+        this.localHandoffCards = (out.result as PeerHandoffCard[]).slice(0, 40);
+        return;
+      }
+    }
+    if (this.localDaemonUrl) {
+      try {
+        const res = await fetch(`${this.localDaemonUrl.replace(/\/+$/, "")}/api/handoff/recent`, {
+          signal: AbortSignal.timeout(3000),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { cards?: PeerHandoffCard[] };
+          if (Array.isArray(data.cards)) this.localHandoffCards = data.cards.slice(0, 40);
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  listValidPeerHandoffs(): Array<PeerHandoffCard & { cachedAt: string; peerOnline: boolean }> {
+    const cutoff = Date.now() - 48 * 3600_000;
+    const out: Array<PeerHandoffCard & { cachedAt: string; peerOnline: boolean }> = [];
+    for (const [peerId, entry] of this.peerHandoffCards.entries()) {
+      const peer = this.peerLinks.get(peerId);
+      if (!peer || peer.status !== "allowed") continue;
+      const peerOnline = Boolean(this.nodes.get(peer.nodeId)?.online);
+      const valid = entry.items.filter((c) => {
+        const t = Date.parse(c.updatedAt);
+        return Number.isFinite(t) && t >= cutoff;
+      });
+      if (valid.length !== entry.items.length) {
+        entry.items = valid;
+      }
+      for (const card of valid) {
+        out.push({
+          ...card,
+          nodeName: this.deviceNames[peer.nodeId]?.name ?? peer.displayName,
+          cachedAt: entry.cachedAt,
+          peerOnline,
+        });
+      }
+    }
+    return out.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  }
+
+  async pushLocalFileToPeer(targetNodeId: string, sourcePath: string): Promise<InboxFileReceipt> {
+    const peer = [...this.peerLinks.values()].find(
+      (p) => p.status === "allowed" && (p.nodeId === targetNodeId || p.peerId === targetNodeId),
+    );
+    if (!peer) throw new Error(`未找到已关联设备 ${targetNodeId}`);
+    const candidates = [
+      ...(peer.activeEndpoint ? [peer.activeEndpoint] : []),
+      ...peer.endpoints.filter((e) => e !== peer.activeEndpoint),
+    ];
+    if (!candidates.length) throw new Error(`设备「${peer.displayName}」尚无可达网络地址`);
+
+    const staged = await this.outbox.stageOutgoingFile({
+      sourcePath,
+      targetPeerId: peer.peerId,
+      targetNodeId: peer.nodeId,
+    });
+    const localInfo = await this.getLocalPrimaryNodeInfo();
+    const pathname = "/api/peers/outbox/notify";
+    const rawBody = JSON.stringify({
+      itemId: staged.itemId,
+      fileName: staged.fileName,
+      bytes: staged.bytes,
+      sha256: staged.sha256,
+      senderNodeId: localInfo.nodeId,
+      senderName: localInfo.displayName,
+    });
+    const myPort = this.getAddress().port;
+    let lastErr = "关联设备未响应文件接收请求";
+
+    for (const base of candidates) {
+      try {
+        const headers = signPeerHttpHeaders({
+          senderPeerId: this.peerClusterId,
+          senderHttpPort: myPort,
+          sharedSecret: peer.sharedSecret,
+          method: "POST",
+          pathname,
+          rawBody,
+        });
+        const res = await fetch(`${base}${pathname}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...headers },
+          body: rawBody,
+          signal: AbortSignal.timeout(120_000),
+        });
+        const data = (await res.json().catch(() => ({}))) as { ok?: boolean; receipt?: InboxFileReceipt; error?: string };
+        if (res.ok && data.ok && data.receipt) {
+          if (peer.activeEndpoint !== base) peer.activeEndpoint = base;
+          return data.receipt;
+        }
+        lastErr = data.error || `HTTP ${res.status}`;
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : "网络请求失败";
+      }
+    }
+    throw new Error(`向「${this.deviceNames[peer.nodeId]?.name ?? peer.displayName}」投递失败：${lastErr}`);
+  }
+
   private async pushSyncToPeer(peerId: string): Promise<boolean> {
     if (this.stopping) return false;
     const peer = this.peerLinks.get(peerId);
@@ -1821,6 +2160,7 @@ export class KivoCloudServer {
       ...peer.endpoints.filter((e) => e !== peer.activeEndpoint),
     ];
     if (!candidates.length) return false;
+    await this.refreshLocalHandoffCardsIfNeeded();
     const localInfo = await this.getLocalPrimaryNodeInfo();
     const rawBody = JSON.stringify(this.buildPeerSyncBundle(peer, localInfo));
     const pathname = "/api/peers/sync";
@@ -3445,6 +3785,9 @@ export class KivoCloudServer {
         pathnameOnly === "/api/peers/hello" ||
         pathnameOnly === "/api/peers/sync" ||
         pathnameOnly === "/api/peers/skills/bundle" ||
+        pathnameOnly === "/api/peers/outbox/notify" ||
+        pathnameOnly === "/api/peers/outbox/chunk" ||
+        pathnameOnly === "/api/peers/outbox/ack" ||
         pathnameOnly === "/api/peers/unpair";
       if (
         this.managed &&
@@ -3463,6 +3806,11 @@ export class KivoCloudServer {
 
       if (mutation) this.mutations++;
       try {
+        if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
+          await this.mcp.handleHttpRequest(req, res, url);
+          return;
+        }
+
         if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
           if (this.uiHtmlPath && fs.existsSync(this.uiHtmlPath)) {
             res.writeHead(200, {
@@ -3737,11 +4085,128 @@ export class KivoCloudServer {
           if (changed && this.peerLinks.size > 1) {
             this.pushSyncToAllPeers(verified.peer.peerId);
           }
+          await this.refreshLocalHandoffCardsIfNeeded();
           const localInfo = await this.getLocalPrimaryNodeInfo();
           sendJson(res, 200, {
             ok: true,
             syncBundle: this.buildPeerSyncBundle(verified.peer, localInfo),
           });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/peers/outbox/chunk") {
+          const rawBuf = await readRawBody(req, 64 * 1024);
+          const rawText = rawBuf.toString("utf8");
+          const verified = this.peerAuth.verify(req, url.pathname, rawText, (id) => this.peerLinks.get(id));
+          if (!verified.ok) {
+            sendJson(res, 403, { ok: false, error: verified.error });
+            return;
+          }
+          const body = (rawText.trim() ? JSON.parse(rawText) : {}) as { itemId?: string; offset?: number; length?: number };
+          try {
+            const chunk = await this.outbox.readStagedChunk({
+              itemId: String(body.itemId ?? ""),
+              requestingPeerId: verified.peer.peerId,
+              offset: body.offset,
+              length: body.length,
+            });
+            sendJson(res, 200, { ok: true, ...chunk });
+          } catch (err) {
+            sendJson(res, 404, { ok: false, error: err instanceof Error ? err.message : "OUTBOX_READ_FAILED" });
+          }
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/peers/outbox/ack") {
+          const rawBuf = await readRawBody(req, 32 * 1024);
+          const rawText = rawBuf.toString("utf8");
+          const verified = this.peerAuth.verify(req, url.pathname, rawText, (id) => this.peerLinks.get(id));
+          if (!verified.ok) {
+            sendJson(res, 403, { ok: false, error: verified.error });
+            return;
+          }
+          const body = (rawText.trim() ? JSON.parse(rawText) : {}) as { itemId?: string };
+          await this.outbox.ackAndCleanupItem(String(body.itemId ?? ""), verified.peer.peerId).catch(() => false);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/peers/outbox/notify") {
+          const rawBuf = await readRawBody(req, 64 * 1024);
+          const rawText = rawBuf.toString("utf8");
+          const verified = this.peerAuth.verify(req, url.pathname, rawText, (id) => this.peerLinks.get(id));
+          if (!verified.ok) {
+            sendJson(res, 403, { ok: false, error: verified.error });
+            return;
+          }
+          const body = (rawText.trim() ? JSON.parse(rawText) : {}) as {
+            itemId?: string;
+            fileName?: string;
+            bytes?: number;
+            sha256?: string;
+            senderNodeId?: string;
+            senderName?: string;
+          };
+          const observedSender = extractRemoteIpv4Endpoint(req.socket.remoteAddress, verified.senderPort);
+          const senderBase = observedSender || verified.peer.activeEndpoint || verified.peer.endpoints[0];
+          if (!senderBase) {
+            sendJson(res, 502, { ok: false, error: "无法确定发送端回拉地址" });
+            return;
+          }
+          const myPort = this.getAddress().port;
+          try {
+            const receipt = await this.outbox.pullIntoInbox({
+              itemId: String(body.itemId ?? ""),
+              fileName: String(body.fileName ?? "file.bin"),
+              expectedBytes: Number(body.bytes ?? 0),
+              expectedSha256: String(body.sha256 ?? ""),
+              senderPeerId: verified.peer.peerId,
+              senderNodeId: verified.peer.nodeId,
+              senderName: this.deviceNames[verified.peer.nodeId]?.name ?? body.senderName ?? verified.peer.displayName,
+              fetchChunk: async (offset, length) => {
+                const chunkPath = "/api/peers/outbox/chunk";
+                const chunkBody = JSON.stringify({ itemId: body.itemId, offset, length });
+                const headers = signPeerHttpHeaders({
+                  senderPeerId: this.peerClusterId,
+                  senderHttpPort: myPort,
+                  sharedSecret: verified.peer.sharedSecret,
+                  method: "POST",
+                  pathname: chunkPath,
+                  rawBody: chunkBody,
+                });
+                const r = await fetch(`${senderBase}${chunkPath}`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json", ...headers },
+                  body: chunkBody,
+                  signal: AbortSignal.timeout(45_000),
+                });
+                const d = (await r.json().catch(() => ({}))) as any;
+                if (!r.ok || !d?.ok) throw new Error(d?.error || `HTTP ${r.status}`);
+                return d;
+              },
+              ackCompleted: async () => {
+                const ackPath = "/api/peers/outbox/ack";
+                const ackBody = JSON.stringify({ itemId: body.itemId });
+                const headers = signPeerHttpHeaders({
+                  senderPeerId: this.peerClusterId,
+                  senderHttpPort: myPort,
+                  sharedSecret: verified.peer.sharedSecret,
+                  method: "POST",
+                  pathname: ackPath,
+                  rawBody: ackBody,
+                });
+                await fetch(`${senderBase}${ackPath}`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json", ...headers },
+                  body: ackBody,
+                  signal: AbortSignal.timeout(10_000),
+                }).catch(() => {});
+              },
+            });
+            sendJson(res, 200, { ok: true, receipt });
+          } catch (err) {
+            sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : "拉取投递文件失败" });
+          }
           return;
         }
 
@@ -4328,6 +4793,17 @@ export class KivoCloudServer {
             resolvedBy?: string;
             reason?: string;
           };
+          if (this.localControlApprovals.has(approvalId)) {
+            const localApr = this.localControlApprovals.get(approvalId)!;
+            localApr.status = body.allow ? "approved" : "denied";
+            localApr.resolvedBy = body.resolvedBy ?? "cloud-console";
+            localApr.resolvedAt = new Date().toISOString();
+            this.localControlApprovals.delete(approvalId);
+            await this.mcp.handleApprovalResolved(approvalId, Boolean(body.allow));
+            this.broadcastCluster();
+            sendJson(res, 200, { ok: true, approval: localApr });
+            return;
+          }
           const sock = this.nodeSockets.get(nodeId);
           if (!sock || sock.readyState !== WebSocket.OPEN) {
             sendJson(res, 409, { error: `Node ${nodeId} is offline` });
@@ -4343,6 +4819,177 @@ export class KivoCloudServer {
           sock.send(JSON.stringify(wire));
           sendJson(res, 200, { ok: true, forwarded: true });
           return;
+        }
+
+        const nodeHandoffMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/sessions\/([^/]+)\/([^/]+)\/handoff$/);
+        if (req.method === "GET" && nodeHandoffMatch) {
+          const targetNodeId = decodeURIComponent(nodeHandoffMatch[1]);
+          const adapterType = decodeURIComponent(nodeHandoffMatch[2]) as AgentAdapterType;
+          const sessionId = decodeURIComponent(nodeHandoffMatch[3]);
+          const sock = this.nodeSockets.get(targetNodeId);
+          if (sock && sock.readyState === WebSocket.OPEN) {
+            const out = await this.requestNodeRpc(targetNodeId, "session_handoff", {
+              adapterType,
+              sessionId,
+              forceFresh: url.searchParams.get("refresh") === "1",
+            });
+            if (!out.error && out.result) {
+              sendJson(res, 200, { ok: true, cached: false, card: out.result });
+              return;
+            }
+          }
+          const cached = this.listValidPeerHandoffs().find(
+            (c) => c.nodeId === targetNodeId && c.adapterType === adapterType && c.sessionId === sessionId,
+          );
+          if (cached) {
+            sendJson(res, 200, {
+              ok: true,
+              cached: true,
+              cachedAt: cached.cachedAt,
+              sourceOffline: !sock || sock.readyState !== WebSocket.OPEN,
+              card: cached,
+            });
+            return;
+          }
+          if (!sock || sock.readyState !== WebSocket.OPEN) {
+            sendJson(res, 409, {
+              ok: false,
+              offlineUncached: true,
+              error: "源设备离线，且没有最近 48 小时内的预缓存交接卡，无法读取会话内容",
+            });
+            return;
+          }
+          sendJson(res, 404, { ok: false, error: "未找到该会话记录，无法生成交接卡" });
+          return;
+        }
+
+        if (url.pathname === "/api/handoff/settings") {
+          if (req.method === "GET") {
+            sendJson(res, 200, {
+              ok: true,
+              shareHandoffCards: this.shareHandoffCards,
+              cachedPeersCount: this.listValidPeerHandoffs().length,
+            });
+            return;
+          }
+          if (req.method === "PUT") {
+            const body = (await readJsonBody(req)) as { shareHandoffCards?: boolean };
+            if (typeof body?.shareHandoffCards === "boolean") {
+              this.shareHandoffCards = body.shareHandoffCards;
+              this.shareHandoffUpdatedAt = Math.max(Date.now(), this.shareHandoffUpdatedAt + 1);
+              if (!this.shareHandoffCards) {
+                this.localHandoffCards = [];
+              } else {
+                await this.refreshLocalHandoffCardsIfNeeded(true);
+              }
+              await this.persistConfig();
+              this.broadcastCluster();
+              this.pushSyncToAllPeers();
+            }
+            sendJson(res, 200, {
+              ok: true,
+              shareHandoffCards: this.shareHandoffCards,
+            });
+            return;
+          }
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/handoff/cached") {
+          sendJson(res, 200, {
+            ok: true,
+            shareHandoffCards: this.shareHandoffCards,
+            cards: this.listValidPeerHandoffs(),
+          });
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/peers/files/inbox") {
+          sendJson(res, 200, {
+            ok: true,
+            inboxRoot: this.outbox.getInboxRoot(),
+            items: this.outbox.listInboxReceipts(),
+          });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/peers/files/push") {
+          if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+            sendJson(res, 403, { ok: false, error: "仅允许从本机桌面发起本地文件投递" });
+            return;
+          }
+          const body = (await readJsonBody(req)) as { targetNodeId?: string; filePath?: string };
+          if (!body?.targetNodeId?.trim() || !body?.filePath?.trim()) {
+            sendJson(res, 400, { ok: false, error: "缺少目标设备或文件路径" });
+            return;
+          }
+          try {
+            const receipt = await this.pushLocalFileToPeer(body.targetNodeId.trim(), body.filePath.trim());
+            sendJson(res, 200, { ok: true, receipt });
+          } catch (err) {
+            sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : "投递文件失败" });
+          }
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/power") {
+          if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+            sendJson(res, 403, { ok: false, error: "仅限本机电源通知" });
+            return;
+          }
+          const body = (await readJsonBody(req)) as { event?: string };
+          const ev = String(body?.event ?? "");
+          if (ev === "resume" || ev === "unlock-screen" || ev === "on-ac") {
+            this.triggerWakeSync();
+          }
+          if (this.localDaemonUrl) {
+            void fetch(`${this.localDaemonUrl.replace(/\/+$/, "")}/api/power`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ event: ev }),
+              signal: AbortSignal.timeout(2000),
+            }).catch(() => {});
+          }
+          sendJson(res, 200, { ok: true, event: ev });
+          return;
+        }
+
+        if (url.pathname.startsWith("/api/mcp/")) {
+          const isLocal = isLoopbackAddress(req.socket.remoteAddress ?? "");
+          if (!isLocal) {
+            sendJson(res, 403, { ok: false, error: "仅允许在本机控制台管理本地 MCP 服务" });
+            return;
+          }
+          if (req.method === "GET" && url.pathname === "/api/mcp/status") {
+            sendJson(res, 200, { ok: true, ...this.mcp.getStatus(true) });
+            return;
+          }
+          if (req.method === "PUT" && url.pathname === "/api/mcp/config") {
+            const body = (await readJsonBody(req)) as {
+              enabled?: boolean;
+              maxConcurrent?: number;
+              maxDaily?: number;
+              grantOneTimeLoopOverride?: boolean;
+            };
+            sendJson(res, 200, { ok: true, ...this.mcp.updateConfig(body) });
+            return;
+          }
+          if (req.method === "POST" && url.pathname === "/api/mcp/tokens") {
+            const body = (await readJsonBody(req)) as { agent?: any; action?: "rotate" | "revoke" | "restore" };
+            try {
+              const st = this.mcp.rotateOrRevokeToken(body.agent, body.action ?? "rotate");
+              sendJson(res, 200, { ok: true, ...st });
+            } catch (err) {
+              sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : "令牌更新失败" });
+            }
+            return;
+          }
+          if (req.method === "POST" && url.pathname === "/api/mcp/ping") {
+            const t0 = performance.now();
+            const listOut = await this.mcp.executeToolCall("antigravity", "kivo_list_peers", { refreshRoots: true });
+            const localRttMs = Math.round((performance.now() - t0) * 100) / 100;
+            sendJson(res, 200, { ok: true, localRttMs, peersResult: listOut });
+            return;
+          }
         }
 
         const nodeQuotaMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/quota\/([^/]+)$/);
@@ -4708,6 +5355,7 @@ export class KivoCloudServer {
           };
           await this.persistConfig();
           this.broadcastCluster();
+          this.pushSyncToAllPeers();
           sendJson(res, 200, { ok: true, alertsConfigured: this.getClusterSnapshot().alertsConfigured });
           return;
         }
@@ -5134,10 +5782,15 @@ export class KivoCloudServer {
                     ? `收到新的待审批请求：${msg.event.title ?? "需要你确认"}。`
                     : `${msg.event.title ?? "后台重要动态"}：${(msg.event.summary ?? "").slice(0, 60)}`,
               });
-              void this.notifyMajorEvent(
-                msg.event.title ?? msg.event.kind,
-                msg.event.summary ?? JSON.stringify(msg.event.payload ?? {})
+              const owningPeer = [...this.peerLinks.values()].find(
+                (p) => p.status === "allowed" && p.nodeId === boundNodeId,
               );
+              if (!owningPeer?.remoteHasExternalAlerts) {
+                void this.notifyMajorEvent(
+                  msg.event.title ?? msg.event.kind,
+                  msg.event.summary ?? JSON.stringify(msg.event.payload ?? {})
+                );
+              }
             }
             this.broadcastCluster();
           } else if (msg.type === "rpc_response") {
@@ -5190,12 +5843,33 @@ export class KivoCloudServer {
     }
     this.monitor = setInterval(() => this.probeConnections(), 15000);
     this.monitor.unref();
+    this.lastWakeCheckMs = Date.now();
+    this.wakeWatchTimer = setInterval(() => {
+      const now = Date.now();
+      const delta = now - this.lastWakeCheckMs;
+      this.lastWakeCheckMs = now;
+      if (delta > 15_000) {
+        this.triggerWakeSync();
+      }
+    }, 2000);
+    this.wakeWatchTimer.unref?.();
     this.hiveManager.start();
     return this.getAddress();
   }
 
+  triggerWakeSync(): void {
+    if (this.stopping) return;
+    this.lastWakeCheckMs = Date.now();
+    this.triggerDiscoveryBroadcast();
+    this.pushSyncToAllPeers();
+    for (const peer of this.peerLinks.values()) {
+      if (peer.status === "allowed") void this.configureLocalDaemonPeer(peer);
+    }
+  }
+
   async stop(): Promise<void> {
     this.stopping=true;
+    if (this.wakeWatchTimer) clearInterval(this.wakeWatchTimer);
     this.cuaEpoch++;
     this.dropContinuations();
     await this.discoveryBeacon?.stop();

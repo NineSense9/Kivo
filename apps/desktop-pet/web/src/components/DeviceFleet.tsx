@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
-import { ArrowUpRight, Ban, Check, ChevronRight, CircleHelp, Clock3, Globe2, Monitor, Pencil, Plus, Search, Send, ShieldCheck, SlidersHorizontal, Trash2, Wifi, X } from "lucide-react";
+import { useEffect, useState, type DragEvent as ReactDragEvent } from "react";
+import { ArrowUpRight, Ban, Check, ChevronRight, CircleHelp, Clock3, Globe2, Monitor, Pencil, Plus, Search, Send, ShieldCheck, SlidersHorizontal, Trash2, Upload, Wifi, X } from "lucide-react";
 import { useKivo } from "../lib/store";
 import { groupAgents, type AgentGroup } from "../lib/aggregate";
 import { agentMeta, STATE_META } from "../lib/agents";
-import { fmtTps, relTime } from "../lib/format";
+import { fmtClock, fmtTps, fmtWallTime, relTime } from "../lib/format";
+import { desktop } from "../lib/desktop";
 import { AgentIcon, OsIcon, useToast } from "./ui";
 import { useFirstQuota } from "./QuotaStrip";
 import { DevicePortrait } from "./DevicePortrait";
@@ -55,7 +56,7 @@ function Instance({g,online,navigate}:{g:AgentGroup;online:boolean;navigate:Navi
 }
 
 export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=>void;pair:()=>void}){
-  const {nodes,localNodeId,settings,pairedDevices,peerLinks,hives,isDemo,setDeviceAccess,renameDevice,link}=useKivo();
+  const {nodes,localNodeId,settings,pairedDevices,peerLinks,hives,isDemo,setDeviceAccess,renameDevice,pushFileToPeer,link}=useKivo();
   const [query,setQuery]=useState("");
   const [scope,setScope]=useState<Scope>("全部");
   const [selected,setSelected]=useState<string>();
@@ -64,7 +65,44 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
   const [renameDraft,setRenameDraft]=useState("");
   const [renameBusy,setRenameBusy]=useState(false);
   const [confirmAccess,setConfirmAccess]=useState<{id:string;name:string;action:"revoke"|"allow"|"remove"}|null>(null);
+  const [dropTargetId,setDropTargetId]=useState<string | null>(null);
+  const [confirmDrop,setConfirmDrop]=useState<{targetId:string;targetName:string;filePath:string;fileName:string;bytes:number}|null>(null);
   const [toast,showToast]=useToast();
+
+  const handleCardFileDrop = async (e: ReactDragEvent, targetId: string, targetName: string, online: boolean, isLocal: boolean) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDropTargetId(null);
+    if (isLocal) {
+      showToast("不能向本机自身拖放投递，请拖到另一台在线关联设备上");
+      return;
+    }
+    if (!online) {
+      showToast(`「${targetName}」当前离线，上线后可拖放秒传`);
+      return;
+    }
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    const filePath = desktop?.getFilePath?.(file) || (file as File & { path?: string }).path || "";
+    if (!filePath) {
+      showToast("无法读取本地文件路径，请从资源管理器拖入普通文件");
+      return;
+    }
+    const stat = desktop?.statLocalFile
+      ? await desktop.statLocalFile(filePath)
+      : { exists: true, isFile: true, bytes: file.size, name: file.name };
+    if (!stat?.isFile) {
+      showToast("仅支持拖放投递单个普通文件");
+      return;
+    }
+    if (stat.bytes > 50 * 1024 * 1024) {
+      setConfirmDrop({ targetId, targetName, filePath, fileName: stat.name, bytes: stat.bytes });
+      return;
+    }
+    showToast(`正在向 ${targetName} 投递 ${stat.name}…`);
+    const res = await pushFileToPeer(targetId, filePath);
+    showToast(res.ok ? `已送达 ${targetName} 的 下载/Kivo（SHA-256 已校验）✓` : (res.error || "投递失败"));
+  };
   const origin=JSON.stringify([isDemo?"demo":"live",settings.cloudUrl,settings.localUrl]);
   const aliases=stored<Alias>("aliases").filter(a=>a?.origin===origin&&typeof a.name==="string");
   const ids=new Set([...nodes.map(n=>n.nodeId),...pairedDevices.map(p=>p.nodeId)]);
@@ -156,11 +194,20 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
           {query&&<button aria-label="清除设备搜索" onClick={()=>setQuery("")}><X size={14}/></button>}
         </label>
         <div className="fleet-filter">{(["全部","在线","离线"] as const).map(key=><button key={key} aria-pressed={scope===key} onClick={()=>setScope(key)}>{key}</button>)}</div>
-        {list.map(d=><button className="host-row" key={d.id} onClick={()=>setSelected(d.id)} aria-pressed={active?.id===d.id}>
+        {list.map(d=><button
+          className="host-row"
+          key={d.id}
+          onClick={()=>setSelected(d.id)}
+          aria-pressed={active?.id===d.id}
+          style={dropTargetId===d.id?{borderColor:"var(--sel)",background:"var(--brand-soft)"}:undefined}
+          onDragOver={e=>{if(!d.local&&d.online&&e.dataTransfer?.types?.includes("Files")){e.preventDefault();setDropTargetId(d.id)}}}
+          onDragLeave={()=>{if(dropTargetId===d.id)setDropTargetId(null)}}
+          onDrop={e=>void handleCardFileDrop(e,d.id,d.name,d.online,d.local)}
+        >
           <span className="host-glyph"><OsIcon platform={d.platform} tags={d.node?.tags}/><i className={"dot "+(d.online?"ok":"muted")}/></span>
           <span className="host-copy">
             <b className="truncate" title={d.name}>{d.name}</b>
-            <small className="truncate">{platforms[d.platform]||d.platform||"未知"} · {d.revoked?"已暂停关联":!d.online?"离线":d.running?d.running+" 活跃":"空闲"}</small>
+            <small className="truncate">{platforms[d.platform]||d.platform||"未知"} · {d.revoked?"已暂停关联":!d.online?(d.last?`离线 · 最后在线 ${fmtWallTime(d.last)}`:"离线"):d.running?d.running+" 活跃":"空闲"}</small>
           </span>
           {d.pending.length+d.approvals>0?<span className="fleet-alert">{d.pending.length+d.approvals}</span>:<ChevronRight className="host-next"/>}
         </button>)}
@@ -169,8 +216,14 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
       </aside>
       {!active ? <section className="fleet-blank"><Monitor size={32}/><b>{devices.length?"未找到设备":"还没有关联设备"}</b>
         {devices.length?<button className="btn sm" onClick={clear}>重置筛选</button>:<button className="btn primary" onClick={pair}>关联第一台设备</button>}</section> :
-      <section className="fleet-main" key={active.id}>
-        <article className="host-overview">
+      <section
+        className="fleet-main"
+        key={active.id}
+        onDragOver={e=>{if(!active.local&&active.online&&e.dataTransfer?.types?.includes("Files")){e.preventDefault();setDropTargetId(active.id)}}}
+        onDragLeave={()=>{if(dropTargetId===active.id)setDropTargetId(null)}}
+        onDrop={e=>void handleCardFileDrop(e,active.id,active.name,active.online,active.local)}
+      >
+        <article className="host-overview" style={dropTargetId===active.id?{borderColor:"var(--sel)",boxShadow:"0 0 0 2px rgba(59,130,246,0.28)"}:undefined}>
           <div className="host-summary">
             <DevicePortrait platform={active.platform} laptop={Boolean(active.node?.tags.includes("laptop")||active.platform==="darwin")}/>
             <div className="host-title">
@@ -215,7 +268,15 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
               )}
               <div className="truncate">{active.os}</div>
             </div>
-            <div className="fleet-last" title={active.last?new Date(active.last).toLocaleString():"暂无记录"}><Clock3 size={13}/>{active.online?"最近心跳":"最后在线"} · {relTime(active.last)}</div>
+            <div className="fleet-last" title={active.last?new Date(active.last).toLocaleString():"暂无记录"}>
+              <Clock3 size={13}/>
+              {active.online ? `最近心跳 · ${relTime(active.last)}` : `${active.name} 离线 · 最后在线 ${active.last ? fmtWallTime(active.last) : "暂无记录"}`}
+              {!active.local && active.online && (
+                <span className="pill sm muted" style={{ marginLeft: 8 }} title="直接从桌面拖入文件到此卡片即可跨机加密投递至对方 下载/Kivo">
+                  <Upload size={11} style={{ marginRight: 3 }} />支持拖入文件投递
+                </span>
+              )}
+            </div>
           </div>
           <div className="fleet-alias">
             <span title="显示名称用于界面展示并跨机同步；语音别名用于语音通话或自然语言调度时的额外口语称呼（如 主力机 / 笔记本）">语音称呼别名</span>
@@ -278,6 +339,38 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
             : confirmAccess.action === "revoke"
               ? "暂停期间该设备不会再接收派发或同步指令，随时可一键恢复。"
               : ""}
+        </p>
+      </Dialog>
+    )}
+    {confirmDrop && (
+      <Dialog
+        title="确认投递大文件"
+        onClose={() => setConfirmDrop(null)}
+        actions={
+          <>
+            <button type="button" className="btn ghost" onClick={() => setConfirmDrop(null)}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => {
+                const c = confirmDrop;
+                setConfirmDrop(null);
+                showToast(`正在向 ${c.targetName} 投递 ${c.fileName}…`);
+                void pushFileToPeer(c.targetId, c.filePath).then((res) =>
+                  showToast(res.ok ? `已送达 ${c.targetName} 的 下载/Kivo（SHA-256 已校验）✓` : (res.error || "投递失败")),
+                );
+              }}
+            >
+              确认投递 ({(confirmDrop.bytes / (1024 * 1024)).toFixed(1)} MB)
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.65, color: "var(--text-1)" }}>
+          文件 <b>{confirmDrop.fileName}</b> 大小为 <b>{(confirmDrop.bytes / (1024 * 1024)).toFixed(1)} MB</b>（超过 50 MB 提醒阈值）。确认通过 Kivo 发件箱流式校验投递到{" "}
+          <b>{confirmDrop.targetName}</b> 的 <code>Downloads\Kivo</code> 目录吗？
         </p>
       </Dialog>
     )}

@@ -6,10 +6,20 @@ const fs = require("node:fs");
 function registerHistory({ app, ipcMain, window, ui, confirm }) {
   let current = null,
     tail = Promise.resolve();
+  const home = os.homedir();
+  const dshCandidates = [
+    process.env.KIVO_DSH_HOME ? path.join(process.env.KIVO_DSH_HOME, "sessions") : "",
+    "D:\\dsh\\home\\sessions",
+    path.join(home, ".dsh", "sessions"),
+    path.join(home, ".dsh", "home", "sessions"),
+  ].filter(Boolean);
   const opts = {
     db: path.join(app.getPath("userData"), "history-v1.sqlite"),
-    codex: process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
-    claude: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
+    codex: process.env.CODEX_HOME || path.join(home, ".codex"),
+    claude: process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"),
+    antigravity: process.env.KIVO_AGY_APPDATA || path.join(home, ".gemini", "antigravity"),
+    workbuddy: process.env.KIVO_WORKBUDDY_HOME || path.join(home, ".workbuddy"),
+    dsh: dshCandidates,
   };
   const active = (e) =>
     window() &&
@@ -38,7 +48,7 @@ function registerHistory({ app, ipcMain, window, ui, confirm }) {
       if (current) Atomics.store(new Int32Array(current.signal), 0, 1);
       return !!current;
     }
-    if (!["scan", "clear", "read", "pin", "search", "info"].includes(action)) throw Error("未知操作");
+    if (!["scan", "clear", "read", "handoff", "pin", "search", "info"].includes(action)) throw Error("未知操作");
     if (!fs.existsSync(opts.db) && action === "info") return { total: 0, messages: 0, pinned: 0 };
     if (current) throw Error("索引正在更新");
     const signal = new SharedArrayBuffer(4);
@@ -53,7 +63,7 @@ function registerHistory({ app, ipcMain, window, ui, confirm }) {
               title: "Kivo · 本机历史",
               message: scan ? "更新本机对话索引？" : "清除本机对话索引和收藏？",
               detail: scan
-                ? "仅从本机 Agent 记录只读提取用户及助手文本，明文存入 Kivo 本机数据库。原文件只读，不会同步到其他设备。"
+                ? "仅从本机 Codex / Claude Code / Antigravity / DSH / WorkBuddy 只读提取用户与助手正文存入本机数据库（每 50 个文件分批保存）。原始会话原文仅留在本机；开启交接卡预缓存时，仅最近 48 小时活跃会话的脱敏交接卡（≤6 KB）会同步给已关联设备。"
                 : "不删除原始会话和已保存的提示词。清除后需重新建立索引。",
               confirmLabel: scan ? "开始索引" : "清除索引",
               cancelLabel: "取消",

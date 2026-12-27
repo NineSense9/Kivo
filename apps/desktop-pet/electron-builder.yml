@@ -21,6 +21,8 @@ files:
 extraResources:
   - from: electron/resident.cjs
     to: runtime/resident.cjs
+  - from: electron/kivo-mcp-bridge.cjs
+    to: runtime/kivo-mcp-bridge.cjs
   - from: public/index.html
     to: runtime/apps/desktop-pet/public/index.html
   - from: web/public/fonts

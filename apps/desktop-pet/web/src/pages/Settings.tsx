@@ -6,7 +6,7 @@ import { KivoAvatar } from "../components/ui";
 import { Head } from "../components/Desk";
 import { useKivo } from "../lib/store";
 import { DEFAULT_SETTINGS, type KivoSettings } from "../lib/settings";
-import { desktop } from "../lib/desktop";
+import { desktop, type DesktopPrefsState } from "../lib/desktop";
 import { PetSettings } from "./PetSettings";
 import { stored, saveFile, type Note, type Project, type Addon } from "../lib/studio";
 import { version } from "../../../package.json";
@@ -230,7 +230,7 @@ function Update() {
         </Row>
         {desktop && (
           <Row name="唤出桌面助手">
-            <kbd>Alt K</kbd>
+            <kbd>Ctrl+Alt+K</kbd>
           </Row>
         )}
       </div>
@@ -238,14 +238,17 @@ function Update() {
   );
 }
 export function SettingsPage({ section, navigate }: { section: string; navigate: (p: string) => void }) {
-  const { settings: s, updateSettings: change } = useKivo();
-  const [prefs, set] = useState<{ autoStart: boolean; closeToTray: boolean }>(),
+  const { settings: s, updateSettings: change, shareHandoffCards, setShareHandoffCards } = useKivo();
+  const [prefs, set] = useState<DesktopPrefsState>(),
     [notice, tell] = useState("");
   useEffect(() => {
     void desktop
       ?.getDesktopPrefs?.()
       .then(set)
       .catch(() => tell("无法获取本机偏好"));
+    return desktop?.onPowerState?.((st) => {
+      set((prev) => (prev ? { ...prev, onBattery: st.onBattery } : prev));
+    });
   }, []);
   const opt = (k: keyof KivoSettings, label: string) => (
     <Toggle label={label} on={!!s[k]} change={(v) => change({ [k]: v })} />
@@ -393,6 +396,54 @@ export function SettingsPage({ section, navigate }: { section: string; navigate:
                     </Row>
                   );
                 })}
+                <Row
+                  name="全局呼出快捷派发框"
+                  hint={
+                    prefs.quickHotkeyConflict
+                      ? `当前快捷键 ${prefs.quickHotkey?.replace("CommandOrControl", "Ctrl")} 已被其他软件占用，请换用其他组合键`
+                      : prefs.quickHotkey === "Alt+Space"
+                        ? "注意：Alt+Space 是 Windows 窗口系统菜单快捷键，全局启用后会覆盖所有软件的窗口系统菜单"
+                        : prefs.quickHotkey
+                          ? "在任意界面按下即可在桌宠旁弹出快捷派发框（回车派活 / 一键切语音）"
+                          : "已关闭全局呼出热键"
+                  }
+                >
+                  <select
+                    className="input"
+                    style={{ width: 196 }}
+                    aria-label="全局呼出热键"
+                    value={prefs.quickHotkey ?? "CommandOrControl+Alt+K"}
+                    onChange={(e) =>
+                      void desktop
+                        ?.setDesktopPrefs?.({ quickHotkey: e.target.value })
+                        .then((next) => {
+                          set(next);
+                          tell(
+                            next.quickHotkeyConflict
+                              ? "该组合键已被系统或其他软件占用，请更换"
+                              : next.quickHotkey
+                                ? "全局热键已更新生效"
+                                : "已关闭全局呼出热键",
+                          );
+                        })
+                        .catch(() => tell("无法更新热键"))
+                    }
+                  >
+                    <option value="CommandOrControl+Alt+K">Ctrl + Alt + K（推荐）</option>
+                    <option value="CommandOrControl+Shift+Space">Ctrl + Shift + Space</option>
+                    <option value="Alt+K">Alt + K</option>
+                    <option value="Alt+Space">Alt + Space（覆盖系统菜单）</option>
+                    <option value="">关闭热键</option>
+                  </select>
+                </Row>
+                <Row
+                  name="电源与唤醒守护"
+                  hint="合盖休眠恢复后自动跳过退避等待 0 秒重连关联设备；使用电池且空闲时自动降低光标追踪与重连频率"
+                >
+                  <span className={`pill sm ${prefs.onBattery ? "warn" : "ok"}`}>
+                    {prefs.onBattery ? "电池节能中（4Hz 光标）" : "交流电源满血"}
+                  </span>
+                </Row>
               </div>
             </>
           )}
@@ -423,10 +474,24 @@ export function SettingsPage({ section, navigate }: { section: string; navigate:
         <>
           <h2>本机资料</h2>
           <div className="pref-list">
-            <Row name="历史索引" hint="本机 Codex 与 Claude Code 的可搜索对话正文">
+            <Row name="历史索引" hint="本机 Codex、Claude Code、Antigravity、DSH 与 WorkBuddy 的可搜索对话正文（原文仅留本机）">
               <button className="btn sm" onClick={() => navigate("/sessions/local")}>
                 管理本机历史
               </button>
+            </Row>
+            <Row
+              name="允许关联设备缓存我的会话交接卡"
+              hint="默认开启：仅将最近 48 小时活跃会话的脱敏交接摘要（≤6 KB，不含完整日志）同步给已关联设备，以便本机断电/离线时在另一台电脑续接；关闭后立即停发并通知对方删除已缓存记录"
+            >
+              <Toggle
+                label="允许关联设备缓存我的会话交接卡"
+                on={shareHandoffCards}
+                change={(v) =>
+                  void setShareHandoffCards(v).then((ok) =>
+                    tell(ok ? (v ? "已开启交接卡跨机预缓存" : "已关闭并通知关联设备清理本机交接卡缓存") : "设置保存失败"),
+                  )
+                }
+              />
             </Row>
             {go("用户备忘录", "memory", "查看、编辑和停用长期陪伴记忆")}
             <Row

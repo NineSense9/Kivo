@@ -1,5 +1,5 @@
 import {UsageLedger} from "@kivo/protocol/usage-ledger";
-import {FileSource} from "./source-files.js";
+import {FileRoots, FileSource} from "./source-files.js";
 import {dispatchCwd, ArtifactPreflightError, validateSandbox, fileRecipient, collectionWindow, readDeliveryFile, type ArtifactRule} from "@kivo/protocol";
 import { sessionBlocker } from "@kivo/protocol";
 import crypto from "node:crypto";
@@ -45,6 +45,11 @@ import {
   type ProbeMode,
   type ProbeTurnRunner,
 } from "./agent-probe.js";
+import {
+  HandoffCardCache,
+  type HandoffSearchRoots,
+  type SessionHandoffCard,
+} from "./handoff.js";
 
 export interface PeerUplinkConfig {
   peerId: string;
@@ -72,6 +77,9 @@ export interface KivoDaemonOptions {
   probeDetectorCachePath?: string;
   probeAllowNetworkLoad?: boolean;
   probeCleanupHandler?: ProbeCleanupHandler;
+  handoffRoots?: HandoffSearchRoots;
+  clock?: () => number;
+  wakeWatchIntervalMs?: number;
 }
 
 interface PersistedNodeConfig {
@@ -255,6 +263,18 @@ export class KivoLocalDaemon {
   private cloudToken?: string;
   private readonly peerUplinks = new Map<string, PeerUplinkConfig>();
   private readonly peerRuntimes = new Map<string, PeerUplinkRuntime>();
+  private readonly handoffCache = new HandoffCardCache();
+  private readonly handoffRoots?: HandoffSearchRoots;
+  private readonly clock: () => number;
+  private readonly wakeWatchIntervalMs: number;
+  private wakeWatchTimer?: NodeJS.Timeout;
+  private lastWakeCheckMs = 0;
+  private powerOnBattery = false;
+  private lastWakeAt?: string;
+  private lastWakeReason?: string;
+  private wakeCount = 0;
+  private inboundMcpLaunching = 0;
+  private readonly activeInboundMcpSessions = new Map<string, number>();
   private stopped = false;
   readonly cua: LocalCuaController;
   readonly probe: AgentProbeService;
@@ -266,6 +286,9 @@ export class KivoLocalDaemon {
     this.displayName = options.displayName ?? process.env.KIVO_NODE_NAME ?? os.hostname();
     this.tags = options.tags ?? (process.env.KIVO_NODE_TAGS?.split(",").map((s) => s.trim()).filter(Boolean) ?? [os.platform()]);
     this.pollIntervalMs = options.pollIntervalMs ?? 5000;
+    this.handoffRoots = options.handoffRoots;
+    this.clock = options.clock ?? (() => Date.now());
+    this.wakeWatchIntervalMs = options.wakeWatchIntervalMs ?? 2000;
     this.policyFilePath = options.policyFilePath;
     this.nodeConfigFilePath = options.nodeConfigFilePath;
     this.usage=new UsageLedger(this.nodeConfigFilePath);
@@ -694,7 +717,7 @@ export class KivoLocalDaemon {
         if(!request.workspacePath || request.sessionId || path.relative(path.resolve(dir),fs.realpathSync(dir)))auto=false;
       }catch{auto=false}
     }
-    if ((this.policy.mode==="smart"&&!auto) || request.approvalEach || (request.artifact?.collect && this.policy.mode!=="turbo") || finalDecision === "require_approval" ||
+    if ((request.source === "mcp" && this.policy.mode !== "turbo") || (this.policy.mode==="smart"&&!auto) || request.approvalEach || (request.artifact?.collect && this.policy.mode!=="turbo") || finalDecision === "require_approval" ||
         (!auto && (request.lean || request.codexSandbox==="workspace-write" || request.artifact))) {
       const approvalId = `apr-${crypto.randomUUID().slice(0, 8)}`;
       const now = Date.now();
@@ -782,8 +805,40 @@ export class KivoLocalDaemon {
       };
     }
 
+    const isMcpInbound = request.source === "mcp";
+    if (isMcpInbound) this.inboundMcpLaunching++;
+    let trackedMcpKey: string | undefined;
     try {
-      const res = await adapter.dispatchTask({...request,approvedAt}, s=>this.publishRun(s,true), s=>this.publishRun(s,false));
+      const res = await adapter.dispatchTask(
+        { ...request, approvedAt },
+        (s) => {
+          if (isMcpInbound) {
+            this.activeInboundMcpSessions.delete(`${s.adapterType}:${s.sessionId}`);
+            if (trackedMcpKey) this.activeInboundMcpSessions.delete(trackedMcpKey);
+          }
+          this.publishRun(s, true);
+        },
+        (s) => {
+          if (isMcpInbound && s.sessionId) {
+            const k = `${s.adapterType}:${s.sessionId}`;
+            if (s.state === "done" || s.state === "error" || s.state === "idle") {
+              this.activeInboundMcpSessions.delete(k);
+            } else {
+              this.activeInboundMcpSessions.set(k, Date.now());
+            }
+          }
+          this.publishRun(s, false);
+        },
+      );
+      if (isMcpInbound && res.sessionId) {
+        trackedMcpKey = `${request.adapterType}:${res.sessionId}`;
+        const snap = this.polledSessions.find(
+          (x) => x.adapterType === request.adapterType && x.sessionId === res.sessionId,
+        );
+        if (!snap || (snap.state !== "done" && snap.state !== "error" && snap.state !== "idle")) {
+          this.activeInboundMcpSessions.set(trackedMcpKey, Date.now());
+        }
+      }
       if (request.requestId) {
         if (!res.sessionId) return unknownDispatch(this.nodeId,request.adapterType);
         this.journal?.advance(request.requestId,"accepted",approvalId,res.sessionId);
@@ -815,6 +870,8 @@ export class KivoLocalDaemon {
         adapterType: request.adapterType,
         message: err instanceof Error ? err.message : "Failed to dispatch task",
       };
+    } finally {
+      if (isMcpInbound) this.inboundMcpLaunching = Math.max(0, this.inboundMcpLaunching - 1);
     }
   }
 
@@ -1027,6 +1084,315 @@ export class KivoLocalDaemon {
       updatedAt: snapshot?.updatedAt ?? new Date().toISOString(),
       source: hookSteps.length ? "hook" : "snapshot",
     };
+  }
+
+  async getSessionHandoff(
+    adapterType: AgentAdapterType,
+    sessionId: string,
+    forceFresh = false,
+  ): Promise<SessionHandoffCard | null> {
+    const key = `${adapterType}:${sessionId}`;
+    const snapshot =
+      this.hookSessions.get(key) ??
+      this.polledSessions.find((s) => s.adapterType === adapterType && s.sessionId === sessionId) ??
+      null;
+    const detailFallback = await this.getSessionDetail(adapterType, sessionId).catch(() => null);
+    return this.handoffCache.getOrBuild({
+      nodeId: this.nodeId,
+      nodeName: this.displayName,
+      adapterType,
+      sessionId,
+      snapshot,
+      detailFallback,
+      roots: this.handoffRoots,
+      forceFresh,
+    });
+  }
+
+  async getRecentHandoffCards(maxAgeMs = 48 * 3600_000, maxItems = 40): Promise<SessionHandoffCard[]> {
+    const merged = new Map<string, AgentSessionSnapshot>();
+    for (const s of this.polledSessions) merged.set(`${s.adapterType}:${s.sessionId}`, s);
+    for (const [k, s] of this.hookSessions.entries()) merged.set(k, s);
+    return this.handoffCache.collectRecentForPeerSync({
+      nodeId: this.nodeId,
+      nodeName: this.displayName,
+      sessions: [...merged.values()],
+      roots: this.handoffRoots,
+      maxAgeMs,
+      maxItems,
+    });
+  }
+
+  listAuthorizedRoots(): Array<{ rootId: string; dir: string }> {
+    if (!this.nodeConfigFilePath) return [];
+    try {
+      return new FileRoots(this.nodeConfigFilePath).list();
+    } catch {
+      return [];
+    }
+  }
+
+  async searchAuthorizedRoot(params: {
+    rootId: string;
+    query?: string;
+    extensions?: string[];
+    limit?: number;
+  }): Promise<{
+    rootId: string;
+    rootDir: string;
+    items: Array<{ relPath: string; name: string; bytes: number; modifiedAt: string }>;
+    truncated: boolean;
+  }> {
+    const roots = this.listAuthorizedRoots();
+    const found = roots.find((r) => r.rootId === params.rootId);
+    if (!found) throw new Error("ROOT_NOT_AUTHORIZED");
+    const rootStat = await fsp.lstat(found.dir).catch(() => null);
+    if (!rootStat || !rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+      throw new Error("ROOT_UNAVAILABLE");
+    }
+    const realRoot = await fsp.realpath(found.dir);
+    const q = String(params.query ?? "").trim().toLowerCase();
+    const exts = (Array.isArray(params.extensions) ? params.extensions : [])
+      .map((x) => String(x || "").trim().toLowerCase().replace(/^\./, ""))
+      .filter(Boolean);
+    const limit = Math.max(1, Math.min(100, Number(params.limit ?? 40) || 40));
+
+    const items: Array<{ relPath: string; name: string; bytes: number; modifiedAt: string; mtimeMs: number }> = [];
+    let visited = 0;
+    let truncated = false;
+    const isSensitiveName = (name: string) =>
+      /^(?:\.env(?:\..+)?|id_rsa.*|id_ed25519.*|.*\.(?:pem|key|pfx|p12|dpapi))$/i.test(name);
+
+    const walk = async (dir: string, depth: number) => {
+      if (depth > 8 || visited > 12_000) {
+        if (visited > 12_000) truncated = true;
+        return;
+      }
+      let entries: fs.Dirent[];
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        visited++;
+        if (visited > 12_000) {
+          truncated = true;
+          return;
+        }
+        if (ent.name === ".git" || ent.name === "node_modules" || ent.isSymbolicLink()) continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          await walk(full, depth + 1);
+          continue;
+        }
+        if (!ent.isFile() || isSensitiveName(ent.name)) continue;
+        const rel = path.relative(realRoot, full).replace(/\\/g, "/");
+        if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+        if (exts.length > 0) {
+          const ext = path.extname(ent.name).toLowerCase().replace(/^\./, "");
+          if (!exts.includes(ext)) continue;
+        }
+        if (q && !rel.toLowerCase().includes(q) && !ent.name.toLowerCase().includes(q)) continue;
+        try {
+          const st = await fsp.lstat(full);
+          if (!st.isFile() || st.isSymbolicLink()) continue;
+          items.push({
+            relPath: rel,
+            name: ent.name,
+            bytes: st.size,
+            modifiedAt: st.mtime.toISOString(),
+            mtimeMs: st.mtimeMs,
+          });
+        } catch {
+          /* skip concurrently modified */
+        }
+      }
+    };
+
+    await walk(realRoot, 0);
+    items.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    if (items.length > limit) truncated = true;
+    return {
+      rootId: found.rootId,
+      rootDir: found.dir,
+      items: items.slice(0, limit).map(({ mtimeMs: _m, ...rest }) => rest),
+      truncated,
+    };
+  }
+
+  async readAuthorizedFileChunk(params: {
+    rootId: string;
+    relPath: string;
+    offset?: number;
+    length?: number;
+  }): Promise<{
+    name: string;
+    relPath: string;
+    totalBytes: number;
+    offset: number;
+    chunkBase64: string;
+    eof: boolean;
+    sha256?: string;
+  }> {
+    const roots = this.listAuthorizedRoots();
+    const found = roots.find((r) => r.rootId === params.rootId);
+    if (!found) throw new Error("ROOT_NOT_AUTHORIZED");
+    const cleanRel = String(params.relPath ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!cleanRel || cleanRel.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+      throw new Error("INVALID_PATH");
+    }
+    const baseName = path.posix.basename(cleanRel);
+    if (/^(?:\.env(?:\..+)?|id_rsa.*|id_ed25519.*|.*\.(?:pem|key|pfx|p12|dpapi))$/i.test(baseName)) {
+      throw new Error("SENSITIVE_FILE_BLOCKED");
+    }
+    const realRoot = await fsp.realpath(found.dir);
+    const candidate = path.resolve(realRoot, ...cleanRel.split("/"));
+    const lst = await fsp.lstat(candidate).catch(() => null);
+    if (!lst || !lst.isFile() || lst.isSymbolicLink()) throw new Error("FILE_NOT_FOUND");
+    const realFile = await fsp.realpath(candidate);
+    const rootWithSep = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+    if (
+      process.platform === "win32"
+        ? !realFile.toLowerCase().startsWith(rootWithSep.toLowerCase())
+        : !realFile.startsWith(rootWithSep)
+    ) {
+      throw new Error("PATH_OUTSIDE_ROOT");
+    }
+    if (lst.size > 256 * 1024 * 1024) throw new Error("FILE_TOO_LARGE");
+
+    const offset = Math.max(0, Math.floor(Number(params.offset ?? 0) || 0));
+    const maxChunk = Math.max(4096, Math.min(2 * 1024 * 1024, Math.floor(Number(params.length ?? 1024 * 1024) || 1024 * 1024)));
+    const toRead = Math.max(0, Math.min(maxChunk, lst.size - offset));
+    const buf = Buffer.alloc(toRead);
+    const fh = await fsp.open(realFile, "r");
+    try {
+      if (toRead > 0) await fh.read(buf, 0, toRead, offset);
+    } finally {
+      await fh.close();
+    }
+    const eof = offset + toRead >= lst.size;
+    let sha256: string | undefined;
+    if (eof) {
+      const hash = crypto.createHash("sha256");
+      await new Promise<void>((resolve, reject) => {
+        const rs = fs.createReadStream(realFile);
+        rs.on("data", (c) => hash.update(c));
+        rs.on("end", () => resolve());
+        rs.on("error", reject);
+      });
+      sha256 = hash.digest("hex");
+    }
+    return {
+      name: baseName,
+      relPath: cleanRel,
+      totalBytes: lst.size,
+      offset,
+      chunkBase64: buf.toString("base64"),
+      eof,
+      sha256,
+    };
+  }
+
+  hasActiveInboundMcpWork(): { active: boolean; count: number; sessions: string[] } {
+    const now = Date.now();
+    for (const [key, startedAt] of [...this.activeInboundMcpSessions.entries()]) {
+      if (now - startedAt > 2 * 3600_000) {
+        this.activeInboundMcpSessions.delete(key);
+        continue;
+      }
+      const [ad, sid] = key.split(":");
+      const snap = this.polledSessions.find((s) => s.adapterType === ad && s.sessionId === sid);
+      if (snap && (snap.state === "done" || snap.state === "error" || snap.state === "idle")) {
+        this.activeInboundMcpSessions.delete(key);
+      }
+    }
+    const sessions = [...this.activeInboundMcpSessions.keys()];
+    const count = this.inboundMcpLaunching + sessions.length;
+    return { active: count > 0, count, sessions };
+  }
+
+  hasActiveAgentWork(): boolean {
+    if (this.launching || this.collecting || this.fileSource?.busy || this.cua.hasActiveRun()) return true;
+    for (const adapter of this.adapters.values()) {
+      if (adapter.hasActiveWork?.()) return true;
+    }
+    return this.polledSessions.some((s) => s.state === "running" || s.state === "thinking");
+  }
+
+  getPowerState() {
+    return {
+      onBattery: this.powerOnBattery,
+      lastWakeAt: this.lastWakeAt,
+      lastWakeReason: this.lastWakeReason,
+      wakeCount: this.wakeCount,
+    };
+  }
+
+  handlePowerEvent(event: "resume" | "unlock-screen" | "on-battery" | "on-ac" | "suspend", jumpMs?: number) {
+    if (event === "on-battery") {
+      this.powerOnBattery = true;
+      return this.getPowerState();
+    }
+    if (event === "on-ac") {
+      const wasBattery = this.powerOnBattery;
+      this.powerOnBattery = false;
+      if (wasBattery) this.triggerWakeReconnect("on_ac");
+      return this.getPowerState();
+    }
+    if (event === "resume" || event === "unlock-screen") {
+      this.triggerWakeReconnect(event, jumpMs);
+    }
+    return this.getPowerState();
+  }
+
+  triggerWakeReconnect(reason = "wake", jumpMs?: number): void {
+    if (this.stopped) return;
+    this.wakeCount++;
+    this.lastWakeAt = new Date().toISOString();
+    this.lastWakeReason = jumpMs ? `${reason}:${Math.round(jumpMs)}ms` : reason;
+    this.lastWakeCheckMs = this.clock();
+
+    if (this.cloudUrl && (!this.cloudConnected || this.cloudWs?.readyState !== WebSocket.OPEN)) {
+      if (this.cloudReconnectTimer) {
+        clearTimeout(this.cloudReconnectTimer);
+        this.cloudReconnectTimer = undefined;
+      }
+      if (this.cloudWs && this.cloudWs.readyState !== WebSocket.OPEN && this.cloudWs.readyState !== WebSocket.CONNECTING) {
+        try {
+          this.cloudWs.close();
+        } catch {
+          /* ignore */
+        }
+      }
+      if (!this.cloudWs || this.cloudWs.readyState === WebSocket.CLOSED || this.cloudWs.readyState === WebSocket.CLOSING) {
+        this.connectToCloud(1500);
+      }
+    }
+
+    for (const peerId of this.peerUplinks.keys()) {
+      const rt = this.peerRuntimes.get(peerId);
+      if (rt?.revoked || rt?.connected) continue;
+      if (rt?.reconnectTimer) {
+        clearTimeout(rt.reconnectTimer);
+        rt.reconnectTimer = undefined;
+      }
+      if (rt?.ws && rt.ws.readyState === WebSocket.CONNECTING) continue;
+      this.connectPeerUplink(peerId, 0, 1500);
+    }
+
+    void this.refresh();
+  }
+
+  checkWakeClockJump(): boolean {
+    const now = this.clock();
+    const delta = now - this.lastWakeCheckMs;
+    this.lastWakeCheckMs = now;
+    if (delta > 15_000) {
+      this.triggerWakeReconnect("timer_jump", delta);
+      return true;
+    }
+    return false;
   }
 
   ingestHook(
@@ -1945,10 +2311,39 @@ export class KivoLocalDaemon {
                                                                                 })
                                                                 : msg.method === "quota"
                                                             ? await this.getQuota(msg.params.adapterType ?? "")
-                                                            : await this.getSessionDetail(
-                                                                msg.params.adapterType ?? "",
-                                                                msg.params.sessionId ?? "",
-                                                              );
+                                                            : msg.method === "session_handoff"
+                                                              ? await this.getSessionHandoff(
+                                                                  msg.params.adapterType ?? "",
+                                                                  msg.params.sessionId ?? "",
+                                                                  Boolean((msg.params as any).forceFresh),
+                                                                )
+                                                              : msg.method === "recent_handoffs"
+                                                                ? await this.getRecentHandoffCards(
+                                                                    Number((msg.params as any).maxAgeMs || 48 * 3600_000),
+                                                                    Number((msg.params as any).maxItems || 40),
+                                                                  )
+                                                                : msg.method === "authorized_roots"
+                                                                  ? this.listAuthorizedRoots()
+                                                                  : msg.method === "authorized_search"
+                                                                    ? await this.searchAuthorizedRoot({
+                                                                        rootId: String((msg.params as any).rootId ?? ""),
+                                                                        query: (msg.params as any).query,
+                                                                        extensions: (msg.params as any).extensions,
+                                                                        limit: (msg.params as any).limit,
+                                                                      })
+                                                                    : msg.method === "authorized_read_chunk"
+                                                                      ? await this.readAuthorizedFileChunk({
+                                                                          rootId: String((msg.params as any).rootId ?? ""),
+                                                                          relPath: String((msg.params as any).relPath ?? ""),
+                                                                          offset: (msg.params as any).offset,
+                                                                          length: (msg.params as any).length,
+                                                                        })
+                                                                      : msg.method === "mcp_inbound_status"
+                                                                        ? this.hasActiveInboundMcpWork()
+                                                                        : await this.getSessionDetail(
+                                                                          msg.params.adapterType ?? "",
+                                                                          msg.params.sessionId ?? "",
+                                                                        );
             reply = { type: "rpc_response", requestId: msg.requestId, result };
           } catch (err) {
             reply = {
@@ -1996,7 +2391,8 @@ export class KivoLocalDaemon {
         if (this.cloudHeartbeatTimer) clearInterval(this.cloudHeartbeatTimer);
         this.broadcastSnapshot();
         if (!this.stopped && code !== 4002) {
-          const nextBackoff = Math.min(backoffMs * 1.6, 30_000);
+          const maxBackoff = this.powerOnBattery && !this.hasActiveAgentWork() ? 60_000 : 30_000;
+          const nextBackoff = Math.min(backoffMs * 1.6, maxBackoff);
           this.cloudReconnectTimer = setTimeout(() => this.connectToCloud(nextBackoff), backoffMs);
         }
       },
@@ -2049,9 +2445,11 @@ export class KivoLocalDaemon {
         if (!this.stopped && code !== 4002 && this.peerUplinks.has(peerId)) {
           const currentPeer = this.peerUplinks.get(peerId)!;
           const nextIdx = (idx + 1) % currentPeer.urls.length;
-          // Try alternate URLs (e.g. Tailscale after LAN fails) quickly before applying full backoff
+          // Try alternate URLs (e.g. Tailscale after LAN fails) quickly before applying full backoff;
+          // when on battery with no active tasks and peers unreachable, stretch backoff up to 60s to save battery.
+          const maxPeerBackoff = this.powerOnBattery && !this.hasActiveAgentWork() ? 60_000 : 25_000;
           const delay = wasConnected ? 1500 : nextIdx !== 0 ? 400 : backoffMs;
-          const nextBackoff = wasConnected ? 1500 : nextIdx === 0 ? Math.min(backoffMs * 1.6, 25_000) : backoffMs;
+          const nextBackoff = wasConnected ? 1500 : nextIdx === 0 ? Math.min(backoffMs * 1.6, maxPeerBackoff) : backoffMs;
           rt.reconnectTimer = setTimeout(() => this.connectPeerUplink(peerId, nextIdx, nextBackoff), delay);
         }
       },
@@ -2469,6 +2867,62 @@ export class KivoLocalDaemon {
           return;
         }
 
+        const handoffMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)\/handoff$/);
+        if (req.method === "GET" && handoffMatch) {
+          const card = await this.getSessionHandoff(
+            decodeURIComponent(handoffMatch[1]),
+            decodeURIComponent(handoffMatch[2]),
+            url.searchParams.get("refresh") === "1",
+          );
+          if (!card) {
+            sendJson(res, 404, { ok: false, error: "未找到该会话记录，无法生成交接卡" });
+            return;
+          }
+          sendJson(res, 200, { ok: true, cached: false, card });
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/handoff/recent") {
+          if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "")) {
+            sendJson(res, 403, { ok: false, error: "仅限本机读取预缓存交接卡" });
+            return;
+          }
+          const cards = await this.getRecentHandoffCards();
+          sendJson(res, 200, { ok: true, nodeId: this.nodeId, nodeName: this.displayName, cards });
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === "/api/mcp/inbound-status") {
+          if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "")) {
+            sendJson(res, 403, { ok: false, error: "仅限本机查询 MCP 入站状态" });
+            return;
+          }
+          sendJson(res, 200, { ok: true, ...this.hasActiveInboundMcpWork() });
+          return;
+        }
+
+        if (url.pathname === "/api/power") {
+          if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "")) {
+            sendJson(res, 403, { ok: false, error: "仅限本机电源管理" });
+            return;
+          }
+          if (req.method === "GET") {
+            sendJson(res, 200, { ok: true, ...this.getPowerState() });
+            return;
+          }
+          if (req.method === "POST") {
+            const body = (await readJsonBody(req)) as { event?: string; jumpMs?: number };
+            const ev = String(body?.event ?? "");
+            if (!["resume", "unlock-screen", "on-battery", "on-ac", "suspend"].includes(ev)) {
+              sendJson(res, 400, { ok: false, error: "无效电源事件" });
+              return;
+            }
+            const state = this.handlePowerEvent(ev as any, typeof body?.jumpMs === "number" ? body.jumpMs : undefined);
+            sendJson(res, 200, { ok: true, ...state });
+            return;
+          }
+        }
+
         const detailMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)$/);
         if (req.method === "GET" && detailMatch) {
           const detail = await this.getSessionDetail(
@@ -2538,8 +2992,22 @@ export class KivoLocalDaemon {
 
     await this.refresh();
     this.startLocalHistory();
+    this.lastWakeCheckMs = this.clock();
+    if (this.wakeWatchIntervalMs > 0) {
+      this.wakeWatchTimer = setInterval(() => {
+        this.checkWakeClockJump();
+      }, this.wakeWatchIntervalMs);
+      this.wakeWatchTimer.unref?.();
+    }
+    let idleTickSkip = false;
     if (this.pollIntervalMs > 0) {
       this.pollTimer = setInterval(() => {
+        if (this.powerOnBattery && !this.hasActiveAgentWork()) {
+          idleTickSkip = !idleTickSkip;
+          if (idleTickSkip) return;
+        } else {
+          idleTickSkip = false;
+        }
         void this.refresh();
       }, this.pollIntervalMs);
     }
@@ -2568,6 +3036,7 @@ export class KivoLocalDaemon {
       const a = this.pendingApprovals.get(id);
       if (a) a.status = "expired";
     }
+    if (this.wakeWatchTimer) clearInterval(this.wakeWatchTimer);
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.cloudHeartbeatTimer) clearInterval(this.cloudHeartbeatTimer);
     if (this.cloudReconnectTimer) clearTimeout(this.cloudReconnectTimer);

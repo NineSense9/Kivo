@@ -3,7 +3,7 @@ const { pathToFileURL } = require("node:url");
 const fs = require("node:fs");
 const { createServices } = require("./resident.cjs");
 const path = require("node:path");
-const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, screen, shell, Tray } = require("electron");
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, powerMonitor, screen, shell, Tray } = require("electron");
 
 const ROOT_DIR = app.isPackaged
   ? path.join(process.resourcesPath, "runtime")
@@ -23,6 +23,12 @@ let consoleWin = null;
 let tray = null;
 let popHiddenAt = 0;
 let cursorTimer = null;
+let onBatteryPower = false;
+let petAutoUnthrough = false;
+let petRendererInteractive = false;
+let currentQuickHotkey = "CommandOrControl+Alt+K";
+let quickHotkeyRegistered = false;
+let quickHotkeyConflict = false;
 let isQuitting = false;
 let services, forceStop = false, pendingQuit = false, commandPending = false;
 const skillJobs = new Map();
@@ -180,6 +186,41 @@ function appIconPath() {
   return undefined;
 }
 
+function formatHotkeyLabel(accel) {
+  if (!accel) return "已关闭";
+  return String(accel)
+    .replace(/CommandOrControl/gi, process.platform === "darwin" ? "Cmd" : "Ctrl")
+    .replace(/\+/g, "+");
+}
+
+function registerQuickHotkey(nextSpec) {
+  if (currentQuickHotkey && quickHotkeyRegistered) {
+    try {
+      globalShortcut.unregister(currentQuickHotkey);
+    } catch {
+      /* ignore */
+    }
+  }
+  const spec = typeof nextSpec === "string" ? nextSpec.trim() : "CommandOrControl+Alt+K";
+  currentQuickHotkey = spec;
+  quickHotkeyRegistered = false;
+  quickHotkeyConflict = false;
+  if (!spec) return { quickHotkey: "", quickHotkeyRegistered: false, quickHotkeyConflict: false };
+  try {
+    const ok = globalShortcut.register(spec, () => togglePopover("quick"));
+    quickHotkeyRegistered = Boolean(ok);
+    quickHotkeyConflict = !ok;
+  } catch {
+    quickHotkeyRegistered = false;
+    quickHotkeyConflict = true;
+  }
+  return {
+    quickHotkey: currentQuickHotkey,
+    quickHotkeyRegistered,
+    quickHotkeyConflict,
+  };
+}
+
 function createTray() {
   const iconFile = appIconPath();
   if (!iconFile || tray) return;
@@ -187,10 +228,12 @@ function createTray() {
   if (img.isEmpty()) return;
   tray = new Tray(img);
   tray.setToolTip("Kivo · Agent Studio");
-  const buildMenu = () =>
-    Menu.buildFromTemplate([
+  const buildMenu = () => {
+    const hk = currentQuickHotkey ? ` (${formatHotkeyLabel(currentQuickHotkey)})` : "";
+    return Menu.buildFromTemplate([
       { label: "打开 Agent 工作室", click: () => openConsole("/") },
-      { label: "呼叫 Kivo (Alt+K)", click: () => togglePopover(true) },
+      { label: `快捷派发${hk}`, click: () => togglePopover("quick") },
+      { label: "呼叫 Kivo", click: () => togglePopover(true) },
       {
         label: petWin?.isVisible() ? "隐藏桌宠" : "显示桌宠",
         click: () => (petWin?.isVisible() ? petWin.hide() : petWin?.show()),
@@ -200,6 +243,7 @@ function createTray() {
       { type: "separator" },
       ...exitItems(),
     ]);
+  };
   tray.on("click", () => openConsole("/"));
   tray.on("right-click", () => tray.popUpContextMenu(buildMenu()));
 }
@@ -230,6 +274,35 @@ function load(win, hash) {
   }
 }
 
+function scheduleCursorTracking() {
+  if (cursorTimer) clearInterval(cursorTimer);
+  const intervalMs = onBatteryPower ? 250 : 60; // 4 Hz on battery vs ~16 Hz on AC
+  cursorTimer = setInterval(() => {
+    if (!petWin || petWin.isDestroyed() || !petWin.isVisible()) return;
+    const c = screen.getCursorScreenPoint();
+    const b = petWin.getBounds();
+    // Auto-disable click-through whenever cursor enters the pet's visible body silhouette
+    // so dragging files from Windows Explorer onto the pet triggers OLE DragEnter reliably.
+    const inSilhouette =
+      c.x >= b.x + 26 &&
+      c.x <= b.x + b.width - 26 &&
+      c.y >= b.y + 34 &&
+      c.y <= b.y + b.height - 10;
+    if (inSilhouette && !petAutoUnthrough && !petRendererInteractive) {
+      petAutoUnthrough = true;
+      petWin.setIgnoreMouseEvents(false);
+    } else if (!inSilhouette && petAutoUnthrough && !petRendererInteractive) {
+      petAutoUnthrough = false;
+      petWin.setIgnoreMouseEvents(true, { forward: true });
+    }
+    const cx = b.x + b.width / 2;
+    const cy = b.y + b.height - 70;
+    const nx = Math.max(-1, Math.min(1, (c.x - cx) / 420));
+    const ny = Math.max(-1, Math.min(1, (c.y - cy) / 420));
+    petWin.webContents.send("kivo:cursor", { x: Math.round(nx * 100) / 100, y: Math.round(ny * 100) / 100 });
+  }, intervalMs);
+}
+
 function createPet() {
   const { workArea } = screen.getPrimaryDisplay();
   const saved = readState().pet;
@@ -253,17 +326,7 @@ function createPet() {
   petWin.setAlwaysOnTop(true, "floating");
   petWin.setIgnoreMouseEvents(true, { forward: true });
   load(petWin, "/pet");
-
-  cursorTimer = setInterval(() => {
-    if (!petWin || petWin.isDestroyed()) return;
-    const c = screen.getCursorScreenPoint();
-    const b = petWin.getBounds();
-    const cx = b.x + b.width / 2;
-    const cy = b.y + b.height - 70;
-    const nx = Math.max(-1, Math.min(1, (c.x - cx) / 420));
-    const ny = Math.max(-1, Math.min(1, (c.y - cy) / 420));
-    petWin.webContents.send("kivo:cursor", { x: Math.round(nx * 100) / 100, y: Math.round(ny * 100) / 100 });
-  }, 60);
+  scheduleCursorTracking();
 }
 
 function createCuaOverlay() {
@@ -330,17 +393,20 @@ function positionPopover() {
   popWin.setBounds({ x, y, ...POPOVER_SIZE });
 }
 
-function togglePopover(withCall = false) {
+function togglePopover(mode = false) {
   if (!popWin || popWin.isDestroyed()) createPopover();
-  if (popWin.isVisible() && !withCall) {
+  const wantCall = mode === true || mode === "call";
+  const wantQuick = mode === "quick";
+  if (popWin.isVisible() && !wantCall && !wantQuick) {
     popWin.hide();
     return;
   }
-  if (!withCall && Date.now() - popHiddenAt < 250) return;
+  if (!wantCall && !wantQuick && Date.now() - popHiddenAt < 250) return;
   positionPopover();
   popWin.show();
   popWin.focus();
-  if (withCall) popWin.webContents.send("kivo:start-call");
+  if (wantCall) popWin.webContents.send("kivo:start-call");
+  else if (wantQuick) popWin.webContents.send("kivo:quick-dispatch");
 }
 
 function openConsole(route = "/") {
@@ -413,10 +479,50 @@ if (!app.requestSingleInstanceLock()) {
     createPet();
     createPopover();
     createCuaOverlay();
+    const savedPrefs = readState().prefs || {};
+    const initialHotkey =
+      typeof savedPrefs.quickHotkey === "string" ? savedPrefs.quickHotkey : "CommandOrControl+Alt+K";
+    registerQuickHotkey(initialHotkey);
+
+    // Forward OS power & lid-wake events directly to control plane and daemon for 0s wake reconnect & battery throttling
+    const forwardPower = (evName) => {
+      if (evName === "on-battery") {
+        onBatteryPower = true;
+        scheduleCursorTracking();
+      } else if (evName === "on-ac") {
+        onBatteryPower = false;
+        scheduleCursorTracking();
+      }
+      const cloudPort = Number(process.env.KIVO_CLOUD_PORT ?? 4730);
+      const daemonPort = Number(process.env.KIVO_DAEMON_PORT ?? 4720);
+      const payload = JSON.stringify({ event: evName });
+      fetch(`http://127.0.0.1:${cloudPort}/api/power`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload,
+        signal: AbortSignal.timeout(2000),
+      }).catch(() => {
+        fetch(`http://127.0.0.1:${daemonPort}/api/power`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payload,
+          signal: AbortSignal.timeout(2000),
+        }).catch(() => {});
+      });
+      for (const win of [consoleWin, popWin, petWin]) {
+        if (win && !win.isDestroyed()) {
+          win.webContents.send("kivo:power-state", { onBattery: onBatteryPower, event: evName, at: Date.now() });
+        }
+      }
+    };
     try {
-      globalShortcut.register("Alt+K", () => togglePopover(false));
+      onBatteryPower = typeof powerMonitor?.isOnBatteryPower === "function" ? powerMonitor.isOnBatteryPower() : false;
+      if (onBatteryPower) forwardPower("on-battery");
+      for (const evName of ["resume", "unlock-screen", "on-battery", "on-ac", "suspend"]) {
+        powerMonitor?.on?.(evName, () => forwardPower(evName));
+      }
     } catch {
-      /* ignore if hotkey is claimed by another app */
+      /* ignore on unsupported environments */
     }
     let shortcut = false;
     const localStops = new Map();
@@ -486,6 +592,7 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.on("kivo:pet-click", () => togglePopover(false));
     ipcMain.on("kivo:pet-menu", () => showPetMenu());
     ipcMain.on("kivo:open-call", () => togglePopover(true));
+    ipcMain.on("kivo:open-quick", () => togglePopover("quick"));
     ipcMain.on("kivo:hide-popover", () => popWin?.hide());
     ipcMain.on("kivo:open-console", (_e, route) => {
       popWin?.hide();
@@ -493,7 +600,25 @@ if (!app.requestSingleInstanceLock()) {
     });
     ipcMain.on("kivo:click-through", (e, through) => {
       const win = BrowserWindow.fromWebContents(e.sender);
+      if (win === petWin) {
+        petRendererInteractive = !through;
+        if (!through) petAutoUnthrough = false;
+      }
       win?.setIgnoreMouseEvents(Boolean(through), { forward: true });
+    });
+    ipcMain.handle("kivo:stat-local-file", async (_e, filePath) => {
+      if (typeof filePath !== "string" || !filePath.trim()) return null;
+      try {
+        const st = await fs.promises.lstat(filePath);
+        return {
+          exists: true,
+          isFile: st.isFile() && !st.isSymbolicLink(),
+          bytes: st.size,
+          name: path.basename(filePath),
+        };
+      } catch {
+        return null;
+      }
     });
     ipcMain.handle("kivo:cua-paint", async (event, id) => {
       const win = cuaOverlayWin;
@@ -577,6 +702,8 @@ if (!app.requestSingleInstanceLock()) {
       if (action === "mcp-preview") return hub.mcpPreview(payload);
       if (action === "mcp-apply") return hub.mcpApply(payload);
       if (action === "mcp-rollback") return hub.mcpRollback();
+      if (action === "mcp-kivo-status") return hub.mcpKivoStatus();
+      if (action === "mcp-kivo-configure") return hub.mcpKivoConfigure(payload);
       throw Error("无效 Skill 操作");
     });
     ipcMain.handle("kivo:memory", async (event, action, payload) => {
@@ -653,11 +780,19 @@ if (!app.requestSingleInstanceLock()) {
       return {
         autoStart,
         closeToTray: saved.closeToTray !== false,
+        quickHotkey: currentQuickHotkey,
+        quickHotkeyRegistered,
+        quickHotkeyConflict,
+        onBattery: onBatteryPower,
       };
     });
     ipcMain.handle("kivo:set-desktop-prefs", (_e, patch) => {
       const cur = readState().prefs || { closeToTray: true };
       const next = { ...cur, ...(patch || {}) };
+      if (patch && typeof patch.quickHotkey === "string") {
+        registerQuickHotkey(patch.quickHotkey);
+        next.quickHotkey = currentQuickHotkey;
+      }
       writeState({ prefs: next });
       if (typeof next.autoStart === "boolean") {
         try {
@@ -674,6 +809,10 @@ if (!app.requestSingleInstanceLock()) {
       return {
         autoStart: Boolean(next.autoStart),
         closeToTray: next.closeToTray !== false,
+        quickHotkey: currentQuickHotkey,
+        quickHotkeyRegistered,
+        quickHotkeyConflict,
+        onBattery: onBatteryPower,
       };
     });
     ipcMain.on("kivo:notify", (_e, payload) => {

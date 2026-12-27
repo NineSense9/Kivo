@@ -167,8 +167,11 @@ interface CloudSnapshot {
     memory?: import("@kivo/protocol").MemoryDocument;
     companion?: { version: number; updatedAt: number; anchor?: string; recent: import("@kivo/protocol").Dialogue[] };
     prompts?: import("@kivo/protocol").PromptLibraryDocument;
+    shareHandoffCards?: boolean;
   };
   peerSkills?: PeerSharedSkillItem[];
+  inboxFiles?: InboxFileItem[];
+  cachedHandoffsCount?: number;
   hives?: HiveSession[];
   alertsConfigured?: { ntfy: boolean; bark: boolean; email: boolean; webhook: boolean };
   offlineQueue?: unknown[];
@@ -184,6 +187,44 @@ interface LocalSnapshot {
   policy?: PolicyConfig;
   cloudConnected?: boolean;
   recentEvents?: AgentEvent[];
+}
+
+export interface InboxFileItem {
+  transferId: string;
+  senderPeerId: string;
+  senderNodeId: string;
+  senderName: string;
+  fileName: string;
+  savedPath: string;
+  savedDir: string;
+  bytes: number;
+  sha256: string;
+  receivedAt: string;
+  elapsedMs: number;
+}
+
+export interface HandoffCardData {
+  cardId: string;
+  nodeId?: string;
+  nodeName: string;
+  adapterType: string;
+  sessionId: string;
+  title: string;
+  workspacePath?: string;
+  repoBasename?: string;
+  updatedAt: string;
+  generatedAt: string;
+  initialGoal?: string;
+  touchedFiles?: string[];
+  git?: {
+    isGitRepo: boolean;
+    remoteUrl?: string;
+    branch?: string;
+    commit?: string;
+    dirtyFiles: string[];
+    dirtyCount: number;
+  } | null;
+  markdown: string;
 }
 
 export interface PeerSharedSkillItem {
@@ -236,6 +277,25 @@ export interface KivoContextValue {
   cloudCompanion?: import("@kivo/protocol").CompanionContext;
   cloudPrompts?: import("@kivo/protocol").PromptLibraryDocument;
   peerSkills: PeerSharedSkillItem[];
+  inboxFiles: InboxFileItem[];
+  latestInboxFile: InboxFileItem | null;
+  dismissLatestInboxFile: () => void;
+  pushFileToPeer: (targetNodeId: string, filePath: string) => Promise<{ ok: boolean; receipt?: InboxFileItem; error?: string }>;
+  shareHandoffCards: boolean;
+  setShareHandoffCards: (enabled: boolean) => Promise<boolean>;
+  fetchSessionHandoff: (
+    nodeId: string,
+    adapterType: string,
+    sessionId: string,
+  ) => Promise<{
+    ok: boolean;
+    cached?: boolean;
+    cachedAt?: string;
+    sourceOffline?: boolean;
+    card?: HandoffCardData;
+    error?: string;
+  }>;
+  fetchCachedHandoffs: () => Promise<Array<HandoffCardData & { cachedAt: string; peerOnline: boolean }>>;
   notifySkillsChanged: () => Promise<void>;
   pullPeerSkill: (item: { peerId?: string; originNodeId?: string; name: string; sha256: string; aliasName?: string }) => Promise<{ ok: boolean; adoptedName?: string; error?: string }>;
   authLocked: boolean;
@@ -408,6 +468,7 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   const [tick, setTick] = useState(0);
   const [bootGrace, setBootGrace] = useState(true);
   const [authLocked, setAuthLocked] = useState(false);
+  const [latestInboxFile, setLatestInboxFile] = useState<InboxFileItem | null>(null);
   const [demoDeviceNames, setDemoDeviceNames] = useState<Record<string, string>>({});
 
   useEffect(() => {
@@ -471,7 +532,18 @@ export function KivoProvider({ children }: { children: ReactNode }) {
   }, [settings.cloudToken]);
 
   const cloudLink = useSocket(wsUrl(settings.cloudUrl, "/ws/console", settings.cloudToken), (data) => {
-    const msg = data as { type?: string } & CloudSnapshot;
+    const msg = data as { type?: string; receipt?: InboxFileItem } & CloudSnapshot;
+    if (msg.type === "peer_file_received" && msg.receipt) {
+      setLatestInboxFile(msg.receipt);
+      if (desktop?.notify && window.location.hash.startsWith("#/pet")) {
+        desktop.notify({
+          title: `收到来自 ${msg.receipt.senderName} 的文件`,
+          body: `${msg.receipt.fileName} · 已保存至 下载/Kivo`,
+          route: "/devices",
+        });
+      }
+      return;
+    }
     if (msg.type === "cluster_snapshot") {
       setAuthLocked(false);
       setCloud(msg);
@@ -1824,6 +1896,105 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     abortSession,
     focusSession,
     resolveApproval,
+    inboxFiles: cloud?.inboxFiles ?? [],
+    latestInboxFile,
+    dismissLatestInboxFile: () => setLatestInboxFile(null),
+    pushFileToPeer: async (targetNodeId: string, filePath: string) => {
+      if (isDemo) {
+        const fake: InboxFileItem = {
+          transferId: "demo-transfer",
+          senderPeerId: "demo",
+          senderNodeId: localNodeId ?? "local",
+          senderName: "此电脑",
+          fileName: filePath.split(/[\\/]/).pop() || "demo.txt",
+          savedPath: filePath,
+          savedDir: filePath,
+          bytes: 1024,
+          sha256: "0".repeat(64),
+          receivedAt: new Date().toISOString(),
+          elapsedMs: 18,
+        };
+        return { ok: true, receipt: fake };
+      }
+      try {
+        const res = await fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/peers/files/push`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...cloudHeaders },
+          body: JSON.stringify({ targetNodeId, filePath }),
+        });
+        const d = (await res.json().catch(() => ({}))) as { ok?: boolean; receipt?: InboxFileItem; error?: string };
+        return res.ok && d.ok ? { ok: true, receipt: d.receipt } : { ok: false, error: d.error || `HTTP ${res.status}` };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "投递文件失败" };
+      }
+    },
+    shareHandoffCards: cloud?.preferences?.shareHandoffCards !== false,
+    setShareHandoffCards: async (enabled: boolean) => {
+      if (isDemo) return true;
+      try {
+        const res = await fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/handoff/settings`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json", ...cloudHeaders },
+          body: JSON.stringify({ shareHandoffCards: enabled }),
+        });
+        await refresh();
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    fetchSessionHandoff: async (nodeId: string, adapterType: string, sessionId: string) => {
+      const enc = encodeURIComponent;
+      if (isDemo) {
+        return {
+          ok: true,
+          cached: false,
+          card: {
+            cardId: `${nodeId}:${adapterType}:${sessionId}`,
+            nodeId,
+            nodeName: nodes.find((n) => n.nodeId === nodeId)?.displayName || nodeId,
+            adapterType,
+            sessionId,
+            title: "演示会话续接",
+            updatedAt: new Date().toISOString(),
+            generatedAt: new Date().toISOString(),
+            markdown: `# 跨设备 / 跨 Agent 续接交接卡\n- **原会话**: 演示会话 (${sessionId})\n\n## 三、本次续接要求\n请继续推进：\n`,
+          },
+        };
+      }
+      try {
+        const url = isLocalNode(nodeId)
+          ? `${settings.localUrl.replace(/\/+$/, "")}/api/sessions/${enc(adapterType)}/${enc(sessionId)}/handoff`
+          : `${settings.cloudUrl.replace(/\/+$/, "")}/api/nodes/${enc(nodeId)}/sessions/${enc(adapterType)}/${enc(sessionId)}/handoff`;
+        const res = await fetch(url, { headers: isLocalNode(nodeId) ? undefined : cloudHeaders });
+        const d = (await res.json().catch(() => ({}))) as any;
+        if (!res.ok || !d?.ok) {
+          return { ok: false, error: d?.error || `HTTP ${res.status}` };
+        }
+        return {
+          ok: true,
+          cached: Boolean(d.cached),
+          cachedAt: d.cachedAt,
+          sourceOffline: Boolean(d.sourceOffline),
+          card: d.card as HandoffCardData,
+        };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "读取会话交接卡失败" };
+      }
+    },
+    fetchCachedHandoffs: async () => {
+      if (isDemo || cloudLink !== "online") return [];
+      try {
+        const res = await fetch(`${settings.cloudUrl.replace(/\/+$/, "")}/api/handoff/cached`, {
+          headers: cloudHeaders,
+        });
+        if (!res.ok) return [];
+        const d = (await res.json().catch(() => ({}))) as { cards?: Array<HandoffCardData & { cachedAt: string; peerOnline: boolean }> };
+        return Array.isArray(d.cards) ? d.cards : [];
+      } catch {
+        return [];
+      }
+    },
     savePolicy,
     chat,
     chatStream,

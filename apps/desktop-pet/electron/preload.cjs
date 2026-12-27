@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 function subscribe(channel, cb) {
   const handler = (_event, payload) => cb(payload);
@@ -17,6 +17,18 @@ contextBridge.exposeInMainWorld("kivoDesktop", {
   petDrag: (dx, dy) => ipcRenderer.send("kivo:pet-drag", { dx, dy }),
   petMenu: () => ipcRenderer.send("kivo:pet-menu"),
   setClickThrough: (through) => ipcRenderer.send("kivo:click-through", Boolean(through)),
+  getFilePath: (file) => {
+    try {
+      if (webUtils && typeof webUtils.getPathForFile === "function") {
+        const resolved = webUtils.getPathForFile(file);
+        if (resolved) return resolved;
+      }
+      return typeof file?.path === "string" ? file.path : "";
+    } catch {
+      return typeof file?.path === "string" ? file.path : "";
+    }
+  },
+  statLocalFile: (filePath) => ipcRenderer.invoke("kivo:stat-local-file", filePath),
   onCuaHotkey: cb => subscribe("kivo:cua-hotkey-stop",cb),
   localStopReceipt: id => ipcRenderer.invoke("kivo:cua-hotkey-local",id),
   reportCuaStop: message=>ipcRenderer.send("kivo:cua-stop-feedback",message),
@@ -25,6 +37,7 @@ contextBridge.exposeInMainWorld("kivoDesktop", {
   setCuaOverlayVisible: (visible, target) => ipcRenderer.invoke("kivo:cua-overlay-visible", Boolean(visible), target),
   openConsole: (route) => ipcRenderer.send("kivo:open-console", route || "/"),
   openCall: () => ipcRenderer.send("kivo:open-call"),
+  openQuickDispatch: () => ipcRenderer.send("kivo:open-quick"),
   hidePopover: () => ipcRenderer.send("kivo:hide-popover"),
   notify: (payload) => ipcRenderer.send("kivo:notify", payload),
   pickDirectory: (defaultPath) => ipcRenderer.invoke("kivo:pick-directory", defaultPath),
@@ -41,6 +54,8 @@ contextBridge.exposeInMainWorld("kivoDesktop", {
   onCursor: (cb) => subscribe("kivo:cursor", cb),
   onNavigate: (cb) => subscribe("kivo:navigate", cb),
   onStartCall: (cb) => subscribe("kivo:start-call", cb),
+  onQuickDispatch: (cb) => subscribe("kivo:quick-dispatch", cb),
+  onPowerState: (cb) => subscribe("kivo:power-state", cb),
   onConfirmRequest: (cb) => {
     const off = subscribe("kivo:confirm-request", cb);
     ipcRenderer.send("kivo:confirm-ready", true);

@@ -30,7 +30,7 @@ import { AgentBot, AgentIcon, StateDot, useToast } from "../components/ui";
 import { RemoteFolderModal } from "../components/RemoteFolderModal";
 import type { AgentGroup } from "../lib/aggregate";
 import { desktop } from "../lib/desktop";
-import { basename, relTime } from "../lib/format";
+import { basename, fmtClock, fmtWallTime, relTime } from "../lib/format";
 import { hashQuery } from "../lib/router";
 import { sessionDisplayTitle } from "../lib/settings";
 import { useKivo } from "../lib/store";
@@ -194,7 +194,14 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   const review = deliveryBlock(delivery, {
     codex: agent === "codex", supportsAccess, writing, canCheck, check, canCollect: !!canCollect, collect,
   });
+  const crossMachineMissingWorkspace = Boolean(
+    draft?.handoff?.sourceNodeId &&
+      draft?.dir &&
+      chosenNodeKey !== draft.handoff.sourceNodeId &&
+      !workspace.trim(),
+  );
   const targetInvalid = (lean&&(!canLean||!workspace.trim())) ||
+    crossMachineMissingWorkspace ||
     (access!=="default"&&!supportsAccess) || missingDir ||
     expired ||
     (!!workspace &&
@@ -264,8 +271,24 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
   }, [savedWorkspacesMap, chosenNodeKey, chosenNode, isTargetLocal, group, policy]);
 
   // Reset workspace suggestion whenever switching target device so Machine A's path isn't sent to Machine B.
+  // For session handoff: keep exact dir on same machine, or auto-match same repo folder name if known on target machine!
   useEffect(() => {
-    setWorkspace(locked ? (draft?.dir ?? "") : "");
+    if (locked) {
+      setWorkspace(draft?.dir ?? "");
+    } else if (draft?.handoff) {
+      if (draft.handoff.sourceNodeId && chosenNodeKey === draft.handoff.sourceNodeId && draft.dir) {
+        setWorkspace(draft.dir);
+      } else if (draft.handoff.repoBasename) {
+        const targetMatch = recentWorkspaces.find(
+          (w) => basename(w).toLowerCase() === draft.handoff!.repoBasename!.toLowerCase(),
+        );
+        setWorkspace(targetMatch ?? "");
+      } else {
+        setWorkspace("");
+      }
+    } else {
+      setWorkspace("");
+    }
     setRemoteBrowserOpen(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chosenNodeKey]);
@@ -493,6 +516,59 @@ export function Dispatch({ groups, navigate }: { groups: AgentGroup[]; navigate:
           );
         })}
       </section>
+
+      {draft?.handoff && (
+        <section
+          className="card"
+          style={{
+            padding: "11px 15px",
+            marginBottom: 12,
+            borderColor:
+              (draft.handoff.sourceNodeId && chosenNodeKey !== draft.handoff.sourceNodeId && !workspace.trim()) ||
+              (draft.handoff.git?.dirtyCount ?? 0) > 0
+                ? "rgba(251, 191, 36, 0.48)"
+                : "rgba(96, 165, 250, 0.42)",
+            display: "grid",
+            gap: 6,
+          }}
+        >
+          <div className="hstack" style={{ flexWrap: "wrap", gap: 8 }}>
+            <span className="pill sm run">
+              续接自 {draft.handoff.sourceNodeName} · {draft.handoff.sourceAdapter}
+            </span>
+            {draft.handoff.cached && (
+              <span className="pill sm warn">
+                缓存于 {draft.handoff.cachedAt ? fmtWallTime(draft.handoff.cachedAt) : "近期"}
+                {draft.handoff.sourceOffline ? " · 源设备离线" : ""}
+              </span>
+            )}
+            {draft.handoff.git?.isGitRepo ? (
+              <span className="pill sm muted">
+                Git {draft.handoff.git.branch || "HEAD"}
+                {draft.handoff.git.commit ? ` @ ${draft.handoff.git.commit}` : ""}
+                {draft.handoff.git.dirtyCount > 0 ? ` · 原机 ${draft.handoff.git.dirtyCount} 个未提交文件` : " · 原机工作区干净"}
+              </span>
+            ) : (
+              <span className="pill sm warn">原目录非 Git 仓库</span>
+            )}
+          </div>
+          {draft.handoff.sourceNodeId && chosenNodeKey !== draft.handoff.sourceNodeId && !workspace.trim() && (
+            <div style={{ fontSize: 12.5, color: "var(--warn)", lineHeight: 1.55 }}>
+              <AlertTriangle size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+              当前目标设备「{chosenNode?.displayName || "未选设备"}」尚未匹配到原项目目录
+              {draft.handoff.repoBasename ? `（${draft.handoff.repoBasename}）` : ""}。请先确认目标电脑已同步代码（例如{" "}
+              <code>git pull</code>），并在下方点击「浏览目录」选择对应项目文件夹，避免在空目录中开工。
+            </div>
+          )}
+          {draft.handoff.sourceNodeId &&
+            chosenNodeKey !== draft.handoff.sourceNodeId &&
+            (draft.handoff.git?.dirtyCount ?? 0) > 0 && (
+              <div style={{ fontSize: 12, color: "var(--text-2)" }}>
+                注意：原设备生成交接卡时仍有 {draft.handoff.git!.dirtyCount} 个未提交改动文件（已在下方交接卡列出），跨机续接前请确认是否已同步。
+              </div>
+            )}
+        </section>
+      )}
 
       <div className="dispatch-grid">
         {/* Left: Unified Command Composer */}

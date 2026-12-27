@@ -1,20 +1,23 @@
 import {localPrices,SessionSort,usageStats} from "../components/SessionSort";
 import { History } from "./History";
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, Folder, RefreshCw } from "lucide-react";
+import { ArrowLeft, ArrowRightLeft, ChevronDown, ChevronRight, Clock3, Folder, RefreshCw } from "lucide-react";
 import { Find, Filter, Head } from "../components/Desk";
 import { AgentIcon } from "../components/ui";
-import { basename, relTime, fmtNum } from "../lib/format";
-import { useKivo } from "../lib/store";
+import { basename, fmtClock, fmtWallTime, relTime, fmtNum } from "../lib/format";
+import { useKivo, type HandoffCardData } from "../lib/store";
 import { isExperimentWorkspacePath, isWorkBuddyTempWorkspace, sessionDisplayTitle } from "../lib/settings";
 import { agentMeta, STATE_META } from "../lib/agents";
 import type { SessionDetail, AgentSessionSnapshot } from "../lib/types";
-import { useLibrary, sessionRoute, type StudioProps, type Note } from "../lib/studio";
+import { transfer, useLibrary, sessionRoute, type StudioProps, type Note } from "../lib/studio";
 import { Editor } from "./Prompts";
 
 export function Sessions({ groups, navigate }: StudioProps) {
   const [local, switchTab] = useState(() => location.hash.split("?")[0] === "#/sessions/local");
-  const { settings, nodes, fetchDetail, source } = useKivo();
+  const { settings, nodes, localNodeId, fetchDetail, fetchSessionHandoff, fetchCachedHandoffs, source } = useKivo();
+  const [handoffBusy, setHandoffBusy] = useState(false);
+  const [handoffErr, setHandoffErr] = useState("");
+  const [offlineCards, setOfflineCards] = useState<Array<HandoffCardData & { cachedAt: string; peerOnline: boolean }>>([]);
   const [type, filter] = useState(""),
     [q, query] = useState(""),
     [mode, group] = useState(true),
@@ -118,6 +121,74 @@ export function Sessions({ groups, navigate }: StudioProps) {
       (tab === "全部" || (tab === "工具" ? s.kind === "tool" : ["user", "message"].includes(s.kind))) &&
       [s.title, s.detail, s.tool].join(" ").toLowerCase().includes(word.trim().toLowerCase()),
   );
+
+  useEffect(() => {
+    if (local) return;
+    let alive = true;
+    void fetchCachedHandoffs().then((cards) => {
+      if (alive) setOfflineCards(cards.filter((c) => !c.peerOnline));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [local, nodes, fetchCachedHandoffs]);
+
+  async function startSessionHandoff(target: { nodeId: string; adapterType: string; sessionId: string }) {
+    if (handoffBusy) return;
+    setHandoffBusy(true);
+    setHandoffErr("");
+    try {
+      const res = await fetchSessionHandoff(target.nodeId, target.adapterType, target.sessionId);
+      if (!res.ok || !res.card) {
+        setHandoffErr(res.error || "源设备离线，无法读取会话内容");
+        return;
+      }
+      const c = res.card;
+      const sourceNodeOnline = nodes.some((n) => n.nodeId === target.nodeId && n.online);
+      let nextNodeId: string | undefined = target.nodeId;
+      let nextAgent: string | undefined = ["codex", "claude-code", "antigravity", "dsh"].includes(c.adapterType)
+        ? c.adapterType
+        : undefined;
+      if (res.sourceOffline || !sourceNodeOnline) {
+        const onlineContinuationNode =
+          nodes.find((n) => n.online && localNodeId && n.nodeId === localNodeId) ??
+          nodes.find((n) => n.online);
+        if (onlineContinuationNode) {
+          nextNodeId = onlineContinuationNode.nodeId;
+          const hasSameAgent = onlineContinuationNode.adapters.some(
+            (a) => a.type === nextAgent && a.installed && a.capabilities.l2Dispatch,
+          );
+          if (!hasSameAgent) {
+            const fallbackAdapter = onlineContinuationNode.adapters.find(
+              (a) => a.installed && a.capabilities.l2Dispatch,
+            );
+            if (fallbackAdapter) nextAgent = fallbackAdapter.type;
+          }
+        } else {
+          nextNodeId = undefined;
+        }
+      }
+      transfer(navigate, "dispatch", {
+        body: c.markdown,
+        dir: c.workspacePath,
+        agent: nextAgent,
+        node: nextNodeId,
+        handoff: {
+          sourceNodeId: target.nodeId,
+          sourceNodeName: c.nodeName,
+          sourceAdapter: c.adapterType,
+          sessionId: c.sessionId,
+          repoBasename: c.repoBasename,
+          cached: res.cached,
+          cachedAt: res.cachedAt,
+          sourceOffline: res.sourceOffline,
+          git: c.git,
+        },
+      });
+    } finally {
+      setHandoffBusy(false);
+    }
+  }
   return (
     <div className="page-inner workdesk">
       <Head title={pick ? "会话回放" : "会话库"}>
@@ -147,7 +218,7 @@ export function Sessions({ groups, navigate }: StudioProps) {
         )}
       </Head>
       {local ? (
-        <History />
+        <History navigate={navigate} />
       ) : !pick ? (
         <>
           <div className="desk-tools">
@@ -184,6 +255,55 @@ export function Sessions({ groups, navigate }: StudioProps) {
           <div className="desk-meta">
             跨设备会话快照 · {matched.length} 个会话 · 可搜索标题、设备、目录和会话 ID
           </div>
+          {handoffErr && <p role="alert" className="banner warn">{handoffErr}</p>}
+          {offlineCards.length > 0 && (
+            <section className="desk-pane" style={{ marginBottom: 12, display: "grid", gap: 8 }}>
+              <div className="hstack" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                <strong className="hstack" style={{ gap: 6, fontSize: 13 }}>
+                  <Clock3 size={14} />
+                  离线设备已预缓存的交接卡（{offlineCards.length} 条 · 48 小时内有效）
+                </strong>
+                <small className="dim">源设备断电/离线时仍可直接读取脱敏交接摘要并在当前设备续接</small>
+              </div>
+              <div style={{ display: "grid", gap: 6 }}>
+                {offlineCards.slice(0, 8).map((c) => (
+                  <div
+                    key={c.cardId}
+                    className="hstack"
+                    style={{
+                      justifyContent: "space-between",
+                      gap: 10,
+                      padding: "8px 11px",
+                      borderRadius: 9,
+                      border: "1px solid var(--line-2)",
+                      background: "var(--bg-1)",
+                    }}
+                  >
+                    <div className="hstack" style={{ gap: 8, minWidth: 0, flex: 1 }}>
+                      <AgentIcon type={c.adapterType} size={20} />
+                      <div style={{ minWidth: 0 }}>
+                        <div className="truncate" style={{ fontWeight: 650, fontSize: 12.5 }}>
+                          {c.title}
+                        </div>
+                        <small className="dim truncate" style={{ display: "block", fontSize: 11.5 }}>
+                          {c.nodeName} 离线 · 缓存于 {fmtWallTime(c.cachedAt)}{c.workspacePath ? ` · ${c.workspacePath}` : ""}
+                        </small>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn sm primary"
+                      disabled={handoffBusy}
+                      onClick={() => void startSessionHandoff({ nodeId: c.nodeId || "", adapterType: c.adapterType, sessionId: c.sessionId })}
+                    >
+                      <ArrowRightLeft size={13} />
+                      在此设备续接
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
           <section className="archive">
             {[...clusters].map(([key, groupInfo]) => (
               <details open key={key}>
@@ -223,11 +343,21 @@ export function Sessions({ groups, navigate }: StudioProps) {
             <button aria-label="重新读取" onClick={() => refresh((v) => v + 1)}>
               <RefreshCw size={14} />
             </button>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={handoffBusy}
+              onClick={() => void startSessionHandoff(active)}
+            >
+              <ArrowRightLeft size={13} />
+              {handoffBusy ? "生成交接卡…" : "换设备 / 换 Agent 续接"}
+            </button>
             <button className="btn sm" onClick={() => navigate(sessionRoute(active))}>
               查看会话详情
               <ChevronRight />
             </button>
           </div>
+          {handoffErr && <p role="alert" className="banner warn">{handoffErr}</p>}
           {!detail ? (
             <p className="desk-empty">
               {active.state === "offline"

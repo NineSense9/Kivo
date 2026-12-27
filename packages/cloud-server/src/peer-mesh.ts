@@ -34,6 +34,7 @@ export interface PeerLinkRecord {
   pairedAt: string;
   lastSeenAt?: string;
   lastSyncAt?: string;
+  remoteHasExternalAlerts?: boolean;
 }
 
 export interface EncryptedSecretBox {
@@ -60,6 +61,30 @@ export interface PeerManagedSkillMeta {
   originDisplayName?: string;
 }
 
+export interface PeerHandoffCard {
+  cardId: string;
+  nodeId: string;
+  nodeName: string;
+  adapterType: string;
+  sessionId: string;
+  title: string;
+  workspacePath?: string;
+  repoBasename?: string;
+  updatedAt: string;
+  generatedAt: string;
+  initialGoal: string;
+  touchedFiles: string[];
+  git?: {
+    isGitRepo: boolean;
+    remoteUrl?: string;
+    branch?: string;
+    commit?: string;
+    dirtyFiles: string[];
+    dirtyCount: number;
+  };
+  markdown: string;
+}
+
 export interface PeerSyncBundle {
   senderPeerId: string;
   senderNodeId?: string;
@@ -73,6 +98,12 @@ export interface PeerSyncBundle {
   companion?: CompanionContext;
   prompts?: PromptLibraryDocument;
   managedSkills?: PeerManagedSkillMeta[];
+  hasExternalAlerts?: boolean;
+  handoffCards?: {
+    enabled: boolean;
+    updatedAt: number;
+    items: PeerHandoffCard[];
+  };
   encryptedVoiceConfig?: EncryptedSecretBox & { updatedAt: number };
 }
 

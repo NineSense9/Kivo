@@ -196,7 +196,7 @@ export function Devices({navigate,manage}:{navigate:(path:string)=>void;manage:(
         <div>
           <div className="page-title">关联设备与访问设置</div>
           <div className="page-desc">
-            对等关联架构 · 无主副机之分。任意一台电脑生成 6 位关联码、另一台输入后，两端自动双向同步权限、备忘录、提示词库、设备名与模型配置；断电换 IP 后自动寻址重连。
+            对等关联架构 · 无主副机之分。任意一台电脑生成 6 位关联码、另一台输入后，两端自动双向同步权限、备忘录、提示词库、托管 Skill、设备名与模型配置；原始会话日志始终只留在本机，仅近 48 小时活跃会话的脱敏交接卡会发给已关联设备（可在偏好设置关闭）。断电换 IP 后自动寻址重连。
           </div>
         </div>
         <div className="page-actions">

@@ -263,7 +263,7 @@ export interface DispatchTaskRequest {
   title?: string;
   workspacePath?: string;
   model?: string;
-  source?: "pet" | "plugin" | "web" | "im" | "voice" | "cloud";
+  source?: "pet" | "plugin" | "web" | "im" | "voice" | "cloud" | "mcp";
 }
 
 export interface DispatchTaskResult {
@@ -731,7 +731,13 @@ export type WireMessage =
         | "agent_probe_retry_cleanup"
         | "agent_probe_history"
         | "agent_probe_import"
-        | "agent_probe_update_bank";
+        | "agent_probe_update_bank"
+        | "session_handoff"
+        | "recent_handoffs"
+        | "authorized_roots"
+        | "authorized_search"
+        | "authorized_read_chunk"
+        | "mcp_inbound_status";
       params: {
         packet?: string;
         adapterType?: AgentAdapterType;
@@ -745,6 +751,16 @@ export type WireMessage =
         policyMode?: PolicyConfig["mode"];
         confirmTurbo?: boolean;
         displayName?: string;
+        forceFresh?: boolean;
+        maxAgeMs?: number;
+        maxItems?: number;
+        rootId?: string;
+        relPath?: string;
+        query?: string;
+        extensions?: string[];
+        limit?: number;
+        offset?: number;
+        length?: number;
       };
     }
   | {

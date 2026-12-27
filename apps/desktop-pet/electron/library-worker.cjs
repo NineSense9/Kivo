@@ -11,9 +11,19 @@ async function run() {
       case "info":
         return db.info();
       case "search":
-        return db.search({ q: args.q, agent: args.agent, page: args.page, star: args.star });
+        return db.search({
+          q: args.q,
+          agent: args.agent,
+          page: args.page,
+          star: args.star,
+          by: args.by,
+          asc: args.asc,
+          prices: args.prices,
+        });
       case "read":
         return db.read(args.id, args.start);
+      case "handoff":
+        return db.handoff(args.id, args.nodeName);
       case "pin":
         return db.pin(args.id, args.value);
       case "clear":
@@ -29,6 +39,6 @@ run().then(
   (data) => parentPort.postMessage({ data }),
   () =>
     parentPort.postMessage({
-      error: stop() ? "索引已取消，上次记录保留。" : "读取失败，请检查目录权限和本机可用空间。",
+      error: stop() ? "索引已取消，已完成分批写入的记录仍保留。" : "读取失败，请检查目录权限和本机可用空间。",
     }),
 );

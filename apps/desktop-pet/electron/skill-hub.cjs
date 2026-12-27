@@ -1503,6 +1503,110 @@ async function mcpRollback(home = os.homedir()) {
   return { ok: true, restored: (last.files || []).length };
 }
 
+async function mcpKivoStatus(home = os.homedir()) {
+  const targetAgents = ["codex", "claude-code", "antigravity", "cursor"];
+  const installedAgents = {};
+  for (const a of targetAgents) {
+    if (!MCP_TARGETS[a]) continue;
+    const info = await readAgentMcpMap(a, home);
+    const spec = info.servers["kivo-orchestrator"];
+    installedAgents[a] = Boolean(spec && (spec.url || spec.serverUrl || spec.command));
+  }
+  let hasBackup = false;
+  try {
+    await fs.access(path.join(rootDir(home), "mcp-backups", "last-backup.json"));
+    hasBackup = true;
+  } catch {
+    hasBackup = false;
+  }
+  return { installedAgents, hasBackup };
+}
+
+async function mcpKivoConfigure(payload = {}, home = os.homedir()) {
+  const agentUrls = payload && typeof payload.agentUrls === "object" ? payload.agentUrls : {};
+  const targetAgents = ["codex", "claude-code", "antigravity", "cursor"].filter((a) =>
+    Object.prototype.hasOwnProperty.call(agentUrls, a),
+  );
+  if (!targetAgents.length) return { ok: true, changed: 0 };
+
+  const backupId = `mcp-kivo-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  const backupBase = path.join(rootDir(home), "mcp-backups", backupId);
+  await fs.mkdir(backupBase, { recursive: true });
+  const backupRecords = [];
+  let changed = 0;
+
+  for (const a of targetAgents) {
+    if (!MCP_TARGETS[a]) continue;
+    const info = await readAgentMcpMap(a, home);
+    const rawUrl = typeof agentUrls[a] === "string" ? agentUrls[a].trim() : "";
+    const wantInstall = Boolean(rawUrl);
+    if (wantInstall && !/^http:\/\/127\.0\.0\.1:\d+\/mcp(?:\/[A-Za-z0-9_-]+)?$/i.test(rawUrl)) {
+      throw new Error(`拒绝写入非本机回环 MCP 地址：${rawUrl}`);
+    }
+    const existing = info.servers["kivo-orchestrator"];
+    const existingUrl = existing ? existing.url || existing.serverUrl || "" : "";
+    if (wantInstall && existingUrl === rawUrl) continue;
+    if (!wantInstall && !existing) continue;
+
+    changed++;
+    const ext = info.format === "toml" ? "toml" : "json";
+    const bakName = `${a}.${ext}.bak`;
+    if (info.exists && info.rawBytes) {
+      await fs.writeFile(path.join(backupBase, bakName), info.rawBytes);
+    }
+
+    let nextBytes;
+    if (info.format === "toml") {
+      const baseRaw = info.exists && typeof info.raw === "string" ? info.raw : "";
+      const parsed = info.parsed || parseCodexTomlMcp(baseRaw);
+      const toRemove = existing ? new Set(["kivo-orchestrator"]) : new Set();
+      const toAdd = wantInstall ? [["kivo-orchestrator", { url: rawUrl }]] : [];
+      nextBytes = patchCodexTomlMcp(baseRaw, parsed, toRemove, toAdd);
+    } else {
+      const prevDoc = info.doc && typeof info.doc === "object" && !Array.isArray(info.doc) ? { ...info.doc } : {};
+      const prevServers =
+        prevDoc.mcpServers && typeof prevDoc.mcpServers === "object" && !Array.isArray(prevDoc.mcpServers)
+          ? { ...prevDoc.mcpServers }
+          : {};
+      if (wantInstall) {
+        if (a === "antigravity") {
+          prevServers["kivo-orchestrator"] = { serverUrl: rawUrl };
+        } else if (a === "claude-code") {
+          prevServers["kivo-orchestrator"] = { type: "http", url: rawUrl };
+        } else {
+          prevServers["kivo-orchestrator"] = { url: rawUrl };
+        }
+      } else {
+        delete prevServers["kivo-orchestrator"];
+      }
+      prevDoc.mcpServers = prevServers;
+      nextBytes = Buffer.from(JSON.stringify(prevDoc, null, 2) + "\n", "utf8");
+    }
+
+    await fs.mkdir(path.dirname(info.filePath), { recursive: true });
+    const tmp = `${info.filePath}.kivo-tmp-${process.pid}-${Date.now()}`;
+    await fs.writeFile(tmp, nextBytes);
+    await fs.rename(tmp, info.filePath);
+    backupRecords.push({
+      agent: a,
+      filePath: info.filePath,
+      existed: info.exists,
+      backupFile: info.exists ? bakName : null,
+      beforeSha256: info.exists && info.rawBytes ? crypto.createHash("sha256").update(info.rawBytes).digest("hex") : null,
+      afterSha256: crypto.createHash("sha256").update(nextBytes).digest("hex"),
+    });
+  }
+
+  if (!backupRecords.length) {
+    await fs.rm(backupBase, { recursive: true, force: true }).catch(() => {});
+    return { ok: true, changed: 0 };
+  }
+  const manifest = { backupId, createdAt: new Date().toISOString(), files: backupRecords };
+  await fs.writeFile(path.join(backupBase, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+  await fs.writeFile(path.join(rootDir(home), "mcp-backups", "last-backup.json"), JSON.stringify(manifest, null, 2), "utf8");
+  return { ok: true, changed, backupId };
+}
+
 module.exports = {
   CANONICAL_TARGETS,
   AGENT_LABELS,
@@ -1536,4 +1640,6 @@ module.exports = {
   mcpPreview,
   mcpApply,
   mcpRollback,
+  mcpKivoStatus,
+  mcpKivoConfigure,
 };

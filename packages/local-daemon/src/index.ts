@@ -28,4 +28,5 @@ export function createDefaultDaemon(options: KivoDaemonOptions = {}): KivoLocalD
 export * from "./daemon.js";
 export * from "./cua.js";
 export * from "./agent-probe.js";
+export * from "./handoff.js";
 export { FileRoots, FileSource } from "./source-files.js";

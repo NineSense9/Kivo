@@ -94,8 +94,37 @@ export function parseAddon(name: string, raw: string): Addon {
     agents: [],
   };
 }
+export type HandoffDraftMeta = {
+  sourceNodeId?: string;
+  sourceNodeName: string;
+  sourceAdapter: string;
+  sessionId: string;
+  repoBasename?: string;
+  cached?: boolean;
+  cachedAt?: string;
+  sourceOffline?: boolean;
+  git?: {
+    isGitRepo: boolean;
+    remoteUrl?: string;
+    branch?: string;
+    commit?: string;
+    dirtyFiles: string[];
+    dirtyCount: number;
+  } | null;
+};
 // Transient handoff only. No prompt, path or task data in the URL or browser history.
-export type Draft = { lean?:boolean; utf8?:boolean; body: string; agent?: string; node?: string; dir?: string; label?: string; origin?: string; delivery?: DeliverySuggestion };
+export type Draft = {
+  lean?: boolean;
+  utf8?: boolean;
+  body: string;
+  agent?: string;
+  node?: string;
+  dir?: string;
+  label?: string;
+  origin?: string;
+  delivery?: DeliverySuggestion;
+  handoff?: HandoffDraftMeta;
+};
 const drafts = new Map<string, Draft>();
 export function transfer(navigate: StudioProps["navigate"], route: string, draft: Draft) {
   const id = crypto.randomUUID();

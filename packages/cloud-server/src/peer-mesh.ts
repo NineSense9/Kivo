@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import dgram from "node:dgram";
+import fs from "node:fs";
 import type http from "node:http";
 import os from "node:os";
 import type {
@@ -122,6 +124,204 @@ export function normalizeHttpEndpoint(raw: string): string {
   } catch {
     return "";
   }
+}
+
+export function normalizePeerProbeEndpoint(raw: string, defaultPort = 4730): string {
+  let clean = String(raw ?? "").trim();
+  if (!clean) return "";
+  if (!/^(https?|wss?):\/\//i.test(clean)) clean = `http://${clean}`;
+  clean = clean
+    .replace(/^ws(s?):\/\//i, "http$1://")
+    .replace(/\/ws\/node\/?$/i, "")
+    .replace(/\/+$/, "");
+  try {
+    const u = new URL(clean);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    const hasExplicitPort = Boolean(u.port) || /:\d+(?:\/|$)/.test(clean.replace(/^[a-z]+:\/\//i, ""));
+    if (!hasExplicitPort && u.protocol === "http:" && defaultPort > 0) {
+      u.port = String(defaultPort);
+    }
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return "";
+  }
+}
+
+export interface TailscalePeerEntry {
+  hostName: string;
+  dnsLabel: string;
+  ipv4: string;
+  online: boolean;
+  lastSeen?: string;
+}
+
+export interface TailscaleStatusSnapshot {
+  selfRunning: boolean;
+  selfIpv4?: string;
+  peers: TailscalePeerEntry[];
+}
+
+function isTailscaleCgnatIpv4(ip: string): boolean {
+  const m = ip.trim().match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return false;
+  const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  return a === 100 && b >= 64 && b <= 127 && c >= 0 && c <= 255 && d >= 0 && d <= 255;
+}
+
+export function parseTailscaleStatusJson(rawJson: string): TailscaleStatusSnapshot | null {
+  try {
+    const doc = JSON.parse(rawJson) as {
+      BackendState?: string;
+      Self?: { TailscaleIPs?: string[] };
+      Peer?: Record<
+        string,
+        {
+          HostName?: string;
+          DNSName?: string;
+          TailscaleIPs?: string[];
+          Online?: boolean;
+          LastSeen?: string;
+        }
+      >;
+    };
+    if (!doc || typeof doc !== "object") return null;
+    const selfRunning = doc.BackendState === "Running";
+    const selfIpv4 = Array.isArray(doc.Self?.TailscaleIPs)
+      ? doc.Self!.TailscaleIPs!.find((ip) => typeof ip === "string" && isTailscaleCgnatIpv4(ip))
+      : undefined;
+    const peers: TailscalePeerEntry[] = [];
+    for (const entry of Object.values(doc.Peer ?? {})) {
+      if (!entry || typeof entry !== "object") continue;
+      const ipv4 = Array.isArray(entry.TailscaleIPs)
+        ? entry.TailscaleIPs.find((ip) => typeof ip === "string" && isTailscaleCgnatIpv4(ip))
+        : undefined;
+      if (!ipv4) continue;
+      const hostName = String(entry.HostName ?? "").trim();
+      const dnsLabel = String(entry.DNSName ?? "")
+        .trim()
+        .split(".")[0]
+        .trim();
+      peers.push({
+        hostName,
+        dnsLabel,
+        ipv4,
+        online: Boolean(entry.Online),
+        ...(typeof entry.LastSeen === "string" && entry.LastSeen ? { lastSeen: entry.LastSeen } : {}),
+      });
+    }
+    return { selfRunning, selfIpv4, peers };
+  } catch {
+    return null;
+  }
+}
+
+export async function queryLocalTailscaleStatus(timeoutMs = 2200): Promise<TailscaleStatusSnapshot | null> {
+  const candidates =
+    process.platform === "win32"
+      ? [
+          "C:\\Program Files\\Tailscale\\tailscale.exe",
+          "C:\\Program Files (x86)\\Tailscale\\tailscale.exe",
+          "tailscale",
+        ]
+      : ["tailscale", "/usr/bin/tailscale", "/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
+  for (const bin of candidates) {
+    if (bin.includes(os.platform() === "win32" ? "\\" : "/") && !fs.existsSync(bin)) continue;
+    const out = await new Promise<string | null>((resolve) => {
+      try {
+        execFile(bin, ["status", "--json"], { timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
+          if (err || !stdout) {
+            resolve(null);
+            return;
+          }
+          resolve(String(stdout));
+        });
+      } catch {
+        resolve(null);
+      }
+    });
+    if (out) {
+      const parsed = parseTailscaleStatusJson(out);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+export async function queryLocalArpNeighborIps(maxItems = 16, timeoutMs = 1800): Promise<string[]> {
+  const selfIps = new Set<string>();
+  const smallLanPrefixes: Array<{ net: number; mask: number }> = [];
+  const ipToInt = (ip: string): number | null => {
+    const p = ip.split(".").map(Number);
+    if (p.length !== 4 || p.some((x) => !Number.isInteger(x) || x < 0 || x > 255)) return null;
+    return (((p[0] << 24) >>> 0) + (p[1] << 16) + (p[2] << 8) + p[3]) >>> 0;
+  };
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const info of entries ?? []) {
+      if (info.family !== "IPv4" || info.internal || !info.netmask) continue;
+      selfIps.add(info.address);
+      const addrInt = ipToInt(info.address);
+      const maskInt = ipToInt(info.netmask);
+      if (addrInt === null || maskInt === null) continue;
+      // Only probe ARP neighbors on /22..30 private LANs (skip /18 campus networks)
+      if (maskInt >= 0xfffffc00) {
+        smallLanPrefixes.push({ net: (addrInt & maskInt) >>> 0, mask: maskInt });
+      }
+    }
+  }
+  if (!smallLanPrefixes.length) return [];
+  const raw = await new Promise<string | null>((resolve) => {
+    try {
+      execFile("arp", ["-a"], { timeout: timeoutMs, windowsHide: true, maxBuffer: 512 * 1024 }, (err, stdout) => {
+        resolve(err || !stdout ? null : String(stdout));
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+  if (!raw) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  for (const m of raw.matchAll(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/g)) {
+    const ip = m[1];
+    if (seen.has(ip) || selfIps.has(ip)) continue;
+    const val = ipToInt(ip);
+    if (val === null) continue;
+    const first = (val >>> 24) & 0xff;
+    const last = val & 0xff;
+    if (first === 127 || first >= 224 || last === 0 || last === 1 || last === 255) continue;
+    if (!smallLanPrefixes.some((p) => ((val & p.mask) >>> 0) === p.net)) continue;
+    seen.add(ip);
+    found.push(ip);
+    if (found.length >= maxItems) break;
+  }
+  return found;
+}
+
+export function matchTailscalePeerForRecord(
+  peer: Pick<PeerLinkRecord, "displayName" | "nodeId" | "endpoints">,
+  tsPeers: TailscalePeerEntry[],
+): TailscalePeerEntry | undefined {
+  for (const ep of peer.endpoints) {
+    try {
+      const host = new URL(ep).hostname;
+      const byIp = tsPeers.find((p) => p.ipv4 === host);
+      if (byIp) return byIp;
+    } catch {
+      /* ignore */
+    }
+  }
+  const cleanTokens = [peer.displayName, peer.nodeId.replace(/-(?:win32|darwin|linux)$/i, ""), peer.nodeId]
+    .map((s) => String(s ?? "").trim().toLowerCase())
+    .filter((s) => s.length >= 2);
+  for (const tok of cleanTokens) {
+    const hit = tsPeers.find(
+      (p) =>
+        (p.hostName && p.hostName.toLowerCase() === tok) ||
+        (p.dnsLabel && p.dnsLabel.toLowerCase() === tok),
+    );
+    if (hit) return hit;
+  }
+  return undefined;
 }
 
 export function endpointChannelKind(url?: string): "lan" | "tailscale" | "zerotier" {
@@ -322,8 +522,9 @@ export function extractRemoteIpv4Endpoint(remoteAddress: string | undefined, rem
   return `http://${ipv4}:${remotePort}`;
 }
 
-export function toPeerLinkSummary(peer: PeerLinkRecord, nodeOnline: boolean): PeerLinkSummary {
+export function toPeerLinkSummary(peer: PeerLinkRecord, nodeOnline: boolean, offlineHint?: string): PeerLinkSummary {
   const ep = peer.activeEndpoint ?? peer.endpoints[0];
+  const online = nodeOnline && peer.status === "allowed";
   return {
     peerId: peer.peerId,
     nodeId: peer.nodeId,
@@ -332,8 +533,9 @@ export function toPeerLinkSummary(peer: PeerLinkRecord, nodeOnline: boolean): Pe
     endpoints: [...peer.endpoints],
     activeEndpoint: ep,
     channelKind: endpointChannelKind(ep),
+    ...(!online && peer.status === "allowed" && offlineHint ? { offlineHint } : {}),
     status: peer.status,
-    online: nodeOnline && peer.status === "allowed",
+    online,
     pairedAt: peer.pairedAt,
     lastSeenAt: peer.lastSeenAt,
     lastSyncAt: peer.lastSyncAt,

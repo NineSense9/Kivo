@@ -421,7 +421,7 @@ export function History({ navigate }: { navigate?: (path: string) => void } = {}
         >
           <p style={{ margin: "4px 0 14px", lineHeight: 1.65, color: "var(--text-1)", fontSize: 13 }}>
             {confirmAction === "scan"
-              ? "仅从本机 Codex / Claude Code / Antigravity / DSH / WorkBuddy 只读提取用户与助手正文，每 50 个文件分批存入本机 SQLite 全文索引库（中途取消也会保留已完成批次）。原始日志零改动且对话原文只留在本机；开启交接卡预缓存时，仅最近 48 小时活跃会话的脱敏交接卡（≤6 KB）会同步给已关联设备。"
+              ? "首次建立全量索引约需 30–60 秒（在后台线程运行，可随时切换页面或取消），后续更新仅增量扫描有变动的文件。仅从本机 Codex / Claude Code / Antigravity / DSH / WorkBuddy 只读提取用户与助手正文，每 50 个文件分批存入本机 SQLite 全文索引库。原始日志零改动且对话原文只留在本机；开启交接卡预缓存时，仅最近 48 小时活跃会话的脱敏交接卡（≤6 KB）会同步给已关联设备。"
               : "将移除本机全文索引库与收藏标记，不会删除任何 Agent 的原始会话文件或已保存的提示词。清除后可随时重新建立索引。"}
           </p>
           <div className="desk-actions">

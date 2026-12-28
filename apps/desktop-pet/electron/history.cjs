@@ -63,7 +63,7 @@ function registerHistory({ app, ipcMain, window, ui, confirm }) {
               title: "Kivo · 本机历史",
               message: scan ? "更新本机对话索引？" : "清除本机对话索引和收藏？",
               detail: scan
-                ? "仅从本机 Codex / Claude Code / Antigravity / DSH / WorkBuddy 只读提取用户与助手正文存入本机数据库（每 50 个文件分批保存）。原始会话原文仅留在本机；开启交接卡预缓存时，仅最近 48 小时活跃会话的脱敏交接卡（≤6 KB）会同步给已关联设备。"
+                ? "首次建立全量索引约需 30–60 秒（后台运行，可随时取消），后续仅增量扫描变更文件。仅从本机 Codex / Claude Code / Antigravity / DSH / WorkBuddy 只读提取用户与助手正文存入本机数据库（每 50 个文件分批保存）。原始会话原文仅留在本机；开启交接卡预缓存时，仅最近 48 小时活跃会话的脱敏交接卡（≤6 KB）会同步给已关联设备。"
                 : "不删除原始会话和已保存的提示词。清除后需重新建立索引。",
               confirmLabel: scan ? "开始索引" : "清除索引",
               cancelLabel: "取消",

@@ -1503,14 +1503,39 @@ async function mcpRollback(home = os.homedir()) {
   return { ok: true, restored: (last.files || []).length };
 }
 
+async function resolveKivoStdioBridge(payload = {}) {
+  const bridgeCommand =
+    typeof payload.bridgeCommand === "string" && payload.bridgeCommand.trim()
+      ? payload.bridgeCommand.trim()
+      : process.execPath;
+  if (typeof payload.bridgeScript === "string" && payload.bridgeScript.trim()) {
+    return { bridgeCommand, bridgeScript: payload.bridgeScript.trim() };
+  }
+  if (process.resourcesPath) {
+    const packagedBridge = path.join(process.resourcesPath, "runtime", "kivo-mcp-bridge.cjs");
+    try {
+      await fs.access(packagedBridge);
+      return { bridgeCommand, bridgeScript: packagedBridge };
+    } catch {
+      /* fall back to local electron dir */
+    }
+  }
+  return { bridgeCommand, bridgeScript: path.join(__dirname, "kivo-mcp-bridge.cjs") };
+}
+
 async function mcpKivoStatus(home = os.homedir()) {
   const targetAgents = ["codex", "claude-code", "antigravity", "cursor"];
   const installedAgents = {};
+  const agentTransports = {};
   for (const a of targetAgents) {
     if (!MCP_TARGETS[a]) continue;
     const info = await readAgentMcpMap(a, home);
     const spec = info.servers["kivo-orchestrator"];
-    installedAgents[a] = Boolean(spec && (spec.url || spec.serverUrl || spec.command));
+    const installed = Boolean(spec && (spec.url || spec.serverUrl || spec.command));
+    installedAgents[a] = installed;
+    if (installed) {
+      agentTransports[a] = spec.command ? "stdio" : "http";
+    }
   }
   let hasBackup = false;
   try {
@@ -1519,15 +1544,19 @@ async function mcpKivoStatus(home = os.homedir()) {
   } catch {
     hasBackup = false;
   }
-  return { installedAgents, hasBackup };
+  return { installedAgents, agentTransports, hasBackup };
 }
 
 async function mcpKivoConfigure(payload = {}, home = os.homedir()) {
   const agentUrls = payload && typeof payload.agentUrls === "object" ? payload.agentUrls : {};
+  const transport = payload && payload.transport === "stdio" ? "stdio" : "http";
   const targetAgents = ["codex", "claude-code", "antigravity", "cursor"].filter((a) =>
     Object.prototype.hasOwnProperty.call(agentUrls, a),
   );
-  if (!targetAgents.length) return { ok: true, changed: 0 };
+  if (!targetAgents.length) return { ok: true, changed: 0, transport };
+
+  const { bridgeCommand, bridgeScript } =
+    transport === "stdio" ? await resolveKivoStdioBridge(payload) : { bridgeCommand: "", bridgeScript: "" };
 
   const backupId = `mcp-kivo-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const backupBase = path.join(rootDir(home), "mcp-backups", backupId);
@@ -1545,7 +1574,17 @@ async function mcpKivoConfigure(payload = {}, home = os.homedir()) {
     }
     const existing = info.servers["kivo-orchestrator"];
     const existingUrl = existing ? existing.url || existing.serverUrl || "" : "";
-    if (wantInstall && existingUrl === rawUrl) continue;
+    if (wantInstall) {
+      if (transport === "http" && !existing?.command && existingUrl === rawUrl) continue;
+      if (
+        transport === "stdio" &&
+        existing?.command === bridgeCommand &&
+        isDeepStrictEqual(existing?.args, [bridgeScript, rawUrl]) &&
+        existing?.env?.ELECTRON_RUN_AS_NODE === "1"
+      ) {
+        continue;
+      }
+    }
     if (!wantInstall && !existing) continue;
 
     changed++;
@@ -1555,12 +1594,23 @@ async function mcpKivoConfigure(payload = {}, home = os.homedir()) {
       await fs.writeFile(path.join(backupBase, bakName), info.rawBytes);
     }
 
+    const stdioSpec =
+      wantInstall && transport === "stdio"
+        ? {
+            command: bridgeCommand,
+            args: [bridgeScript, rawUrl],
+            env: { ELECTRON_RUN_AS_NODE: "1" },
+          }
+        : null;
+
     let nextBytes;
     if (info.format === "toml") {
       const baseRaw = info.exists && typeof info.raw === "string" ? info.raw : "";
       const parsed = info.parsed || parseCodexTomlMcp(baseRaw);
       const toRemove = existing ? new Set(["kivo-orchestrator"]) : new Set();
-      const toAdd = wantInstall ? [["kivo-orchestrator", { url: rawUrl }]] : [];
+      const toAdd = wantInstall
+        ? [["kivo-orchestrator", stdioSpec || { url: rawUrl }]]
+        : [];
       nextBytes = patchCodexTomlMcp(baseRaw, parsed, toRemove, toAdd);
     } else {
       const prevDoc = info.doc && typeof info.doc === "object" && !Array.isArray(info.doc) ? { ...info.doc } : {};
@@ -1569,7 +1619,10 @@ async function mcpKivoConfigure(payload = {}, home = os.homedir()) {
           ? { ...prevDoc.mcpServers }
           : {};
       if (wantInstall) {
-        if (a === "antigravity") {
+        if (stdioSpec) {
+          prevServers["kivo-orchestrator"] =
+            a === "claude-code" ? { type: "stdio", ...stdioSpec } : stdioSpec;
+        } else if (a === "antigravity") {
           prevServers["kivo-orchestrator"] = { serverUrl: rawUrl };
         } else if (a === "claude-code") {
           prevServers["kivo-orchestrator"] = { type: "http", url: rawUrl };
@@ -1599,12 +1652,12 @@ async function mcpKivoConfigure(payload = {}, home = os.homedir()) {
 
   if (!backupRecords.length) {
     await fs.rm(backupBase, { recursive: true, force: true }).catch(() => {});
-    return { ok: true, changed: 0 };
+    return { ok: true, changed: 0, transport };
   }
   const manifest = { backupId, createdAt: new Date().toISOString(), files: backupRecords };
   await fs.writeFile(path.join(backupBase, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
   await fs.writeFile(path.join(rootDir(home), "mcp-backups", "last-backup.json"), JSON.stringify(manifest, null, 2), "utf8");
-  return { ok: true, changed, backupId };
+  return { ok: true, changed, backupId, transport };
 }
 
 module.exports = {

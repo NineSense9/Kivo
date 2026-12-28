@@ -52,11 +52,17 @@ const officialReferencePrices: OfficialReferencePriceRow[] = [
   {model:/^claude-haiku-5\.5(?:-(?:low|medium|high))?$/i,info:ref([0.1,0.01,0.5],SOURCES.anthropic,"≤100K tokens 参考价；超过上下文阈值输入/输出价格会变化。")},
   {model:/^claude-sonnet-4\.6(?:-20\d{6})?(?:-(?:low|medium|high))?$/i,info:ref([3,0.3,15],SOURCES.anthropic,"参考上下文档位；长上下文、缓存和地区规则可能不同。")},
   {model:/^qwen-plus(?:-latest|-2025-12-01)?$/i,info:ref([0.4,0,1.2],SOURCES.qwen,"国际区 256K 以内普通模式参考价；缓存未计入此档，thinking 输出为 $4/百万 tokens，256K 以上另有阶梯价。")},
-  {model:/^qwen3\.8-27b$/i,info:ref([0.424,0.085,1.696],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和 thinking 输出规则可能不同。")},
+  {model:/^qwen3\.8-27b(?:-vision)?$/i,info:ref([0.424,0.085,1.696],SOURCES.qwen,"中国/北京页面参考价；若为本地 LM Studio / Ollama 推理可按需改为 0。")},
+  {model:/^qwen3\.8:(?:fast|best)$/i,info:ref([0,0,0],SOURCES.qwen,"本地 Ollama 推理默认按 $0 估算；若走云端网关请手动修改单价。")},
+  {model:/^qwen4-35b[\w.-]*$/i,info:ref([0,0,0],SOURCES.qwen,"本地量化/自托管模型默认按 $0 估算；若走云端网关请手动修改单价。")},
   {model:/^qwen3\.8-flash$/i,info:ref([0.113,0.113,0.382],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和缓存规则可能不同。")},
   {model:/^qwen3\.8-omni-flash(?:-realtime)?$/i,info:ref([0.113,0.014,0.382],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和音频计费规则可能不同。")},
   {model:/^qwen3\.8-max$/i,info:ref([1.65,1.65,4.951],SOURCES.qwen,"中国/北京页面参考价；不是全球统一价，地区、上下文和 thinking 规则可能不同。")},
   {model:/^qwen-max$/i,info:ref([0.345,0.345,1.377],SOURCES.qwen,"中国/北京页面参考价；地区、上下文和缓存规则可能不同。")},
+  {model:/^(?:hy4-free|hy4-flash-free|hy4-preview-f)$/i,info:ref([0,0,0],"https://cloud.tencent.com/document/product/1729","腾讯混元/WorkBuddy 免费体验档默认按 $0 估算。")},
+  {model:/^kimi-k\d(?:\.\d+)?(?:-flash)?$/i,info:ref([0.15,0.03,0.6],"https://platform.moonshot.cn/docs/pricing/chat","Kimi 聊天/Flash 档位参考估算；套餐或客户端赠送额度以实际账单为准。")},
+  {model:/^glm-5(?:\.\d+)?-flash$/i,info:ref([0.05,0.01,0.2],"https://open.bigmodel.cn/pricing","智谱 GLM Flash 档位参考估算；免费额度或套餐包以平台账单为准。")},
+  {model:/^minimax-m4$/i,info:ref([0.3,0.03,1.2],"https://platform.minimaxi.com","MiniMax M 系列参考估算；套餐包或客户端赠送额度以实际账单为准。")},
 ];
 export function officialReferencePriceInfo(model:string):OfficialReferencePriceInfo|undefined {
   const normalized=model.trim();
@@ -171,7 +177,7 @@ export function mergeUsage(history:Reading[],live:Reading[],turns:Turn[]=[]){
 
 export function usageCsv(selected:(Reading&Sample)[],prices:Prices){
   const devices=new Map<string,number>();
-  const safe=(s:string)=>/^[\w][\w. /()-]{0,95}$/.test(s)?s:"other";
+  const safe=(s:string)=>/^[\w][\w. /:()+-]{0,95}$/.test(s)?s:"other";
   const lines=selected.map(e=>{
     if(!devices.has(e.nodeId))devices.set(e.nodeId,devices.size+1);
     return [new Date(e.at).toISOString(),"node-"+devices.get(e.nodeId),safe(e.agent),

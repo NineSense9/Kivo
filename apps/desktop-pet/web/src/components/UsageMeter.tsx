@@ -293,6 +293,6 @@ export function UsageMeter({rows,navigate,edit,filters,refresh}:{
         </table></div>}
       {count>limit && <button className="btn sm" onClick={()=>more(limit+60)}>显示更多</button>}
     </section>
-    <small className="meter-foot">各关联设备均独立保留并同步近 30 天脱敏用量计数。Codex、Antigravity 与 Claude Code 分批补录本地日志。未手动设置单价的主流模型默认按官方参考价估算（可在右上角「模型单价」修改或关闭），仅作参考不代表实际账单。</small>
+    <small className="meter-foot">各关联设备均独立保留并同步近 30 天脱敏用量计数；Codex、Antigravity、Claude Code、DSH 与 WorkBuddy 均支持后台增量补录本地日志。未手动设置单价的主流模型默认按官方参考价估算（可在右上角「模型单价」修改或关闭），仅作参考不代表实际账单。</small>
   </div>;
 }

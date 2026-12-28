@@ -2,7 +2,7 @@ import {createRequire} from "node:module";
 import {mkdirSync} from "node:fs";
 import {dirname} from "node:path";
 import type {DatabaseSync} from "node:sqlite";
-import type {AgentSessionSnapshot, UsageReading} from "./types.js";
+import type {AgentSessionSnapshot, UsageHistoryAdapterType, UsageReading} from "./types.js";
 
 const day=86400000, limit=50000;
 const label=(x:unknown,max:number):x is string=>typeof x==="string"&&x.length>0&&x.length<=max&&!/[\x00-\x1f]/.test(x);
@@ -74,10 +74,14 @@ export class UsageLedger {
       db?.prepare("DELETE FROM turns WHERE nodeId=?").run(nodeId);
     }catch{this.failed();}
   }
-  captureHistory(nodeId:string,items:UsageReading[],adapter:"codex"|"antigravity"|"claude-code"="codex"){
-    if(adapter!=="codex"&&adapter!=="antigravity"&&adapter!=="claude-code")return false;
-    if(!Array.isArray(items)||!items.length||items.length>256||items.some(e=>
-      typeof e?.sessionId!=="string"||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(e.sessionId)))return false;
+  captureHistory(nodeId:string,items:UsageReading[],adapter:UsageHistoryAdapterType="codex"){
+    if(adapter!=="codex"&&adapter!=="antigravity"&&adapter!=="claude-code"&&adapter!=="dsh"&&adapter!=="workbuddy")return false;
+    const validSessionId=(sid:unknown):sid is string=>
+      typeof sid==="string" &&
+      (adapter==="dsh"||adapter==="workbuddy"
+        ? /^[A-Za-z0-9][A-Za-z0-9._:-]{3,127}$/.test(sid)
+        : /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sid));
+    if(!Array.isArray(items)||!items.length||items.length>256||items.some(e=>!validSessionId(e?.sessionId)))return false;
     return !!this.capture(nodeId,items.map(e=>({adapterType:adapter,sessionId:e.sessionId,usage:[e]})),true);
   }
   capture(nodeId:string,sessions:Pick<AgentSessionSnapshot,"adapterType"|"usage"|"sessionId"|"metadata"|"startedAt">[],history=false){

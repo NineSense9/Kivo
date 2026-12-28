@@ -22,6 +22,8 @@ import { hashQuery } from "../lib/router";
 
 const LARGE_DROP_CONFIRM_BYTES = 50 * 1024 * 1024;
 
+declare const __KIVO_APP_VERSION__: string | undefined;
+
 export function PopoverView() {
   const { nodes, settings, localNodeId, source, dispatch, pushFileToPeer } = useKivo();
   const [mode, setMode] = useState<"card" | "call">(hashQuery().get("call") === "1" ? "call" : "card");
@@ -408,7 +410,9 @@ export function PopoverView() {
                       ? "本机模式"
                       : "离线"}
               </span>
-              <span className="num">{hotkeyLabel} · v0.8.7</span>
+              <span className="num">
+                {hotkeyLabel} · v{typeof __KIVO_APP_VERSION__ === "string" && __KIVO_APP_VERSION__ ? __KIVO_APP_VERSION__ : "0.8.8"}
+              </span>
             </div>
           </>
         )}

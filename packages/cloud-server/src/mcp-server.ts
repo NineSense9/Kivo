@@ -5,6 +5,7 @@ import fsp from "node:fs/promises";
 import type http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   AgentAdapterType,
   DispatchTaskRequest,
@@ -14,6 +15,37 @@ import type {
   PolicyConfig,
 } from "@kivo/protocol";
 import { sanitizeDropFileName, type InboxFileReceipt } from "./outbox.js";
+
+let cachedMcpVersion: string | undefined;
+export function resolveKivoMcpServerVersion(): string {
+  const envVer = process.env.KIVO_APP_VERSION?.trim();
+  if (envVer) return envVer;
+  if (cachedMcpVersion) return cachedMcpVersion;
+  let dir = path.dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 6; i++) {
+    for (const rel of ["apps/desktop-pet/package.json", "package.json"]) {
+      const candidate = path.join(dir, rel);
+      try {
+        if (!fs.existsSync(candidate)) continue;
+        const pkg = JSON.parse(fs.readFileSync(candidate, "utf8")) as { name?: string; version?: string };
+        if (
+          typeof pkg?.version === "string" &&
+          pkg.version.trim() &&
+          (pkg.name === "@kivo/desktop-pet" || pkg.name === "kivo")
+        ) {
+          cachedMcpVersion = pkg.version.trim();
+          return cachedMcpVersion;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return "0.8.8";
+}
 
 export type McpClientAgent = "codex" | "claude-code" | "antigravity" | "cursor";
 export const MCP_CLIENT_AGENTS: McpClientAgent[] = ["codex", "claude-code", "antigravity", "cursor"];
@@ -1023,7 +1055,7 @@ export class KivoMcpController {
             },
             serverInfo: {
               name: "kivo-orchestrator",
-              version: "0.8.7",
+              version: resolveKivoMcpServerVersion(),
             },
           },
         };

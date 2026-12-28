@@ -65,11 +65,16 @@ import { VoiceCallBridge, type BackgroundVoiceNotice } from "./voice-bridge.js";
 import {
   computeHelloAckProof,
   detectOutboundLocalEndpoint,
+  endpointChannelKind,
   extractRemoteIpv4Endpoint,
+  matchTailscalePeerForRecord,
   normalizeHttpEndpoint,
+  normalizePeerProbeEndpoint,
   openPeerVoiceConfig,
   PeerDiscoveryBeacon,
   PeerHttpAuthenticator,
+  queryLocalArpNeighborIps,
+  queryLocalTailscaleStatus,
   sealPeerVoiceConfig,
   signPeerHttpHeaders,
   toPeerLinkSummary,
@@ -78,6 +83,7 @@ import {
   type PeerLinkRecord,
   type PeerManagedSkillMeta,
   type PeerSyncBundle,
+  type TailscaleStatusSnapshot,
 } from "./peer-mesh.js";
 import { OutboxTransferManager, type InboxFileReceipt } from "./outbox.js";
 import { KivoMcpController } from "./mcp-server.js";
@@ -200,6 +206,8 @@ export interface KivoCloudOptions {
   discoveryPort?: number | false;
   discoveryTargets?: string[];
   discoveryIntervalMs?: number;
+  tailscaleStatusProvider?: () => Promise<TailscaleStatusSnapshot | null>;
+  arpNeighborProvider?: () => Promise<string[]>;
 }
 
 function sha256Hex(input: string): string {
@@ -364,6 +372,11 @@ export class KivoCloudServer {
   private readonly discoveryPortOption?: number | false;
   private readonly discoveryTargetsOption?: string[];
   private readonly discoveryIntervalMs?: number;
+  private readonly tailscaleStatusProvider?: () => Promise<TailscaleStatusSnapshot | null>;
+  private readonly arpNeighborProvider?: () => Promise<string[]>;
+  private cachedTailscale?: { at: number; snap: TailscaleStatusSnapshot | null };
+  private cachedArpIps?: { at: number; ips: string[] };
+  private reconcilingPeers = false;
 
   private readonly nodes = new Map<string, MachineNode>();
   private readonly nodeSockets = new Map<string, WebSocket>();
@@ -486,6 +499,8 @@ export class KivoCloudServer {
     this.discoveryPortOption = options.discoveryPort;
     this.discoveryTargetsOption = options.discoveryTargets;
     this.discoveryIntervalMs = options.discoveryIntervalMs;
+    this.tailscaleStatusProvider = options.tailscaleStatusProvider;
+    this.arpNeighborProvider = options.arpNeighborProvider;
     this.authToken = options.authToken ?? process.env.KIVO_CLOUD_TOKEN ?? "";
     this.consoleToken = options.consoleToken ?? process.env.KIVO_CONSOLE_TOKEN ?? "";
     this.configFilePath = typeof options.configFilePath === "string" ? options.configFilePath : undefined;
@@ -863,10 +878,96 @@ export class KivoCloudServer {
     await this.discoveryBeacon.start();
   }
 
+  private computePeerOfflineHint(peer: PeerLinkRecord): string | undefined {
+    if (peer.status !== "allowed") return undefined;
+    const snap = this.cachedTailscale?.snap;
+    if (snap) {
+      const matched = matchTailscalePeerForRecord(peer, snap.peers);
+      if (matched && !matched.online) {
+        return `检测到对方 Tailscale（${matched.ipv4}）当前未在线；在对方电脑开启 Tailscale 或连入同一热点即可自动重连（无需重配对）。`;
+      }
+      if (!snap.selfRunning) {
+        return "本机 Tailscale 当前未开启；跨校园网或异网时开启两端 Tailscale 即可免重配对自动直连。";
+      }
+    }
+    const localUrls = this.getLanUrls();
+    const prefix24 = (rawUrl: string): string | null => {
+      try {
+        const h = new URL(rawUrl).hostname;
+        const p = h.split(".");
+        return p.length === 4 ? `${p[0]}.${p[1]}.${p[2]}` : null;
+      } catch {
+        return null;
+      }
+    };
+    const localPrefixes = new Set(localUrls.map(prefix24).filter((x): x is string => Boolean(x)));
+    const peerLanEps = peer.endpoints.filter((e) => endpointChannelKind(e) === "lan");
+    const sharesSubnet = peerLanEps.some((e) => {
+      const p = prefix24(e);
+      return Boolean(p && localPrefixes.has(p));
+    });
+    let wideCampusMask = false;
+    for (const entries of Object.values(os.networkInterfaces())) {
+      for (const info of entries ?? []) {
+        if (info.family !== "IPv4" || info.internal || !info.netmask) continue;
+        if (info.address.startsWith("100.") || info.address.startsWith("169.254.")) continue;
+        const m = info.netmask.split(".").map(Number);
+        if (m.length === 4 && m[2] < 252) wideCampusMask = true;
+      }
+    }
+    if (!sharesSubnet || wideCampusMask) {
+      return "当前网络与上次配对网段不同（校园网/公共 Wi-Fi 常开启客户端隔离并拦截局域网广播）；建议两端开启 Tailscale 或连同一热点，也可在下方填入对方当前可达 IP 免配对直连。";
+    }
+    return "上次记录的地址暂不可达；若对方刚登录或路由器重分配了 IP，可点击「立即重连寻址」或填入对方当前 IP 免配对直连。";
+  }
+
+  private async refreshTailscaleSnapshot(force = false): Promise<TailscaleStatusSnapshot | null> {
+    const defaultCloudPort = Number(process.env.KIVO_CLOUD_PORT ?? 4730);
+    const autoEnabled =
+      Boolean(this.tailscaleStatusProvider) ||
+      (this.discoveryPortOption !== false && this.port === defaultCloudPort);
+    if (!autoEnabled) return null;
+    const now = Date.now();
+    if (this.cachedTailscale && now - this.cachedTailscale.at < (force ? 1500 : 12_000)) {
+      return this.cachedTailscale.snap;
+    }
+    try {
+      const snap = this.tailscaleStatusProvider
+        ? await this.tailscaleStatusProvider()
+        : await queryLocalTailscaleStatus();
+      this.cachedTailscale = { at: Date.now(), snap };
+      return snap;
+    } catch {
+      this.cachedTailscale = { at: Date.now(), snap: null };
+      return null;
+    }
+  }
+
+  private async refreshArpNeighbors(force = false): Promise<string[]> {
+    const defaultCloudPort = Number(process.env.KIVO_CLOUD_PORT ?? 4730);
+    const autoEnabled =
+      Boolean(this.arpNeighborProvider) ||
+      (this.discoveryPortOption !== false && this.port === defaultCloudPort);
+    if (!autoEnabled) return [];
+    const now = Date.now();
+    if (this.cachedArpIps && now - this.cachedArpIps.at < (force ? 2000 : 20_000)) {
+      return this.cachedArpIps.ips;
+    }
+    try {
+      const ips = this.arpNeighborProvider ? await this.arpNeighborProvider() : await queryLocalArpNeighborIps();
+      this.cachedArpIps = { at: Date.now(), ips };
+      return ips;
+    } catch {
+      this.cachedArpIps = { at: Date.now(), ips: [] };
+      return [];
+    }
+  }
+
   private getPeerSummaries() {
-    return [...this.peerLinks.values()].map((p) =>
-      toPeerLinkSummary(p, Boolean(this.nodes.get(p.nodeId)?.online)),
-    );
+    return [...this.peerLinks.values()].map((p) => {
+      const online = Boolean(this.nodes.get(p.nodeId)?.online);
+      return toPeerLinkSummary(p, online, online ? undefined : this.computePeerOfflineHint(p));
+    });
   }
 
   private getLanEndpoints(refresh = false): LanEndpoint[] {
@@ -2279,14 +2380,77 @@ export class KivoCloudServer {
     }
   }
 
-  private async reconcilePeers(): Promise<void> {
-    if (this.stopping) return;
-    for (const peer of this.peerLinks.values()) {
-      if (peer.status !== "allowed") continue;
-      if (!this.nodes.get(peer.nodeId)?.online) {
-        await this.configureLocalDaemonPeer(peer);
+  private async reconcilePeers(forceProbe = false): Promise<void> {
+    if (this.stopping || this.reconcilingPeers) return;
+    const allowedPeers = [...this.peerLinks.values()].filter((p) => p.status === "allowed");
+    if (!allowedPeers.length) return;
+    this.reconcilingPeers = true;
+    try {
+      if (forceProbe) this.triggerDiscoveryBroadcast();
+      const anyOffline = allowedPeers.some((p) => !this.nodes.get(p.nodeId)?.online);
+      const prevTsJson = JSON.stringify(this.cachedTailscale?.snap ?? null);
+      const [tsSnap, arpIps] = anyOffline
+        ? await Promise.all([this.refreshTailscaleSnapshot(forceProbe), this.refreshArpNeighbors(forceProbe)])
+        : [this.cachedTailscale?.snap ?? null, [] as string[]];
+
+      for (const peer of allowedPeers) {
+        if (this.stopping) break;
+        const isOnline = Boolean(this.nodes.get(peer.nodeId)?.online);
+        if (!isOnline) {
+          await this.configureLocalDaemonPeer(peer);
+        }
+        const synced = await this.pushSyncToPeer(peer.peerId);
+        if (isOnline || synced || this.nodes.get(peer.nodeId)?.online) continue;
+
+        // Collect candidate ports from peer's known endpoints + default 4730
+        const ports: number[] = [];
+        for (const ep of peer.endpoints) {
+          try {
+            const p = Number(new URL(ep).port || 80);
+            if (p > 0 && p <= 65535 && !ports.includes(p)) ports.push(p);
+          } catch {
+            /* ignore */
+          }
+        }
+        const localPort = this.getAddress().port;
+        if (localPort > 0 && !ports.includes(localPort)) ports.push(localPort);
+        if (!ports.includes(4730)) ports.push(4730);
+        const targetPorts = ports.slice(0, 2);
+
+        const candidates: string[] = [];
+        const addCand = (url: string) => {
+          const clean = normalizeHttpEndpoint(url);
+          if (clean && !candidates.includes(clean)) candidates.push(clean);
+        };
+        for (const ep of peer.endpoints) addCand(ep);
+
+        if (tsSnap && tsSnap.peers.length > 0) {
+          const matchedTs = matchTailscalePeerForRecord(peer, tsSnap.peers);
+          if (matchedTs && (matchedTs.online || forceProbe)) {
+            for (const p of targetPorts) addCand(`http://${matchedTs.ipv4}:${p}`);
+          }
+          for (const tp of tsSnap.peers.filter((x) => x.online).slice(0, 10)) {
+            for (const p of targetPorts) addCand(`http://${tp.ipv4}:${p}`);
+          }
+        }
+        for (const ip of arpIps.slice(0, 12)) {
+          addCand(`http://${ip}:${targetPorts[0] ?? 4730}`);
+        }
+
+        const batchSize = 4;
+        for (let i = 0; i < candidates.length; i += batchSize) {
+          if (this.stopping || this.nodes.get(peer.nodeId)?.online) break;
+          const slice = candidates.slice(i, i + batchSize);
+          const results = await Promise.all(slice.map((url) => this.verifyAndAdoptPeerEndpoint(peer.peerId, url)));
+          if (results.some(Boolean)) break;
+        }
       }
-      void this.pushSyncToPeer(peer.peerId);
+
+      if (anyOffline && JSON.stringify(tsSnap ?? null) !== prevTsJson) {
+        this.broadcastCluster();
+      }
+    } finally {
+      this.reconcilingPeers = false;
     }
   }
 
@@ -3870,6 +4034,8 @@ export class KivoCloudServer {
           const pwd = String(body.password ?? "");
           if (!this.adminPasswordHash) {
             const sessionToken = this.issueSessionToken();
+            this.triggerDiscoveryBroadcast();
+            void this.reconcilePeers(true);
             sendJson(res, 200, { ok: true, sessionToken });
             return;
           }
@@ -3878,6 +4044,8 @@ export class KivoCloudServer {
             return;
           }
           const sessionToken = this.issueSessionToken();
+          this.triggerDiscoveryBroadcast();
+          void this.reconcilePeers(true);
           res.writeHead(200, {
             "Content-Type": "application/json; charset=utf-8",
             "Set-Cookie": `kivo_session=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
@@ -4045,16 +4213,19 @@ export class KivoCloudServer {
             return;
           }
           const observedSender = extractRemoteIpv4Endpoint(req.socket.remoteAddress, verified.senderPort);
-          if (observedSender && verified.peer.activeEndpoint !== observedSender) {
-            verified.peer.activeEndpoint = observedSender;
-            verified.peer.endpoints = [
-              observedSender,
-              ...verified.peer.endpoints.filter((e) => e !== observedSender),
-            ].slice(0, 8);
-            verified.peer.lastSeenAt = new Date().toISOString();
-            await this.persistConfig();
+          if (observedSender) {
+            const epChanged = verified.peer.activeEndpoint !== observedSender;
+            if (epChanged) {
+              verified.peer.activeEndpoint = observedSender;
+              verified.peer.endpoints = [
+                observedSender,
+                ...verified.peer.endpoints.filter((e) => e !== observedSender),
+              ].slice(0, 8);
+              verified.peer.lastSeenAt = new Date().toISOString();
+              await this.persistConfig();
+              this.broadcastCluster();
+            }
             await this.configureLocalDaemonPeer(verified.peer);
-            this.broadcastCluster();
           }
           const localInfo = await this.getLocalPrimaryNodeInfo();
           sendJson(res, 200, {
@@ -4427,6 +4598,49 @@ export class KivoCloudServer {
             ok: true,
             peerClusterId: this.peerClusterId,
             peers: this.getPeerSummaries(),
+          });
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === "/api/peers/reconcile") {
+          await this.reconcilePeers(true);
+          this.broadcastCluster();
+          sendJson(res, 200, {
+            ok: true,
+            peerClusterId: this.peerClusterId,
+            peers: this.getPeerSummaries(),
+          });
+          return;
+        }
+
+        const peerProbeMatch = url.pathname.match(/^\/api\/peers\/([^/]+)\/probe$/);
+        if (req.method === "POST" && peerProbeMatch) {
+          const idOrNode = decodeURIComponent(peerProbeMatch[1]);
+          const peer =
+            this.peerLinks.get(idOrNode) ??
+            [...this.peerLinks.values()].find((p) => p.nodeId === idOrNode);
+          if (!peer || peer.status !== "allowed") {
+            sendJson(res, 404, { ok: false, error: "未找到处于已允许关联状态的设备记录" });
+            return;
+          }
+          const body = (await readJsonBody(req)) as { targetUrl?: string };
+          const defaultPort = this.getAddress().port || 4730;
+          const normalized = normalizePeerProbeEndpoint(String(body.targetUrl ?? ""), defaultPort);
+          if (!normalized) {
+            sendJson(res, 400, { ok: false, error: "请输入有效的设备 IP 或 http://IP:4730 地址" });
+            return;
+          }
+          const adopted = await this.verifyAndAdoptPeerEndpoint(peer.peerId, normalized);
+          const online = Boolean(this.nodes.get(peer.nodeId)?.online);
+          sendJson(res, 200, {
+            ok: adopted,
+            endpoint: normalized,
+            peer: toPeerLinkSummary(peer, online, online ? undefined : this.computePeerOfflineHint(peer)),
+            ...(adopted
+              ? {}
+              : {
+                  error: `未能连上 ${normalized} 上的「${this.deviceNames[peer.nodeId]?.name ?? peer.displayName}」（请确认对方 Kivo 已开启，且处于同一热点或两端已开启 Tailscale）`,
+                }),
           });
           return;
         }
@@ -5714,7 +5928,7 @@ export class KivoCloudServer {
             }
             this.usage.capture(boundNodeId,msg.node.sessions);
             usageEnabled=!!(this.configFilePath&&msg.usageProtocol===1&&(isLoopbackAddress(remoteAddr)||tokenMatchesDevice||tokenMatchesShared));
-            if(usageEnabled)ws.send(JSON.stringify({type:"usage_ready",antigravity:true,claude:true} satisfies WireMessage));
+            if(usageEnabled)ws.send(JSON.stringify({type:"usage_ready",antigravity:true,claude:true,dsh:true,workbuddy:true} satisfies WireMessage));
             this.observeApprovals(boundNodeId);
             if (
               this.policy.mode &&
@@ -5840,6 +6054,9 @@ export class KivoCloudServer {
       for (const peer of this.peerLinks.values()) {
         if (peer.status === "allowed") void this.configureLocalDaemonPeer(peer);
       }
+      setTimeout(() => {
+        if (!this.stopping) void this.reconcilePeers(true);
+      }, 1200).unref?.();
     }
     this.monitor = setInterval(() => this.probeConnections(), 15000);
     this.monitor.unref();
@@ -5865,6 +6082,7 @@ export class KivoCloudServer {
     for (const peer of this.peerLinks.values()) {
       if (peer.status === "allowed") void this.configureLocalDaemonPeer(peer);
     }
+    void this.reconcilePeers(true);
   }
 
   async stop(): Promise<void> {

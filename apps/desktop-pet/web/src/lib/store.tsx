@@ -272,6 +272,8 @@ export interface KivoContextValue {
   pairedDevices: PairedDeviceInfo[];
   renameDevice: (nodeId: string, displayName: string) => Promise<{ ok: boolean; error?: string }>;
   unpairPeer: (peerId: string) => Promise<boolean>;
+  reconcilePeersNow: () => Promise<{ ok: boolean; onlineCount?: number; error?: string }>;
+  probePeerEndpoint: (idOrNodeId: string, targetUrl: string) => Promise<{ ok: boolean; endpoint?: string; error?: string }>;
   hives: HiveSession[];
   cloudMemory?: import("@kivo/protocol").MemoryDocument;
   cloudCompanion?: import("@kivo/protocol").CompanionContext;
@@ -1398,6 +1400,46 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     [cloudLink, settings.cloudUrl, cloudHeaders, refresh]
   );
 
+  const reconcilePeersNow = useCallback(async () => {
+    if (isDemo) return { ok: true, onlineCount: 1 };
+    if (cloudLink !== "online") return { ok: false, error: "本机控制面暂未连接" };
+    try {
+      const r = await jsonFetch<{ ok?: boolean; peers?: Array<{ online?: boolean }>; error?: string }>(
+        `${settings.cloudUrl.replace(/\/+$/, "")}/api/peers/reconcile`,
+        { method: "POST", headers: { "Content-Type": "application/json", ...cloudHeaders }, body: "{}" },
+        15_000,
+      );
+      await refresh();
+      const onlineCount = Array.isArray(r.peers) ? r.peers.filter((p) => p.online).length : undefined;
+      return { ok: Boolean(r.ok), onlineCount, error: r.error };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : "寻址重连请求失败" };
+    }
+  }, [isDemo, cloudLink, settings.cloudUrl, cloudHeaders, refresh]);
+
+  const probePeerEndpoint = useCallback(
+    async (idOrNodeId: string, targetUrl: string) => {
+      if (isDemo) return { ok: true, endpoint: targetUrl };
+      if (cloudLink !== "online") return { ok: false, error: "本机控制面暂未连接" };
+      try {
+        const r = await jsonFetch<{ ok?: boolean; endpoint?: string; error?: string }>(
+          `${settings.cloudUrl.replace(/\/+$/, "")}/api/peers/${encodeURIComponent(idOrNodeId)}/probe`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...cloudHeaders },
+            body: JSON.stringify({ targetUrl }),
+          },
+          10_000,
+        );
+        if (r.ok) await refresh();
+        return { ok: Boolean(r.ok), endpoint: r.endpoint, error: r.error };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "探测对端地址失败" };
+      }
+    },
+    [isDemo, cloudLink, settings.cloudUrl, cloudHeaders, refresh],
+  );
+
   const setRequirePairing = useCallback(
     async (enabled: boolean) => {
       if (cloudLink !== "online") return false;
@@ -1864,6 +1906,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     pairedDevices: cloud?.pairedDevices ?? [],
     renameDevice,
     unpairPeer,
+    reconcilePeersNow,
+    probePeerEndpoint,
     hives: cloud?.hives ?? [],
     cloudMemory: cloud?.preferences?.memory,
     cloudCompanion: cloud?.preferences?.companion,

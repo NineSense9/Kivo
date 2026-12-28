@@ -34,6 +34,8 @@ export function KivoLocalMcpCard({ onAfterApply }: { onAfterApply?: () => void }
   const { settings, isDemo, policy } = useKivo();
   const [status, setStatus] = useState<McpServerStatus | null>(null);
   const [installedMap, setInstalledMap] = useState<Record<string, boolean>>({});
+  const [transportMap, setTransportMap] = useState<Record<string, "http" | "stdio">>({});
+  const [transport, setTransport] = useState<"http" | "stdio">("http");
   const [checkedMap, setCheckedMap] = useState<Record<string, boolean>>({
     codex: true,
     "claude-code": true,
@@ -78,6 +80,12 @@ export function KivoLocalMcpCard({ onAfterApply }: { onAfterApply?: () => void }
       }
       if (fileStatus?.installedAgents) {
         setInstalledMap(fileStatus.installedAgents);
+        const tMap = (fileStatus.agentTransports ?? {}) as Record<string, "http" | "stdio">;
+        setTransportMap(tMap);
+        const modes = Object.values(tMap);
+        if (modes.length > 0 && modes.every((m) => m === "stdio")) {
+          setTransport("stdio");
+        }
         const anyInstalled = Object.values(fileStatus.installedAgents).some(Boolean);
         if (anyInstalled) {
           setCheckedMap((prev) => ({ ...prev, ...fileStatus.installedAgents }));
@@ -155,7 +163,8 @@ export function KivoLocalMcpCard({ onAfterApply }: { onAfterApply?: () => void }
       // If rotating token for an already-configured agent on desktop, keep its config file in sync automatically!
       if (desktop?.skills && installedMap[agent]) {
         const nextUrl = action === "revoke" ? null : nextStatus.agents[agent]?.agentUrl || null;
-        await desktop.skills("mcp-kivo-configure", { agentUrls: { [agent]: nextUrl } });
+        const agTransport = transportMap[agent] || transport;
+        await desktop.skills("mcp-kivo-configure", { agentUrls: { [agent]: nextUrl }, transport: agTransport });
         await loadStatus();
         onAfterApply?.();
       }
@@ -200,12 +209,12 @@ export function KivoLocalMcpCard({ onAfterApply }: { onAfterApply?: () => void }
         const agInfo = latest.agents[a];
         agentUrls[a] = checkedMap[a] && agInfo && !agInfo.revoked && agInfo.agentUrl ? agInfo.agentUrl : null;
       }
-      const res = await desktop.skills("mcp-kivo-configure", { agentUrls });
+      const res = await desktop.skills("mcp-kivo-configure", { agentUrls, transport });
       await loadStatus();
       onAfterApply?.();
       setNotice(
         res?.changed
-          ? `已更新 ${res.changed} 份客户端 MCP 配置（原文件已自动备份，可随时一键回滚）✓`
+          ? `已按「${transport === "stdio" ? "stdio 内置桥接" : "直连 HTTP"}」更新 ${res.changed} 份客户端 MCP 配置（原文件已自动备份，可随时一键回滚）✓`
           : "所选客户端配置已是最新状态",
       );
     } catch (e) {
@@ -332,7 +341,11 @@ export function KivoLocalMcpCard({ onAfterApply }: { onAfterApply?: () => void }
                   </b>
                 </label>
                 <span className={`pill sm ${info?.revoked ? "err" : installed ? "ok" : "muted"}`}>
-                  {info?.revoked ? "令牌已吊销" : installed ? "已写入配置" : "未写入"}
+                  {info?.revoked
+                    ? "令牌已吊销"
+                    : installed
+                      ? `已写入 (${transportMap[ag] === "stdio" ? "stdio" : "HTTP"})`
+                      : "未写入"}
                 </span>
               </div>
               <div className="hstack" style={{ justifyContent: "space-between", fontSize: 11.5, color: "var(--text-2)" }}>
@@ -367,14 +380,41 @@ export function KivoLocalMcpCard({ onAfterApply }: { onAfterApply?: () => void }
       </div>
 
       {desktop?.skills && (
-        <div className="hstack" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-          <small className="dim">
-            勾选要接入 <code>kivo-orchestrator</code> 的客户端后点击右侧应用（未勾选的客户端将自动移除该项配置，原文件自动留存备份）。
-          </small>
-          <button type="button" className="btn primary sm" disabled={busy} onClick={() => void applyToSelectedAgents()}>
-            {busy ? <RefreshCw size={13} className="spin" /> : <Check size={13} />}
-            一键应用到所选客户端（自动备份）
-          </button>
+        <div style={{ display: "grid", gap: 8 }}>
+          <div className="hstack" style={{ flexWrap: "wrap", gap: 10, fontSize: 12 }}>
+            <span className="dim">客户端写入模式：</span>
+            <label className="hstack" style={{ gap: 5, cursor: "pointer" }}>
+              <input
+                type="radio"
+                name="kivo-mcp-transport"
+                checked={transport === "http"}
+                disabled={busy}
+                onChange={() => setTransport("http")}
+              />
+              <span>直连 HTTP（推荐 · 零中转子进程）</span>
+            </label>
+            <label className="hstack" style={{ gap: 5, cursor: "pointer" }}>
+              <input
+                type="radio"
+                name="kivo-mcp-transport"
+                checked={transport === "stdio"}
+                disabled={busy}
+                onChange={() => setTransport("stdio")}
+              />
+              <span>
+                stdio 内置桥接（备用 · 复用 <code>Kivo.exe</code> + <code>kivo-mcp-bridge.cjs</code> 零外部依赖）
+              </span>
+            </label>
+          </div>
+          <div className="hstack" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <small className="dim">
+              勾选要接入 <code>kivo-orchestrator</code> 的客户端后点击右侧应用（未勾选的客户端将自动移除该项配置，原文件自动留存备份）。
+            </small>
+            <button type="button" className="btn primary sm" disabled={busy} onClick={() => void applyToSelectedAgents()}>
+              {busy ? <RefreshCw size={13} className="spin" /> : <Check size={13} />}
+              一键应用到所选客户端（自动备份）
+            </button>
+          </div>
         </div>
       )}
 

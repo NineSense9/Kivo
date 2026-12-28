@@ -14,9 +14,11 @@ import type {
   SessionDetail,
 } from "@kivo/protocol";
 import { parseDshEvents } from "./events.js";
+import { dshUsage, dshUsageReader } from "./history.js";
 import { readZstdTail } from "./zstd.js";
 
 export { parseDshEvents } from "./events.js";
+export { dshUsage, dshUsageReader, extractDshModelHint } from "./history.js";
 
 export interface DshAdapterOptions {
   dshBin?: string;
@@ -192,15 +194,32 @@ export class DshAdapter implements AgentAdapter {
   }
 
   private async loadEvents(sessionDir: string, running: boolean) {
-    const file = path.join(sessionDir, "session.v4.jsonl.zstd");
-    if (!fs.existsSync(file)) return null;
-    try {
-      const text = await readZstdTail(file, 3 * 1024 * 1024);
-      if (!text) return null;
-      return parseDshEvents(text, { running });
-    } catch {
-      return null;
+    const zstdCandidates = ["session.v4.jsonl.zstd", "session.jsonl.zstd"];
+    for (const name of zstdCandidates) {
+      const file = path.join(sessionDir, name);
+      if (!fs.existsSync(file)) continue;
+      try {
+        const text = await readZstdTail(file, 3 * 1024 * 1024);
+        if (text) return parseDshEvents(text, { running });
+      } catch {
+        /* try next */
+      }
     }
+    for (const name of ["session.v4.jsonl", "session.jsonl"]) {
+      const file = path.join(sessionDir, name);
+      if (!fs.existsSync(file)) continue;
+      try {
+        const raw = await fsp.readFile(file, "utf8");
+        if (raw) return parseDshEvents(raw, { running });
+      } catch {
+        /* try next */
+      }
+    }
+    return null;
+  }
+
+  openUsageReader() {
+    return dshUsageReader(this.resolveSessionDirs());
   }
 
   async getSessionDetail(nodeId: string, sessionId: string): Promise<SessionDetail | null> {

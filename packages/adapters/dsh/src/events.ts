@@ -80,11 +80,20 @@ export function parseDshEvents(text: string, opts: { running: boolean; maxSteps?
       continue;
     }
 
+    if (type === "model/selection" && typeof data.model === "string" && data.model.trim()) {
+      metrics.model = data.model.trim();
+    } else if (type === "request/header") {
+      const cfgModel = (data.header as { config?: { model?: unknown } } | undefined)?.config?.model;
+      if (typeof cfgModel === "string" && cfgModel.trim()) metrics.model = cfgModel.trim();
+    }
+
     const usage = (data.usage ?? data.tokenUsage) as Record<string, number> | undefined;
     if (usage) {
       const out = usage.output_tokens ?? usage.outputTokens ?? usage.completion_tokens ?? 0;
       metrics.outputTokens += out;
       metrics.inputTokens += usage.input_tokens ?? usage.inputTokens ?? usage.prompt_tokens ?? 0;
+      const cached = usage.cache_read_input_tokens ?? usage.cacheReadTokens ?? usage.prompt_cache_hit_tokens ?? 0;
+      if (cached > 0) metrics.cacheReadTokens = (metrics.cacheReadTokens ?? 0) + cached;
       const dur = typeof data.durationMs === "number" ? data.durationMs : undefined;
       if (out > 0 && dur && dur >= 500) {
         const rate = round1(out / (dur / 1000));
@@ -92,7 +101,8 @@ export function parseDshEvents(text: string, opts: { running: boolean; maxSteps?
         ratedOutput += out;
         ratedMs += dur;
       }
-      if (typeof data.model === "string") metrics.model = data.model;
+      if (typeof data.model === "string" && data.model.trim()) metrics.model = data.model.trim();
+      metrics.usageReported = true;
     }
 
     if (type.endsWith("-start") || type.endsWith("/start")) {

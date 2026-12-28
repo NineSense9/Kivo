@@ -627,6 +627,7 @@ export interface PeerLinkSummary {
   endpoints: string[];
   activeEndpoint?: string;
   channelKind?: "lan" | "tailscale" | "zerotier";
+  offlineHint?: string;
   status: "allowed" | "revoked";
   online: boolean;
   pairedAt: string;
@@ -634,11 +635,13 @@ export interface PeerLinkSummary {
   lastSyncAt?: string;
 }
 
+export type UsageHistoryAdapterType = "codex" | "antigravity" | "claude-code" | "dsh" | "workbuddy";
+
 // --- Cloud <-> Daemon Wire Protocol ---
 
 export type WireMessage =
-  | { type:"usage_ready"; antigravity?:boolean; claude?:boolean }
-  | { type:"usage_history"; adapter?:"codex"|"antigravity"|"claude-code"; seq:number; rows:UsageReading[] }
+  | { type:"usage_ready"; antigravity?:boolean; claude?:boolean; dsh?:boolean; workbuddy?:boolean }
+  | { type:"usage_history"; adapter?:UsageHistoryAdapterType; seq:number; rows:UsageReading[] }
   | { type:"usage_ack"; seq:number }
   | {
       type: "hello";

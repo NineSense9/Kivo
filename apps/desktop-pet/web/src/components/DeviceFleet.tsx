@@ -1,5 +1,5 @@
 import { useEffect, useState, type DragEvent as ReactDragEvent } from "react";
-import { ArrowUpRight, Ban, Check, ChevronRight, CircleHelp, Clock3, Globe2, Monitor, Pencil, Plus, Search, Send, ShieldCheck, SlidersHorizontal, Trash2, Upload, Wifi, X } from "lucide-react";
+import { ArrowUpRight, Ban, Check, ChevronRight, CircleHelp, Clock3, Globe2, Monitor, Pencil, Plus, RefreshCw, Search, Send, ShieldCheck, SlidersHorizontal, Trash2, Upload, Wifi, X } from "lucide-react";
 import { useKivo } from "../lib/store";
 import { groupAgents, type AgentGroup } from "../lib/aggregate";
 import { agentMeta, STATE_META } from "../lib/agents";
@@ -56,11 +56,14 @@ function Instance({g,online,navigate}:{g:AgentGroup;online:boolean;navigate:Navi
 }
 
 export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=>void;pair:()=>void}){
-  const {nodes,localNodeId,settings,pairedDevices,peerLinks,hives,isDemo,setDeviceAccess,renameDevice,pushFileToPeer,link}=useKivo();
+  const {nodes,localNodeId,settings,pairedDevices,peerLinks,hives,isDemo,setDeviceAccess,renameDevice,reconcilePeersNow,probePeerEndpoint,pushFileToPeer,link}=useKivo();
   const [query,setQuery]=useState("");
   const [scope,setScope]=useState<Scope>("全部");
   const [selected,setSelected]=useState<string>();
   const [busy,setBusy]=useState(false);
+  const [reconciling,setReconciling]=useState(false);
+  const [probeIpDraft,setProbeIpDraft]=useState("");
+  const [probeBusy,setProbeBusy]=useState(false);
   const [renamingId,setRenamingId]=useState<string | null>(null);
   const [renameDraft,setRenameDraft]=useState("");
   const [renameBusy,setRenameBusy]=useState(false);
@@ -133,7 +136,40 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
       setRenamingId(null);
       setRenameDraft("");
     }
+    setProbeIpDraft("");
   }, [active?.id, renamingId]);
+  const handleReconcileNow = async () => {
+    if (reconciling) return;
+    setReconciling(true);
+    try {
+      const r = await reconcilePeersNow();
+      if (!r.ok) {
+        showToast(r.error || "重连寻址失败");
+      } else if (r.onlineCount && r.onlineCount > 0) {
+        showToast("已重新寻址并恢复关联设备连接 ✓");
+      } else {
+        showToast("已完成局域网与 Tailscale 自动寻址，暂未探测到对方在线");
+      }
+    } finally {
+      setReconciling(false);
+    }
+  };
+  const handleDirectProbe = async () => {
+    if (!active || probeBusy || !probeIpDraft.trim()) return;
+    setProbeBusy(true);
+    try {
+      const targetId = active.peer?.peerId || active.id;
+      const r = await probePeerEndpoint(targetId, probeIpDraft.trim());
+      if (r.ok) {
+        setProbeIpDraft("");
+        showToast(`已通过加密握手直连 ${active.name}（${r.endpoint}）✓`);
+      } else {
+        showToast(r.error || "未能连接该地址上的关联设备");
+      }
+    } finally {
+      setProbeBusy(false);
+    }
+  };
   const startRename = () => {
     if (!active) return;
     setRenamingId(active.id);
@@ -290,6 +326,69 @@ export function DeviceFleet({navigate,manage,pair}:{navigate:Navigate;manage:()=
             <button disabled={!active.approvals} onClick={()=>navigate("/approvals?node="+encodeURIComponent(active.id))}>待审批<strong className={active.approvals?"warm":""}>{active.online?active.approvals:"—"}</strong></button>
             <div>待核实<strong className={active.pending.length?"warm":""}>{active.pending.length}</strong></div>
           </div>
+          {!active.local && !active.online && !active.revoked && active.peer && (
+            <div
+              className="peer-offline-assist"
+              style={{
+                marginTop: 12,
+                padding: "11px 14px",
+                borderRadius: 10,
+                border: "1px solid var(--line-2)",
+                background: "var(--bg-1)",
+                display: "grid",
+                gap: 8,
+                fontSize: 12.5,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                <span style={{ color: "var(--text-1)", lineHeight: 1.55 }}>
+                  <b>离线网络诊断：</b>
+                  {active.peer.offlineHint ||
+                    "上次记录地址暂不可达；若对方切换了 Wi-Fi 或刚开启 Tailscale，可一键重连寻址或填入对方当前 IP 免配对直连。"}
+                </span>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={reconciling || probeBusy}
+                  onClick={() => void handleReconcileNow()}
+                >
+                  <RefreshCw size={13} className={reconciling ? "spin" : undefined} />
+                  {reconciling ? "正在寻址…" : "立即重连寻址"}
+                </button>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                <small className="dim" style={{ fontSize: 11.8 }}>
+                  上次尝试地址：
+                  {active.peer.endpoints.length
+                    ? active.peer.endpoints.map((ep) => ep.replace(/^https?:\/\//i, "")).join(" / ")
+                    : "暂无记录"}
+                </small>
+                <form
+                  style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleDirectProbe();
+                  }}
+                >
+                  <input
+                    className="input"
+                    style={{ width: 276, height: 28, fontSize: 12 }}
+                    aria-label="对方当前 IP 或地址"
+                    placeholder="填入对方 IP 免重配对直连 (如 100.x.y.z)"
+                    value={probeIpDraft}
+                    onChange={(e) => setProbeIpDraft(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="btn sm primary"
+                    disabled={probeBusy || !probeIpDraft.trim()}
+                  >
+                    {probeBusy ? "握手中…" : "免配对直连"}
+                  </button>
+                </form>
+              </div>
+            </div>
+          )}
         </article>
         {!!active.pending.length&&<div className="fleet-warnings">{active.pending.map(({h,w})=><button
           key={h.hiveId+"-"+w.workerId} onClick={()=>navigate("/tasks")}>

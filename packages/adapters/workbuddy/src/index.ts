@@ -13,6 +13,9 @@ import type {
   SessionDetail,
   TimelineStep,
 } from "@kivo/protocol";
+import { workbuddyUsage, workbuddyUsageReader } from "./history.js";
+
+export { workbuddyUsage, workbuddyUsageReader } from "./history.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -301,6 +304,10 @@ export class WorkBuddyAdapter implements AgentAdapter {
       source: "workbuddy",
       note: "WorkBuddy 暂未在本地公开额度信息，可在 WorkBuddy 客户端内查看。",
     };
+  }
+
+  openUsageReader() {
+    return workbuddyUsageReader(this.homeDir);
   }
 
   private async parseProjectJsonl(filePath: string, includeSteps: boolean): Promise<ParsedWorkBuddySession | null> {

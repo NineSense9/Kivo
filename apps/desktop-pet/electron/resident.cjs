@@ -245,6 +245,7 @@ async function supervise({ profile, root, version, execPath, cloud, node }) {
           ...process.env,
           ELECTRON_RUN_AS_NODE: "1",
           KIVO_MANAGED: "1",
+          ...(version ? { KIVO_APP_VERSION: String(version) } : {}),
           KIVO_DEFAULT_CLOUD_URL: "ws://127.0.0.1:" + control.port + "/ws/node",
         },
       });

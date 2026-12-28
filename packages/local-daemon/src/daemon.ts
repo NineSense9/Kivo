@@ -1831,11 +1831,18 @@ export class KivoLocalDaemon {
     return { ok: true, httpBase, ...uplink };
   }
 
-  private openHistory(includeAntigravity:boolean, includeClaude=includeAntigravity){
+  private openHistory(
+    includeAntigravity:boolean,
+    includeClaude=includeAntigravity,
+    includeDsh=includeAntigravity,
+    includeWorkBuddy=includeAntigravity,
+  ){
     const supported=[
       "codex",
       ...(includeAntigravity?["antigravity"] as const:[]),
       ...(includeClaude?["claude-code"] as const:[]),
+      ...(includeDsh?["dsh"] as const:[]),
+      ...(includeWorkBuddy?["workbuddy"] as const:[]),
     ] as const;
     const readers=supported.flatMap(adapter=>{
       const read=this.adapters.get(adapter)?.openUsageReader?.();
@@ -1900,13 +1907,15 @@ export class KivoLocalDaemon {
       Boolean(
         this.adapters.get("codex")?.openUsageReader ||
           this.adapters.get("antigravity")?.openUsageReader ||
-          this.adapters.get("claude-code")?.openUsageReader,
+          this.adapters.get("claude-code")?.openUsageReader ||
+          this.adapters.get("dsh")?.openUsageReader ||
+          this.adapters.get("workbuddy")?.openUsageReader,
       );
     let readUsage: ReturnType<KivoLocalDaemon["openHistory"]>;
     let seq = 0,
       busy = false,
       retryAt = 0,
-      unconfirmed: { adapter: "codex" | "antigravity" | "claude-code"; rows: UsageReading[] } | undefined;
+      unconfirmed: { adapter: import("@kivo/protocol").UsageHistoryAdapterType; rows: UsageReading[] } | undefined;
     let meter: ReturnType<typeof setInterval> | undefined;
     const pump = async () => {
       if (
@@ -1988,7 +1997,12 @@ export class KivoLocalDaemon {
         const msg = JSON.parse(raw.toString("utf8")) as WireMessage;
         if (!ctx.isCurrent()) return;
         if (msg.type === "usage_ready" && !readUsage && supportsUsage) {
-          readUsage = this.openHistory(msg.antigravity === true, msg.claude === true);
+          readUsage = this.openHistory(
+            msg.antigravity === true,
+            msg.claude === true,
+            msg.dsh === true,
+            msg.workbuddy === true,
+          );
           if (!readUsage) return;
           meter = setInterval(() => void pump(), 1000);
           void pump();

@@ -1222,32 +1222,42 @@ export function KivoProvider({ children }: { children: ReactNode }) {
       if (cloudLink !== "online") return { ok: false, error: "本地控制面暂未连接" };
       return jsonFetch<{ ok: boolean; firstTokenMs?: number; sample?: string; error?: string }>(
         `${settings.cloudUrl}/api/llm/test`,
-        { method: "POST", body: JSON.stringify({ llm: p }) },
+        { method: "POST", headers: cloudHeaders, body: JSON.stringify({ llm: p }) },
         30000
       ).catch((e: Error) => ({ ok: false, error: e.message }));
     },
-    [cloudLink, settings.cloudUrl]
+    [cloudLink, settings.cloudUrl, cloudHeaders]
   );
 
   const getAlerts = useCallback(async () => {
     if (cloudLink !== "online") return null;
-    return jsonFetch<Record<string, unknown>>(`${settings.cloudUrl}/api/alerts/config`).catch(() => null);
-  }, [cloudLink, settings.cloudUrl]);
+    return jsonFetch<Record<string, unknown>>(`${settings.cloudUrl}/api/alerts/config`, {
+      headers: cloudHeaders,
+    }).catch(() => null);
+  }, [cloudLink, settings.cloudUrl, cloudHeaders]);
 
   const saveAlerts = useCallback(
     async (cfg: Record<string, string>) => {
       if (cloudLink !== "online") return false;
-      const r = await jsonFetch<{ ok?: boolean }>(`${settings.cloudUrl}/api/alerts/config`, { method: "PUT", body: JSON.stringify(cfg) }).catch(() => ({ ok: false }));
+      const r = await jsonFetch<{ ok?: boolean }>(`${settings.cloudUrl}/api/alerts/config`, {
+        method: "PUT",
+        headers: cloudHeaders,
+        body: JSON.stringify(cfg),
+      }).catch(() => ({ ok: false }));
       return Boolean(r.ok);
     },
-    [cloudLink, settings.cloudUrl]
+    [cloudLink, settings.cloudUrl, cloudHeaders]
   );
 
   const testAlerts = useCallback(async () => {
     if (cloudLink !== "online") return 0;
-    const r = await jsonFetch<{ sent?: unknown[] }>(`${settings.cloudUrl}/api/alerts/test`, { method: "POST", body: JSON.stringify({ subject: "来自 Kivo 控制台的测试告警" }) }).catch(() => ({ sent: [] }));
+    const r = await jsonFetch<{ sent?: unknown[] }>(`${settings.cloudUrl}/api/alerts/test`, {
+      method: "POST",
+      headers: cloudHeaders,
+      body: JSON.stringify({ subject: "来自 Kivo 控制台的测试告警" }),
+    }).catch(() => ({ sent: [] }));
     return r.sent?.length ?? 0;
-  }, [cloudLink, settings.cloudUrl]);
+  }, [cloudLink, settings.cloudUrl, cloudHeaders]);
 
   const getLocalUplink = useCallback(async () => {
     if (localLink !== "online") return null;
@@ -1885,6 +1895,17 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     [isDemo, cloudLink, settings.cloudUrl, settings.cloudToken, cloudHeaders, refresh],
   );
 
+  const stableLlmProfileJson = cloud?.llmProfile ? JSON.stringify(cloud.llmProfile) : "";
+  const stableLlmProfile = useMemo(
+    () => (stableLlmProfileJson ? (JSON.parse(stableLlmProfileJson) as CloudSnapshot["llmProfile"]) : undefined),
+    [stableLlmProfileJson],
+  );
+  const stableVoiceProfileJson = cloud?.voiceProfile ? JSON.stringify(cloud.voiceProfile) : "";
+  const stableVoiceProfile = useMemo(
+    () => (stableVoiceProfileJson ? (JSON.parse(stableVoiceProfileJson) as CloudSnapshot["voiceProfile"]) : undefined),
+    [stableVoiceProfileJson],
+  );
+
   const value: KivoContextValue = {
     settings,
     updateSettings,
@@ -1898,8 +1919,8 @@ export function KivoProvider({ children }: { children: ReactNode }) {
     controllerPolicy: isDemo || cloudLink !== "online" ? undefined : cloud?.policy,
     events,
     notifications: cloud?.notifications ?? [],
-    llmProfile: cloud?.llmProfile,
-    voiceProfile: cloud?.voiceProfile,
+    llmProfile: stableLlmProfile,
+    voiceProfile: stableVoiceProfile,
     serverInfo: cloud?.serverInfo,
     authInfo: cloud?.authInfo,
     peerLinks: cloud?.peerLinks ?? [],

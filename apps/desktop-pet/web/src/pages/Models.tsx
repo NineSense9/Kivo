@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Cpu,
@@ -121,6 +121,15 @@ export function Models() {
   const [voiceMode, setVoiceMode] = useState<VoiceMode>("auto");
   const [autoFallback, setAutoFallback] = useState(true);
   const [eotProfile, setEotProfile] = useState<EotProfile>("balanced");
+  const [voiceDirty, setVoiceDirty] = useState(false);
+  const voiceDirtyRef = useRef(false);
+  const lastVoiceFpRef = useRef("");
+  const lastLlmFpRef = useRef("");
+
+  const markVoiceDirty = () => {
+    voiceDirtyRef.current = true;
+    setVoiceDirty(true);
+  };
 
   const [rt, setRt] = useState<{
     provider: RealtimeProvider;
@@ -148,70 +157,102 @@ export function Models() {
     speed: 1.06,
   });
   const [testingTts, setTestingTts] = useState(false);
+  const [savingVoice, setSavingVoice] = useState(false);
 
-  useEffect(() => {
-    if (!voiceProfile) return;
-    if (voiceProfile.mode) setVoiceMode(voiceProfile.mode);
-    if (voiceProfile.autoFallback !== undefined) setAutoFallback(voiceProfile.autoFallback);
-    if (voiceProfile.eotProfile) setEotProfile(voiceProfile.eotProfile);
+  const applyServerVoiceProfile = (vp: NonNullable<typeof voiceProfile>, clearSecrets = false) => {
+    if (vp.mode) setVoiceMode(vp.mode);
+    if (vp.autoFallback !== undefined) setAutoFallback(vp.autoFallback);
+    if (vp.eotProfile) setEotProfile(vp.eotProfile);
 
-    const rtProvider = (voiceProfile.realtimeProvider ?? "qwen-omni-realtime") as RealtimeProvider;
+    const rtProvider = (vp.realtimeProvider ?? "qwen-omni-realtime") as RealtimeProvider;
     const rtPreset = REALTIME_PRESETS.find((x) => x.id === rtProvider) ?? REALTIME_PRESETS[0];
     setRt((cur) => ({
       provider: rtProvider,
-      endpoint: voiceProfile.realtimeEndpoint || rtPreset.endpoint,
-      model: voiceProfile.realtimeModel || rtPreset.model,
-      voice: voiceProfile.realtimeVoice || rtPreset.voice,
-      apiKey: cur.apiKey,
+      endpoint: vp.realtimeEndpoint || rtPreset.endpoint,
+      model: vp.realtimeModel || rtPreset.model,
+      voice: vp.realtimeVoice || rtPreset.voice,
+      apiKey: clearSecrets ? "" : cur.apiKey,
     }));
 
     setAsr((cur) => ({
-      provider: voiceProfile.asrProvider || cur.provider,
-      endpoint: voiceProfile.asrEndpoint ?? "",
-      model: voiceProfile.asrModel ?? "",
-      language: voiceProfile.asrLanguage || "zh-CN",
-      apiKey: cur.apiKey,
+      provider: vp.asrProvider || cur.provider,
+      endpoint: vp.asrEndpoint ?? "",
+      model: vp.asrModel ?? "",
+      language: vp.asrLanguage || "zh-CN",
+      apiKey: clearSecrets ? "" : cur.apiKey,
     }));
     setTts((cur) => ({
-      provider: voiceProfile.ttsProvider || cur.provider,
-      endpoint: voiceProfile.ttsEndpoint ?? "",
-      model: voiceProfile.ttsModel ?? "",
-      voice: voiceProfile.ttsVoice || "zh-CN",
-      speed: voiceProfile.ttsSpeed ?? 1.06,
-      apiKey: cur.apiKey,
+      provider: vp.ttsProvider || cur.provider,
+      endpoint: vp.ttsEndpoint ?? "",
+      model: vp.ttsModel ?? "",
+      voice: vp.ttsVoice || "zh-CN",
+      speed: vp.ttsSpeed ?? 1.06,
+      apiKey: clearSecrets ? "" : cur.apiKey,
     }));
+  };
+
+  useEffect(() => {
+    if (!voiceProfile) return;
+    const fp = JSON.stringify(voiceProfile);
+    // Never overwrite unsaved user edits on routine cluster_snapshot heartbeats
+    if (fp === lastVoiceFpRef.current) return;
+    if (lastVoiceFpRef.current && voiceDirtyRef.current) return;
+    lastVoiceFpRef.current = fp;
+    applyServerVoiceProfile(voiceProfile);
   }, [voiceProfile]);
 
+  const discardVoiceDraft = () => {
+    voiceDirtyRef.current = false;
+    setVoiceDirty(false);
+    if (voiceProfile) {
+      lastVoiceFpRef.current = JSON.stringify(voiceProfile);
+      applyServerVoiceProfile(voiceProfile, true);
+    }
+  };
+
   const saveVoice = async () => {
-    const ok = await saveVoiceEngines({
-      mode: voiceMode,
-      autoFallback,
-      eotProfile,
-      bargeInEnabled: true,
-      realtime: {
-        provider: rt.provider,
-        endpoint: rt.endpoint.trim() || undefined,
-        model: rt.model.trim() || undefined,
-        voice: rt.voice.trim() || undefined,
-        ...(rt.apiKey.trim() ? { apiKey: rt.apiKey.trim() } : {}),
-      },
-      asr: {
-        provider: asr.provider,
-        endpoint: asr.endpoint.trim() || undefined,
-        model: asr.model.trim() || undefined,
-        language: asr.language || "zh-CN",
-        ...(asr.apiKey.trim() ? { apiKey: asr.apiKey.trim() } : {}),
-      },
-      tts: {
-        provider: tts.provider,
-        endpoint: tts.endpoint.trim() || undefined,
-        model: tts.model.trim() || undefined,
-        voice: tts.voice.trim() || "zh-CN",
-        speed: tts.speed,
-        ...(tts.apiKey.trim() ? { apiKey: tts.apiKey.trim() } : {}),
-      },
-    });
-    showToast(ok ? "双引擎语音配置已保存并持久化" : "保存失败（请确认云端服务在线）");
+    if (savingVoice) return;
+    setSavingVoice(true);
+    try {
+      const ok = await saveVoiceEngines({
+        mode: voiceMode,
+        autoFallback,
+        eotProfile,
+        bargeInEnabled: true,
+        realtime: {
+          provider: rt.provider,
+          endpoint: rt.endpoint.trim() || undefined,
+          model: rt.model.trim() || undefined,
+          voice: rt.voice.trim() || undefined,
+          ...(rt.apiKey.trim() ? { apiKey: rt.apiKey.trim() } : {}),
+        },
+        asr: {
+          provider: asr.provider,
+          endpoint: asr.endpoint.trim() || undefined,
+          model: asr.model.trim() || undefined,
+          language: asr.language || "zh-CN",
+          ...(asr.apiKey.trim() ? { apiKey: asr.apiKey.trim() } : {}),
+        },
+        tts: {
+          provider: tts.provider,
+          endpoint: tts.endpoint.trim() || undefined,
+          model: tts.model.trim() || undefined,
+          voice: tts.voice.trim() || "zh-CN",
+          speed: tts.speed,
+          ...(tts.apiKey.trim() ? { apiKey: tts.apiKey.trim() } : {}),
+        },
+      });
+      if (ok) {
+        voiceDirtyRef.current = false;
+        setVoiceDirty(false);
+        setRt((cur) => ({ ...cur, apiKey: "" }));
+        setAsr((cur) => ({ ...cur, apiKey: "" }));
+        setTts((cur) => ({ ...cur, apiKey: "" }));
+      }
+      showToast(ok ? "双引擎语音配置已保存并同步至关联设备 ✓" : "保存失败（请确认本地控制面已连接）");
+    } finally {
+      setSavingVoice(false);
+    }
   };
 
   const runTestRealtime = async () => {
@@ -268,6 +309,9 @@ export function Models() {
   // Auto-sync a clean card from Cloud's persisted config when local browser storage doesn't have it yet
   useEffect(() => {
     if (!llmProfile || (!llmProfile.hasKey && llmProfile.protocol !== "ollama-native")) return;
+    const fp = JSON.stringify(llmProfile);
+    if (fp === lastLlmFpRef.current) return;
+    lastLlmFpRef.current = fp;
     const match = profiles.find(
       (p) => p.protocol === llmProfile.protocol && p.baseUrl === llmProfile.baseUrl && p.model === llmProfile.model,
     );
@@ -447,6 +491,14 @@ export function Models() {
             <span className="tag">零本地大模型臃肿</span>
           </div>
           <div className="hstack" style={{ gap: 8 }}>
+            {voiceDirty && (
+              <>
+                <span className="pill sm warn">有未保存改动</span>
+                <button className="btn sm ghost" disabled={savingVoice} onClick={discardVoiceDraft}>
+                  撤销改动
+                </button>
+              </>
+            )}
             <button
               className="btn sm"
               disabled={testingTts || link.cloud !== "online"}
@@ -455,9 +507,9 @@ export function Models() {
               <Volume2 />
               {testingTts ? "合成中…" : "试听声带"}
             </button>
-            <button className="btn sm primary" disabled={link.cloud !== "online"} onClick={() => void saveVoice()}>
+            <button className="btn sm primary" disabled={savingVoice || link.cloud !== "online"} onClick={() => void saveVoice()}>
               <Save />
-              保存语音配置
+              {savingVoice ? "保存中…" : "保存语音配置"}
             </button>
           </div>
         </div>
@@ -467,7 +519,10 @@ export function Models() {
           <div className="voice-mode-grid">
             <button
               className={`voice-mode-card${voiceMode === "auto" ? " on" : ""}`}
-              onClick={() => setVoiceMode("auto")}
+              onClick={() => {
+                markVoiceDirty();
+                setVoiceMode("auto");
+              }}
             >
               <strong>
                 <Waves style={{ width: 14, height: 14, color: "var(--ok)" }} />
@@ -477,7 +532,10 @@ export function Models() {
             </button>
             <button
               className={`voice-mode-card${voiceMode === "realtime" ? " on" : ""}`}
-              onClick={() => setVoiceMode("realtime")}
+              onClick={() => {
+                markVoiceDirty();
+                setVoiceMode("realtime");
+              }}
             >
               <strong>
                 <Zap style={{ width: 14, height: 14, color: "#60a5fa" }} />
@@ -487,7 +545,10 @@ export function Models() {
             </button>
             <button
               className={`voice-mode-card${voiceMode === "cascade" ? " on" : ""}`}
-              onClick={() => setVoiceMode("cascade")}
+              onClick={() => {
+                markVoiceDirty();
+                setVoiceMode("cascade");
+              }}
             >
               <strong>
                 <Radio style={{ width: 14, height: 14, color: "#3fd6b5" }} />
@@ -512,7 +573,10 @@ export function Models() {
                   <button
                     key={opt.id}
                     className={`chip${eotProfile === opt.id ? " on" : ""}`}
-                    onClick={() => setEotProfile(opt.id)}
+                    onClick={() => {
+                      markVoiceDirty();
+                      setEotProfile(opt.id);
+                    }}
                   >
                     {opt.label}
                   </button>
@@ -524,7 +588,10 @@ export function Models() {
                 <input
                   type="checkbox"
                   checked={autoFallback}
-                  onChange={(e) => setAutoFallback(e.target.checked)}
+                  onChange={(e) => {
+                    markVoiceDirty();
+                    setAutoFallback(e.target.checked);
+                  }}
                 />
                 Realtime 不可用时自动降级
               </label>
@@ -557,15 +624,16 @@ export function Models() {
                   key={pr.id}
                   className={`chip${rt.provider === pr.id ? " on" : ""}`}
                   title={pr.hint}
-                  onClick={() =>
+                  onClick={() => {
+                    markVoiceDirty();
                     setRt((cur) => ({
                       ...cur,
                       provider: pr.id,
                       endpoint: pr.endpoint || cur.endpoint,
                       model: pr.model,
                       voice: pr.voice,
-                    }))
-                  }
+                    }));
+                  }}
                 >
                   {pr.label}
                   {pr.badge ? ` · ${pr.badge}` : ""}
@@ -578,14 +646,20 @@ export function Models() {
                 className="input mono"
                 placeholder="WebSocket 地址（wss://...）"
                 value={rt.endpoint}
-                onChange={(e) => setRt((x) => ({ ...x, endpoint: e.target.value }))}
+                onChange={(e) => {
+                  markVoiceDirty();
+                  setRt((x) => ({ ...x, endpoint: e.target.value }));
+                }}
               />
               <input
                 className="input mono"
                 type="password"
                 placeholder={voiceProfile?.hasRealtimeKey ? "留空保留云端已存 Realtime Key" : "Realtime API Key"}
                 value={rt.apiKey}
-                onChange={(e) => setRt((x) => ({ ...x, apiKey: e.target.value }))}
+                onChange={(e) => {
+                  markVoiceDirty();
+                  setRt((x) => ({ ...x, apiKey: e.target.value }));
+                }}
               />
             </div>
             <div className="grid g-2" style={{ gap: 8 }}>
@@ -593,13 +667,19 @@ export function Models() {
                 className="input mono"
                 placeholder="模型名（如 qwen3.8-omni-flash-realtime）"
                 value={rt.model}
-                onChange={(e) => setRt((x) => ({ ...x, model: e.target.value }))}
+                onChange={(e) => {
+                  markVoiceDirty();
+                  setRt((x) => ({ ...x, model: e.target.value }));
+                }}
               />
               <input
                 className="input mono"
                 placeholder="音色（如 Tina / Cherry / Chelsie / alloy）"
                 value={rt.voice}
-                onChange={(e) => setRt((x) => ({ ...x, voice: e.target.value }))}
+                onChange={(e) => {
+                  markVoiceDirty();
+                  setRt((x) => ({ ...x, voice: e.target.value }));
+                }}
               />
             </div>
             {rt.provider === "qwen-omni-realtime" && (
@@ -635,9 +715,10 @@ export function Models() {
                     <button
                       key={pr.id}
                       className={`chip${asr.provider === pr.provider && asr.endpoint === pr.endpoint ? " on" : ""}`}
-                      onClick={() =>
-                        setAsr((x) => ({ ...x, provider: pr.provider, endpoint: pr.endpoint, model: pr.model }))
-                      }
+                      onClick={() => {
+                        markVoiceDirty();
+                        setAsr((x) => ({ ...x, provider: pr.provider, endpoint: pr.endpoint, model: pr.model }));
+                      }}
                     >
                       {pr.label}
                     </button>
@@ -649,21 +730,30 @@ export function Models() {
                       className="input mono"
                       placeholder="Base URL（例如 https://api.siliconflow.cn/v1）"
                       value={asr.endpoint}
-                      onChange={(e) => setAsr((x) => ({ ...x, endpoint: e.target.value }))}
+                      onChange={(e) => {
+                        markVoiceDirty();
+                        setAsr((x) => ({ ...x, endpoint: e.target.value }));
+                      }}
                     />
                     <div className="grid g-2" style={{ gap: 8 }}>
                       <input
                         className="input mono"
                         placeholder="模型名（如 FunAudioLLM/SenseVoiceSmall）"
                         value={asr.model}
-                        onChange={(e) => setAsr((x) => ({ ...x, model: e.target.value }))}
+                        onChange={(e) => {
+                          markVoiceDirty();
+                          setAsr((x) => ({ ...x, model: e.target.value }));
+                        }}
                       />
                       <input
                         className="input mono"
                         type="password"
                         placeholder={voiceProfile?.hasAsrKey ? "留空保留云端已存 Key" : "API Key（本地可留空）"}
                         value={asr.apiKey}
-                        onChange={(e) => setAsr((x) => ({ ...x, apiKey: e.target.value }))}
+                        onChange={(e) => {
+                          markVoiceDirty();
+                          setAsr((x) => ({ ...x, apiKey: e.target.value }));
+                        }}
                       />
                     </div>
                   </div>
@@ -685,15 +775,16 @@ export function Models() {
                     <button
                       key={pr.id}
                       className={`chip${tts.provider === pr.provider && tts.endpoint === pr.endpoint ? " on" : ""}`}
-                      onClick={() =>
+                      onClick={() => {
+                        markVoiceDirty();
                         setTts((x) => ({
                           ...x,
                           provider: pr.provider,
                           endpoint: pr.endpoint,
                           model: pr.model,
                           voice: pr.voice,
-                        }))
-                      }
+                        }));
+                      }}
                     >
                       {pr.label}
                     </button>
@@ -705,20 +796,29 @@ export function Models() {
                       className="input mono"
                       placeholder="Base URL（例如 https://api.siliconflow.cn/v1）"
                       value={tts.endpoint}
-                      onChange={(e) => setTts((x) => ({ ...x, endpoint: e.target.value }))}
+                      onChange={(e) => {
+                        markVoiceDirty();
+                        setTts((x) => ({ ...x, endpoint: e.target.value }));
+                      }}
                     />
                     <div className="grid g-2" style={{ gap: 8 }}>
                       <input
                         className="input mono"
                         placeholder="模型名（如 FunAudioLLM/CosyVoice2-0.5B）"
                         value={tts.model}
-                        onChange={(e) => setTts((x) => ({ ...x, model: e.target.value }))}
+                        onChange={(e) => {
+                          markVoiceDirty();
+                          setTts((x) => ({ ...x, model: e.target.value }));
+                        }}
                       />
                       <input
                         className="input mono"
                         placeholder="音色 Voice ID"
                         value={tts.voice}
-                        onChange={(e) => setTts((x) => ({ ...x, voice: e.target.value }))}
+                        onChange={(e) => {
+                          markVoiceDirty();
+                          setTts((x) => ({ ...x, voice: e.target.value }));
+                        }}
                       />
                     </div>
                     <input
@@ -726,7 +826,10 @@ export function Models() {
                       type="password"
                       placeholder={voiceProfile?.hasTtsKey ? "留空保留云端已存 Key" : "API Key（本地可留空）"}
                       value={tts.apiKey}
-                      onChange={(e) => setTts((x) => ({ ...x, apiKey: e.target.value }))}
+                      onChange={(e) => {
+                        markVoiceDirty();
+                        setTts((x) => ({ ...x, apiKey: e.target.value }));
+                      }}
                     />
                   </div>
                 ) : (

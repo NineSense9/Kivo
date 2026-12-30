@@ -5602,34 +5602,6 @@ export class KivoCloudServer {
               : sameEndpoint
                 ? this.voiceConfig.llm.apiKey
                 : incomingLlm.apiKey;
-          const incomingAsr = body.asr;
-          const nextAsr = incomingAsr
-            ? {
-                ...(this.voiceConfig.asr ?? { provider: "windows-sapi" as const, language: "zh-CN" }),
-                ...incomingAsr,
-                apiKey:
-                  incomingAsr.apiKey && incomingAsr.apiKey.trim()
-                    ? incomingAsr.apiKey.trim()
-                    : (incomingAsr.endpoint ?? "") === (this.voiceConfig.asr?.endpoint ?? "")
-                      ? this.voiceConfig.asr?.apiKey
-                      : incomingAsr.apiKey,
-              }
-            : this.voiceConfig.asr;
-
-          const incomingTts = body.tts;
-          const nextTts = incomingTts
-            ? {
-                ...(this.voiceConfig.tts ?? { provider: "browser-speech" as const, voice: "zh-CN" }),
-                ...incomingTts,
-                apiKey:
-                  incomingTts.apiKey && incomingTts.apiKey.trim()
-                    ? incomingTts.apiKey.trim()
-                    : (incomingTts.endpoint ?? "") === (this.voiceConfig.tts?.endpoint ?? "")
-                      ? this.voiceConfig.tts?.apiKey
-                      : incomingTts.apiKey,
-              }
-            : this.voiceConfig.tts;
-
           const incomingRt = body.realtime;
           const nextRealtime = incomingRt
             ? {
@@ -5645,6 +5617,43 @@ export class KivoCloudServer {
                       : incomingRt.apiKey,
               }
             : this.voiceConfig.realtime;
+
+          const dashscopeSharedKey =
+            nextRealtime?.provider === "qwen-omni-realtime" && nextRealtime?.apiKey?.trim()
+              ? nextRealtime.apiKey.trim()
+              : undefined;
+
+          const incomingAsr = body.asr;
+          const nextAsr = incomingAsr
+            ? {
+                ...(this.voiceConfig.asr ?? { provider: "windows-sapi" as const, language: "zh-CN" }),
+                ...incomingAsr,
+                apiKey:
+                  incomingAsr.apiKey && incomingAsr.apiKey.trim()
+                    ? incomingAsr.apiKey.trim()
+                    : (incomingAsr.endpoint ?? "") === (this.voiceConfig.asr?.endpoint ?? "") && this.voiceConfig.asr?.apiKey
+                      ? this.voiceConfig.asr.apiKey
+                      : incomingAsr.provider === "dashscope-asr" && dashscopeSharedKey
+                        ? dashscopeSharedKey
+                        : incomingAsr.apiKey,
+              }
+            : this.voiceConfig.asr;
+
+          const incomingTts = body.tts;
+          const nextTts = incomingTts
+            ? {
+                ...(this.voiceConfig.tts ?? { provider: "browser-speech" as const, voice: "zh-CN" }),
+                ...incomingTts,
+                apiKey:
+                  incomingTts.apiKey && incomingTts.apiKey.trim()
+                    ? incomingTts.apiKey.trim()
+                    : (incomingTts.endpoint ?? "") === (this.voiceConfig.tts?.endpoint ?? "") && this.voiceConfig.tts?.apiKey
+                      ? this.voiceConfig.tts.apiKey
+                      : incomingTts.provider === "dashscope-tts" && dashscopeSharedKey
+                        ? dashscopeSharedKey
+                        : incomingTts.apiKey,
+              }
+            : this.voiceConfig.tts;
 
           this.voiceConfig = createDefaultVoiceConfig({
             ...this.voiceConfig,

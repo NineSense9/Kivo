@@ -355,16 +355,18 @@ export function CallView({
   const enqueueSentence = useCallback(
     (sentence: string, seq: number, signal?: AbortSignal, turnId?: string) => {
       if (!speakerRef.current || turnSeqRef.current !== seq) return;
+      const ttsProvider = voiceProfile?.ttsProvider;
+      const ttsEndpoint = voiceProfile?.ttsEndpoint;
       const useNeuralTts = Boolean(
-        voiceProfile &&
-          voiceProfile.ttsProvider !== "browser-speech" &&
-          (voiceProfile.ttsEndpoint || voiceProfile.ttsProvider === "dashscope-tts"),
+        ttsProvider &&
+          ttsProvider !== "browser-speech" &&
+          (ttsEndpoint || ttsProvider === "dashscope-tts"),
       );
       const blobPromise = useNeuralTts ? fetchTtsAudio(sentence, signal) : Promise.resolve(null);
       audioQueueRef.current.push({ sentence, blobPromise, turnId });
       void pumpQueue(seq);
     },
-    [voiceProfile, fetchTtsAudio, pumpQueue],
+    [voiceProfile?.ttsProvider, voiceProfile?.ttsEndpoint, fetchTtsAudio, pumpQueue],
   );
 
   const waitPlaybackIdle = async () => {
